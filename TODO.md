@@ -230,7 +230,7 @@ Transfusion campaign backlog (macOS arm64 pass, 2026-12-22). Tickets mirror docs
 - **Recommendation:** Complete required parity and unchanged Buildlib/Repomod operations, with no unexplained discrepancies or unsupported required cases, nonzero suite, no missing/extra IDs, all required capabilities measured or explicitly scoped, native artifact checks, isolated unpacked runs and exact green CI. Qualify the tested exact revision on macOS arm64 only.
 - **Fix with:** reference-parity
 - **Effort:** L
-- **Blocked by:** TRF-9, TRF-22, TRF-24, TRF-25, TRF-26, TRF-28, TRF-29, TRF-30, TRF-35
+- **Blocked by:** TRF-9, TRF-22, TRF-24, TRF-25, TRF-26, TRF-28, TRF-29, TRF-30
 
 ### TRF-32 · P2 · P10 startup/preparation/runtime attribution and matched benchmarks
 
@@ -241,15 +241,6 @@ Transfusion campaign backlog (macOS arm64 pass, 2026-12-22). Tickets mirror docs
 - **Fix with:** make-it-fast
 - **Effort:** L
 - **Blocked by:** TRF-8
-
-### TRF-35 · P2 · T03b full frozen macOS arm64 target inventory and reference outcomes
-
-- **Area:** Campaign T03b
-- **Where:** apps/bxsh/compat/inventory/, apps/bxsh/compat/reference/, scripts/parity*, receipts/T03b/
-- **Problem:** The full frozen XSH target inventory and reference outcome classification is not recorded for macOS arm64; BPOZ Linux passes are context only and not inherited.
-- **Recommendation:** Recreate native macOS arm64 reference outcomes for tests/xsh, core/tests and the pinned BPOZ sweep roots with separate denominators, a disposition for every omitted case, frozen baseline receipts before new tests, and closing/witness sets. Do not promote timeouts or setup errors.
-- **Fix with:** reference-parity
-- **Effort:** L
 
 ### TRF-19 · P3 · L17a terminal/PTY and identity contracts (Linux/ELF parts deferred)
 
@@ -288,5 +279,4 @@ Transfusion campaign backlog (macOS arm64 pass, 2026-12-22). Tickets mirror docs
 - **Recommendation:** Inventory added/changed APIs, native tests and semantics since the frozen target; replay old/new Rust references; migrate the target only after a reviewed baseline transition preserving old receipts; never combine with a Blood refresh.
 - **Fix with:** architect
 - **Effort:** L
-- **Blocked by:** TRF-35
 
