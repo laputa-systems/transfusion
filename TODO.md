@@ -2,15 +2,6 @@ Prefix: TRF
 Next: 35
 
 Transfusion campaign backlog (macOS arm64 pass, 2026-12-22). Tickets mirror docs/roadmap.md; the roadmap owns gate definitions. Every gate claim is scoped to macOS arm64; Linux qualification is deferred.
-### TRF-3 · P0 · T02a/B0 macOS arm64 seed check and native executable probes
-
-- **Area:** Campaign T02a B0
-- **Where:** bootstrap/, scripts/, receipts/T02a/, docs/toolchain.md
-- **Problem:** There is no native macOS arm64 B0 evidence: the pinned seed has not loaded the bootstrap closure, checked a representative package, emitted a native executable or probed services and ABI.
-- **Recommendation:** On the Apple M5 Max macOS 27.3 (26C62) host, run the pinned macOS arm64 seed against the bootstrap closure, check a representative package, emit and execute a trivial native aarch64-apple-darwin binary, inspect its Mach-O, probe filesystem, process, threads, libc/FFI and cancellation, and record exact receipts naming host, toolchain, source and artifact digests. macOS arm64 only.
-- **Fix with:** root-cause
-- **Effort:** L
-- **Blocked by:** TRF-2
 
 ### TRF-8 · P0 · T05/S1 real end-to-end paired language slice and app exports
 
@@ -22,25 +13,6 @@ Transfusion campaign backlog (macOS arm64 pass, 2026-12-22). Tickets mirror docs
 - **Effort:** L
 - **Blocked by:** TRF-7
 
-### TRF-1 · P1 · T00 fleet bootstrap, approved pins, task contracts, provenance and isolated stores
-
-- **Area:** Campaign T00
-- **Where:** bootstrap/, buildlib.toml, build.xsh, Makefile, scripts/bootstrap*, provenance/, docs/toolchain.md, docs/provenance.md
-- **Problem:** The repository has only roadmap docs and the approved bootstrap launcher/lock. It has no buildlib.toml, task catalog exposing the roadmap's single local and CI task path, provenance or source locks, isolated per-worktree stores, or Stuff enrollment record.
-- **Recommendation:** Complete the T00 coordinator wiring using the approved Buildlib bootstrap pins (never Buildlib HEAD): add buildlib.toml and a task catalog for bootstrap/acquire, check, lint, test-unit, graph, export-check, parity, progress, frontier, qualify, bench, refresh-plan, refresh-verify and dist (unimplemented steps must fail visibly, not fake a pass); define provenance, source/tool locks and isolated stores; verify the aarch64-apple-darwin XSH runtime resolves; record the Stuff enrollment/catalog change needed without editing Stuff.
-- **Fix with:** architect
-- **Effort:** L
-
-### TRF-2 · P1 · T01 verified Blood seed and source snapshot, bootstrap closure and notices
-
-- **Area:** Campaign T01
-- **Where:** locks/, upstream/blood/, provenance/, scripts/acquire*, receipts/T01/
-- **Problem:** The pinned Blood source (anomalyco/blood@06a10fe07f89afd88bc2e7619cfab16b74f80ce7) and macOS arm64 seed (v0.0.19, 121604720 bytes, SHA-256 7cbb55dae59d7224e2d1fb1c6a204a4d360105c258f7a8a0e463637ced922128) are not acquired or recorded, and the bootstrap package closure and notice inventory are unmaterialized.
-- **Recommendation:** Import the pristine pinned Blood source snapshot with tree inventory (tree SHA, paths, sizes, digests, modes, symlinks, exclusions); acquire the macOS arm64 seed into a locked cache with exact byte size and SHA-256; verify the tools/bootstrap-members.txt bootstrap closure; inventory notices and licenses; record provenance and receipts in the repo; keep generated stores and seed archives out of git and use isolated stores.
-- **Fix with:** do
-- **Effort:** L
-- **Blocked by:** TRF-1
-
 ### TRF-4 · P1 · T02b/B1 native macOS arm64 stage1/2/3 compiler and std-store
 
 - **Area:** Campaign T02b B1
@@ -49,7 +21,6 @@ Transfusion campaign backlog (macOS arm64 pass, 2026-12-22). Tickets mirror docs
 - **Recommendation:** Build stage1 with explicit native aarch64-apple-darwin target and link configuration; generate an independent stage1 std-store (not the seed store); check and compile the bootstrap closure; produce stage2; compare stage1/stage2 behavior and codegen; run stage3 self-build; inspect Mach-O artifacts and record a native toolchain receipt. After two bounded attempts without a new observable result, park with the smallest failing upstream repro.
 - **Fix with:** root-cause
 - **Effort:** L
-- **Blocked by:** TRF-3
 
 ### TRF-7 · P1 · T04 shared value/host/IR contract and ownership probes
 
@@ -59,7 +30,6 @@ Transfusion campaign backlog (macOS arm64 pass, 2026-12-22). Tickets mirror docs
 - **Recommendation:** Define the shared contract per the roadmap semantics: source/span/lexer/parser -> AST -> loader/module graph -> type/effect checker -> indexed typed IR -> independent verifier -> evaluator/host registry, with dense IDs, arena-owned immutable graphs and owned runtime handles. Demonstrate identity/aliasing for mutable containers and closures, nested Result/Optional values, arena lifetime and explicit resource destruction, re-entrant host calls, cancellation and error cleanup in isolated tests.
 - **Fix with:** architect
 - **Effort:** L
-- **Blocked by:** TRF-3
 
 ### TRF-9 · P1 · T06 native toolchain and app relocation, external sentinel, standalone consumer, independent B1/S1 review
 
@@ -318,7 +288,6 @@ Transfusion campaign backlog (macOS arm64 pass, 2026-12-22). Tickets mirror docs
 - **Recommendation:** Implement the R10 refresh planner: inventory commits and changed files since the frozen pin, generate candidate source SHA, seed/tool lock changes, dependency/API/syntax/ownership/target drift, notices, patch applicability and test changes; stage an isolated upgrade branch and rollback proof without auto-advancing main. Refresh promotion only after B1.
 - **Fix with:** architect
 - **Effort:** L
-- **Blocked by:** TRF-2
 
 ### TRF-34 · P3 · R11 XSH drift review and separately qualified target update
 
