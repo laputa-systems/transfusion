@@ -12,15 +12,6 @@ Transfusion campaign backlog (macOS arm64 pass, 2026-12-22). Tickets mirror docs
 - **Effort:** L
 - **Blocked by:** TRF-2
 
-### TRF-5 · P0 · T03a macOS arm64 oracle adapter, small reference selection and negative controls
-
-- **Area:** Campaign T03a
-- **Where:** apps/bxsh/compat/, apps/bxsh/parity/, scripts/oracle*, receipts/oracle/, docs/compatibility.md
-- **Problem:** There is no executable oracle on macOS arm64: no pinned Rust XSH reference build, receipt format, small selected case set, candidate adapter, nested-interpreter sentinel or negative controls, so no lane can claim parity or an S1 witness.
-- **Recommendation:** Pin Rust XSH 6aa5a740 and build xsh/xsht natively for aarch64-apple-darwin on this host; write a small Transfusion adapter for binary names, candidate provenance, refusal labels and receipt paths that runs the externally pinned BPOZ harness at 3e795e6a without copying it (redistribution not authorized); select a small pinned reference slice (arithmetic, typed function, module import, Result error path, diagnostic rejection, tiny test declaration, host service observation); record exact receipts; and prove negative controls (mutated candidate/reference, nested-interpreter sentinel, PATH selection) make gates red.
-- **Fix with:** reference-parity
-- **Effort:** L
-
 ### TRF-8 · P0 · T05/S1 real end-to-end paired language slice and app exports
 
 - **Area:** Campaign T05 S1
@@ -29,7 +20,7 @@ Transfusion campaign backlog (macOS arm64 pass, 2026-12-22). Tickets mirror docs
 - **Recommendation:** Run named S1 IDs from T03a unchanged: arithmetic, a typed function, module import, one Result error path, one diagnostic rejection, a tiny test declaration and a host service with deterministic observation, all through parse/check/lower/independent verify/eval. Record unsupported cases without claiming parity, compare exit/streams/fs/effects/cleanup, and keep Rust XSH the primary oracle.
 - **Fix with:** reference-parity
 - **Effort:** L
-- **Blocked by:** TRF-7, TRF-5
+- **Blocked by:** TRF-7
 
 ### TRF-1 · P1 · T00 fleet bootstrap, approved pins, task contracts, provenance and isolated stores
 
@@ -98,7 +89,6 @@ Transfusion campaign backlog (macOS arm64 pass, 2026-12-22). Tickets mirror docs
 - **Recommendation:** Recreate native macOS arm64 reference outcomes for tests/xsh, core/tests and the pinned BPOZ sweep roots with separate denominators, a disposition for every omitted case, frozen baseline receipts before new tests, and closing/witness sets. Do not promote timeouts or setup errors.
 - **Fix with:** reference-parity
 - **Effort:** L
-- **Blocked by:** TRF-5
 
 ### TRF-10 · P2 · L10 collections, bytes, numeric, Unicode, time and hashes (macOS arm64)
 
