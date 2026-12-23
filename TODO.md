@@ -1,5 +1,5 @@
 Prefix: TRF
-Next: 36
+Next: 37
 
 Transfusion campaign backlog (macOS arm64 pass, 2026-12-22). Tickets mirror docs/roadmap.md; the roadmap owns gate definitions. Every gate claim is scoped to macOS arm64; Linux qualification is deferred.
 
@@ -26,8 +26,8 @@ Transfusion campaign backlog (macOS arm64 pass, 2026-12-22). Tickets mirror docs
 
 - **Area:** Campaign T06
 - **Where:** scripts/, docs/, receipts/T06/
-- **Problem:** The T06 milestone gate has not been evidenced: stable native compiler, real S1 witness, failure controls and isolated build must all be shown before increasing lanes.
-- **Recommendation:** Relocate the native toolchain and apps, prove the external compiler sentinel and a standalone consumer build/run, then commission an independent fresh-context review of B1 and S1 evidence (including failure controls and isolated build). Record exact evidence and reconcile blocked or parked tickets before opening the next gate.
+- **Problem:** The T06 milestone gate has not been evidenced: stable native compiler, real S1 witness, failure controls and isolated build must all be shown before increasing lanes. The successful B1 compiler chain lives only in disposable .work/b1 scratch, the reproducible bootstrap task is not wired into Buildlib, and the 77 failed / 299 host-blocked / 11 timed-out reference dispositions have not been classified (sandbox-induced failures must not become required BXSH behavior).
+- **Recommendation:** Make the successful compiler chain reproducible from a clean checkout through the canonical Buildlib task entrypoint (a real build.xsh task replacing scratch-only execution; no new build system) and prove it there. Classify the 77 failed, 299 host-blocked and 11 timed-out pinned-reference dispositions (sweep and native), preserving the original receipts; improve the qualification environment where the reference failure is environmental and independently review the affected dispositions before promoting the first compatibility ratchet, so sandbox/process-list/setid/xcrun-cache denials are never enshrined as language contracts BXSH must reproduce. Relocate the native toolchain and apps, prove the external compiler sentinel and a standalone consumer build/run, then commission an independent fresh-context review of B1 and S1 evidence (including failure controls and isolated build). Record exact evidence and reconcile blocked or parked tickets before opening the next gate.
 - **Fix with:** review
 - **Effort:** L
 - **Blocked by:** TRF-8
@@ -279,4 +279,13 @@ Transfusion campaign backlog (macOS arm64 pass, 2026-12-22). Tickets mirror docs
 - **Recommendation:** Inventory added/changed APIs, native tests and semantics since the frozen target; replay old/new Rust references; migrate the target only after a reviewed baseline transition preserving old receipts; never combine with a Blood refresh.
 - **Fix with:** architect
 - **Effort:** L
+
+### TRF-36 · P3 · T03b harness self-test normalizer control is checkout-directory-name coupled
+
+- **Area:** Campaign T03b harness
+- **Where:** scripts/target_native.py
+- **Problem:** The native negative-control self-test `normalizer/host-paths-redacted` hardcodes the sample path `.work/t03b/na…` and expects `<lane-scratch>/na`, while `<lane-scratch>` is substituted for `<REPO_ROOT>/.work/<REPO_ROOT.name>`. It passes in a worktree named `t03b` but fails in any fresh worktree with another name (observed 11/12 during PR #1 fresh-worktree validation at d96fa22). The native verify gate is unaffected.
+- **Recommendation:** Build the sample from the actual worktree/scratch root rather than a hardcoded `.work/t03b` literal, then rerun `python3 scripts/target_native.py self-test --root tests/xsh` in a fresh worktree named other than t03b and expect 12/12 pass. Do not alter recorded reference outcomes or receipts.
+- **Fix with:** root-cause
+- **Effort:** S
 
