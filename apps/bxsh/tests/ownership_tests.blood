@@ -1,0 +1,372 @@
+namespace bxsh
+
+// ---------------------------------------------------------------------------
+// T04 ownership and resource-safety probes for the shared BXSH runtime
+// contract: single evaluator-owned value store, dense typed handles, explicit
+// aliasing and destruction, nested Result/Option payloads, closure capture
+// lifetimes, cycle rejection, bounded arena reuse, and clean reclamation after
+// traps, error unwinds and cancellation.
+//
+// These tests run through the documented gate `blood test bxsh` (see
+// docs/architecture.md and receipts/S1/README.md).
+// ---------------------------------------------------------------------------
+
+test "ownership_store_aliases_share_cell_identity_and_release_explicitly" {
+    let s: Store = store_init()
+    assert s.live_count() == 0u64 && s.is_clean()
+    assert s.kind(0u32) == VK_UNIT
+    assert s.alias(0u32) == 0u32 && s.alias_count() == 0u64
+    assert s.destroy(0u32) && s.double_free_count() == 0u64
+
+    let ten: u32 = s.new_int(10i64)
+    let cell: u32 = s.new_cell(ten)
+    assert s.kind(cell) == VK_CELL
+    let shared: u32 = s.alias(cell)
+    assert shared == cell && s.alias_count() == 2u64
+
+    let twenty: u32 = s.new_int(20i64)
+    assert s.cell_set(shared, twenty)
+    let observed: u32 = s.cell_get(cell)
+    assert s.kind(observed) == VK_INT && s.int(observed) == 20i64
+    assert s.destroy(observed)
+
+    // Destroying one alias and then the other only releases the cell on the
+    // last explicit destroy; the shared cell stays readable until then.
+    assert s.destroy(cell)
+    assert s.kind(shared) == VK_CELL
+    let observed2: u32 = s.cell_get(shared)
+    assert s.kind(observed2) == VK_INT && s.int(observed2) == 20i64
+    assert s.destroy(observed2)
+    assert s.destroy(shared)
+    assert s.live_count() == 2u64
+
+    assert s.destroy(twenty)
+    assert s.destroy(ten)
+    assert s.live_count() == 0u64 && s.is_clean()
+    assert s.created_count() == s.destroyed_count()
+    assert s.double_free_count() == 0u64
+}
+
+test "ownership_nested_results_options_keep_payloads_and_release_recursively" {
+    let s: Store = store_init()
+    let inner: u32 = s.new_int(7i64)
+    let fields: Vec<u32> = Vec.new()
+    fields.push(inner)
+    let variant: u32 = s.new_variant(2u32, 4u32, fields)
+    let opt: u32 = s.new_option_some(variant)
+    let ok: u32 = s.new_result_ok(opt)
+
+    assert s.kind(ok) == VK_RESULT && s.result_tag(ok) == 0u32
+    assert s.kind(opt) == VK_OPTION && s.option_tag(opt) == 1u32
+    let opt_ref: u32 = s.result_payload(ok)
+    assert opt_ref == opt && s.option_tag(opt_ref) == 1u32
+    let variant_ref: u32 = s.result_payload(opt_ref)
+    assert variant_ref == variant
+    assert s.kind(variant_ref) == VK_VARIANT
+    assert s.variant_family(variant_ref) == 2u32 && s.variant_id(variant_ref) == 4u32
+    assert s.variant_field_len(variant_ref) == 1u32
+    let inner_ref: u32 = s.variant_field(variant_ref, 0u32)
+    assert s.kind(inner_ref) == VK_INT && s.int(inner_ref) == 7i64
+
+    // Destroying the outer Result releases only its own reference to the
+    // Option payload; the intermediate handles we still own stay alive.
+    assert s.destroy(ok)
+    assert s.kind(opt) == VK_OPTION && s.option_tag(opt) == 1u32
+    assert s.kind(variant) == VK_VARIANT && s.kind(inner) == VK_INT
+    assert s.destroy(opt)
+    assert s.kind(variant) == VK_VARIANT && s.kind(inner) == VK_INT
+    assert s.destroy(variant)
+    assert s.kind(inner) == VK_INT && s.int(inner) == 7i64
+    assert s.destroy(inner)
+    assert s.is_clean() && s.live_count() == 0u64
+
+    // Error identity: a Result error carries its error family and variant id
+    // alongside a variant payload, and a nested Option around it releases the
+    // complete chain on destruction.
+    let label: u32 = s.new_str("bad input")
+    let efields: Vec<u32> = Vec.new()
+    efields.push(label)
+    let evariant: u32 = s.new_variant(5u32, 6u32, efields)
+    let err: u32 = s.new_result_err(5u32, 6u32, evariant)
+    let outer: u32 = s.new_option_some(err)
+    let none: u32 = s.new_option_none()
+    assert s.kind(none) == VK_OPTION && s.option_tag(none) == 0u32
+    assert s.result_tag(err) == 1u32
+    assert s.result_family(err) == 5u32 && s.result_variant(err) == 6u32
+    assert s.result_payload(err) == evariant
+    let outer_err: u32 = s.result_payload(outer)
+    assert outer_err == err
+    let err_payload: u32 = s.result_payload(outer_err)
+    assert err_payload == evariant
+    let lref: u32 = s.variant_field(err_payload, 0u32)
+    assert s.kind(lref) == VK_STR && s.text(lref) == "bad input"
+
+    assert s.destroy(outer)
+    assert s.kind(err) == VK_RESULT && s.kind(evariant) == VK_VARIANT
+    assert s.destroy(err)
+    assert s.kind(evariant) == VK_VARIANT && s.kind(label) == VK_STR
+    assert s.destroy(evariant)
+    assert s.destroy(label)
+    assert s.destroy(none)
+    assert s.is_clean() && s.double_free_count() == 0u64
+    assert s.created_count() == s.destroyed_count()
+}
+
+test "ownership_closures_retain_captured_environment_until_last_destroy" {
+    let s: Store = store_init()
+    let a: u32 = s.new_int(1i64)
+    let b: u32 = s.new_str("captured")
+    let env: Vec<u32> = Vec.new()
+    env.push(a)
+    env.push(b)
+    let closure: u32 = s.new_closure(42u32, env)
+    assert s.kind(closure) == VK_CLOSURE
+    assert s.closure_fn(closure) == 42u32
+    assert s.closure_env_len(closure) == 2u32
+
+    // The closure owns aliases of its captured values; releasing the outer
+    // handles does not free the captured payloads while the closure lives.
+    assert s.destroy(a)
+    assert s.destroy(b)
+    assert s.live_count() == 3u64
+    let c0: u32 = s.closure_env_at(closure, 0u32)
+    let c1: u32 = s.closure_env_at(closure, 1u32)
+    assert c0 == a && s.kind(c0) == VK_INT && s.int(c0) == 1i64
+    assert c1 == b && s.kind(c1) == VK_STR && s.text(c1) == "captured"
+
+    let shared: u32 = s.alias(closure)
+    assert shared == closure
+    assert s.destroy(closure)
+    assert s.kind(shared) == VK_CLOSURE
+    let c0b: u32 = s.closure_env_at(shared, 0u32)
+    assert s.kind(c0b) == VK_INT && s.int(c0b) == 1i64
+    assert s.destroy(shared)
+    assert s.live_count() == 0u64 && s.is_clean()
+    assert s.created_count() == s.destroyed_count()
+    assert s.double_free_count() == 0u64
+}
+
+test "ownership_cycles_are_rejected_and_references_stay_acyclic" {
+    let s: Store = store_init()
+    let seed: u32 = s.new_int(0i64)
+    let c1: u32 = s.new_cell(seed)
+    let c2: u32 = s.new_cell(seed)
+    assert s.cell_set(c1, c2)
+    assert s.cycles_rejected_count() == 0u64
+    // c2 -> c1 would close a cycle; self-cycles on either cell are refused
+    // without changing the existing acyclic payloads.
+    assert !s.cell_set(c2, c1)
+    assert s.cycles_rejected_count() == 1u64
+    assert !s.cell_set(c1, c1)
+    assert s.cycles_rejected_count() == 2u64
+    assert !s.cell_set(c2, c2)
+    assert s.cycles_rejected_count() == 3u64
+    let c2_seed: u32 = s.cell_get(c2)
+    assert s.kind(c2_seed) == VK_INT && s.int(c2_seed) == 0i64
+    assert s.destroy(c2_seed)
+    let c1_child: u32 = s.cell_get(c1)
+    assert s.kind(c1_child) == VK_CELL && c1_child == c2
+    assert s.destroy(c1_child)
+
+    assert s.destroy(c1)
+    assert s.live_count() == 2u64
+    assert s.destroy(c2)
+    assert s.live_count() == 1u64
+    assert s.destroy(seed)
+    assert s.live_count() == 0u64 && s.is_clean()
+    assert s.created_count() == s.destroyed_count()
+    assert s.double_free_count() == 0u64
+}
+
+test "ownership_bounded_arena_growth_reuses_slots_and_child_regions" {
+    let s: Store = store_init()
+    let i: u64 = 0u64
+    while i < 500u64 {
+        let x: u32 = s.new_int(i.to_i64())
+        let y: u32 = s.new_str("row")
+        let fields: Vec<u32> = Vec.new()
+        fields.push(x)
+        fields.push(y)
+        let variant: u32 = s.new_variant(1u32, 2u32, fields)
+        let opt: u32 = s.new_option_some(variant)
+        let ok: u32 = s.new_result_ok(opt)
+        assert s.destroy(ok)
+        assert s.destroy(x)
+        assert s.destroy(y)
+        assert s.destroy(variant)
+        assert s.destroy(opt)
+        i = i + 1u64
+    }
+    // Repeated allocation/destruction must not grow either arena with the
+    // number of iterations: slots and child regions are recycled.
+    assert s.is_clean() && s.live_count() == 0u64
+    assert s.created_count() == 2500u64
+    assert s.created_count() == s.destroyed_count()
+    assert s.arena_len() <= 8u64
+    assert s.elem_capacity() <= 4u64
+    assert s.max_live_count() <= 8u64
+    assert s.double_free_count() == 0u64
+}
+
+test "ownership_destroy_reports_double_free_without_corrupting_store" {
+    let s: Store = store_init()
+    let h: u32 = s.new_int(5i64)
+    assert s.destroy(h)
+    assert !s.destroy(h)
+    assert s.double_free_count() == 1u64
+    assert !s.destroy(999u32)
+    assert s.double_free_count() == 2u64
+    assert s.destroy(0u32)
+    assert s.double_free_count() == 2u64
+    assert s.is_clean()
+}
+
+test "ownership_host_registry_tracks_registered_services_and_env_args" {
+    let h: HostRegistry = host_registry_new()
+    assert h.count() == 4u64
+    assert h.has(HOST_STDIO) && h.has(HOST_FS_READ)
+    assert h.has(HOST_FS_WRITE) && h.has(HOST_ENV_ARG)
+    assert !h.has(99u32)
+    assert h.total_calls() == 0u64
+    h.note(HOST_STDIO)
+    h.note(HOST_STDIO)
+    h.note(HOST_FS_WRITE)
+    h.note(99u32)
+    assert h.calls_for(HOST_STDIO) == 2u64
+    assert h.calls_for(HOST_FS_READ) == 0u64
+    assert h.calls_for(HOST_FS_WRITE) == 1u64
+    assert h.calls_for(99u32) == 0u64
+    assert h.total_calls() == 3u64
+
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.clear_args()
+        std.sys.Env.Test.push_arg("xsh")
+        std.sys.Env.Test.push_arg("arg.xsh")
+        let args: Vec<str> = host_env_args()
+        assert args.len() == 2u64
+        assert args[0] == "xsh" && args[1] == "arg.xsh"
+    }
+}
+
+test "ownership_nested_host_calls_are_clean_and_observe_memory_fs" {
+    provide { std.sys.Stdio.Capture, std.sys.MemFs } {
+        let p = program_new()
+        let loaded = load_source(mut p, "host.xsh", "proc inner() [fs, error] {\n  p\"note.txt\".write(\"alpha\\n\")\n}\nproc outer() [fs, error] {\n  inner()\n  let got = p\"note.txt\".read_text()?\n  let trimmed = got.trim()\n  print f\"got:{trimmed}\"\n}\nouter()\n")
+        assert loaded && !p.has_errors()
+        check_program(mut p)
+        assert !p.has_errors()
+        let lowered = lower_program(mut p)
+        assert lowered && !p.has_errors()
+        let outcome: Outcome = eval_program(mut p, default_limits())
+        assert outcome.status == EVAL_OK && outcome.exit_code == 0u8
+        assert outcome.clean && outcome.double_frees == 0u64
+        assert outcome.created == outcome.destroyed && outcome.created > 0u64
+        assert outcome.host_calls == 3u64
+        let out_text: str = try { std.sys.Stdio.Capture.stdout_text()? } catch { std.Malformed { .. } => "" }
+        assert out_text == "got:alpha\n"
+        let stored: str = try { std.sys.Fs.read_text("note.txt")? } catch { std.sys.IoError { .. } => "", std.Malformed { .. } => "" }
+        assert stored == "alpha\n"
+    }
+}
+
+test "ownership_error_unwind_and_trap_reclaim_store_cleanly" {
+    provide { std.sys.Stdio.Capture, std.sys.MemFs } {
+        let p = program_new()
+        let loaded = load_source(mut p, "unwind.xsh", "error LookupError = Malformed(message: Str)\npure get() -> Result[Int, LookupError] { Err(.Malformed(message: \"bad\")) }\nproc outer() [error] {\n  let v = get()?\n  print f\"{v}\"\n}\nouter()\n")
+        assert loaded && !p.has_errors()
+        check_program(mut p)
+        assert !p.has_errors()
+        let lowered = lower_program(mut p)
+        assert lowered && !p.has_errors()
+        let outcome: Outcome = eval_program(mut p, default_limits())
+        assert outcome.status == EVAL_TRAP && outcome.exit_code == 3u8
+        assert outcome.message == "bad"
+        assert outcome.clean && outcome.double_frees == 0u64
+        assert outcome.created == outcome.destroyed && outcome.created > 0u64
+        assert outcome.host_calls == 0u64
+    }
+
+    provide { std.sys.Stdio.Capture, std.sys.MemFs } {
+        let p = program_new()
+        let loaded = load_source(mut p, "fsfail.xsh", "proc load_it() [fs, error] {\n  let t = p\"missing.txt\".read_text()?\n  print t\n}\nproc outer() [fs, error] {\n  load_it()\n  print \"unreachable\"\n}\nouter()\n")
+        assert loaded && !p.has_errors()
+        check_program(mut p)
+        assert !p.has_errors()
+        let lowered = lower_program(mut p)
+        assert lowered && !p.has_errors()
+        let outcome: Outcome = eval_program(mut p, default_limits())
+        assert outcome.status == EVAL_TRAP && outcome.exit_code == 3u8
+        assert outcome.message == "fs-read failed"
+        assert outcome.clean && outcome.double_frees == 0u64
+        assert outcome.created == outcome.destroyed
+        assert outcome.host_calls == 1u64
+        let out_text: str = try { std.sys.Stdio.Capture.stdout_text()? } catch { std.Malformed { .. } => "" }
+        assert out_text == ""
+    }
+}
+
+test "ownership_cancellation_and_resource_budgets_reclaim_and_bound" {
+    provide { std.sys.Stdio.Capture, std.sys.MemFs } {
+        let p = program_new()
+        let loaded = load_source(mut p, "spin.xsh", "pure countdown(n: Int) -> Int {\n  if n == 0 { 0 } else { countdown(n - 1) }\n}\nlet result: Int = countdown(1000)\nprint f\"{result}\"\n")
+        assert loaded && !p.has_errors()
+        check_program(mut p)
+        assert !p.has_errors()
+        let lowered = lower_program(mut p)
+        assert lowered && !p.has_errors()
+        let outcome: Outcome = eval_program(mut p, limits_new(25u64, 64u32, 1024u64))
+        assert outcome.status == EVAL_CANCELLED && outcome.exit_code == 3u8
+        assert outcome.message == "step budget exceeded"
+        assert outcome.clean && outcome.double_frees == 0u64
+        assert outcome.created == outcome.destroyed && outcome.created > 0u64
+        let out_text: str = try { std.sys.Stdio.Capture.stdout_text()? } catch { std.Malformed { .. } => "" }
+        assert out_text == ""
+    }
+
+    provide { std.sys.Stdio.Capture, std.sys.MemFs } {
+        let p = program_new()
+        let loaded = load_source(mut p, "depth.xsh", "pure countdown(n: Int) -> Int {\n  if n == 0 { 0 } else { countdown(n - 1) }\n}\nlet result: Int = countdown(100) \n")
+        assert loaded && !p.has_errors()
+        check_program(mut p)
+        assert !p.has_errors()
+        let lowered = lower_program(mut p)
+        assert lowered && !p.has_errors()
+        let outcome: Outcome = eval_program(mut p, limits_new(1000000u64, 3u32, 1024u64))
+        assert outcome.status == EVAL_TRAP && outcome.exit_code == 3u8
+        assert outcome.message == "call depth exceeded"
+        assert outcome.clean && outcome.double_frees == 0u64
+    }
+
+    provide { std.sys.Stdio.Capture, std.sys.MemFs } {
+        let p = program_new()
+        let loaded = load_source(mut p, "budget.xsh", "print \"a\"\n")
+        assert loaded && !p.has_errors()
+        check_program(mut p)
+        assert !p.has_errors()
+        let lowered = lower_program(mut p)
+        assert lowered && !p.has_errors()
+        let outcome: Outcome = eval_program(mut p, limits_new(1000000u64, 64u32, 0u64))
+        assert outcome.status == EVAL_CANCELLED && outcome.exit_code == 3u8
+        assert outcome.message == "value budget exceeded"
+        assert outcome.clean && outcome.double_frees == 0u64
+    }
+}
+
+test "ownership_ir_is_verified_before_execution" {
+    provide { std.sys.Stdio.Capture, std.sys.MemFs } {
+        let p = program_new()
+        let loaded = load_source(mut p, "badir.xsh", "print \"never\"\n")
+        assert loaded && !p.has_errors()
+        check_program(mut p)
+        assert !p.has_errors()
+        let lowered = lower_program(mut p)
+        assert lowered && !p.has_errors()
+        assert p.ir_op.len() > 0u64
+        p.ir_op[0u64] = 250u8
+        let outcome: Outcome = eval_program(mut p, default_limits())
+        assert outcome.status == EVAL_INVALID_IR && outcome.exit_code == 4u8
+        assert outcome.steps == 0u64
+        let out_text: str = try { std.sys.Stdio.Capture.stdout_text()? } catch { std.Malformed { .. } => "" }
+        assert out_text == ""
+    }
+}

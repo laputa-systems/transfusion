@@ -1,0 +1,1076 @@
+namespace bxsh
+
+// ---------------------------------------------------------------------------
+// BXSH evaluator: indexed typed IR -> observable behavior.
+//
+// Evaluation happens over a single Machine that owns the refcounted value
+// store (value.blood), a host-service registry (Stdio, Fs, Env), and bounded
+// resource counters. Every IR function runs in its own frame whose temporaries
+// and locals own exactly one store reference each; all exit paths (normal
+// return, trap, error propagation, cancellation) release the frame before
+// returning, so an evaluation is clean when it finishes.
+//
+// The IR is verified before any instruction executes. Unsupported operations
+// fail with a stable `bxsh.unsupported` message and traps never report success.
+// ---------------------------------------------------------------------------
+
+pub const HOST_STDIO: u32 = 1u32;
+pub const HOST_FS_READ: u32 = 2u32;
+pub const HOST_FS_WRITE: u32 = 3u32;
+pub const HOST_ENV_ARG: u32 = 4u32;
+pub const HOST_COUNT: u32 = 4u32;
+
+/// Stable label for constructs the evaluator does not implement.
+pub const UNSUPPORTED_LABEL: str = "bxsh.unsupported";
+
+const NONE_U32: u32 = 4294967295u32;
+const HOST_ERR_FAMILY: u32 = 4294967295u32;
+const DEFAULT_MAX_STEPS: u64 = 1000000u64;
+const DEFAULT_MAX_DEPTH: u32 = 128u32;
+const DEFAULT_MAX_LIVE: u64 = 65536u64;
+
+pub struct HostRegistry {
+    ids: Vec<u32>,
+    calls: Vec<u64>,
+    total: u64,
+}
+
+pub fn host_registry_new() -> HostRegistry {
+    let ids: Vec<u32> = Vec.new();
+    let calls: Vec<u64> = Vec.new();
+    let i: u32 = 1u32
+    while i <= HOST_COUNT {
+        ids.push(i)
+        calls.push(0u64)
+        i = i + 1u32
+    }
+    HostRegistry { ids: ids, calls: calls, total: 0u64 }
+}
+
+pub fn HostRegistry.has(h: HostRegistry, id: u32) -> bool {
+    let i: u64 = 0u64
+    while i < h.ids.len() {
+        if h.ids[i] == id { return true }
+        i = i + 1u64
+    }
+    false
+}
+
+pub fn HostRegistry.note(mut h: HostRegistry, id: u32) {
+    let i: u64 = 0u64
+    while i < h.ids.len() {
+        if h.ids[i] == id {
+            h.calls[i] = h.calls[i] + 1u64
+            h.total = h.total + 1u64
+            return
+        }
+        i = i + 1u64
+    }
+}
+
+pub fn HostRegistry.calls_for(h: HostRegistry, id: u32) -> u64 {
+    let i: u64 = 0u64
+    while i < h.ids.len() {
+        if h.ids[i] == id { return h.calls[i] }
+        i = i + 1u64
+    }
+    0u64
+}
+
+pub fn HostRegistry.total_calls(h: HostRegistry) -> u64 {
+    h.total
+}
+
+pub fn HostRegistry.count(h: HostRegistry) -> u64 {
+    h.ids.len()
+}
+
+// Env host service: arguments exposed to the CLI and tests.
+pub fn host_env_args() -> Vec<str> needs { std.sys.Env } {
+    std.os.args()
+}
+
+pub struct Limits {
+    max_steps: u64,
+    max_depth: u32,
+    max_live: u64,
+}
+
+pub fn default_limits() -> Limits {
+    Limits { max_steps: DEFAULT_MAX_STEPS, max_depth: DEFAULT_MAX_DEPTH, max_live: DEFAULT_MAX_LIVE }
+}
+
+pub fn limits_new(max_steps: u64, max_depth: u32, max_live: u64) -> Limits {
+    Limits { max_steps: max_steps, max_depth: max_depth, max_live: max_live }
+}
+
+pub const EVAL_OK: u8 = 0u8;
+pub const EVAL_TRAP: u8 = 1u8;
+pub const EVAL_UNSUPPORTED: u8 = 2u8;
+pub const EVAL_CANCELLED: u8 = 3u8;
+pub const EVAL_INVALID_IR: u8 = 4u8;
+
+pub struct Outcome {
+    status: u8,
+    exit_code: u8,
+    message: str,
+    steps: u64,
+    created: u64,
+    destroyed: u64,
+    peak_live: u64,
+    clean: bool,
+    double_frees: u64,
+    host_calls: u64,
+}
+
+pub struct Machine {
+    store: Store,
+    hosts: HostRegistry,
+    steps: u64,
+    max_steps: u64,
+    depth: u32,
+    max_depth: u32,
+    max_live: u64,
+    cancel_at: u64,
+    code: u8,
+    message: str,
+    unwind: u32,
+}
+
+fn machine_new(limits: Limits) -> Machine {
+    Machine {
+        store: store_init(),
+        hosts: host_registry_new(),
+        steps: 0u64,
+        max_steps: limits.max_steps,
+        depth: 0u32,
+        max_depth: limits.max_depth,
+        max_live: limits.max_live,
+        cancel_at: 0u64,
+        code: 0u8,
+        message: "",
+        unwind: 0u32,
+    }
+}
+
+fn Machine.set_status(mut m: Machine, code: u8, msg: str) {
+    if m.code == 0u8 {
+        m.code = code
+        m.message = msg.clone()
+    }
+}
+
+// Request cancellation once `steps` instructions have executed (0 disables).
+fn Machine.cancel_after(mut m: Machine, steps: u64) {
+    m.cancel_at = steps
+}
+
+// ---------------------------------------------------------------------------
+// Host filesystem operations.
+// ---------------------------------------------------------------------------
+
+fn host_fs_write(path: str, text: str, mode: u32) -> bool needs { std.sys.Fs } {
+    let ok: bool = try {
+        let fd = std.sys.Fs.open(path, std.sys.OpenHow.Truncate)?
+        let w: bool = try {
+            std.sys.Fs.write_all(fd, text)?
+            // Virtual layers (MemFs/SimFs) ignore POSIX mode bits and report
+            // ENOTSUP instead of a host fchmod; the write itself succeeded.
+            let mode_ok: bool = try {
+                std.sys.set_file_mode(fd, mode)?
+                true
+            } catch {
+                std.sys.IoError { kind, .. } => kind is std.sys.IoKind.Other { code } && code == std.os.ENOTSUP,
+            }
+            mode_ok
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        std.sys.close_quiet(move fd)
+        w
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    ok
+}
+
+// ---------------------------------------------------------------------------
+// Value helpers.
+// ---------------------------------------------------------------------------
+
+fn Machine.read_int(m: Machine, h: u32) -> i64 {
+    m.store.int(h)
+}
+
+fn Machine.display_value(m: Machine, h: u32) -> str {
+    let kind = m.store.kind(h)
+    if kind == VK_INT {
+        let out = ""
+        out.push_i64(m.store.int(h))
+        return out
+    }
+    if kind == VK_BOOL {
+        if m.store.flag_bool(h) { return "true" }
+        return "false"
+    }
+    if kind == VK_STR || kind == VK_PATH {
+        return m.store.text(h).to_owned()
+    }
+    if kind == VK_UNIT {
+        return "()"
+    }
+    // Displaying other kinds is not part of the checked surface; the caller
+    // turns this into an unsupported trap.
+    ""
+}
+
+fn Machine.unwind_message(m: Machine) -> str {
+    let h = m.unwind
+    if h == 0u32 { return "uncaught error" }
+    let kind = m.store.kind(h)
+    if kind == VK_STR { return m.store.text(h).to_owned() }
+    if kind == VK_VARIANT {
+        let n = m.store.variant_field_len(h)
+        if n > 0u32 {
+            let f = m.store.variant_field(h, 0u32)
+            if f != 0u32 && m.store.kind(f) == VK_STR {
+                return m.store.text(f).to_owned()
+            }
+        }
+        return "error variant"
+    }
+    if kind == VK_RESULT {
+        return "error result"
+    }
+    "uncaught error"
+}
+
+// Build a Result[Str, Error] Err value for a host read failure.
+fn Machine.make_host_err(mut m: Machine, msg: str) -> u32 {
+    let mh = m.store.new_str(msg)
+    let fields: Vec<u32> = Vec.new()
+    fields.push(mh)
+    let vh = m.store.new_variant(HOST_ERR_FAMILY, 0u32, fields)
+    let _ = m.store.destroy(mh)
+    let rh = m.store.new_result_err(HOST_ERR_FAMILY, 0u32, vh)
+    let _ = m.store.destroy(vh)
+    rh
+}
+
+// ---------------------------------------------------------------------------
+// Frame evaluation.
+// ---------------------------------------------------------------------------
+
+fn Machine.eval_fn(mut m: Machine, p: Program, fn_id: u32, argv: Vec<u32>) -> u32 needs { std.sys.Fs, std.sys.Stdio } {
+    if m.depth >= m.max_depth {
+        m.set_status(EVAL_TRAP, "call depth exceeded")
+        return 0u32
+    }
+    m.depth = m.depth + 1u32
+    let fi = fn_id.to_u64()
+    let start = p.fn_ir_off[fi]
+    let len = p.fn_ir_len[fi]
+    let end = start + len
+    let nlocals = p.fn_loc_len[fi].to_u64()
+    let nregs = len.to_u64()
+
+    let locals: Vec<u32> = Vec.new()
+    let li: u64 = 0u64
+    while li < nlocals {
+        locals.push(0u32)
+        li = li + 1u64
+    }
+    let nargs = p.fn_param_len[fi].to_u64()
+    let ai: u64 = 0u64
+    while ai < nargs && ai < argv.len() {
+        let raw = argv[ai]
+        if raw != 0u32 {
+            let a = m.store.alias(raw)
+            locals[ai] = a
+        }
+        ai = ai + 1u64
+    }
+
+    let vals: Vec<u32> = Vec.new()
+    let seq: Vec<u64> = Vec.new()
+    let ri0: u64 = 0u64
+    while ri0 < nregs {
+        vals.push(0u32)
+        seq.push(0u64)
+        ri0 = ri0 + 1u64
+    }
+
+    let inst = start
+    let ret: u32 = 0u32
+    let stopped = false
+    while inst < end && !stopped {
+        if m.code != 0u8 { break }
+        if m.cancel_at != 0u64 && m.steps >= m.cancel_at {
+            m.set_status(EVAL_CANCELLED, "cancelled")
+            break
+        }
+        if m.steps >= m.max_steps {
+            m.set_status(EVAL_CANCELLED, "step budget exceeded")
+            break
+        }
+        if m.store.live_count() > m.max_live {
+            m.set_status(EVAL_CANCELLED, "value budget exceeded")
+            break
+        }
+        m.steps = m.steps + 1u64
+        let ii = inst.to_u64()
+        let ri = (inst - start).to_u64()
+        let op = p.ir_op[ii]
+        let ia = p.ir_a[ii]
+        let ib = p.ir_b[ii]
+        let iv = p.ir_i[ii]
+        // A loop may re-execute an instruction that already produced a value;
+        // release the previous register value before producing the next one.
+        let prior = vals[ri]
+        if prior != 0u32 {
+            let _ = m.store.destroy(prior)
+            vals[ri] = 0u32
+        }
+        if op == OP_CONST_INT {
+            let h = m.store.new_int(iv)
+            vals[ri] = h
+            seq[ri] = m.steps
+            inst = inst + 1u32
+        } else if op == OP_CONST_BOOL {
+            let h = m.store.new_bool(iv != 0)
+            vals[ri] = h
+            seq[ri] = m.steps
+            inst = inst + 1u32
+        } else if op == OP_CONST_STR {
+            let h = m.store.new_str(p.text(ia))
+            vals[ri] = h
+            seq[ri] = m.steps
+            inst = inst + 1u32
+        } else if op == OP_CONST_PATH {
+            let h = m.store.new_path(p.text(ia))
+            vals[ri] = h
+            seq[ri] = m.steps
+            inst = inst + 1u32
+        } else if op == OP_CONST_UNIT {
+            vals[ri] = 0u32
+            seq[ri] = m.steps
+            inst = inst + 1u32
+        } else if op == OP_ADD || op == OP_SUB || op == OP_MUL || op == OP_DIV || op == OP_MOD {
+            let lh = vals[(ia - start).to_u64()]
+            let rh = vals[(ib - start).to_u64()]
+            if m.store.kind(lh) != VK_INT || m.store.kind(rh) != VK_INT {
+                m.set_status(EVAL_TRAP, "integer arithmetic on non-integer value")
+                break
+            }
+            let a = m.read_int(lh)
+            let b = m.read_int(rh)
+            let res: i64 = 0
+            if op == OP_ADD {
+                let ok: bool = try { res = a.checked_add(b)?; true } catch { std.Overflow { .. } => false }
+                if !ok { m.set_status(EVAL_TRAP, "integer overflow"); break }
+            } else if op == OP_SUB {
+                let ok: bool = try { res = a.checked_sub(b)?; true } catch { std.Overflow { .. } => false }
+                if !ok { m.set_status(EVAL_TRAP, "integer overflow"); break }
+            } else if op == OP_MUL {
+                let ok: bool = try { res = a.checked_mul(b)?; true } catch { std.Overflow { .. } => false }
+                if !ok { m.set_status(EVAL_TRAP, "integer overflow"); break }
+            } else if op == OP_DIV {
+                let ok: bool = try { res = a.checked_div(b)?; true } catch { std.DivByZero { .. } => false, std.Overflow { .. } => false }
+                if !ok { m.set_status(EVAL_TRAP, "division error"); break }
+            } else {
+                let ok: bool = try { res = a.checked_rem(b)?; true } catch { std.DivByZero { .. } => false, std.Overflow { .. } => false }
+                if !ok { m.set_status(EVAL_TRAP, "division error"); break }
+            }
+            let h = m.store.new_int(res)
+            vals[ri] = h
+            seq[ri] = m.steps
+            inst = inst + 1u32
+        } else if op == OP_EQ || op == OP_NE || op == OP_LT || op == OP_LE || op == OP_GT || op == OP_GE {
+            let lh = vals[(ia - start).to_u64()]
+            let rh = vals[(ib - start).to_u64()]
+            let lk = m.store.kind(lh)
+            let rk = m.store.kind(rh)
+            let br: bool = false
+            if lk == VK_INT && rk == VK_INT {
+                let a = m.read_int(lh)
+                let b = m.read_int(rh)
+                if op == OP_EQ { br = a == b }
+                else if op == OP_NE { br = a != b }
+                else if op == OP_LT { br = a < b }
+                else if op == OP_LE { br = a <= b }
+                else if op == OP_GT { br = a > b }
+                else { br = a >= b }
+            } else if lk == VK_BOOL && rk == VK_BOOL {
+                let a = m.store.flag_bool(lh)
+                let b = m.store.flag_bool(rh)
+                if op == OP_EQ { br = a == b }
+                else if op == OP_NE { br = a != b }
+                else { m.set_status(EVAL_TRAP, "ordered comparison on Bool"); break }
+            } else if (lk == VK_STR || lk == VK_PATH) && (rk == VK_STR || rk == VK_PATH) {
+                let a = m.store.text(lh)
+                let b = m.store.text(rh)
+                if op == OP_EQ { br = a == b }
+                else if op == OP_NE { br = a != b }
+                else if op == OP_LT { br = a < b }
+                else if op == OP_LE { br = a <= b }
+                else if op == OP_GT { br = a > b }
+                else { br = a >= b }
+            } else if op == OP_EQ {
+                br = lh == rh
+            } else if op == OP_NE {
+                br = lh != rh
+            } else {
+                m.set_status(EVAL_TRAP, "comparison on incompatible values")
+                break
+            }
+            let h = m.store.new_bool(br)
+            vals[ri] = h
+            seq[ri] = m.steps
+            inst = inst + 1u32
+        } else if op == OP_AND || op == OP_OR {
+            let lh = vals[(ia - start).to_u64()]
+            let rh = vals[(ib - start).to_u64()]
+            if m.store.kind(lh) != VK_BOOL || m.store.kind(rh) != VK_BOOL {
+                m.set_status(EVAL_TRAP, "boolean operation on non-Bool value")
+                break
+            }
+            let a = m.store.flag_bool(lh)
+            let b = m.store.flag_bool(rh)
+            let br: bool = if op == OP_AND { a && b } else { a || b }
+            let h = m.store.new_bool(br)
+            vals[ri] = h
+            seq[ri] = m.steps
+            inst = inst + 1u32
+        } else if op == OP_NEG || op == OP_NOT {
+            let arg = p.ir_arg_at(inst, 0u32)
+            let h0 = vals[(arg - start).to_u64()]
+            if op == OP_NEG {
+                if m.store.kind(h0) != VK_INT {
+                    m.set_status(EVAL_TRAP, "negation of non-integer value")
+                    break
+                }
+                let a = m.read_int(h0)
+                let res: i64 = 0
+                let ok: bool = try { res = a.checked_neg()?; true } catch { std.Overflow { .. } => false }
+                if !ok { m.set_status(EVAL_TRAP, "integer overflow"); break }
+                let h = m.store.new_int(res)
+                vals[ri] = h
+                seq[ri] = m.steps
+            } else {
+                if m.store.kind(h0) != VK_BOOL {
+                    m.set_status(EVAL_TRAP, "not on non-Bool value")
+                    break
+                }
+                let h = m.store.new_bool(!m.store.flag_bool(h0))
+                vals[ri] = h
+                seq[ri] = m.steps
+            }
+            inst = inst + 1u32
+        } else if op == OP_GET_LOCAL {
+            let slot = ia.to_u64()
+            let lh = locals[slot]
+            let h: u32 = if lh == 0u32 { 0u32 } else { m.store.alias(lh) }
+            vals[ri] = h
+            seq[ri] = m.steps
+            inst = inst + 1u32
+        } else if op == OP_SET_LOCAL {
+            let slot = ia.to_u64()
+            let vh = vals[(ib - start).to_u64()]
+            let old = locals[slot]
+            let fresh: u32 = if vh == 0u32 { 0u32 } else { m.store.alias(vh) }
+            locals[slot] = fresh
+            if old != 0u32 {
+                let _ = m.store.destroy(old)
+            }
+            inst = inst + 1u32
+        } else if op == OP_DISPLAY {
+            let arg = p.ir_arg_at(inst, 0u32)
+            let h0 = vals[(arg - start).to_u64()]
+            let kind = m.store.kind(h0)
+            if kind == VK_STR || kind == VK_BOOL || kind == VK_INT || kind == VK_PATH || kind == VK_UNIT {
+                let s = m.display_value(h0)
+                let h = m.store.new_str(s)
+                vals[ri] = h
+                seq[ri] = m.steps
+            } else {
+                m.set_status(EVAL_UNSUPPORTED, "display of this value kind is not supported")
+                break
+            }
+            inst = inst + 1u32
+        } else if op == OP_CONCAT {
+            let a0 = p.ir_arg_at(inst, 0u32)
+            let a1 = p.ir_arg_at(inst, 1u32)
+            let h0 = vals[(a0 - start).to_u64()]
+            let h1 = vals[(a1 - start).to_u64()]
+            if m.store.kind(h0) != VK_STR || m.store.kind(h1) != VK_STR {
+                m.set_status(EVAL_TRAP, "concat on non-Str value")
+                break
+            }
+            let out = m.store.text(h0).to_owned()
+            out.push(m.store.text(h1))
+            let h = m.store.new_str(out)
+            vals[ri] = h
+            seq[ri] = m.steps
+            inst = inst + 1u32
+        } else if op == OP_MAKE_RESULT_OK {
+            let arg = p.ir_arg_at(inst, 0u32)
+            let ph = vals[(arg - start).to_u64()]
+            let h = m.store.new_result_ok(ph)
+            vals[ri] = h
+            seq[ri] = m.steps
+            inst = inst + 1u32
+        } else if op == OP_MAKE_RESULT_ERR {
+            let arg = p.ir_arg_at(inst, 0u32)
+            let vh = vals[(arg - start).to_u64()]
+            if m.store.kind(vh) != VK_VARIANT {
+                m.set_status(EVAL_TRAP, "Err payload is not an error-family variant")
+                break
+            }
+            let fam = m.store.variant_family(vh)
+            let vid = m.store.variant_id(vh)
+            let h = m.store.new_result_err(fam, vid, vh)
+            vals[ri] = h
+            seq[ri] = m.steps
+            inst = inst + 1u32
+        } else if op == OP_MAKE_VARIANT {
+            let vid = ia
+            let vidx = vid.to_u64()
+            if vidx >= p.var_owner.len() {
+                m.set_status(EVAL_UNSUPPORTED, "unknown error family variant")
+                break
+            }
+            let fam = p.var_owner[vidx]
+            let argc = p.ir_arg_count(inst).to_u64()
+            let fields: Vec<u32> = Vec.new()
+            let k: u64 = 0u64
+            while k < argc {
+                let r = p.ir_arg_at(inst, k.to_u32())
+                fields.push(vals[(r - start).to_u64()])
+                k = k + 1u64
+            }
+            let h = m.store.new_variant(fam, vid, fields)
+            vals[ri] = h
+            seq[ri] = m.steps
+            inst = inst + 1u32
+        } else if op == OP_MAKE_OPTION_SOME {
+            let arg = p.ir_arg_at(inst, 0u32)
+            let ph = vals[(arg - start).to_u64()]
+            let h = m.store.new_option_some(ph)
+            vals[ri] = h
+            seq[ri] = m.steps
+            inst = inst + 1u32
+        } else if op == OP_MAKE_OPTION_NONE {
+            let h = m.store.new_option_none()
+            vals[ri] = h
+            seq[ri] = m.steps
+            inst = inst + 1u32
+        } else if op == OP_CALL_FN {
+            let callee = ia
+            if callee.to_u64() >= p.fn_name.len() {
+                m.set_status(EVAL_UNSUPPORTED, "call to unknown function id")
+                break
+            }
+            let argc = p.ir_arg_count(inst).to_u64()
+            let argv: Vec<u32> = Vec.new()
+            let k: u64 = 0u64
+            while k < argc {
+                let r = p.ir_arg_at(inst, k.to_u32())
+                argv.push(vals[(r - start).to_u64()])
+                k = k + 1u64
+            }
+            let h = m.eval_fn(p, callee, argv)
+            if m.code != 0u8 { break }
+            vals[ri] = h
+            seq[ri] = m.steps
+            inst = inst + 1u32
+        } else if op == OP_CALL_HOST_TRIM {
+            let arg = p.ir_arg_at(inst, 0u32)
+            let h0 = vals[(arg - start).to_u64()]
+            if m.store.kind(h0) != VK_STR {
+                m.set_status(EVAL_TRAP, "trim on non-Str value")
+                break
+            }
+            let owned = m.store.text(h0).to_owned()
+            let trimmed = std.text.trim(owned)
+            let h = m.store.new_str(trimmed)
+            vals[ri] = h
+            seq[ri] = m.steps
+            inst = inst + 1u32
+        } else if op == OP_CALL_HOST_PATH_WRITE {
+            if !m.hosts.has(HOST_FS_WRITE) {
+                m.set_status(EVAL_UNSUPPORTED, "host service fs.write is not registered")
+                break
+            }
+            m.hosts.note(HOST_FS_WRITE)
+            let a0 = p.ir_arg_at(inst, 0u32)
+            let a1 = p.ir_arg_at(inst, 1u32)
+            let a2 = p.ir_arg_at(inst, 2u32)
+            let ph = vals[(a0 - start).to_u64()]
+            let th = vals[(a1 - start).to_u64()]
+            let mh = vals[(a2 - start).to_u64()]
+            let pk = m.store.kind(ph)
+            if pk != VK_PATH && pk != VK_STR {
+                m.set_status(EVAL_TRAP, "write receiver is not a Path")
+                break
+            }
+            if m.store.kind(th) != VK_STR {
+                m.set_status(EVAL_TRAP, "write payload is not a Str")
+                break
+            }
+            let path = m.store.text(ph).to_owned()
+            let text = m.store.text(th).to_owned()
+            let mode: u32 = if ia == 0u32 {
+                420u32
+            } else {
+                if m.store.kind(mh) != VK_INT {
+                    m.set_status(EVAL_TRAP, "write mode is not an Int")
+                    break
+                }
+                let mi = m.store.int(mh)
+                if mi < 0 || mi > 4095 {
+                    m.set_status(EVAL_TRAP, "write mode out of range")
+                    break
+                }
+                mi.to_u32()
+            }
+            let ok = host_fs_write(path, text, mode)
+            if !ok {
+                m.set_status(EVAL_TRAP, "fs-write failed")
+                break
+            }
+            vals[ri] = 0u32
+            seq[ri] = m.steps
+            inst = inst + 1u32
+        } else if op == OP_CALL_HOST_PATH_READ {
+            if !m.hosts.has(HOST_FS_READ) {
+                m.set_status(EVAL_UNSUPPORTED, "host service fs.read is not registered")
+                break
+            }
+            m.hosts.note(HOST_FS_READ)
+            let arg = p.ir_arg_at(inst, 0u32)
+            let ph = vals[(arg - start).to_u64()]
+            let pk = m.store.kind(ph)
+            if pk != VK_PATH && pk != VK_STR {
+                m.set_status(EVAL_TRAP, "read receiver is not a Path")
+                break
+            }
+            let path = m.store.text(ph).to_owned()
+            let text = ""
+            let ok: bool = try {
+                text = std.sys.Fs.read_text(path)?
+                true
+            } catch {
+                std.sys.IoError { .. } => false,
+                std.Malformed { .. } => false,
+            }
+            let h: u32 = if ok {
+                let sh = m.store.new_str(text)
+                let rh = m.store.new_result_ok(sh)
+                let _ = m.store.destroy(sh)
+                rh
+            } else {
+                m.make_host_err("fs-read failed")
+            }
+            vals[ri] = h
+            seq[ri] = m.steps
+            inst = inst + 1u32
+        } else if op == OP_PRINT {
+            let argc = p.ir_arg_count(inst).to_u64()
+            let out = ""
+            let k: u64 = 0u64
+            while k < argc {
+                let r = p.ir_arg_at(inst, k.to_u32())
+                let vh = vals[(r - start).to_u64()]
+                if m.store.kind(vh) != VK_STR {
+                    m.set_status(EVAL_TRAP, "print operand is not a Str")
+                    break
+                }
+                out.push(m.store.text(vh))
+                if k + 1u64 < argc { out.push(", ") }
+                k = k + 1u64
+            }
+            if m.code != 0u8 { break }
+            if !m.hosts.has(HOST_STDIO) {
+                m.set_status(EVAL_UNSUPPORTED, "host service stdio is not registered")
+                break
+            }
+            m.hosts.note(HOST_STDIO)
+            out.push("\n")
+            let wrote: bool = try { std.sys.Stdio.write_out(out)?; true } catch { std.sys.IoError { .. } => false }
+            if !wrote {
+                m.set_status(EVAL_TRAP, "stdout write failed")
+                break
+            }
+            inst = inst + 1u32
+        } else if op == OP_ASSERT {
+            let arg = p.ir_arg_at(inst, 0u32)
+            let ch = vals[(arg - start).to_u64()]
+            if m.store.kind(ch) != VK_BOOL {
+                m.set_status(EVAL_TRAP, "assert operand is not a Bool")
+                break
+            }
+            if !m.store.flag_bool(ch) {
+                m.set_status(EVAL_TRAP, "assertion failed")
+                break
+            }
+            inst = inst + 1u32
+        } else if op == OP_JMP {
+            if iv < 0 {
+                m.set_status(EVAL_UNSUPPORTED, "negative jump target")
+                break
+            }
+            inst = iv.to_u32()
+        } else if op == OP_JMP_IF_FALSE {
+            let ch = vals[(ia - start).to_u64()]
+            if m.store.kind(ch) != VK_BOOL {
+                m.set_status(EVAL_TRAP, "branch condition is not a Bool")
+                break
+            }
+            if m.store.flag_bool(ch) {
+                inst = inst + 1u32
+            } else {
+                if iv < 0 {
+                    m.set_status(EVAL_UNSUPPORTED, "negative jump target")
+                    break
+                }
+                inst = iv.to_u32()
+            }
+        } else if op == OP_JMP_IF_ERR || op == OP_JMP_IF_OK {
+            let vh = vals[(ia - start).to_u64()]
+            if m.store.kind(vh) != VK_RESULT {
+                m.set_status(EVAL_TRAP, "branch condition is not a Result")
+                break
+            }
+            let is_err = m.store.result_tag(vh) == 1u32
+            let take: bool = if op == OP_JMP_IF_ERR { is_err } else { !is_err }
+            if take {
+                if iv < 0 {
+                    m.set_status(EVAL_UNSUPPORTED, "negative jump target")
+                    break
+                }
+                inst = iv.to_u32()
+            } else {
+                inst = inst + 1u32
+            }
+        } else if op == OP_JMP_IF_VARIANT_NE {
+            let vh = vals[(ia - start).to_u64()]
+            if m.store.kind(vh) != VK_VARIANT {
+                m.set_status(EVAL_TRAP, "variant branch on non-variant value")
+                break
+            }
+            let vid = m.store.variant_id(vh)
+            if vid != ib {
+                if iv < 0 {
+                    m.set_status(EVAL_UNSUPPORTED, "negative jump target")
+                    break
+                }
+                inst = iv.to_u32()
+            } else {
+                inst = inst + 1u32
+            }
+        } else if op == OP_RESULT_OK_PAYLOAD || op == OP_RESULT_ERR_PAYLOAD {
+            let arg = p.ir_arg_at(inst, 0u32)
+            let vh = vals[(arg - start).to_u64()]
+            if m.store.kind(vh) != VK_RESULT {
+                m.set_status(EVAL_TRAP, "payload extraction on non-Result value")
+                break
+            }
+            let tag = m.store.result_tag(vh)
+            let want_ok = op == OP_RESULT_OK_PAYLOAD
+            if want_ok && tag != 0u32 || !want_ok && tag != 1u32 {
+                m.set_status(EVAL_TRAP, "Result payload kind mismatch")
+                break
+            }
+            let ph = m.store.result_payload(vh)
+            let h: u32 = if ph == 0u32 { 0u32 } else { m.store.alias(ph) }
+            vals[ri] = h
+            seq[ri] = m.steps
+            inst = inst + 1u32
+        } else if op == OP_VARIANT_FIELD {
+            let vh = vals[(ia - start).to_u64()]
+            if m.store.kind(vh) != VK_VARIANT {
+                m.set_status(EVAL_TRAP, "field extraction on non-variant value")
+                break
+            }
+            let ph = m.store.variant_field(vh, ib)
+            let h: u32 = if ph == 0u32 { 0u32 } else { m.store.alias(ph) }
+            vals[ri] = h
+            seq[ri] = m.steps
+            inst = inst + 1u32
+        } else if op == OP_PHI {
+            let a0 = p.ir_arg_at(inst, 0u32)
+            let a1 = p.ir_arg_at(inst, 1u32)
+            let i0 = (a0 - start).to_u64()
+            let i1 = (a1 - start).to_u64()
+            let pick: u64 = if seq[i0] >= seq[i1] { i0 } else { i1 }
+            if seq[pick] == 0u64 {
+                m.set_status(EVAL_TRAP, "phi reached with no evaluated arm")
+                break
+            }
+            let ph = vals[pick]
+            let h: u32 = if ph == 0u32 { 0u32 } else { m.store.alias(ph) }
+            vals[ri] = h
+            seq[ri] = m.steps
+            inst = inst + 1u32
+        } else if op == OP_RETURN {
+            let arg = p.ir_arg_at(inst, 0u32)
+            let vh = vals[(arg - start).to_u64()]
+            let rh: u32 = if vh == 0u32 { 0u32 } else { m.store.alias(vh) }
+            ret = rh
+            stopped = true
+        } else if op == OP_QUESTION {
+            let arg = p.ir_arg_at(inst, 0u32)
+            let vh = vals[(arg - start).to_u64()]
+            if m.store.kind(vh) != VK_RESULT {
+                m.set_status(EVAL_TRAP, "question operand is not a Result")
+                break
+            }
+            let tag = m.store.result_tag(vh)
+            if tag == 0u32 {
+                let ph = m.store.result_payload(vh)
+                let h: u32 = if ph == 0u32 { 0u32 } else { m.store.alias(ph) }
+                vals[ri] = h
+                seq[ri] = m.steps
+                inst = inst + 1u32
+            } else {
+                let eh = m.store.result_payload(vh)
+                if m.unwind != 0u32 {
+                    let _ = m.store.destroy(m.unwind)
+                }
+                m.unwind = if eh == 0u32 { 0u32 } else { m.store.alias(eh) }
+                m.set_status(EVAL_TRAP, "uncaught error")
+                break
+            }
+        } else {
+            let msg = UNSUPPORTED_LABEL
+            let out = "opcode "
+            out.push(op_name(op))
+            out.push(" is not supported")
+            let _ = msg
+            m.set_status(EVAL_UNSUPPORTED, out)
+            break
+        }
+    }
+
+    // Release the frame. The returned handle (if any) was aliased above, so it
+    // survives this cleanup with exactly one owned reference.
+    let ci: u64 = 0u64
+    while ci < vals.len() {
+        let h = vals[ci]
+        if h != 0u32 {
+            let _ = m.store.destroy(h)
+        }
+        ci = ci + 1u64
+    }
+    let lj: u64 = 0u64
+    while lj < locals.len() {
+        let h = locals[lj]
+        if h != 0u32 {
+            let _ = m.store.destroy(h)
+        }
+        lj = lj + 1u64
+    }
+    m.depth = m.depth - 1u32
+    ret
+}
+
+// ---------------------------------------------------------------------------
+// Program entry.
+// ---------------------------------------------------------------------------
+
+fn find_entry_fn(p: Program) -> u32 {
+    let f: u64 = 0u64
+    while f < p.fn_name.len() {
+        if p.fn_module[f] == 0u32 && p.text(p.fn_name[f]) == "__script" {
+            return f.to_u32()
+        }
+        f = f + 1u64
+    }
+    NONE_U32
+}
+
+fn find_main_fn(p: Program) -> u32 {
+    let f: u64 = 0u64
+    while f < p.fn_name.len() {
+        if p.fn_module[f] == 0u32 && p.text(p.fn_name[f]) == "main" && p.fn_param_len[f] == 0u32 {
+            return f.to_u32()
+        }
+        f = f + 1u64
+    }
+    NONE_U32
+}
+
+fn outcome_from(mut m: Machine, status_in: u8, exit_in: u8, msg_in: str) -> Outcome {
+    let clean = m.store.is_clean() && m.store.double_free_count() == 0u64
+    let mut_status = status_in
+    let mut_exit = exit_in
+    let mut_msg = msg_in
+    if mut_status == EVAL_OK && !clean {
+        mut_status = EVAL_TRAP
+        mut_exit = 3u8
+        mut_msg = "value store not clean after evaluation"
+    }
+    if mut_status == EVAL_OK && m.store.double_free_count() != 0u64 {
+        mut_status = EVAL_TRAP
+        mut_exit = 3u8
+        mut_msg = "double free observed in value store"
+    }
+    Outcome {
+        status: mut_status,
+        exit_code: mut_exit,
+        message: mut_msg.clone(),
+        steps: m.steps,
+        created: m.store.created_count(),
+        destroyed: m.store.destroyed_count(),
+        peak_live: m.store.max_live_count(),
+        clean: clean,
+        double_frees: m.store.double_free_count(),
+        host_calls: m.hosts.total_calls(),
+    }
+}
+
+/// Evaluate a checked, lowered program. Verifies the IR before executing any
+/// instruction, then runs the entry script and the module's implicit `main`.
+pub fn eval_program(mut p: Program, limits: Limits) -> Outcome needs { std.sys.Fs, std.sys.Stdio } {
+    if !verify_program(mut p) {
+        return Outcome {
+            status: EVAL_INVALID_IR,
+            exit_code: 4u8,
+            message: "IR verification failed",
+            steps: 0u64,
+            created: 0u64,
+            destroyed: 0u64,
+            peak_live: 0u64,
+            clean: true,
+            double_frees: 0u64,
+            host_calls: 0u64,
+        }
+    }
+    let m = machine_new(limits)
+    let entry = find_entry_fn(p)
+    if entry == NONE_U32 {
+        m.set_status(EVAL_UNSUPPORTED, "no entry script in program")
+    } else {
+        let argv: Vec<u32> = Vec.new()
+        let sh = m.eval_fn(p, entry, argv)
+        if m.code == 0u8 {
+            if sh != 0u32 {
+                let _ = m.store.destroy(sh)
+            }
+            let main_id = find_main_fn(p)
+            if main_id != NONE_U32 {
+                let margv: Vec<u32> = Vec.new()
+                let mh = m.eval_fn(p, main_id, margv)
+                if m.code == 0u8 {
+                    let code: u8 = 0u8
+                    if mh != 0u32 {
+                        if m.store.kind(mh) == VK_INT {
+                            let v = m.store.int(mh)
+                            if v >= 0 && v <= 255 {
+                                code = v.to_u8()
+                            }
+                        }
+                        let _ = m.store.destroy(mh)
+                    }
+                    if m.code != 0u8 {
+                        return finish_error(mut m)
+                    }
+                    return outcome_from(mut m, EVAL_OK, code, "")
+                }
+            }
+        }
+    }
+    if m.code != 0u8 {
+        return finish_error(mut m)
+    }
+    outcome_from(mut m, EVAL_OK, 0u8, "")
+}
+
+fn finish_error(mut m: Machine) -> Outcome {
+    let msg = m.message
+    if m.code == EVAL_TRAP && m.unwind != 0u32 {
+        let um = m.unwind_message()
+        if um != "" { let _ = msg; }
+        let eh = m.unwind
+        m.unwind = 0u32
+        let _ = m.store.destroy(eh)
+        let status = m.code
+        if status == EVAL_TRAP {
+            return outcome_from(mut m, EVAL_TRAP, 3u8, um)
+        }
+        return outcome_from(mut m, status, 3u8, um)
+    }
+    if m.unwind != 0u32 {
+        let eh = m.unwind
+        m.unwind = 0u32
+        let _ = m.store.destroy(eh)
+    }
+    let status = m.code
+    let exit: u8 = if status == EVAL_UNSUPPORTED { 4u8 } else { 3u8 }
+    let out = if status == EVAL_UNSUPPORTED {
+        let s = UNSUPPORTED_LABEL
+        s.push(": ")
+        s.push(msg)
+        s
+    } else {
+        msg
+    }
+    outcome_from(mut m, status, exit, out)
+}
+
+/// Default-bounded evaluation returning the process exit status.
+pub fn run_program(mut p: Program) -> Outcome needs { std.sys.Fs, std.sys.Stdio } {
+    eval_program(mut p, default_limits())
+}
+
+/// Evaluate one named function with fresh unit arguments (used by test
+/// runners). Verifies the IR first, and requires a clean store afterward.
+pub fn eval_fn_entry(mut p: Program, fn_id: u32, limits: Limits) -> Outcome needs { std.sys.Fs, std.sys.Stdio } {
+    if fn_id == NONE_U32 || fn_id.to_u64() >= p.fn_name.len() {
+        return Outcome {
+            status: EVAL_UNSUPPORTED,
+            exit_code: 4u8,
+            message: "no such function",
+            steps: 0u64,
+            created: 0u64,
+            destroyed: 0u64,
+            peak_live: 0u64,
+            clean: true,
+            double_frees: 0u64,
+            host_calls: 0u64,
+        }
+    }
+    if !verify_program(mut p) {
+        return Outcome {
+            status: EVAL_INVALID_IR,
+            exit_code: 4u8,
+            message: "IR verification failed",
+            steps: 0u64,
+            created: 0u64,
+            destroyed: 0u64,
+            peak_live: 0u64,
+            clean: true,
+            double_frees: 0u64,
+            host_calls: 0u64,
+        }
+    }
+    let m = machine_new(limits)
+    let argv: Vec<u32> = Vec.new()
+    let arity = p.fn_param_len[fn_id.to_u64()].to_u64()
+    let ai: u64 = 0u64
+    while ai < arity {
+        argv.push(0u32)
+        ai = ai + 1u64
+    }
+    let rh = m.eval_fn(p, fn_id, argv)
+    if m.code == 0u8 {
+        if rh != 0u32 {
+            let _ = m.store.destroy(rh)
+        }
+        let clean = m.store.is_clean() && m.store.double_free_count() == 0u64
+        let code: u8 = if clean { EVAL_OK } else { EVAL_TRAP }
+        let msg = if clean { "" } else { "value store not clean after function" }
+        return outcome_from(mut m, code, if clean { 0u8 } else { 3u8 }, msg)
+    }
+    finish_error(mut m)
+}
