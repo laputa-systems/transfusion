@@ -20,6 +20,11 @@ unrun and unqualified.
 | `receipts/oracle/cases/reference/` | One exact reference envelope per selected case |
 | `receipts/oracle/self-test/` | Positive/negative controls, PATH selection and self-test summary |
 | `receipts/oracle/donor/` | External BPOZ bridge run receipts (read-only donor checkout) |
+| `apps/bxsh/compat/inventory/` | T03b frozen target inventory: `files.tsv`, `sweep.tsv`, `core-check.tsv`, `native-tests.tsv`, `excluded.tsv`, `source-tree.tsv`, `xsht.tsv`, `api-items.tsv`, `api-summary.jsonl`, `summary.json` |
+| `apps/bxsh/compat/reference/{sweep,check,native}/` | T03b frozen top-level sweep, `xsht check` and native test-body outcomes |
+| `apps/bxsh/compat/reference/{receipts.json,closing-set.tsv,witnesses.tsv}` | T03b baseline manifest, closing matrix and minimal witness set |
+| `scripts/target_{contract,runner,inventory,sweep,native,receipts}.py` | T03b independently authored contract, confined runner, record/verify/compare and negative controls |
+| `receipts/T03b/` | T03b README with commands/counts/digests and stored negative-control reports |
 
 ## Selection format
 
@@ -135,6 +140,173 @@ every expected positive/negative outcome holds). Any drift, mismatch,
 invalid reference, setup error or missing receipt makes the command exit
 non-zero. Do not promote an unsupported, skipped, timed-out or setup-error
 case to a pass.
+
+## Frozen target baseline (T03b)
+
+T03b records the full frozen target inventory and native reference outcomes
+for `laputa-systems/xsh@6aa5a740ab1fb218bad6ec161c96edbfda9d99c8` on macOS
+arm64. It is a baseline only: no candidate has been compared against it here,
+and production XSH is unchanged. Exact counts, digests, per-root tables,
+dispositions and the command transcript are in `receipts/T03b/README.md`.
+
+Inputs are the extracted frozen target source at `.work/xsh-ref` (git
+archive of the pinned commit) and the pinned native reference binaries at
+`.work/ref/`: `xsh` (SHA-256 `8e73634a55cc904b7373f4cebe94939064c84646c6436ae6e8dfac010259352c`),
+`xsht` (SHA-256 `8e283d2be24ab41e2c4bc2ed97039bfe984a869a0e83be0e69e8179a3eaecce7`)
+and `xsh-test-helper` (SHA-256
+`cfac5478257d511edf3b2989cf3940d8f1f5bed121700acda6716e73bbd39722`), built
+from the same target commit with the pinned toolchain. Reference binaries
+and scratch live only in ignored `.work/`; receipts record their digests.
+
+Commands (defaults resolve to the paths below; every `verify` exits 0 only
+when the on-disk baseline matches its recomputed inventory/receipts with no
+problems, and every `self-test` exits 0 only when the positive control stays
+green and every negative control turns red and never alters the baseline):
+
+```sh
+python3 scripts/target_inventory.py build \
+  --source .work/xsh-ref --reference-dir .work/ref \
+  --out-dir apps/bxsh/compat/inventory
+python3 scripts/target_inventory.py verify \
+  --source .work/xsh-ref --reference-dir .work/ref \
+  --inventory-dir apps/bxsh/compat/inventory
+python3 scripts/target_inventory.py self-test \
+  --source .work/xsh-ref --reference-dir .work/ref \
+  --inventory-dir apps/bxsh/compat/inventory \
+  --report receipts/T03b/self-test/inventory-negative-controls.json
+
+python3 scripts/target_sweep.py record --workers 6
+python3 scripts/target_sweep.py verify --denominator sweep-scripts
+python3 scripts/target_sweep.py verify --denominator core-check-only
+python3 scripts/target_sweep.py self-test --denominator sweep-scripts \
+  --workers 4 --report receipts/T03b/self-test/sweep-negative-controls.json
+python3 scripts/target_sweep.py self-test --denominator core-check-only \
+  --workers 4 --report receipts/T03b/self-test/check-negative-controls.json
+
+python3 scripts/target_native.py record \
+  --jobs 16 --per-test-timeout 60 --watchdog 1200
+python3 scripts/target_native.py verify
+python3 scripts/target_native.py self-test --root tests/xsh \
+  --report receipts/T03b/self-test/native-negative-controls.json
+
+python3 scripts/target_receipts.py build
+python3 scripts/target_receipts.py verify
+python3 scripts/target_receipts.py self-test \
+  --report receipts/T03b/self-test/receipts-negative-controls.json
+```
+
+`record` is resumable/incremental (`--resume`); `verify` recomputes
+summaries/pending and checks receipt shape, digests and inventory membership,
+failing on any host-path leak or mismatch. `target_sweep.py compare
+--candidate <bin>` and `target_native.py compare --candidate <bin> --root
+<root>` judge a candidate against the frozen records (`match`, `differ`,
+`missing`, `extra`, or `unmeasured`) without inheriting any pass.
+
+Denominators are kept separate and never merged:
+
+| Denominator | Total | Recorded | Classified | Unsupported | Unrun | Closing |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `sweep-scripts` (top-level script runs) | 2,105 | 2,098 | 2,105 | 7 named unmeasured | 0 | 2,086 |
+| `core-check-only` (`xsht check` only) | 388 | 388 | 388 | 0 | 0 | 388 |
+| `native-test-body` (`xsht test` bodies, 1,235 files) | 17,829 | 17,829 | 17,829 | 0 | 0 | 1,235 files |
+
+- **Sweep scripts (2,105).** Sweep roots follow the BPOZ contract:
+  `docs/snippets`, `tests/fixtures/{runtime,syntax,sema}`,
+  `bench/codemode/contexts/checks`, `tests/xsh`, and top-level
+  `core/tests/test-*.xsh` only (`core/tests/data/` and non-`test-*` files are
+  excluded). Case IDs are `xsh/<path-without-.xsh>`. A case is staged with
+  its transitive `use` closure resolved beside the importer then the target
+  `module_path` roots (`.`, `dev`, `core`), includes `xsht-config.ini` when
+  the closure is non-empty, and runs `xsh <operand>` as a top-level script
+  only (never native test bodies). 1,103 `sweep-safe-native-top-level` files
+  are native-test roots whose top level is still a sweep case; 995 are
+  `sweep-safe`; 7 are `sweep-unmeasured` and kept as `unsupported`
+  non-closing cases with null execution receipts and documented reasons.
+- **Core check-only (388).** `core/**/*.xsh` outside `core/tests/**` are
+  checked with `xsht check <operand>` only and never executed as programs
+  (252 `core-command`, 136 `core-lib`; all recorded exit 0).
+- **Native test bodies (17,829 across 1,235 files).** Discovered with the
+  pinned `xsht test --list-json` at the frozen target; recorded per root
+  with `xsht test --events-jsonl ... --exact-ids ...` in a disposable copy
+  of the target tree with `xsh-test-helper` beside `xsht`. Roots:
+  `bench/codemode/harness_xsh/tests` 74, `core/tests` 10,374, `dev/tests`
+  1,216, `formal/tests/scripts` 45, `showcase/tests` 88, `tests/xsh` 6,032.
+  Each test body has one outcome and one disposition: 16,164 `passed`, 77
+  `failed`, 299 `host-blocked` (`sandbox-denied` 243,
+  `process-list-denied` 47, `setid-mode-stripped` 5,
+  `toolchain-xcrun-cache-denied` 4), 1,278 `skipped`, 11 `timed_out`;
+  `cancelled` and `not_executed` are 0. Host-blocked bodies are recorded
+  separately from ordinary failed bodies even though both have raw runner
+  outcome `failed`. Root runner exit (1 where a root has failing or
+  timed-out bodies) is recorded as-is; `verify` checks counts and digests
+  rather than forcing exit 0.
+
+Disposition rules:
+
+- Every target `.xsh` file has one explicit disposition in `files.tsv`
+  (2,105 sweep scripts, 388 check-only, 132 native-test-only, 1,005 excluded
+  with named reasons; `excluded.tsv` lists the 1,137 files outside sweep and
+  check sets). No case is silently dropped.
+- A recorded outcome is a frozen reference outcome, never a pass. `timeout`,
+  `skipped`, `host-blocked` and `setup-error`/`invalid` are never promoted to
+  a pass. `pending.tsv` lists unrun cases/tests; all three are header-only
+  (0 unrun) in this baseline.
+- Sweep records carry the inventory disposition (`sweep-safe`,
+  `sweep-safe-native-top-level`, `sweep-unmeasured`) plus outcome
+  `verdict`/`termination`/`exit`; a sandbox-denied outcome keeps its exact
+  stderr/exit and adds `confinement_blocked: true` (12 sweep cases: xcrun
+  cache denied 9 including one exit-0 case with denied stderr, process-list
+  denied 1, network denied 1, external-write denied 1). Its closing-set
+  class becomes `host-blocked` and it is non-closing; the 7 `sweep-unmeasured`
+  cases are class `unmeasured` and non-closing.
+- Native file receipts store per-test `outcome` (plus `reason_kind` when
+  non-null and `blocked_reason`/`reason` evidence where present; `name` and
+  `disposition` are derived at read from `test_id` and `outcome`/
+  `blocked_reason`) with reason kinds for `host-blocked`; the file's closing
+  class is the outcome shape string (e.g. `passed=3`,
+  `passed=2,failed=1,host-blocked=1`). All
+  1,235 file receipts are closing because their outcomes are recorded,
+  including files with failed/skipped/timed-out/host-blocked bodies.
+- `closing-set.tsv` has one row per inventory case or native test file
+  (3,728 rows: 3,709 closing, 19 non-closing). `witnesses.tsv` is the minimal
+  51-row witness subset. The pending-selection rule is preserved verbatim in
+  every summary and in `receipts.json`: "If no open ticket and closing set
+  incomplete, select file with fewest remaining gaps, ties by most case IDs
+  then path."
+
+Normalization: sweep/check records carry normalization id
+`transfusion-reference-normalize/v3`; native receipts carry
+`transfusion-native-normalize/v3`. Host paths (binary, workdir, wires,
+fixture tools, checkout, home, temp) become stable placeholders, macOS xcrun
+cache random suffixes become `xcrun_db-<rand>`, and measured stage timings
+become `in <t> (thread time by stage: <t>)`; raw bytes remain digested in
+every receipt and `verify` fails on residual host-path leaks. Named
+comparison rules (count 1 each, recorded in the record and closing set):
+`wall-clock-line` compares a normalized `<wall clock>` stdout digest,
+`concurrent-stderr` compares normalized stderr as a sorted byte multiset,
+and `backup-tar-stderr` compares the raw stderr record until qualified for
+macOS bsdtar. Effects are never normalized and compare as exact paths,
+changes and metadata digests.
+
+T03b schemas:
+
+- `transfusion.compat.target-inventory/v1` (`inventory/summary.json`),
+  `transfusion.compat.target-inventory-verify/v1`,
+  `transfusion.compat.target-inventory-negative-controls/v1`
+- `transfusion.compat.reference-outcome/v1` (sweep/check JSONL records),
+  `transfusion.compat.reference-sweep-summary/v1`,
+  `transfusion.compat.reference-sweep-verify/v1`,
+  `transfusion.compat.reference-compare/v1`,
+  `transfusion.compat.reference-negative-controls/v1`
+- `transfusion.compat.native-file-receipt/v1`,
+  `transfusion.compat.native-root-receipt/v1`,
+  `transfusion.compat.native-summary/v1`,
+  `transfusion.compat.native-verify/v1`,
+  `transfusion.compat.native-compare/v1`,
+  `transfusion.compat.native-negative-controls/v1`
+- `transfusion.compat.reference-baseline/v1` (`receipts.json`),
+  `transfusion.compat.reference-baseline-verify/v1`,
+  `transfusion.compat.reference-baseline-negative-controls/v1`
 
 ## Isolation and observation rules
 
@@ -336,6 +508,16 @@ is not a qualification claim.
   via `record-reference`, and rerun of `self-test`; baseline receipts are
   frozen before new tests are added.
 - Do not normalize effects, stderr or ordinary stdout. Only the documented
-  `xsht-test` report normalization is allowed.
+  `xsht-test` report normalization and the T03b host-path/timing normalizers
+  with their three named rules are allowed; raw bytes stay in every receipt.
+- T03b baseline receipts under `apps/bxsh/compat/inventory/`,
+  `apps/bxsh/compat/reference/{sweep,check,native}/`,
+  `receipts.json`, `closing-set.tsv` and `witnesses.tsv` are frozen before
+  new tests are added. Do not hand-edit them: regenerate with the
+  `scripts/target_*.py` commands only after an authorized pin/target change,
+  and rerun every `verify` and `self-test`.
+- Never promote a timeout, skipped, host-blocked, invalid/setup-error or
+  unmeasured outcome to a pass; do not report passing counts over an
+  incomplete denominator.
 - Respect macOS arm64 scope; do not report Linux qualification, and record
   unsupported/refused/host-blocked outcomes separately.

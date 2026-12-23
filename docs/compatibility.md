@@ -1,4 +1,4 @@
-# Compatibility foundation (TRF-5 / T03a)
+# Compatibility foundation and frozen target baseline (TRF-5 / T03a, TRF-35 / T03b)
 
 Scope: **macOS arm64 only** (`aarch64-apple-darwin`). Every binary, receipt and
 control in this work is native macOS arm64. Linux targets (x86-64 musl,
@@ -18,6 +18,74 @@ Production XSH remains Rust XSH at the pinned revision.
 
 Pins are immutable during feature work. A change to a source or semantic pin
 is a coordinator decision, not a lane decision.
+
+## Frozen target inventory and reference baseline (TRF-35 / T03b)
+
+T03b freezes the full macOS arm64 target inventory and native reference
+outcomes for the same pinned target
+(`6aa5a740ab1fb218bad6ec161c96edbfda9d99c8`) without changing production XSH.
+Artifacts:
+
+- `apps/bxsh/compat/inventory/` - deterministic target inventory generated
+  from the extracted frozen source and pinned `xsht`: 3,630 `.xsh` files
+  (every one with an explicit disposition), 2,105 sweep scripts, 388
+  core check-only cases, 17,829 native test bodies across 1,235 files, 15
+  `xsht` subcommands, 1,117 API items and the full 11,964-path source tree.
+- `apps/bxsh/compat/reference/sweep/` and `.../check/` - frozen top-level
+  sweep and `xsht check` outcomes.
+- `apps/bxsh/compat/reference/native/` - frozen `xsht test` body outcomes per
+  test root (one JSONL plus one `.root.json` per root).
+- `apps/bxsh/compat/reference/receipts.json`, `closing-set.tsv` and
+  `witnesses.tsv` - baseline manifest, per-case closing matrix and minimal
+  witness set.
+- `scripts/target_{contract,runner,inventory,sweep,native,receipts}.py` -
+  independently authored T03b contract, confined runner, recorder, verifier
+  and negative controls (no BPOZ source copied).
+- `receipts/T03b/README.md` and `receipts/T03b/self-test/` - exact commands,
+  counts, digests and stored negative-control reports.
+
+Denominators stay distinct (no count is reported across them):
+
+| Denominator | Total | Recorded | Classified | Unsupported | Unrun | Closing |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `sweep-scripts` (top-level script runs) | 2,105 | 2,098 | 2,105 | 7 named unmeasured | 0 | 2,086 |
+| `core-check-only` (`xsht check` only) | 388 | 388 | 388 | 0 | 0 | 388 |
+| `native-test-body` (`xsht test` bodies, 1,235 files) | 17,829 | 17,829 | 17,829 | 0 | 0 | 1,235 files |
+
+"Recorded" is not "passed": sweep outcomes include nonzero exits (1, 2, 3, 4)
+and host-blocked cases; native dispositions are 16,164 passed, 77 failed, 299
+host-blocked, 1,278 skipped and 11 timed_out. A timeout, setup error,
+host-blocked outcome or skipped test is recorded as its own disposition and is
+never promoted to a pass. The 7 unsupported sweep cases are named by the BPOZ
+contract (`docs/snippets/tour/14-top-cpu.xsh`,
+`tests/fixtures/runtime/exported-effect-union.xsh`,
+`tests/fixtures/runtime/guarded-correspondence.xsh` and
+`tests/fixtures/runtime/guarded-requirements-{forwarding,local-forwarding,preload,render}.xsh`)
+and have null execution receipts. The 12 host-blocked sweep cases are recorded
+with `confinement_blocked: true` and their exact denied stderr/exit (xcrun
+cache denied, process-list denied, network denied, external write denied);
+they are non-closing. The 299 host-blocked native bodies are classified by
+reason (`sandbox-denied`, `process-list-denied`, `setid-mode-stripped`,
+`toolchain-xcrun-cache-denied`) separately from the 77 ordinary failed bodies.
+Native root runner exits (1 where a root has failing or timed-out bodies) are
+preserved as recorded, not forced to 0.
+
+Closing set membership uses the roadmap rule verbatim: "If no open ticket and
+closing set incomplete, select file with fewest remaining gaps, ties by most
+case IDs then path." `closing-set.tsv` has 3,728 rows (3,709 closing, 19
+non-closing: 12 host-blocked + 7 unmeasured); `witnesses.tsv` has 51 rows.
+All three `pending.tsv` files are empty (0 unrun cases/tests).
+
+All T03b self-tests (`target_inventory.py`, `target_sweep.py` for both
+denominators, `target_native.py`, `target_receipts.py`) store `pass: true`
+reports under `receipts/T03b/self-test/` (42 controls). Negative controls
+prove mutated candidate streams/exits/effects/timeouts differ; tampered
+receipts, dropped records, promoted host-blocked/timeout/unmeasured outcomes,
+host-path leaks and mutated reference/target inputs make `verify` fail red.
+
+T03b is a macOS arm64 baseline only. Linux targets, Asterinas and Crabc are
+deferred and unrun; BPOZ Linux outcomes are context only and not inherited. No
+candidate comparison, frontier or release qualification is claimed here.
 
 ## Primary oracle and reference build
 
@@ -205,14 +273,19 @@ Linux claim.
   outcome. D10 still needs its own exact Buildlib consumer revision, fixture
   and locked inputs in its receipt; no Linux x86-64-v3 dist or shipped
   comparison is inherited or claimed here.
-- **T03b (full frozen target inventory)**: not in this ticket. This pass
-  records only the small S1 selection and its controls.
+- **T03b (full frozen target inventory and reference outcomes)**: recorded
+  in `apps/bxsh/compat/inventory/`,
+  `apps/bxsh/compat/reference/{sweep,check,native}/`,
+  `apps/bxsh/compat/reference/{receipts.json,closing-set.tsv,witnesses.tsv}`
+  and `receipts/T03b/README.md`; see the T03b section above. Feature lanes
+  consume these frozen outcomes; T05 still uses only the seven S1 witnesses.
 
 ## Deliberate non-claims
 
 - No Linux qualification, no Asterinas/Crabc result, no cross-build claim.
 - No production qualification; Rust XSH remains the production oracle.
-- No full inventory, native sweep, frontier or release ratchet (T03b+).
+- No candidate comparison, frontier or release ratchet yet; T03b freezes
+  the inventory and reference outcomes only, and no Linux parity is claimed.
 - No claim that BPOZ receipt classification is `qualifying` when the
   candidate is supplied; exploratory classification is recorded honestly.
 - No redistributed BPOZ source or Blood snapshot in this ticket.

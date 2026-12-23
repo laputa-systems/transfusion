@@ -1,9 +1,16 @@
-# Reference outcomes (macOS arm64, T03a)
+# Reference outcomes (macOS arm64, T03a and T03b)
 
 `reference-set.json` is the recorded outcome set for the small pinned S1
 selection. It is produced by the pinned Rust XSH reference build at target
 `6aa5a740ab1fb218bad6ec161c96edbfda9d99c8` on native macOS arm64
 (`aarch64-apple-darwin`) via `scripts/oracle.py record-reference`.
+
+The T03b full frozen target baseline lives beside it: `sweep/`,
+`check/`, `native/`, `receipts.json`, `closing-set.tsv` and
+`witnesses.tsv`. See [`receipts/T03b/README.md`](../../../../receipts/T03b/README.md)
+and [`docs/testing.md`](../../../../docs/testing.md) for its commands, counts,
+dispositions and schemas. Its inventory is in
+[`../inventory/`](../inventory/).
 
 Files:
 
