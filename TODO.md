@@ -1,5 +1,5 @@
 Prefix: TRF
-Next: 35
+Next: 36
 
 Transfusion campaign backlog (macOS arm64 pass, 2026-12-22). Tickets mirror docs/roadmap.md; the roadmap owns gate definitions. Every gate claim is scoped to macOS arm64; Linux qualification is deferred.
 
@@ -12,15 +12,6 @@ Transfusion campaign backlog (macOS arm64 pass, 2026-12-22). Tickets mirror docs
 - **Fix with:** reference-parity
 - **Effort:** L
 - **Blocked by:** TRF-7
-
-### TRF-4 · P1 · T02b/B1 native macOS arm64 stage1/2/3 compiler and std-store
-
-- **Area:** Campaign T02b B1
-- **Where:** scripts/, patches/blood/, receipts/T02b/, docs/toolchain.md
-- **Problem:** Blood's seed has not been shown to build a native macOS arm64 stage1 compiler, an independent std-store, stage2 or stage3. B1 is a real feasibility decision.
-- **Recommendation:** Build stage1 with explicit native aarch64-apple-darwin target and link configuration; generate an independent stage1 std-store (not the seed store); check and compile the bootstrap closure; produce stage2; compare stage1/stage2 behavior and codegen; run stage3 self-build; inspect Mach-O artifacts and record a native toolchain receipt. After two bounded attempts without a new observable result, park with the smallest failing upstream repro.
-- **Fix with:** root-cause
-- **Effort:** L
 
 ### TRF-7 · P1 · T04 shared value/host/IR contract and ownership probes
 
@@ -39,7 +30,7 @@ Transfusion campaign backlog (macOS arm64 pass, 2026-12-22). Tickets mirror docs
 - **Recommendation:** Relocate the native toolchain and apps, prove the external compiler sentinel and a standalone consumer build/run, then commission an independent fresh-context review of B1 and S1 evidence (including failure controls and isolated build). Record exact evidence and reconcile blocked or parked tickets before opening the next gate.
 - **Fix with:** review
 - **Effort:** L
-- **Blocked by:** TRF-4, TRF-8
+- **Blocked by:** TRF-8
 
 ### TRF-30 · P1 · D10/S2 first unchanged Buildlib CI-filter operation on macOS arm64
 
@@ -50,15 +41,6 @@ Transfusion campaign backlog (macOS arm64 pass, 2026-12-22). Tickets mirror docs
 - **Fix with:** reference-parity
 - **Effort:** L
 - **Blocked by:** TRF-23, TRF-27
-
-### TRF-6 · P2 · T03b full frozen macOS arm64 target inventory and reference outcomes
-
-- **Area:** Campaign T03b
-- **Where:** apps/bxsh/compat/inventory/, apps/bxsh/compat/reference/, scripts/parity*, receipts/T03b/
-- **Problem:** The full frozen XSH target inventory and reference outcome classification is not recorded for macOS arm64; BPOZ Linux passes are context only and not inherited.
-- **Recommendation:** Recreate native macOS arm64 reference outcomes for tests/xsh, core/tests and the pinned BPOZ sweep roots with separate denominators, a disposition for every omitted case, frozen baseline receipts before new tests, and closing/witness sets. Do not promote timeouts or setup errors.
-- **Fix with:** reference-parity
-- **Effort:** L
 
 ### TRF-10 · P2 · L10 collections, bytes, numeric, Unicode, time and hashes (macOS arm64)
 
@@ -248,7 +230,7 @@ Transfusion campaign backlog (macOS arm64 pass, 2026-12-22). Tickets mirror docs
 - **Recommendation:** Complete required parity and unchanged Buildlib/Repomod operations, with no unexplained discrepancies or unsupported required cases, nonzero suite, no missing/extra IDs, all required capabilities measured or explicitly scoped, native artifact checks, isolated unpacked runs and exact green CI. Qualify the tested exact revision on macOS arm64 only.
 - **Fix with:** reference-parity
 - **Effort:** L
-- **Blocked by:** TRF-6, TRF-9, TRF-22, TRF-24, TRF-25, TRF-26, TRF-28, TRF-29, TRF-30
+- **Blocked by:** TRF-9, TRF-22, TRF-24, TRF-25, TRF-26, TRF-28, TRF-29, TRF-30, TRF-35
 
 ### TRF-32 · P2 · P10 startup/preparation/runtime attribution and matched benchmarks
 
@@ -259,6 +241,15 @@ Transfusion campaign backlog (macOS arm64 pass, 2026-12-22). Tickets mirror docs
 - **Fix with:** make-it-fast
 - **Effort:** L
 - **Blocked by:** TRF-8
+
+### TRF-35 · P2 · T03b full frozen macOS arm64 target inventory and reference outcomes
+
+- **Area:** Campaign T03b
+- **Where:** apps/bxsh/compat/inventory/, apps/bxsh/compat/reference/, scripts/parity*, receipts/T03b/
+- **Problem:** The full frozen XSH target inventory and reference outcome classification is not recorded for macOS arm64; BPOZ Linux passes are context only and not inherited.
+- **Recommendation:** Recreate native macOS arm64 reference outcomes for tests/xsh, core/tests and the pinned BPOZ sweep roots with separate denominators, a disposition for every omitted case, frozen baseline receipts before new tests, and closing/witness sets. Do not promote timeouts or setup errors.
+- **Fix with:** reference-parity
+- **Effort:** L
 
 ### TRF-19 · P3 · L17a terminal/PTY and identity contracts (Linux/ELF parts deferred)
 
@@ -297,5 +288,5 @@ Transfusion campaign backlog (macOS arm64 pass, 2026-12-22). Tickets mirror docs
 - **Recommendation:** Inventory added/changed APIs, native tests and semantics since the frozen target; replay old/new Rust references; migrate the target only after a reviewed baseline transition preserving old receipts; never combine with a Blood refresh.
 - **Fix with:** architect
 - **Effort:** L
-- **Blocked by:** TRF-6
+- **Blocked by:** TRF-35
 
