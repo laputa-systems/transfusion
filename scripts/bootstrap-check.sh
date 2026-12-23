@@ -78,7 +78,15 @@ if [ -f "$root/upstream/blood/package.blood" ] && [ ! -L "$root/upstream/blood/p
     manifest=$root/provenance/blood-source.manifest.tsv
     exec_list=$root/provenance/blood-source.executable.txt
     if [ -f "$manifest" ]; then
-        if (cd "$root/upstream/blood" && shasum -a 256 --status -c "$root/provenance/blood-source.sha256"); then
+        digests_ok=0
+        if command -v sha256sum >/dev/null 2>&1; then
+            (cd "$root/upstream/blood" && sha256sum --quiet -c "$root/provenance/blood-source.sha256") && digests_ok=1
+        elif command -v shasum >/dev/null 2>&1; then
+            (cd "$root/upstream/blood" && shasum -a 256 --status -c "$root/provenance/blood-source.sha256") && digests_ok=1
+        else
+            die 'need shasum or sha256sum'
+        fi
+        if [ "$digests_ok" -eq 1 ]; then
             pass "upstream/blood matches provenance/blood-source.sha256"
         else
             fail "upstream/blood digests differ from provenance/blood-source.sha256"
@@ -90,7 +98,7 @@ if [ -f "$root/upstream/blood/package.blood" ] && [ ! -L "$root/upstream/blood/p
         else
             fail "upstream/blood file set differs from the source manifest"
         fi
-        actual_exec=$(cd "$root/upstream/blood" && find . -type f -perm +111 -print | sed 's|^\./||' | LC_ALL=C sort)
+        actual_exec=$(cd "$root/upstream/blood" && find . -type f \( -perm -0100 -o -perm -0010 -o -perm -0001 \) -print | sed 's|^\./||' | LC_ALL=C sort)
         expected_exec=$(LC_ALL=C sort "$exec_list")
         if [ "$expected_exec" = "$actual_exec" ]; then
             pass "upstream/blood executable bits match provenance/blood-source.executable.txt"

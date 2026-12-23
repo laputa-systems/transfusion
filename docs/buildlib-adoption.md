@@ -98,8 +98,16 @@ enrollment change needed in `laputa-systems/stuff` is:
 
 ## CI
 
-`.github/workflows/ci.yml` runs the same single task path on the fleet's macOS arm64
-`xcode-27` runner with `XDG_CACHE_HOME` isolated under the runner workspace: cold `tasks --json` acquires the pinned
-Buildlib XSH runtime/archive once per job, then `run bootstrap/acquire` (explicit pinned seed
-acquisition or cache verify) and `run check` must pass. No Linux job exists or is implied by this
-pass; Linux x86-64 musl and Linux arm64 qualification are deferred by the roadmap scope decision.
+Ordinary pull-request and push CI (`.github/workflows/ci.yml`) runs on the fleet's
+`ubuntu-26.04-arm` runner and never waits for `xcode-27`. The approved launcher selects the
+pinned `aarch64-unknown-linux-musl` Buildlib XSH runtime from `bootstrap/buildlib-tasks.lock`
+(`RUNNER_TEMP/buildlib-xsh` isolates the cache per job), and the job runs the same single task
+path: cold `tasks --json`, `run bootstrap/acquire` (verifies or explicitly acquires the pinned
+macOS arm64 seed archive bytes; platform-independent download and SHA-256 check) and
+`run check` (vendored pins, locks, pristine source manifest, no tracked store). These are
+repository bootstrap checks, not Linux Blood execution or qualification: Linux x86-64 musl and
+Linux arm64 compiler qualification remain deferred by the roadmap scope decision.
+
+macOS arm64 checks are opt-in before release (fleet contract): `.github/workflows/macos-bootstrap.yml`
+is `workflow_dispatch`-only and runs the same task path, including the isolated seed cache, on
+the `xcode-27` runner. Both workflows pin `actions/checkout` to the approved commit SHA.

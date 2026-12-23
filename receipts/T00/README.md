@@ -17,7 +17,8 @@ Scope note: Linux x86-64 musl and Linux arm64 are deferred this pass; nothing he
 | `scripts/bootstrap-unimplemented.sh` | Visible nonzero refusal for unimplemented tasks (exit 78) |
 | `locks/blood.json` | Blood source/seed pins and seed digest |
 | `docs/buildlib-adoption.md` | Fleet enrollment / catalog change needed in Stuff |
-| `.github/workflows/ci.yml` | CI entry calling the same single task path |
+| `.github/workflows/ci.yml` | Ordinary CI on `ubuntu-26.04-arm`: same single task path, never waits for `xcode-27` |
+| `.github/workflows/macos-bootstrap.yml` | Opt-in `workflow_dispatch` macOS arm64 checks on `xcode-27` |
 
 Vendored pins verified (sha256):
 - `bootstrap/buildlib-tasks` = `414f5b44ba6c546fa7b5490f00bda1b2198b6ea308f6e2005bf01531ba4fd3ad`
