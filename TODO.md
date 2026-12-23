@@ -3,25 +3,6 @@ Next: 37
 
 Transfusion campaign backlog (macOS arm64 pass, 2026-12-22). Tickets mirror docs/roadmap.md; the roadmap owns gate definitions. Every gate claim is scoped to macOS arm64; Linux qualification is deferred.
 
-### TRF-8 · P0 · T05/S1 real end-to-end paired language slice and app exports
-
-- **Area:** Campaign T05 S1
-- **Where:** apps/bxsh/src/, apps/bxsh/parity/, scripts/parity*, receipts/S1/
-- **Problem:** No real end-to-end language slice runs through BXSH on macOS arm64 and matches pinned Rust XSH.
-- **Recommendation:** Run named S1 IDs from T03a unchanged: arithmetic, a typed function, module import, one Result error path, one diagnostic rejection, a tiny test declaration and a host service with deterministic observation, all through parse/check/lower/independent verify/eval. Record unsupported cases without claiming parity, compare exit/streams/fs/effects/cleanup, and keep Rust XSH the primary oracle.
-- **Fix with:** reference-parity
-- **Effort:** L
-- **Blocked by:** TRF-7
-
-### TRF-7 · P1 · T04 shared value/host/IR contract and ownership probes
-
-- **Area:** Campaign T04
-- **Where:** apps/bxsh/src/, apps/bxsh/tests/, docs/architecture.md
-- **Problem:** There is no shared value, host or typed-IR contract for BXSH, so no end-to-end slice can be built without lane-local clones.
-- **Recommendation:** Define the shared contract per the roadmap semantics: source/span/lexer/parser -> AST -> loader/module graph -> type/effect checker -> indexed typed IR -> independent verifier -> evaluator/host registry, with dense IDs, arena-owned immutable graphs and owned runtime handles. Demonstrate identity/aliasing for mutable containers and closures, nested Result/Optional values, arena lifetime and explicit resource destruction, re-entrant host calls, cancellation and error cleanup in isolated tests.
-- **Fix with:** architect
-- **Effort:** L
-
 ### TRF-9 · P1 · T06 native toolchain and app relocation, external sentinel, standalone consumer, independent B1/S1 review
 
 - **Area:** Campaign T06
@@ -30,7 +11,6 @@ Transfusion campaign backlog (macOS arm64 pass, 2026-12-22). Tickets mirror docs
 - **Recommendation:** Make the successful compiler chain reproducible from a clean checkout through the canonical Buildlib task entrypoint (a real build.xsh task replacing scratch-only execution; no new build system) and prove it there. Classify the 77 failed, 299 host-blocked and 11 timed-out pinned-reference dispositions (sweep and native), preserving the original receipts; improve the qualification environment where the reference failure is environmental and independently review the affected dispositions before promoting the first compatibility ratchet, so sandbox/process-list/setid/xcrun-cache denials are never enshrined as language contracts BXSH must reproduce. Relocate the native toolchain and apps, prove the external compiler sentinel and a standalone consumer build/run, then commission an independent fresh-context review of B1 and S1 evidence (including failure controls and isolated build). Record exact evidence and reconcile blocked or parked tickets before opening the next gate.
 - **Fix with:** review
 - **Effort:** L
-- **Blocked by:** TRF-8
 
 ### TRF-30 · P1 · D10/S2 first unchanged Buildlib CI-filter operation on macOS arm64
 
@@ -240,7 +220,6 @@ Transfusion campaign backlog (macOS arm64 pass, 2026-12-22). Tickets mirror docs
 - **Recommendation:** Establish cold/warm wall/CPU, peak RSS, allocations, artifact size and p50/p95 from raw alternating samples on an isolated native host against Rust XSH at compatible pins; attribute preparation stages before optimizing stable kernels; compare cache-disabled results and record no-regression evidence.
 - **Fix with:** make-it-fast
 - **Effort:** L
-- **Blocked by:** TRF-8
 
 ### TRF-19 · P3 · L17a terminal/PTY and identity contracts (Linux/ELF parts deferred)
 
