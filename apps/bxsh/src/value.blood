@@ -1,0 +1,472 @@
+namespace bxsh
+
+// ---------------------------------------------------------------------------
+// BXSH value store: owned runtime handles in one evaluator-owned arena.
+//
+// Every runtime value is addressed by a dense u32 handle. The Store owns all
+// payloads (integer, string, path, Result/Option payloads, error-family
+// variants, mutable cells and closures). Handles are reference counted so
+// aliasing is explicit (`alias`) and destruction is explicit (`destroy`):
+// destroying the last reference recursively releases owned child handles.
+// Handle 0 is the immortal Unit value.
+// ---------------------------------------------------------------------------
+
+pub const VK_UNIT: u8 = 0u8;
+pub const VK_INT: u8 = 1u8;
+pub const VK_BOOL: u8 = 2u8;
+pub const VK_STR: u8 = 3u8;
+pub const VK_PATH: u8 = 4u8;
+pub const VK_RESULT: u8 = 5u8;
+pub const VK_OPTION: u8 = 6u8;
+pub const VK_VARIANT: u8 = 7u8;
+pub const VK_CELL: u8 = 8u8;
+pub const VK_CLOSURE: u8 = 9u8;
+
+pub struct Store {
+    kinds: Vec<u8>,
+    ints: Vec<i64>,
+    strs: Vec<str>,
+    f0: Vec<u32>,
+    f1: Vec<u32>,
+    f2: Vec<u32>,
+    f3: Vec<u32>,
+    refs: Vec<u32>,
+    live: Vec<u8>,
+    elems: Vec<u32>,
+    elem_free_off: Vec<u32>,
+    elem_free_len: Vec<u32>,
+    free: Vec<u32>,
+    created: u64,
+    destroyed: u64,
+    double_frees: u64,
+    aliases: u64,
+    cycles_rejected: u64,
+    live_count: u64,
+    max_live: u64,
+}
+
+pub fn store_new() -> Store {
+    Store {
+        kinds: Vec.new(),
+        ints: Vec.new(),
+        strs: Vec.new(),
+        f0: Vec.new(),
+        f1: Vec.new(),
+        f2: Vec.new(),
+        f3: Vec.new(),
+        refs: Vec.new(),
+        live: Vec.new(),
+        elems: Vec.new(),
+        elem_free_off: Vec.new(),
+        elem_free_len: Vec.new(),
+        free: Vec.new(),
+        created: 0u64,
+        destroyed: 0u64,
+        double_frees: 0u64,
+        aliases: 0u64,
+        cycles_rejected: 0u64,
+        live_count: 0u64,
+        max_live: 0u64,
+    }
+}
+
+fn Store.init_unit(mut s: Store) {
+    s.kinds.push(VK_UNIT)
+    s.ints.push(0)
+    s.strs.push("")
+    s.f0.push(0u32)
+    s.f1.push(0u32)
+    s.f2.push(0u32)
+    s.f3.push(0u32)
+    s.refs.push(1u32)
+    s.live.push(1u8)
+}
+
+// `st` starts with only the immortal Unit slot at handle 0.
+pub fn store_init() -> Store {
+    let s = store_new()
+    s.init_unit()
+    s
+}
+
+// Allocate one value slot, reusing a destroyed slot when one is free so a
+// long-lived store's arena stays bounded by peak live values rather than the
+// number of allocations it has served.
+fn Store.alloc(mut s: Store, kind: u8, iv: i64, sv: view str, a: u32, b: u32, c: u32, d: u32) -> u32 {
+    let fcount = s.free.len()
+    if fcount > 0u64 {
+        let slot = s.free[fcount - 1u64]
+        s.free.truncate(fcount - 1u64)
+        let hi = slot.to_u64()
+        s.kinds[hi] = kind
+        s.ints[hi] = iv
+        s.strs[hi] = sv.to_owned()
+        s.f0[hi] = a
+        s.f1[hi] = b
+        s.f2[hi] = c
+        s.f3[hi] = d
+        s.refs[hi] = 1u32
+        s.live[hi] = 1u8
+        s.created = s.created + 1u64
+        s.live_count = s.live_count + 1u64
+        if s.live_count > s.max_live { s.max_live = s.live_count }
+        return slot
+    }
+    s.kinds.push(kind)
+    s.ints.push(iv)
+    s.strs.push(sv.to_owned())
+    s.f0.push(a)
+    s.f1.push(b)
+    s.f2.push(c)
+    s.f3.push(d)
+    s.refs.push(1u32)
+    s.live.push(1u8)
+    s.created = s.created + 1u64
+    s.live_count = s.live_count + 1u64
+    if s.live_count > s.max_live { s.max_live = s.live_count }
+    (s.kinds.len() - 1u64).to_u32()
+}
+
+// Dense child-handle region allocator backing error variants and closure
+// environments. Freed ranges are reused first-fit, so repeated construction
+// and destruction of containers keeps `elems` bounded too.
+fn Store.elem_alloc(mut s: Store, n: u32) -> u32 {
+    if n == 0u32 { return 0u32 }
+    let i: u64 = 0u64
+    while i < s.elem_free_off.len() {
+        if s.elem_free_len[i] >= n {
+            let off = s.elem_free_off[i]
+            let rem = s.elem_free_len[i] - n
+            if rem > 0u32 {
+                s.elem_free_off[i] = off + n
+                s.elem_free_len[i] = rem
+            } else {
+                let last = s.elem_free_off.len() - 1u64
+                s.elem_free_off[i] = s.elem_free_off[last]
+                s.elem_free_len[i] = s.elem_free_len[last]
+                s.elem_free_off.truncate(last)
+                s.elem_free_len.truncate(last)
+            }
+            return off
+        }
+        i = i + 1u64
+    }
+    let off = s.elems.len().to_u32()
+    let k: u64 = 0u64
+    while k < n.to_u64() {
+        s.elems.push(0u32)
+        k = k + 1u64
+    }
+    off
+}
+
+fn Store.elem_free(mut s: Store, off: u32, len: u32) {
+    if len == 0u32 { return }
+    s.elem_free_off.push(off)
+    s.elem_free_len.push(len)
+}
+
+pub fn Store.new_int(mut s: Store, v: i64) -> u32 {
+    s.alloc(VK_INT, v, "", 0u32, 0u32, 0u32, 0u32)
+}
+
+pub fn Store.new_bool(mut s: Store, v: bool) -> u32 {
+    let iv: i64 = if v { 1 } else { 0 }
+    s.alloc(VK_BOOL, iv, "", 0u32, 0u32, 0u32, 0u32)
+}
+
+pub fn Store.new_str(mut s: Store, v: view str) -> u32 {
+    s.alloc(VK_STR, 0, v, 0u32, 0u32, 0u32, 0u32)
+}
+
+pub fn Store.new_path(mut s: Store, v: view str) -> u32 {
+    s.alloc(VK_PATH, 0, v, 0u32, 0u32, 0u32, 0u32)
+}
+
+fn Store.alias_raw(mut s: Store, h: u32) -> u32 {
+    if h == 0u32 { return 0u32 }
+    let hi = h.to_u64()
+    s.refs[hi] = s.refs[hi] + 1u32
+    s.aliases = s.aliases + 1u64
+    h
+}
+
+pub fn Store.alias(mut s: Store, h: u32) -> u32 {
+    s.alias_raw(h)
+}
+
+// Error-family variant payload: retains each field handle.
+pub fn Store.new_variant(mut s: Store, family: u32, variant: u32, fields: Vec<u32>) -> u32 {
+    let n = fields.len()
+    let off = s.elem_alloc(n.to_u32())
+    let i: u64 = 0
+    while i < n {
+        let fh = fields[i]
+        let _ = s.alias_raw(fh)
+        s.elems[off.to_u64() + i] = fh
+        i = i + 1u64
+    }
+    s.alloc(VK_VARIANT, 0, "", family, variant, off, n.to_u32())
+}
+
+pub fn Store.new_result_ok(mut s: Store, payload: u32) -> u32 {
+    let p = s.alias_raw(payload)
+    s.alloc(VK_RESULT, 0, "", 0u32, p, 0u32, 0u32)
+}
+
+pub fn Store.new_result_err(mut s: Store, family: u32, variant: u32, payload: u32) -> u32 {
+    let p = s.alias_raw(payload)
+    s.alloc(VK_RESULT, 0, "", 1u32, p, family, variant)
+}
+
+pub fn Store.new_option_some(mut s: Store, payload: u32) -> u32 {
+    let p = s.alias_raw(payload)
+    s.alloc(VK_OPTION, 0, "", 1u32, p, 0u32, 0u32)
+}
+
+pub fn Store.new_option_none(mut s: Store) -> u32 {
+    s.alloc(VK_OPTION, 0, "", 0u32, 0u32, 0u32, 0u32)
+}
+
+// Mutable container cell; aliasing a cell handle shares the same cell.
+pub fn Store.new_cell(mut s: Store, initial: u32) -> u32 {
+    let v = s.alias_raw(initial)
+    s.alloc(VK_CELL, 0, "", v, 0u32, 0u32, 0u32)
+}
+
+pub fn Store.new_closure(mut s: Store, fn_id: u32, env: Vec<u32>) -> u32 {
+    let n = env.len()
+    let off = s.elem_alloc(n.to_u32())
+    let i: u64 = 0
+    while i < n {
+        let eh = env[i]
+        let _ = s.alias_raw(eh)
+        s.elems[off.to_u64() + i] = eh
+        i = i + 1u64
+    }
+    s.alloc(VK_CLOSURE, 0, "", fn_id, off, n.to_u32(), 0u32)
+}
+
+fn store_destroy_one(mut s: Store, h: u32) -> bool {
+    if h == 0u32 { return true }
+    let hi = h.to_u64()
+    if hi >= s.kinds.len() {
+        s.double_frees = s.double_frees + 1u64
+        return false
+    }
+    if s.live[hi] == 0u8 {
+        s.double_frees = s.double_frees + 1u64
+        return false
+    }
+    let r = s.refs[hi]
+    if r > 1u32 {
+        s.refs[hi] = r - 1u32
+        return true
+    }
+    s.refs[hi] = 0u32
+    let kind = s.kinds[hi]
+    if kind == VK_RESULT || kind == VK_OPTION {
+        let payload = s.f1[hi]
+        if payload != 0u32 {
+            let _ = store_destroy_one(mut s, payload)
+        }
+    } else if kind == VK_VARIANT {
+        let off = s.f2[hi]
+        let len = s.f3[hi]
+        let i: u32 = 0u32
+        while i < len {
+            let fh = s.elems[(off + i).to_u64()]
+            if fh != 0u32 {
+                let _ = store_destroy_one(mut s, fh)
+            }
+            i = i + 1u32
+        }
+        s.elem_free(off, len)
+    } else if kind == VK_CELL {
+        let inner = s.f0[hi]
+        if inner != 0u32 {
+            let _ = store_destroy_one(mut s, inner)
+        }
+    } else if kind == VK_CLOSURE {
+        let off = s.f1[hi]
+        let len = s.f2[hi]
+        let i: u32 = 0u32
+        while i < len {
+            let eh = s.elems[(off + i).to_u64()]
+            if eh != 0u32 {
+                let _ = store_destroy_one(mut s, eh)
+            }
+            i = i + 1u32
+        }
+        s.elem_free(off, len)
+    }
+    s.live[hi] = 0u8
+    s.destroyed = s.destroyed + 1u64
+    s.live_count = s.live_count - 1u64
+    s.free.push(h)
+    true
+}
+
+pub fn Store.destroy(mut s: Store, h: u32) -> bool {
+    store_destroy_one(mut s, h)
+}
+
+pub fn Store.kind(s: Store, h: u32) -> u8 {
+    let hi = h.to_u64()
+    if hi >= s.kinds.len() { return 0u8 }
+    if s.live[hi] == 0u8 { return 0u8 }
+    s.kinds[hi]
+}
+
+pub fn Store.int(s: Store, h: u32) -> i64 {
+    s.ints[h.to_u64()]
+}
+
+pub fn Store.text(s: Store, h: u32) -> view str {
+    s.strs[h.to_u64()]
+}
+
+pub fn Store.flag_bool(s: Store, h: u32) -> bool {
+    s.ints[h.to_u64()] != 0
+}
+
+pub fn Store.cell_get(mut s: Store, cell: u32) -> u32 {
+    let inner = s.f0[cell.to_u64()]
+    s.alias_raw(inner)
+}
+
+// Cycle policy: the store is strictly acyclic. Because immutable containers
+// are built bottom-up and only cells mutate, `cell_set` is the sole operation
+// that could close a reference cycle; it rejects any value that already
+// reaches `cell` and counts the rejection instead of leaking the cycle.
+fn Store.would_cycle(s: Store, target: u32, root: u32) -> bool {
+    if root == 0u32 { return false }
+    if root == target { return true }
+    let seen: Vec<u8> = Vec.filled<u8>(s.kinds.len(), 0u8)
+    let stack: Vec<u32> = Vec.new()
+    stack.push(root)
+    while stack.len() > 0u64 {
+        let last = stack.len() - 1u64
+        let h = stack[last]
+        stack.truncate(last)
+        let hi = h.to_u64()
+        if hi < s.kinds.len() && s.live[hi] != 0u8 && seen[hi] == 0u8 {
+            seen[hi] = 1u8
+            if h == target { return true }
+            let kind = s.kinds[hi]
+            if kind == VK_CELL {
+                let inner = s.f0[hi]
+                if inner != 0u32 { stack.push(inner) }
+            } else if kind == VK_RESULT || kind == VK_OPTION {
+                let payload = s.f1[hi]
+                if payload != 0u32 { stack.push(payload) }
+            } else if kind == VK_VARIANT {
+                let off = s.f2[hi]
+                let len = s.f3[hi]
+                let i: u32 = 0u32
+                while i < len {
+                    let fh = s.elems[(off + i).to_u64()]
+                    if fh != 0u32 { stack.push(fh) }
+                    i = i + 1u32
+                }
+            } else if kind == VK_CLOSURE {
+                let off = s.f1[hi]
+                let len = s.f2[hi]
+                let i: u32 = 0u32
+                while i < len {
+                    let eh = s.elems[(off + i).to_u64()]
+                    if eh != 0u32 { stack.push(eh) }
+                    i = i + 1u32
+                }
+            }
+        }
+    }
+    false
+}
+
+pub fn Store.cell_set(mut s: Store, cell: u32, value: u32) -> bool {
+    let ci = cell.to_u64()
+    if ci >= s.kinds.len() || s.live[ci] == 0u8 || s.kinds[ci] != VK_CELL {
+        return false
+    }
+    if s.would_cycle(cell, value) {
+        s.cycles_rejected = s.cycles_rejected + 1u64
+        return false
+    }
+    let old = s.f0[ci]
+    let fresh: u32 = if value == 0u32 { 0u32 } else { s.alias_raw(value) }
+    s.f0[ci] = fresh
+    if old != 0u32 {
+        let _ = store_destroy_one(mut s, old)
+    }
+    true
+}
+
+pub fn Store.variant_field(s: Store, variant: u32, idx: u32) -> u32 {
+    let vi = variant.to_u64()
+    let off = s.f2[vi]
+    let len = s.f3[vi]
+    if idx >= len { return 0u32 }
+    s.elems[(off + idx).to_u64()]
+}
+
+pub fn Store.variant_field_len(s: Store, variant: u32) -> u32 {
+    s.f3[variant.to_u64()]
+}
+
+pub fn Store.option_tag(s: Store, h: u32) -> u32 {
+    s.f0[h.to_u64()]
+}
+
+pub fn Store.result_tag(s: Store, h: u32) -> u32 {
+    s.f0[h.to_u64()]
+}
+
+pub fn Store.result_payload(s: Store, h: u32) -> u32 {
+    s.f1[h.to_u64()]
+}
+
+pub fn Store.result_variant(s: Store, h: u32) -> u32 {
+    s.f3[h.to_u64()]
+}
+
+pub fn Store.result_family(s: Store, h: u32) -> u32 {
+    s.f2[h.to_u64()]
+}
+
+pub fn Store.variant_family(s: Store, h: u32) -> u32 {
+    s.f0[h.to_u64()]
+}
+
+pub fn Store.variant_id(s: Store, h: u32) -> u32 {
+    s.f1[h.to_u64()]
+}
+
+pub fn Store.closure_fn(s: Store, h: u32) -> u32 {
+    s.f0[h.to_u64()]
+}
+
+pub fn Store.closure_env_len(s: Store, h: u32) -> u32 {
+    s.f2[h.to_u64()]
+}
+
+pub fn Store.closure_env_at(s: Store, h: u32, idx: u32) -> u32 {
+    let off = s.f1[h.to_u64()]
+    s.elems[(off + idx).to_u64()]
+}
+
+pub fn Store.live_count(s: Store) -> u64 { s.live_count }
+pub fn Store.destroyed_count(s: Store) -> u64 { s.destroyed }
+pub fn Store.created_count(s: Store) -> u64 { s.created }
+pub fn Store.double_free_count(s: Store) -> u64 { s.double_frees }
+pub fn Store.alias_count(s: Store) -> u64 { s.aliases }
+pub fn Store.cycles_rejected_count(s: Store) -> u64 { s.cycles_rejected }
+pub fn Store.max_live_count(s: Store) -> u64 { s.max_live }
+pub fn Store.arena_len(s: Store) -> u64 { s.kinds.len() }
+pub fn Store.elem_capacity(s: Store) -> u64 { s.elems.len() }
+
+// True when every handle created since the store started has been released,
+// leaving only the immortal Unit slot.
+pub fn Store.is_clean(s: Store) -> bool {
+    s.live_count == 0u64
+}
