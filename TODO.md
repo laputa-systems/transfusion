@@ -1,5 +1,5 @@
 Prefix: TRF
-Next: 39
+Next: 41
 
 Transfusion campaign backlog (macOS arm64 pass, 2026-12-22). Tickets mirror docs/roadmap.md; the roadmap owns gate definitions. Every gate claim is scoped to macOS arm64; Linux qualification is deferred.
 
@@ -187,6 +187,15 @@ Transfusion campaign backlog (macOS arm64 pass, 2026-12-22). Tickets mirror docs
 - **Effort:** L
 - **Blocked by:** TRF-22, TRF-24, TRF-25, TRF-26, TRF-28, TRF-29, TRF-30
 
+### TRF-39 · P2 · X10 CLI: xsh top-level option and script-argument surface parity
+
+- **Area:** Campaign X10
+- **Where:** apps/bxsh/src/main.blood, apps/bxsh/tests/, apps/bxsh/parity/
+- **Problem:** The candidate xsh CLI treats its first argument as a script path with a main.xsh default and has no option parsing, so reference top-level behavior is missing: `xsh --help` is misread as a filename and fails with err[load.file-not-found] exit 2 where the pinned Rust xsh prints the help text exit 0; no-argument help, `-h`, `-V/--version`, `--startup`, `-- SCRIPT`, `SCRIPT -- ARGS...`, unknown-option diagnostics and missing-script refusal are all unimplemented. P10 recorded the `xsh --help` cell as a gap.
+- **Recommendation:** Match the pinned Rust xsh top-level argument contract exactly on stdout, stderr and status: no arguments and `-h/--help` print the reference help text and exit 0; `-V/--version` prints the reference version text and exits 0, rejecting extra arguments; `--startup` boots and exits 0 without running a program; `--` may precede an ambiguous script path or first script argument and `SCRIPT -- ARGS...` passes trailing arguments; unknown options print the reference diagnostic and exit 2; a script argument is required (no default). Add paired parity cases and negative controls against the pinned reference binary; leave evaluator semantics untouched.
+- **Fix with:** reference-parity
+- **Effort:** M
+
 ### TRF-19 · P3 · L17a terminal/PTY and identity contracts (Linux/ELF parts deferred)
 
 - **Area:** Campaign L17a
@@ -224,4 +233,13 @@ Transfusion campaign backlog (macOS arm64 pass, 2026-12-22). Tickets mirror docs
 - **Recommendation:** Inventory added/changed APIs, native tests and semantics since the frozen target; replay old/new Rust references; migrate the target only after a reviewed baseline transition preserving old receipts; never combine with a Blood refresh.
 - **Fix with:** architect
 - **Effort:** L
+
+### TRF-40 · P3 · P10 measurement seams: bxsh stage timing and allocation counts
+
+- **Area:** Campaign P10
+- **Where:** apps/bxsh/src/, benchmarks/
+- **Problem:** The P10 baseline measures wall/CPU/peak RSS but cannot attribute startup to parse/check/lower/verify stages or report allocation counts; stage attribution is a file-size estimate only, so optimization work has weak attribution evidence. P10 recommends a stage-timing hook ticket.
+- **Recommendation:** Add an opt-in, zero-cost-when-off stage-timing seam in bxsh (for example a hidden flag or environment flag that reports parse/check/lower/verify/eval timings on stderr without changing normal streams or status) and a portable allocation counter in the bxsh runtime; extend benchmarks/run.py to record the fields, keep the existing receipt format backwards compatible and add selfcheck negative controls. No semantic or default-output changes; macOS arm64 scoped.
+- **Fix with:** architect
+- **Effort:** M
 
