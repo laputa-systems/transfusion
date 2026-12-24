@@ -1,5 +1,5 @@
 Prefix: TRF
-Next: 41
+Next: 42
 
 Transfusion campaign backlog (macOS arm64 pass, 2026-12-22). Tickets mirror docs/roadmap.md; the roadmap owns gate definitions. Every gate claim is scoped to macOS arm64; Linux qualification is deferred.
 
@@ -12,6 +12,15 @@ Transfusion campaign backlog (macOS arm64 pass, 2026-12-22). Tickets mirror docs
 - **Fix with:** reference-parity
 - **Effort:** L
 - **Blocked by:** TRF-23, TRF-27
+
+### TRF-41 · P1 · Dev-store isolation: never pass sealed std-store directly to the compiler
+
+- **Area:** Campaign build
+- **Where:** scripts/bootstrap-chain.sh, docs/toolchain.md, .work/briefs/common.md, receipts/TRF-38/
+- **Problem:** The TRF-38 fast path passed the sealed dev-store entry's std-store directly as BLOOD_STD_STORE (dev-apps-build and the lane recipe). The Blood compiler hardlinks std-store packs into the per-worktree k2-cache and chmods the linked pack inodes writable, which mutated the sealed entry (intern.pack/memo.pack/backing.pack became 0644) and made dev_verify_entry reject it after the very first HIT build; the next build in any worktree then saw MISS-OR-INVALID and would run the full chain (or fail in a worktree without cached seed). Cross-worktree compiler caches also shared those pack inodes.
+- **Recommendation:** Keep the sealed entry strictly read-only: in dev-apps-build, stage a fresh per-worktree copy of the entry std-store under .work/chain/dev-std-store copied from the verified entry, pass only that copy to apps_build_with/BLOOD_STD_STORE, and re-verify the sealed entry after every build so mutation fails loudly. Document that lanes must use the staged copy (never the sealed entry) as BLOOD_STD_STORE for check/test. Add receipts proving: warm build HIT preserves the entry (dev-store-check OK, no writable files, repeated HIT builds); a mode-tampered store copy is rejected; record the pre-fix rejection evidence. Note this changes scripts/bootstrap-chain.sh so the dev-store identity changes and a fresh entry must be sealed once.
+- **Fix with:** architect
+- **Effort:** M
 
 ### TRF-11 · P2 · L11 rooted fs, transfer, metadata, walking and atomic publication (macOS arm64)
 
