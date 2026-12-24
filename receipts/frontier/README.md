@@ -1,9 +1,10 @@
 # Compatibility frontier — measured baselines (macOS arm64)
 
-This directory holds two ratcheted baselines over the same frozen native
+This directory holds three ratcheted baselines over the same frozen native
 reference (1,235 files, 17,829 test bodies): the initial baseline at `main`
-`5a64d1b` (runs 1–2) and the refreshed baseline at `main` `016a178` after X10
-slice 1 (runs 3–4).
+`5a64d1b` (runs 1–2), the refreshed baseline at `main` `016a178` after X10
+slice 1 (runs 3–4), and the first nonzero protected baseline at `main`
+`ec9f20c` after the ambient `cpu.count()` vertical slice (runs 5–6).
 
 Ticket: TRF-42 (P1). Harness: [`scripts/frontier.py`](../../scripts/frontier.py)
 (merged in `ce1984b`). Frozen reference: `apps/bxsh/compat/reference/native`
@@ -144,6 +145,53 @@ By reference root (matched 0 everywhere in this baseline):
 | `bench/codemode/harness_xsh/tests` | 74 | 74 | 0 |
 | `formal/tests/scripts` | 45 | 45 | 0 |
 
+## First nonzero protected baseline — `cpu.count()` vertical slice (`main` `ec9f20c`, runs 5–6)
+
+PR #15 merged the ambient `cpu.count()` vertical slice (checker, lowering,
+`OP_CALL_HOST_CPU_COUNT`, stdlib `std.os.cpu_count()`). Candidate pair rebuilt
+from that tree:
+
+- `xsh`  `a4585237b82220e7557dc173320aea38f6544c5095b82fa23bcc00ee0a77ffd3` (433,904 B)
+- `xsht` `df42fa71cefdbd2bf219e1bed9814b45ee1fee7514a89e564886c0c67c11fa18` (500,321 B)
+
+| run | elapsed s | scope | matched | refused | differ | problems | run.json |
+|---|---|---|---|---|---|---|---|
+| 5 | 42.0 | 1,235 files / 17,829 tests (complete, full scope) | 1 | 17,828 | 0 | none | [`run-5/run.json`](run-5/run.json) |
+| 6 | 30.1 | 1,235 files / 17,829 tests (complete, full scope) | 1 | 17,828 | 0 | none | [`run-6/run.json`](run-6/run.json) |
+
+Runs 5 and 6 agree on `counts`, `first_cause`, and `matched_sha256`
+(`540e4f26…`), and wrote the identical `frontier.tsv`
+(`sha256 56d9815edd9feffb9ad2af453ee9273fdcba2057a7f10c67cf3b4d4ec395ef6f`,
+3,957,011 B — committed as `apps/bxsh/compat/frontier/frontier.tsv.gz`,
+`sha256 3d95f4ec641a86dc6b21c057e848f5d4f3ffd36848b35d20e58476fb799b3734`,
+277,585 B). `python3 scripts/frontier.py ratchet --run receipts/frontier/run-5/run.json --run receipts/frontier/run-6/run.json`
+updated `apps/bxsh/compat/frontier/{baseline.json,passing.txt,frontier.tsv.gz,summary.json}`:
+
+- **matched 1 / 17,829, protected outcomes: 1** (`passing.txt`:
+  `tests/xsh/stdlib/cpu.xsh::test_cpu_count`, outcome `passed`)
+- refused 17,828, differ 0
+- `python3 scripts/frontier.py verify` → `verify: ok`
+
+First-cause distribution (non-matching rows):
+
+| first cause | tests | share | note |
+|---|---|---|---|
+| `refused/parse.unexpected-token` | 17,794 | 99.8% | 1,219 of 1,235 files; remaining 16 files parse and stop in checker |
+| `refused/check.unresolved-name` | 29 | 0.2% | ambient modules (`fs`), keyword (`when`), `map`, and a `test` helper (was 30 before `cpu.xsh` matched) |
+| `refused/check.type-mismatch` | 4 | <0.1% | showcase host tests (`run.capture`/`run.text` result typing) |
+| `refused/check.unknown-type` | 1 | <0.1% | `RelPath` |
+
+By reference root (matched 1 in `tests/xsh`):
+
+| root | tests | matched | refused | differ |
+|---|---|---|---|---|
+| `core/tests` | 10,374 | 0 | 10,374 | 0 |
+| `tests/xsh` | 6,032 | 1 | 6,031 | 0 |
+| `dev/tests` | 1,216 | 0 | 1,216 | 0 |
+| `showcase/tests` | 88 | 0 | 88 | 0 |
+| `bench/codemode/harness_xsh/tests` | 74 | 0 | 74 | 0 |
+| `formal/tests/scripts` | 45 | 0 | 45 | 0 |
+
 ## Negative controls
 
 [`selftest.json`](selftest.json) records `python3 scripts/frontier.py self-test`
@@ -163,6 +211,8 @@ python3 scripts/frontier.py ratchet \
   --run receipts/frontier/run-1/run.json --run receipts/frontier/run-2/run.json
 # or, for the refreshed baseline:
 # python3 scripts/frontier.py ratchet --run receipts/frontier/run-3/run.json --run receipts/frontier/run-4/run.json
+# or, for the first nonzero protected baseline:
+# python3 scripts/frontier.py ratchet --run receipts/frontier/run-5/run.json --run receipts/frontier/run-6/run.json
 python3 scripts/frontier.py verify
 ```
 
