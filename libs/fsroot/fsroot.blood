@@ -1,0 +1,609 @@
+/// Rooted filesystem substrate for Transfusion: a `Root` value bound to a canonical absolute
+/// base directory, with confined relative path resolution, typed metadata, deterministic
+/// walking, bounded transfer, and explicit-mode atomic publication inside that base.
+/// macOS arm64 only in campaign lane L11; every operation routes through `std.sys.Fs`.
+///
+/// Donor provenance (read-only `upstream/blood/std/`):
+/// - `std.sys.Fs`, `std.sys.Stat`, `std.sys.FileKind`, `std.sys.IoKind` supply the capability
+///   layer and host metadata; `std.sys.Fs.resolve` supplies realpath expansion.
+/// - `std.path.is_under_in`, `is_abs_in`, `join_in`, `host_flavor` supply host path checks.
+/// - `std.os.temp_name`, `OpenHow.CreateNew`, `open_mode_os`, `sync_dir_os` supply the
+///   same-directory temp staging primitives for atomic publication.
+/// - `std.text.from_utf8_slice`, `std.bytes.eq` supply strict UTF-8 decoding and byte compare.
+/// Confinement rules, typed errors, metadata mapping, deterministic walk order, staged tree
+/// copy and explicit-mode publication are new Transfusion code.
+namespace fsroot
+
+/// Deepest relative path a walk or tree copy descends into (direct children are depth 1).
+pub const MAX_DEPTH: u64 = 64u64;
+
+/// File kind reported by `Root.stat` / `Root.lstat` / `Root.walk`.
+@derive(Copy, Eq, Show)
+pub enum Kind {
+    File,
+    Dir,
+    Symlink,
+    Other,
+}
+
+/// Typed failure classification for every `fsroot` operation. Never a thrown/clamped value.
+@derive(Copy, Eq)
+pub enum ErrorKind {
+    NotFound,
+    Denied,
+    Exists,
+    NotDir,
+    IsDir,
+    /// Relative path syntax was refused before touching the filesystem: empty, absolute,
+    /// trailing/empty component, `.`, `..`, or embedded NUL.
+    InvalidPath,
+    /// Permission mode was outside the `0o000..=0o777` range this package publishes.
+    InvalidMode,
+    /// A relative path or symlink resolved outside the owning `Root`.
+    Escapes,
+    /// Text read did not decode as UTF-8.
+    InvalidUtf8,
+    /// A walk or tree copy exceeded [[MAX_DEPTH]].
+    TooDeep,
+    /// Entry kind this package refuses to operate on (symlink or special file in a transfer).
+    Unsupported,
+    /// Byte-for-byte read-back after a copy disagreed with the source bytes.
+    Mismatch,
+    /// Any other host failure, retaining the donor `IoKind`.
+    Io { kind: std.sys.IoKind },
+}
+
+/// Typed error value carrying the failure kind and the path or relative path it names.
+pub struct Error {
+    pub kind: ErrorKind
+    pub path: str
+}
+
+impl std.Show for ErrorKind {
+    fn show(k: Self, mut s: str) {
+        match k {
+            ErrorKind.NotFound => s.push("not found"),
+            ErrorKind.Denied => s.push("permission denied"),
+            ErrorKind.Exists => s.push("already exists"),
+            ErrorKind.NotDir => s.push("not a directory"),
+            ErrorKind.IsDir => s.push("is a directory"),
+            ErrorKind.InvalidPath => s.push("invalid relative path"),
+            ErrorKind.InvalidMode => s.push("invalid permission mode"),
+            ErrorKind.Escapes => s.push("path escapes root"),
+            ErrorKind.InvalidUtf8 => s.push("invalid utf-8"),
+            ErrorKind.TooDeep => s.push("path too deep"),
+            ErrorKind.Unsupported => s.push("unsupported entry kind"),
+            ErrorKind.Mismatch => s.push("copy verification mismatch"),
+            ErrorKind.Io { kind } => {
+                s.push("io error: ")
+                std.Show.show(kind, mut s)
+            },
+        }
+    }
+}
+
+impl std.Show for Error {
+    fn show(e: Self, mut s: str) {
+        std.Show.show(e.kind, mut s)
+        if e.path.len > 0u64 {
+            s.push(": ")
+            s.push(e.path)
+        }
+    }
+}
+
+/// Typed metadata for one filesystem entry. `mode` holds the permission bits only
+/// (`st_mode & 0o777`), so `0o600` is `384` and `0o644` is `420`; type bits are in `kind`.
+@derive(Copy, Eq, Show)
+pub struct Metadata {
+    pub kind: Kind
+    pub size: u64
+    pub mode: u64,
+}
+
+/// One entry returned by `Root.list` / `Root.walk`, `path` relative to the `Root` and using `/`.
+pub struct Entry {
+    pub path: str
+    pub kind: Kind
+    pub size: u64,
+}
+
+/// A canonical absolute directory every relative path is confined to. Construct only through
+/// `Root.open`, which resolves links and verifies the result is a directory.
+pub struct Root {
+    path: str,
+}
+
+priv fn mk_err(kind: ErrorKind, path: str) -> Error {
+    Error { kind, path: path.clone() }
+}
+
+priv fn has_nul(s: str) -> bool {
+    let i: u64 = 0u64
+    while i < s.len {
+        if s.byte(i) == 0u8 { return true }
+        i += 1u64
+    }
+    false
+}
+
+priv fn map_io(e: std.sys.IoError) -> Error {
+    let kind: ErrorKind = match e.kind {
+        std.sys.IoKind.NotFound => ErrorKind.NotFound,
+        std.sys.IoKind.Denied => ErrorKind.Denied,
+        std.sys.IoKind.Exists => ErrorKind.Exists,
+        std.sys.IoKind.NotDir => ErrorKind.NotDir,
+        std.sys.IoKind.IsDir => ErrorKind.IsDir,
+        other => ErrorKind.Io { kind: other },
+    };
+    Error { kind, path: e.path.clone() }
+}
+
+priv fn kind_of(k: std.sys.FileKind) -> Kind {
+    match k {
+        std.sys.FileKind.File => Kind.File,
+        std.sys.FileKind.Dir => Kind.Dir,
+        std.sys.FileKind.Symlink => Kind.Symlink,
+        std.sys.FileKind.Other => Kind.Other,
+    }
+}
+
+priv fn meta_of(st: std.sys.Stat) -> Metadata {
+    Metadata {
+        kind: kind_of(st.kind),
+        size: st.len,
+        mode: (st.mode & 511u16).to_u64(),
+    }
+}
+
+/// Validates a relative path lexically: non-empty, NUL-free, not absolute, and every `/`
+/// separated component non-empty and neither `.` nor `..`. Rejected input names `rel`.
+priv fn check_rel(rel: str) -> Result<(), Error> {
+    if rel.len == 0u64 || has_nul(rel) || rel.byte(0u64) == 47u8 || rel.byte(rel.len - 1u64) == 47u8 {
+        return .Err(mk_err(ErrorKind.InvalidPath, rel))
+    }
+    let i: u64 = 0u64
+    while i < rel.len {
+        let start: u64 = i
+        while i < rel.len && rel.byte(i) != 47u8 { i += 1u64 }
+        let len: u64 = i - start
+        if len == 0u64 {
+            return .Err(mk_err(ErrorKind.InvalidPath, rel))
+        }
+        if len == 1u64 && rel.byte(start) == 46u8 {
+            return .Err(mk_err(ErrorKind.InvalidPath, rel))
+        }
+        if len == 2u64 && rel.byte(start) == 46u8 && rel.byte(start + 1u64) == 46u8 {
+            return .Err(mk_err(ErrorKind.InvalidPath, rel))
+        }
+        if i < rel.len { i += 1u64 }
+    }
+    .Ok(())
+}
+
+/// Opens `path` as a `Root`: absolute, NUL-free, resolved through every link, and an existing
+/// directory. Missing paths map to `NotFound`, non-directories to `NotDir`.
+pub fn Root.open(path: str) -> Result<Root, Error> needs { std.sys.Fs } {
+    let flavor: std.path.PathFlavor = std.path.host_flavor()
+    if path.len == 0u64 || has_nul(path) || !std.path.is_abs_in(flavor, path) {
+        return .Err(mk_err(ErrorKind.InvalidPath, path))
+    }
+    let resolved: Result<str, std.sys.IoError> = try std.sys.Fs.resolve(path)
+    let canon: str = match resolved {
+        .Ok(v) => v,
+        .Err(e) => return .Err(map_io(e)),
+    }
+    if !std.path.is_abs_in(flavor, canon) {
+        return .Err(mk_err(ErrorKind.InvalidPath, path))
+    }
+    let st_r: Result<std.sys.Stat, std.sys.IoError> = try std.sys.Fs.lstat(canon)
+    match st_r {
+        .Err(e) => .Err(map_io(e)),
+        .Ok(st) => if st.kind is std.sys.FileKind.Dir {
+            .Ok(Root { path: canon })
+        } else {
+            .Err(mk_err(ErrorKind.NotDir, canon))
+        },
+    }
+}
+
+/// The root's canonical absolute base path.
+pub fn Root.path(root: Root) -> str {
+    root.path.clone()
+}
+
+/// Resolves validated relative path `rel` inside `root`, expanding every symbolic link
+/// (realpath semantics) and answering the canonical absolute path. Rejects a result that
+/// leaves `root` with `Escapes`. Missing trailing components stay folded for the caller's
+/// metadata call, so a missing file surfaces as `NotFound`.
+pub fn Root.join(root: Root, rel: str) -> Result<str, Error> needs { std.sys.Fs } {
+    anchored(root, rel)
+}
+
+priv fn anchored(root: Root, rel: str) -> Result<str, Error> needs { std.sys.Fs } {
+    let checked: Result<(), Error> = check_rel(rel)
+    match checked {
+        .Err(e) => return .Err(e),
+        .Ok(_) => {},
+    }
+    let flavor: std.path.PathFlavor = std.path.host_flavor()
+    let candidate: str = std.path.join_in(flavor, root.path, rel)
+    let resolved: Result<str, std.sys.IoError> = try std.sys.Fs.resolve(candidate)
+    let canon: str = match resolved {
+        .Ok(v) => v,
+        .Err(e) => return .Err(map_io(e)),
+    }
+    if !std.path.is_under_in(flavor, canon, root.path) {
+        return .Err(mk_err(ErrorKind.Escapes, rel))
+    }
+    .Ok(canon)
+}
+
+/// Splits a validated relative path into `(resolved parent dir, final leaf)`. The parent is
+/// canonical and checked inside `root` and must be an existing directory, so the leaf itself
+/// is never followed and a final symlink cannot redirect a mutation outside the root.
+priv fn parent_leaf(root: Root, rel: str) -> Result<(str, str), Error> needs { std.sys.Fs } {
+    let checked: Result<(), Error> = check_rel(rel)
+    match checked {
+        .Err(e) => return .Err(e),
+        .Ok(_) => {},
+    }
+    let cut: u64 = rel.len
+    let i: u64 = 0u64
+    while i < rel.len {
+        if rel.byte(i) == 47u8 { cut = i }
+        i += 1u64
+    }
+    let leaf_start: u64 = if cut == rel.len { 0u64 } else { cut + 1u64 }
+    let leaf: str = rel[leaf_start..rel.len].clone()
+    let parent_rel: str = if cut == rel.len { "" } else { rel[0u64..cut].clone() }
+    let parent: str = if parent_rel.len == 0u64 {
+        root.path.clone()
+    } else {
+        let r: Result<str, Error> = anchored(root, parent_rel)
+        match r {
+            .Ok(v) => v,
+            .Err(e) => return .Err(e),
+        }
+    }
+    let st_r: Result<std.sys.Stat, std.sys.IoError> = try std.sys.Fs.lstat(parent)
+    match st_r {
+        .Err(e) => return .Err(map_io(e)),
+        .Ok(st) => if !(st.kind is std.sys.FileKind.Dir) {
+            return .Err(mk_err(ErrorKind.NotDir, parent))
+        },
+    }
+    .Ok((parent, leaf))
+}
+
+/// Metadata for the entry itself at `rel` (lstat semantics): a final symbolic link reports
+/// `Kind.Symlink`, never its target. Intermediate components are resolved and confined.
+pub fn Root.lstat(root: Root, rel: str) -> Result<Metadata, Error> needs { std.sys.Fs } {
+    let pl: Result<(str, str), Error> = parent_leaf(root, rel)
+    let (parent, leaf): (str, str) = match pl {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    let target: str = std.path.join_in(std.path.host_flavor(), parent, leaf)
+    let st_r: Result<std.sys.Stat, std.sys.IoError> = try std.sys.Fs.lstat(target)
+    match st_r {
+        .Ok(st) => .Ok(meta_of(st)),
+        .Err(e) => .Err(map_io(e)),
+    }
+}
+
+/// Metadata for `rel` following a final symbolic link, confined to `root`: the link target
+/// must resolve inside the root or the call fails `Escapes`.
+pub fn Root.stat(root: Root, rel: str) -> Result<Metadata, Error> needs { std.sys.Fs } {
+    let path_r: Result<str, Error> = anchored(root, rel)
+    let canon: str = match path_r {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    let st_r: Result<std.sys.Stat, std.sys.IoError> = try std.sys.Fs.lstat(canon)
+    match st_r {
+        .Ok(st) => .Ok(meta_of(st)),
+        .Err(e) => .Err(map_io(e)),
+    }
+}
+
+/// Whether an entry stands at `rel` without following the final link (so a dangling symlink
+/// counts as present). A missing parent answers `false`; an escaping parent link is `Escapes`.
+pub fn Root.exists(root: Root, rel: str) -> Result<bool, Error> needs { std.sys.Fs } {
+    let pl: Result<(str, str), Error> = parent_leaf(root, rel)
+    let (parent, leaf): (str, str) = match pl {
+        .Ok(v) => v,
+        .Err(e) => {
+            if e.kind is ErrorKind.NotFound { return .Ok(false) }
+            return .Err(e)
+        },
+    }
+    let target: str = std.path.join_in(std.path.host_flavor(), parent, leaf)
+    let ex: Result<bool, std.sys.IoError> = try std.sys.Fs.exists(target)
+    match ex {
+        .Ok(v) => .Ok(v),
+        .Err(e) => if e.kind is std.sys.IoKind.NotFound { .Ok(false) } else { .Err(map_io(e)) },
+    }
+}
+
+/// Reads the regular file at `rel` inside `root` as owned bytes. Directories fail `IsDir`,
+/// special entries fail `Unsupported`, missing files `NotFound`, escapes `Escapes`.
+pub fn Root.read_bytes(root: Root, rel: str) -> Result<Vec<u8>, Error> needs { std.sys.Fs } {
+    let path_r: Result<str, Error> = anchored(root, rel)
+    let canon: str = match path_r {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    let st_r: Result<std.sys.Stat, std.sys.IoError> = try std.sys.Fs.lstat(canon)
+    let st: std.sys.Stat = match st_r {
+        .Ok(v) => v,
+        .Err(e) => return .Err(map_io(e)),
+    }
+    if st.kind is std.sys.FileKind.Dir {
+        return .Err(mk_err(ErrorKind.IsDir, rel))
+    }
+    if !(st.kind is std.sys.FileKind.File) {
+        return .Err(mk_err(ErrorKind.Unsupported, rel))
+    }
+    let data_r: Result<Vec<u8>, std.sys.IoError> = try std.sys.Fs.read(canon)
+    match data_r {
+        .Ok(v) => .Ok(v),
+        .Err(e) => .Err(map_io(e)),
+    }
+}
+
+/// Reads the regular file at `rel` inside `root` as strictly validated UTF-8 text. Invalid
+/// UTF-8 fails `InvalidUtf8` and is never replaced or clamped.
+pub fn Root.read_text(root: Root, rel: str) -> Result<str, Error> needs { std.sys.Fs } {
+    let data_r: Result<Vec<u8>, Error> = Root.read_bytes(root, rel)
+    let data: Vec<u8> = match data_r {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    let decoded: Result<str, std.Malformed> = try std.text.from_utf8_slice(data.view_of())
+    match decoded {
+        .Ok(v) => .Ok(v),
+        .Err(_) => .Err(mk_err(ErrorKind.InvalidUtf8, rel)),
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Tests: confined reads and metadata guarding the CI-filter paths mode.
+// ---------------------------------------------------------------------------------------------
+
+priv fn root_ok(move r: Result<Root, Error>) -> Root {
+    match r {
+        Result.Ok(value) => value,
+        Result.Err(_) => {
+            assert false
+            Root { path: "" }
+        },
+    }
+}
+
+test "root rejects lexical escapes absolute paths and malformed components" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let d: std.r#test.TempDir = std.r#test.TempDir.with_prefix("fsroot-lex")?
+        defer try { std.r#test.TempDir.close(move d)? } catch { std.sys.IoError { .. } => () }
+        let base: str = std.r#test.TempDir.path(d)
+        let root: Root = root_ok(Root.open(base))
+        assert Root.path(root) == base
+
+        let bad: Vec<str> = [
+            "",
+            ".",
+            "..",
+            "../outside",
+            "a/../../outside",
+            "a/../b",
+            "/etc/passwd",
+            "a//b",
+            "a/",
+            "bad\u{0}name",
+        ]
+        for rel in bad {
+            let j: Result<str, Error> = Root.join(root, rel)
+            match j {
+                .Ok(_) => assert false,
+                .Err(e) => assert e.kind == ErrorKind.InvalidPath,
+            }
+        }
+        // Valid relative path resolves under the canonical root.
+        let ok: Result<str, Error> = Root.join(root, "a/b")
+        match ok {
+            .Ok(p) => assert p == std.path.join(base, "a/b"),
+            .Err(_) => assert false,
+        }
+    }
+}
+
+test "root rejects symlink escapes and missing typed errors" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let inside: std.r#test.TempDir = std.r#test.TempDir.with_prefix("fsroot-in")?
+        defer try { std.r#test.TempDir.close(move inside)? } catch { std.sys.IoError { .. } => () }
+        let outside: std.r#test.TempDir = std.r#test.TempDir.with_prefix("fsroot-out")?
+        defer try { std.r#test.TempDir.close(move outside)? } catch { std.sys.IoError { .. } => () }
+        let base: str = std.r#test.TempDir.path(inside)
+        let outside_base: str = std.r#test.TempDir.path(outside)
+        let root: Root = root_ok(Root.open(base))
+
+        let sub: str = std.path.join(base, "sub")
+        std.sys.Fs.create_dir_mode(sub, 493u32)?
+        std.sys.Fs.write(std.path.join(base, "sub/hello.txt"), std.bytes.of_str("hello"))?
+        std.sys.Fs.write(std.path.join(outside_base, "secret.txt"), std.bytes.of_str("secret"))?
+
+        // Internal link stays confined and reads through.
+        std.sys.Fs.symlink(sub.clone(), std.path.join(base, "link_in"))?
+        let via_link: Result<str, Error> = Root.read_text(root, "link_in/hello.txt")
+        match via_link {
+            .Ok(v) => assert v == "hello",
+            .Err(_) => assert false,
+        }
+        // Outward link is refused with Escapes for join, read, stat and exists.
+        std.sys.Fs.symlink(outside_base.clone(), std.path.join(base, "link_out"))?
+        let j: Result<str, Error> = Root.join(root, "link_out/secret.txt")
+        match j {
+            .Ok(_) => assert false,
+            .Err(e) => assert e.kind == ErrorKind.Escapes,
+        }
+        let r: Result<Vec<u8>, Error> = Root.read_bytes(root, "link_out/secret.txt")
+        match r {
+            .Ok(_) => assert false,
+            .Err(e) => assert e.kind == ErrorKind.Escapes,
+        }
+        let st: Result<Metadata, Error> = Root.stat(root, "link_out/secret.txt")
+        match st {
+            .Ok(_) => assert false,
+            .Err(e) => assert e.kind == ErrorKind.Escapes,
+        }
+        let ex: Result<bool, Error> = Root.exists(root, "link_out/secret.txt")
+        match ex {
+            .Ok(_) => assert false,
+            .Err(e) => assert e.kind == ErrorKind.Escapes,
+        }
+        // A direct link leaf is inspected by lstat without following, so lstat is safe.
+        let raw_link: std.sys.Stat = std.sys.Fs.lstat(std.path.join(base, "link_out"))?
+        assert raw_link.kind is std.sys.FileKind.Symlink
+        let lk: Result<Metadata, Error> = Root.lstat(root, "link_out")
+        match lk {
+            .Ok(m) => assert m.kind is Kind.Symlink,
+            .Err(_) => assert false,
+        }
+        // Missing entries surface typed NotFound, never empty success.
+        let miss: Result<Vec<u8>, Error> = Root.read_bytes(root, "sub/absent.txt")
+        match miss {
+            .Ok(_) => assert false,
+            .Err(e) => assert e.kind == ErrorKind.NotFound,
+        }
+        let miss_text: Result<str, Error> = Root.read_text(root, "no/such/file.txt")
+        match miss_text {
+            .Ok(_) => assert false,
+            .Err(e) => assert e.kind == ErrorKind.NotFound,
+        }
+        let miss_stat: Result<Metadata, Error> = Root.lstat(root, "absent.txt")
+        match miss_stat {
+            .Ok(_) => assert false,
+            .Err(e) => assert e.kind == ErrorKind.NotFound,
+        }
+        let ex_missing: Result<bool, Error> = Root.exists(root, "absent.txt")
+        match ex_missing {
+            .Ok(v) => assert !v,
+            .Err(_) => assert false,
+        }
+        let ex_missing_parent: Result<bool, Error> = Root.exists(root, "no/such/file.txt")
+        match ex_missing_parent {
+            .Ok(v) => assert !v,
+            .Err(_) => assert false,
+        }
+    }
+}
+
+test "root metadata reports kinds sizes and permission modes" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let d: std.r#test.TempDir = std.r#test.TempDir.with_prefix("fsroot-meta")?
+        defer try { std.r#test.TempDir.close(move d)? } catch { std.sys.IoError { .. } => () }
+        let base: str = std.r#test.TempDir.path(d)
+        let root: Root = root_ok(Root.open(base))
+
+        std.sys.Fs.create_dir_mode(std.path.join(base, "dir"), 448u32)?
+        // A 0644 file forced explicitly (fchmod is not masked by umask).
+        let plain: str = std.path.join(base, "plain.txt")
+        let plain_fd: std.os.Fd = std.sys.Fs.open_mode_os(
+            std.path.OsPath.from_str(plain),
+            std.sys.OpenHow.CreateNew,
+            420u32,
+        )?
+        defer std.sys.close_quiet(move plain_fd)
+        std.sys.set_file_mode(plain_fd, 420u32)?
+        std.sys.Fs.write_all(plain_fd, b"abc")?
+        // A 0600 file created with explicit mode bits (384 = 0o600).
+        let secret: str = std.path.join(base, "secret.key")
+        let fd: std.os.Fd = std.sys.Fs.open_mode_os(
+            std.path.OsPath.from_str(secret),
+            std.sys.OpenHow.CreateNew,
+            384u32,
+        )?
+        defer std.sys.close_quiet(move fd)
+        std.sys.set_file_mode(fd, 384u32)?
+        std.sys.Fs.write_all(fd, b"k")?
+
+        let dir_m: Result<Metadata, Error> = Root.lstat(root, "dir")
+        match dir_m {
+            .Ok(m) => {
+                assert m.kind is Kind.Dir
+                assert m.mode == 448u64
+            },
+            .Err(_) => assert false,
+        }
+        let file_m: Result<Metadata, Error> = Root.lstat(root, "plain.txt")
+        match file_m {
+            .Ok(m) => {
+                assert m.kind is Kind.File
+                assert m.size == 3u64
+                assert m.mode == 420u64
+            },
+            .Err(_) => assert false,
+        }
+        let secret_m: Result<Metadata, Error> = Root.lstat(root, "secret.key")
+        match secret_m {
+            .Ok(m) => {
+                assert m.kind is Kind.File
+                assert m.size == 1u64
+                assert m.mode == 384u64
+            },
+            .Err(_) => assert false,
+        }
+        // Symlink distinction: lstat sees the link, stat follows a confined target.
+        std.sys.Fs.symlink(secret.clone(), std.path.join(base, "secret.link"))?
+        let link_l: Result<Metadata, Error> = Root.lstat(root, "secret.link")
+        match link_l {
+            .Ok(m) => assert m.kind is Kind.Symlink,
+            .Err(_) => assert false,
+        }
+        let link_s: Result<Metadata, Error> = Root.stat(root, "secret.link")
+        match link_s {
+            .Ok(m) => {
+                assert m.kind is Kind.File
+                assert m.size == 1u64
+                assert m.mode == 384u64
+            },
+            .Err(_) => assert false,
+        }
+        // Reading a directory is a typed IsDir; invalid UTF-8 is typed InvalidUtf8.
+        let dir_read: Result<Vec<u8>, Error> = Root.read_bytes(root, "dir")
+        match dir_read {
+            .Ok(_) => assert false,
+            .Err(e) => assert e.kind == ErrorKind.IsDir,
+        }
+        std.sys.Fs.write(std.path.join(base, "bad.bin"), [255u8, 254u8])?
+        let bad_text: Result<str, Error> = Root.read_text(root, "bad.bin")
+        match bad_text {
+            .Ok(_) => assert false,
+            .Err(e) => assert e.kind == ErrorKind.InvalidUtf8,
+        }
+        let bad_bytes: Result<Vec<u8>, Error> = Root.read_bytes(root, "bad.bin")
+        match bad_bytes {
+            .Ok(v) => {
+                assert v.len() == 2u64
+                assert v[0u64] == 255u8 && v[1u64] == 254u8
+            },
+            .Err(_) => assert false,
+        }
+        // Root.open rejects missing paths, non-directories and relative paths with typed kinds.
+        let open_missing: Result<Root, Error> = Root.open(std.path.join(base, "absent"))
+        match open_missing {
+            .Ok(_) => assert false,
+            .Err(e) => assert e.kind == ErrorKind.NotFound,
+        }
+        let open_file: Result<Root, Error> = Root.open(std.path.join(base, "plain.txt"))
+        match open_file {
+            .Ok(_) => assert false,
+            .Err(e) => assert e.kind == ErrorKind.NotDir,
+        }
+        let open_rel: Result<Root, Error> = Root.open("relative/path")
+        match open_rel {
+            .Ok(_) => assert false,
+            .Err(e) => assert e.kind == ErrorKind.InvalidPath,
+        }
+    }
+}
