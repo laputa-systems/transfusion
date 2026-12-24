@@ -518,8 +518,43 @@ apps_build_with() { # compiler std_store
     mkdir -p -- "$chain/apps-ws" "$chain/out"
     cp -R "$root/apps/bxsh" "$chain/apps-ws/bxsh"
     cp -R "$root/apps/bxsht" "$chain/apps-ws/bxsht"
-    printf 'Workspace { members: ["bxsh", "bxsht"] }\n' > "$chain/apps-ws/workspace.blood"
-    note "$log" shasum -a 256 "$root/apps/bxsh/package.blood" "$root/apps/bxsht/package.blood"
+    apps_members='"bxsh", "bxsht"'
+    apps_lib_names=
+    apps_lib_manifests=
+    if [ -d "$root/libs" ] && [ ! -L "$root/libs" ]; then
+        # Transfusion-owned library packages live directly under libs/<name>/ with a regular
+        # package.blood and become workspace members beside bxsh/bxsht. Loose files and
+        # symlinks under libs/ are never staged; a real directory without package.blood is
+        # an error rather than a silent skip. These are app-side sources, never part of the
+        # compiler/std-store identity.
+        for apps_lib_dir in "$root"/libs/*; do
+            [ -e "$apps_lib_dir" ] || [ -L "$apps_lib_dir" ] || continue
+            if [ ! -d "$apps_lib_dir" ] || [ -L "$apps_lib_dir" ]; then
+                continue
+            fi
+            apps_lib_name=${apps_lib_dir##*/}
+            apps_lib_manifest=$apps_lib_dir/package.blood
+            [ -f "$apps_lib_manifest" ] && [ ! -L "$apps_lib_manifest" ] ||
+                die "libs/$apps_lib_name has no regular package.blood"
+            apps_lib_names="$apps_lib_names $apps_lib_name"
+            apps_lib_manifests="$apps_lib_manifests $apps_lib_manifest"
+        done
+        if [ -n "$apps_lib_names" ]; then
+            mkdir -p -- "$chain/apps-ws/libs"
+            for apps_lib_name in $apps_lib_names; do
+                cp -R "$root/libs/$apps_lib_name" "$chain/apps-ws/libs/$apps_lib_name"
+            done
+            apps_members='"libs/*", "bxsh", "bxsht"'
+        fi
+    fi
+    printf 'Workspace { members: [%s] }\n' "$apps_members" > "$chain/apps-ws/workspace.blood"
+    note "$log" cat "$chain/apps-ws/workspace.blood"
+    if [ -n "$apps_lib_manifests" ]; then
+        # shellcheck disable=SC2086
+        note "$log" shasum -a 256 "$root/apps/bxsh/package.blood" "$root/apps/bxsht/package.blood" $apps_lib_manifests
+    else
+        note "$log" shasum -a 256 "$root/apps/bxsh/package.blood" "$root/apps/bxsht/package.blood"
+    fi
     run_logged "$log" "$chain/apps-ws" env BLOOD_STD_STORE="$apps_std_store" BLOOD_OBJ_CACHE=0 \
         "$apps_compiler" --db "$chain/db-apps" --json build bxsh.main -o "$chain/out/xsh"
     jq -e '.ok == true and .route == "query-v2"' "$log.out" >/dev/null ||
