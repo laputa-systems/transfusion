@@ -1361,8 +1361,11 @@ def cmd_self_test(args):
             "problems": result["problems"][:3],
         })
         # Host-path normalizer: host paths must become stable placeholders.
+        # Build the sample from this worktree's actual scratch root so the
+        # control passes in any checkout directory name, not only `t03b`.
+        lane_scratch = REPO / ".work" / REPO.name
         sample = ("home %s/work tmp /var/folders/aa/bb/T/xcrun_db-123 repo %s "
-                  "truncated %s/.work/t03b/na\u2026\n" % (Path.home(), REPO, REPO))
+                  "truncated %s/na\u2026\n" % (Path.home(), REPO, lane_scratch))
         normalized = normalize_text(sample, [])
         controls.append({
             "control": "normalizer/host-paths-redacted",
@@ -1371,7 +1374,7 @@ def cmd_self_test(args):
                        and "<home>" in normalized and "<repo>" in normalized
                        and "<host-tmp>" in normalized
                        and "<lane-scratch>/na" in normalized
-                       and ".work/t03b" not in normalized),
+                       and str(lane_scratch) not in normalized),
             "normalized": normalized.strip(),
         })
         # Host path leaking into a published receipt: verify must fail.
