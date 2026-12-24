@@ -52,6 +52,8 @@ Every generated store stays under this worktree's ignored `.work/` directory:
 | `.work/cache/seed/` | Locked Blood macOS arm64 seed archive (verified by size and SHA-256, never committed) |
 | `.work/blood-git/` | Fetched Blood Git object store used only to verify the pristine source tree |
 | `.work/tmp/` | Disposable scratch (`TMPDIR`) |
+| `.work/home/` | Isolated `HOME` for chain and relocation checks |
+| `.work/chain/` | B1 compiler stage stores, std-stores, app outputs and per-step logs (`bootstrap/build`, `apps/build`) |
 
 Set `XDG_CACHE_HOME=$PWD/.work/cache` and `TMPDIR=$PWD/.work/tmp` for launcher runs; the task
 `bootstrap/acquire` verifies or fetches the seed into `.work/cache/seed`.
@@ -81,10 +83,24 @@ sh bootstrap/buildlib-tasks build.xsh run check
 ```
 
 `Makefile` forwards to the same launcher. The catalog exposes the roadmap task names:
-`bootstrap/acquire`, `check`, `lint`, `test-unit`, `graph`, `export-check`, `parity`, `progress`,
-`frontier`, `qualify`, `bench`, `refresh-plan`, `refresh-verify`, `dist`. Only `bootstrap/acquire`
-and `check` have real implementations in this pass; every other task runs
-`scripts/bootstrap-unimplemented.sh` and exits 78, never a fake pass.
+`bootstrap/acquire`, `bootstrap/build`, `apps/build`, `check`, `lint`, `test-unit`, `graph`,
+`export-check`, `parity`, `progress`, `frontier`, `qualify`, `bench`, `refresh-plan`,
+`refresh-verify`, `dist`. `bootstrap/acquire`, `bootstrap/build`, `apps/build` and `check` have
+real implementations; every other task runs `scripts/bootstrap-unimplemented.sh` and exits 78,
+never a fake pass.
+
+`bootstrap/build` builds the B1 compiler chain from the locked seed through the Stage-2 gate
+(seed load -> stage1 -> gate -> stage2 -> stage3 -> stage4) with isolated stores under
+`.work/chain`; `apps/build` additionally builds `bxsh.main -> out/xsh` and
+`bxsht.main -> out/xsht` with the stage4 compiler and sealed stage3 std-store
+([bootstrap-chain.sh](../scripts/bootstrap-chain.sh), [receipts/T06/README.md](../receipts/T06/README.md)):
+
+```sh
+export XDG_CACHE_HOME="$PWD/.work/cache" HOME="$PWD/.work/home" \
+       TMPDIR="$PWD/.work/tmp" BLOOD_COLOR=never
+sh bootstrap/buildlib-tasks build.xsh run bootstrap/build
+sh bootstrap/buildlib-tasks build.xsh run apps/build
+```
 
 See [buildlib-adoption.md](buildlib-adoption.md) for the cold/warm evidence and the Stuff
 enrollment change needed.

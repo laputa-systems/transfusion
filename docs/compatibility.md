@@ -87,6 +87,46 @@ T03b is a macOS arm64 baseline only. Linux targets, Asterinas and Crabc are
 deferred and unrun; BPOZ Linux outcomes are context only and not inherited. No
 candidate comparison, frontier or release qualification is claimed here.
 
+## T06 reference disposition of non-passing native outcomes
+
+T06 re-examines only the 387 non-passing outcomes in the frozen T03b native
+baseline (77 failed, 299 host-blocked, 11 timed_out) without editing
+`apps/bxsh/compat/reference/` or `.../inventory/`. The T03b counts above stay
+the historical record; this section is a later disposition over the same
+pinned `xsh@6aa5a74` reference binaries (rebuilt from the pinned source and
+digest-matched: `xsh` `8e73634a`…, `xsht` `8e283d2b`…, `xsh-test-helper`
+`cfac5478`…).
+
+`scripts/reference-recheck.py` selects the 387 IDs and re-runs them with the
+same fixture wires in improved host environments outside `sandbox-exec`:
+`unconfined` (HOME/TMPDIR in scratch), `git` (disposable pinned checkout with
+one commit) and `qualified` (short scratch path). Full table and evidence:
+`receipts/T06/classification/disposition.tsv` and `receipts/T06/README.md`.
+
+| Disposition (387 rows) | Count |
+| --- | ---: |
+| environment-induced | 387 |
+| genuine-reference-behavior | 0 |
+| proposed `environment-resolved` (improved environment passes exact ID) | 251 |
+| proposed `host-blocked` (confinement lifted, host still refuses fixture) | 136 |
+| proposed `required-parity` | 0 |
+| proposed `genuine-failure` | 0 |
+
+Environment classes: `sandbox-denied` 243 (110 environment-resolved, 133
+host-blocked: host filesystem refuses non-UTF-8 file names),
+`process-list-denied` 49 (48 resolved, 1 host-blocked PID-namespace skip),
+`confined-environment-divergence` 37, `git-environment` 17,
+`git-checkout-missing` 11, `setid-mode-stripped` 11, `timeout-budget` 11,
+`toolchain-xcrun-cache-denied` 4, `host-path-depth` 2 (environment-resolved
+under a short scratch path), `host-filesystem-sensitive` 2 (host-blocked: the
+host filesystem updates atime on read; cp fixtures
+`test_cp_preserve_mode_and_nanosecond_times` and
+`test_cp_preserves_timestamps_captured_before_source_reads`).
+
+No row is a genuine reference language failure; sandbox-induced failures are
+host-environment artifacts, not BXSH contracts. No compatibility ratchet was
+promoted in T06; the historical T03b counts remain the frozen baseline.
+
 ## Primary oracle and reference build
 
 The primary oracle is **pinned Rust XSH built natively at the target commit**,
