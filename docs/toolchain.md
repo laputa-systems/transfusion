@@ -53,11 +53,16 @@ Every generated store stays under this worktree's ignored `.work/` directory:
 | `.work/blood-git/` | Fetched Blood Git object store used only to verify the pristine source tree |
 | `.work/tmp/` | Disposable scratch (`TMPDIR`) |
 | `.work/home/` | Isolated `HOME` for chain and relocation checks |
-| `.work/chain/` | Per-worktree B1 compiler stage stores, std-stores, app outputs (`out/xsh`, `out/xsht`) and per-step logs (`bootstrap/build`, `apps/build` fallback) |
+| `.work/chain/` | Per-worktree B1 compiler stage stores, std-stores, app workspace (`apps-ws` with staged `bxsh`, `bxsht` and `libs/*`), app outputs (`out/xsh`, `out/xsht`) and per-step logs (`bootstrap/build`, `apps/build` fallback) |
 | `<common-checkout>/.work/cache/devbuild/` | Shared verified dev-build store keyed by input identity: immutable stage4 compiler, sealed stage3 std-store and identity record (see below); gitignored |
 
 Set `XDG_CACHE_HOME=$PWD/.work/cache` and `TMPDIR=$PWD/.work/tmp` for launcher runs; the task
-`bootstrap/acquire` verifies or fetches the seed into `.work/cache/seed`.
+`bootstrap/acquire` verifies or fetches the seed into `.work/cache/seed`. In a linked worktree
+point both `XDG_CACHE_HOME` and `TRANSFUSION_CACHE` at the common checkout's `.work/cache`:
+`scripts/bootstrap-chain.sh` defaults its cache (exported as `XDG_CACHE_HOME` to chain steps,
+including `bootstrap-macho.sh`) to the per-worktree `.work/cache`, while the verified dev store
+is resolved from the Git common directory and is shared by all worktrees without extra
+variables. `.work/chain`, `.work/home`, `.work/tmp` and `.work/obj-cache` stay per-worktree.
 
 ### Verified dev-build store (TRF-38)
 
@@ -129,6 +134,26 @@ or changed identity. `apps/dev-store` verifies the store entry for the current i
 building and exits nonzero when it is missing or fails verification
 ([bootstrap-chain.sh](../scripts/bootstrap-chain.sh), [receipts/T06/README.md](../receipts/T06/README.md),
 [receipts/T06/devbuild/README.md](../receipts/T06/devbuild/README.md)):
+
+`apps/build` stages `apps/bxsh`, `apps/bxsht` and every Transfusion-owned library package under
+`libs/<name>/` (a real directory containing a regular `package.blood`) into the per-worktree
+`.work/chain/apps-ws`, with `Workspace { members: ["libs/*", "bxsh", "bxsht"] }` when libraries are
+present (without libraries the members stay `["bxsh", "bxsht"]`). Loose files and symlinks under
+`libs/` never enter the workspace, and a real directory without `package.blood` fails the step.
+Library packages are app-side sources: they are not inputs to the verified dev-build identity and
+never change the sealed compiler/std-store. `bootstrap/build` (`chain-reproduce` and the `chain-*`
+steps) does not stage `libs/` and remains the pinned full-chain qualification path. To check or
+test staged libraries with the verified compiler after `apps/build`:
+
+```sh
+export TRANSFUSION_CACHE=<common-checkout>/.work/cache   # linked worktrees only
+ENTRY=$(awk '$1 == "dev-store" && $2 == "HIT" { print $3 }' .work/chain/logs/dev-apps-build.log | tail -n 1)
+DB="$PWD/.work/chain/db-libs-check"
+(cd .work/chain/apps-ws && env BLOOD_STD_STORE="$ENTRY/std-store" BLOOD_OBJ_CACHE=0 \
+    "$ENTRY/stage4" --db "$DB" --json check)
+(cd .work/chain/apps-ws && env BLOOD_STD_STORE="$ENTRY/std-store" BLOOD_OBJ_CACHE=0 \
+    "$ENTRY/stage4" --db "$DB" --json test <libname>)
+```
 
 ```sh
 export XDG_CACHE_HOME="$PWD/.work/cache" HOME="$PWD/.work/home" \
