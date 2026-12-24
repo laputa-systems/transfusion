@@ -13,15 +13,6 @@ Transfusion campaign backlog (macOS arm64 pass, 2026-12-22). Tickets mirror docs
 - **Effort:** L
 - **Blocked by:** TRF-23, TRF-27
 
-### TRF-38 · P1 · Dev-build fast path: reuse verified immutable compiler and std-store keyed by input digests
-
-- **Area:** Campaign build
-- **Where:** build.xsh, scripts/bootstrap-chain.sh, docs/, receipts/
-- **Problem:** Every apps/build replays the full seed→stage4 compiler chain (~11 min, ~14 GiB scratch) even when Blood inputs and the locked toolchain are unchanged, so each implementation iteration and each parallel lane pays qualification cost. Principal review (2026-12-24, P1) requires separating ordinary development builds from compiler qualification.
-- **Recommendation:** Make ordinary app builds reuse a verified, immutable stage4 compiler and sealed std-store from a content-addressed store whose identity hashes the pinned Blood source snapshot, seed/toolchain locks, chain scripts and expected compiler/std-store digests. Verify stored artifact digests before every use; on missing or mismatched store, or when identity inputs change, fall back to the full chain and seal the verified artifacts. Keep bootstrap/build as the explicit full-chain qualification path that never reads the dev store. Prove: first apps build populates the store, a second apps build runs in seconds and produces identical xsh/xsht digests, identity changes when a Blood input/lock/script changes, tampered or missing store entries are rejected and rebuilt, and the full-chain qualification task remains green. Document the store location and environment overrides; macOS arm64 only.
-- **Fix with:** architect
-- **Effort:** L
-
 ### TRF-10 · P2 · L10 collections, bytes, numeric, Unicode, time and hashes (macOS arm64)
 
 - **Area:** Campaign L10
