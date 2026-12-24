@@ -373,17 +373,48 @@ def stop_session(child):
 
 
 class Captured(object):
-    def __init__(self, status, stdout, stderr, timed_out, overflow):
+    def __init__(self, status, stdout, stderr, timed_out, overflow, memory_capped=False):
         self.status = status
         self.stdout = stdout
         self.stderr = stderr
         self.timed_out = timed_out
         self.overflow = overflow
+        self.memory_capped = memory_capped
 
 
-def collect(child, timeout, problems):
+def session_rss(session):
+    """Sum resident memory (KiB) of every live process in a session, or None."""
+    try:
+        processes = subprocess.run(
+            ["/bin/ps", "-A", "-o", "pid,rss,stat"], capture_output=True,
+            env={"LC_ALL": "C", "PATH": SYSTEM_PATH}, text=True, check=True, timeout=PS_TIMEOUT,
+        )
+    except (subprocess.SubprocessError, OSError):
+        return None
+    total = 0
+    lines = processes.stdout.splitlines()
+    for line in lines[1:]:
+        parts = line.split()
+        if len(parts) != 3:
+            continue
+        try:
+            pid, rss = int(parts[0]), int(parts[1])
+        except ValueError:
+            continue
+        if parts[2].startswith("Z"):
+            continue
+        try:
+            if os.getsid(pid) == session:
+                total += rss
+        except ProcessLookupError:
+            pass
+    return total
+
+
+def collect(child, timeout, problems, memory_limit_mb=None):
     """Read both streams while the child runs, stopping it when either
-    exceeds OUTPUT_LIMIT or the watchdog fires. Returns its wait status."""
+    exceeds OUTPUT_LIMIT, the watchdog fires, or its session exceeds
+    memory_limit_mb. Returns its wait status."""
     buffers = {child.stdout: bytearray(), child.stderr: bytearray()}
     names = {child.stdout: "stdout", child.stderr: "stderr"}
     selector = selectors.DefaultSelector()
@@ -393,6 +424,8 @@ def collect(child, timeout, problems):
     timed_out = False
     cleanup_verified = False
     overflow = False
+    memory_capped = False
+    next_memory_check = started
     now = started
 
     def drain(wait):
@@ -432,7 +465,14 @@ def collect(child, timeout, problems):
                 problems.append("timed out after %gs" % timeout)
                 timed_out = True
                 break
-        if timed_out or overflow:
+            if memory_limit_mb is not None and exited_at is None and now >= next_memory_check:
+                next_memory_check = now + 0.2
+                rss = session_rss(child.pid)
+                if rss is not None and rss > memory_limit_mb * 1024:
+                    problems.append("exceeded %d MiB memory cap (%d KiB RSS)" % (memory_limit_mb, rss))
+                    memory_capped = True
+                    break
+        if timed_out or overflow or memory_capped:
             cleanup_verified = stop_session(child)
             if not cleanup_verified:
                 problems.append("left processes running after forced cleanup")
@@ -463,13 +503,14 @@ def collect(child, timeout, problems):
         selector.close()
         for stream in buffers:
             stream.close()
-    timeout_status = child.poll() if not (timed_out or overflow) else child.poll()
+    timeout_status = child.poll() if not (timed_out or overflow or memory_capped) else child.poll()
     return Captured(
         timeout_status,
         bytes(buffers[child.stdout][:OUTPUT_LIMIT]),
         bytes(buffers[child.stderr][:OUTPUT_LIMIT]),
-        timed_out and cleanup_verified and not overflow,
+        timed_out and cleanup_verified and not overflow and not memory_capped,
         overflow,
+        memory_capped,
     )
 
 
