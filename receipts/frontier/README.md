@@ -1,4 +1,9 @@
-# Compatibility frontier — first measured baseline (macOS arm64)
+# Compatibility frontier — measured baselines (macOS arm64)
+
+This directory holds two ratcheted baselines over the same frozen native
+reference (1,235 files, 17,829 test bodies): the initial baseline at `main`
+`5a64d1b` (runs 1–2) and the refreshed baseline at `main` `016a178` after X10
+slice 1 (runs 3–4).
 
 Ticket: TRF-42 (P1). Harness: [`scripts/frontier.py`](../../scripts/frontier.py)
 (merged in `ce1984b`). Frozen reference: `apps/bxsh/compat/reference/native`
@@ -82,6 +87,63 @@ The dominant causes are two: the candidate parser's XSH surface (70%) and the
 non-ASCII `str_one` trap (30%). Both are single-cause, repo-local fixes in
 `apps/bxsh/src/`, not per-test patches.
 
+## Refreshed baseline — X10 slice 1 (`main` `016a178`, runs 3–4)
+
+PR #14 merged X10 slice 1 (UTF-8-safe lexing, string escape decoding and
+diagnostics, 64-bit literal handling, quoted literal prefixes, `const`, and
+checker diagnostics). The candidate pair rebuilt from that tree is:
+
+- `xsh`  `0280c1a26d7f0849280ed456693a71b06b9ea342ebd89bcc7d7507218e4065c9` (433,856 B)
+- `xsht` `aa1baf402efbc281853eb84458d146534e961723762cc2774a522e9b404550df` (483,745 B)
+
+| run | elapsed s | scope | matched | refused | differ | problems | run.json |
+|---|---|---|---|---|---|---|---|
+| 3 | 22.5 | 1,235 files / 17,829 tests (complete, full scope) | 0 | 17,829 | 0 | none | [`run-3/run.json`](run-3/run.json) |
+| 4 | 23.5 | 1,235 files / 17,829 tests (complete, full scope) | 0 | 17,829 | 0 | none | [`run-4/run.json`](run-4/run.json) |
+
+Runs 3 and 4 agree on `counts`, `first_cause`, and `matched_sha256`, and wrote
+the identical `frontier.tsv`
+(`sha256 1a33e15cc87b0d3aa715014e513c9415c58aa91257c0ef71928808afdc606634`,
+3,957,087 B — committed as `apps/bxsh/compat/frontier/frontier.tsv.gz`,
+`sha256 a335296c9e8e762d81ca3c08ed83969ef1792315960ead2955856866890e66c5`,
+277,584 B). `python3 scripts/frontier.py ratchet --run receipts/frontier/run-3/run.json --run receipts/frontier/run-4/run.json`
+updated `apps/bxsh/compat/frontier/{baseline.json,passing.txt,frontier.tsv.gz,summary.json}`:
+**matched 0 / 17,829** (protected outcomes: 0), refused 17,829, differ 0;
+`python3 scripts/frontier.py verify` → `verify: ok`.
+
+The 5,366 `differ` rows of the initial baseline were the UTF-8 lexer trap
+(`std.text.push_byte` via `bxsh.str_one`). With UTF-8-safe lexing the trap is
+gone: those files no longer reach evaluation and instead refuse at their first
+parse or check error. The frontier is now wholly refusal-limited, which is the
+next layer of first-cause evidence:
+
+| first cause | tests | share | note |
+|---|---|---|---|
+| `refused/parse.unexpected-token` | 17,794 | 99.8% | 1,219 of 1,235 files; the remaining 16 files parse and stop in the checker |
+| `refused/check.unresolved-name` | 30 | 0.2% | ambient modules (`cpu`, `fs`), keyword (`when`), `map`, and a `test` helper (7 files) |
+| `refused/check.type-mismatch` | 4 | <0.1% | showcase host tests (`run.capture`/`run.text` result typing) |
+| `refused/check.unknown-type` | 1 | <0.1% | `RelPath` |
+
+The leading parse error messages (files weighted by test bodies, sampled
+against the candidate build) are: `expected expression` 13,352 tests / 993
+files (record and enum type declarations `type X = {…}`, `enum X {…}`,
+`match` expressions, `?` try calls, `run.capture`/`run.text` command forms,
+`for … in [`, `const … = [`, `module` types), `expected ')'` 3,073 / 128
+(effect clauses `[fs, error]` on `proc` without a return type, default
+parameters `vars: Record = {}`), `expected ']'` 791 / 22, `expected test name`
+399 / 57 (`test.expect(…)`), and `expected '='` 80 / 10.
+
+By reference root (matched 0 everywhere in this baseline):
+
+| root | tests | refused | differ |
+|---|---|---|---|
+| `core/tests` | 10,374 | 10,374 | 0 |
+| `tests/xsh` | 6,032 | 6,032 | 0 |
+| `dev/tests` | 1,216 | 1,216 | 0 |
+| `showcase/tests` | 88 | 88 | 0 |
+| `bench/codemode/harness_xsh/tests` | 74 | 74 | 0 |
+| `formal/tests/scripts` | 45 | 45 | 0 |
+
 ## Negative controls
 
 [`selftest.json`](selftest.json) records `python3 scripts/frontier.py self-test`
@@ -99,6 +161,8 @@ python3 scripts/frontier.py run \
   --source .work/xsh-ref --jobs 12 --timeout 10 --out-dir receipts/frontier/run-N
 python3 scripts/frontier.py ratchet \
   --run receipts/frontier/run-1/run.json --run receipts/frontier/run-2/run.json
+# or, for the refreshed baseline:
+# python3 scripts/frontier.py ratchet --run receipts/frontier/run-3/run.json --run receipts/frontier/run-4/run.json
 python3 scripts/frontier.py verify
 ```
 
