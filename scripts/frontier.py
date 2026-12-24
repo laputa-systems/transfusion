@@ -169,6 +169,8 @@ def parse_candidate(test_id, captured):
     stdout = captured.stdout.decode("utf-8", "backslashreplace")
     stderr = captured.stderr.decode("utf-8", "backslashreplace")
     detail = ""
+    if captured.memory_capped:
+        return {"outcome": "error", "reason_kind": "memory-limit", "cause": "error/memory-limit", "detail": "memory cap exceeded"}
     if captured.timed_out:
         return {"outcome": "timed_out", "reason_kind": "timeout", "cause": "timeout", "detail": "watchdog expired"}
     if captured.overflow:
@@ -286,7 +288,7 @@ def make_case_dir(work_root, source_entries, index):
     return case
 
 
-def invoke_candidate(candidate, test_id, case, profile, env, timeout):
+def invoke_candidate(candidate, test_id, case, profile, env, timeout, memory_mb=None):
     command = ["/usr/bin/sandbox-exec", "-f", str(profile), str(candidate), "test", "--exact-id", test_id]
     problems = []
     child = subprocess.Popen(
@@ -294,7 +296,7 @@ def invoke_candidate(candidate, test_id, case, profile, env, timeout):
         stdout=subprocess.PIPE, stderr=subprocess.PIPE,
         start_new_session=True, restore_signals=True,
     )
-    captured = tr.collect(child, timeout, problems)
+    captured = tr.collect(child, timeout, problems, memory_limit_mb=memory_mb)
     return captured, problems
 
 
@@ -379,9 +381,11 @@ def run_detail(args):
         for path in file_paths:
             case_dirs[path] = make_case_dir(work_root, source_entries, file_index[path])
 
+        memory_mb = getattr(args, "memory_mb", None)
+
         def probe_file(path):
             test_id = by_file[path][0]
-            captured, problems = invoke_candidate(xsht, test_id, case_dirs[path], profile, env, args.timeout)
+            captured, problems = invoke_candidate(xsht, test_id, case_dirs[path], profile, env, args.timeout, memory_mb)
             return path, parse_candidate(test_id, captured), problems
 
         # Phase 1: one invocation per file classifies load/parse/check refusals,
@@ -408,7 +412,7 @@ def run_detail(args):
 
             def run_one(task):
                 path, test_id = task
-                captured, problems = invoke_candidate(xsht, test_id, case_dirs[path], profile, env, args.timeout)
+                captured, problems = invoke_candidate(xsht, test_id, case_dirs[path], profile, env, args.timeout, memory_mb)
                 return test_id, parse_candidate(test_id, captured), problems
 
             for test_id, observed, problems in pool.map(run_one, pending):
@@ -950,6 +954,17 @@ def cmd_self_test(args):
         tampered_passing_ok = _verify(reference_dir, out) == 1
         passing.write_text(original, encoding="utf-8")
         checks.append({"name": "verify/rejects-tampered-passing", "ok": tampered_passing_ok, "detail": ""})
+        # Runner memory cap: a candidate session that exceeds the cap is killed,
+        # reported as memory_capped, and leaves no live process behind.
+        hog = subprocess.Popen(
+            [sys.executable, "-c", "import time; x = bytearray(200 * 1024 * 1024); time.sleep(10)"],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True, restore_signals=True)
+        cap_problems = []
+        capped = tr.collect(hog, 10.0, cap_problems, memory_limit_mb=64)
+        checks.append({"name": "runner/memory-cap-kills-session",
+                       "ok": capped.memory_capped and not capped.timed_out and hog.poll() is not None
+                             and not any("left processes" in p for p in cap_problems),
+                       "detail": cap_problems})
         passed = all(check["ok"] for check in checks)
     finally:
         shutil.rmtree(scratch, ignore_errors=True)
@@ -988,6 +1003,7 @@ def build_parser():
     run.add_argument("--file", action="append", default=[], help="limit to reference file path (repeatable)")
     run.add_argument("--limit-files", type=int, help="limit deterministically to the first N files (not a baseline)")
     run.add_argument("--timeout", type=float, default=10.0, help="per-invocation watchdog seconds")
+    run.add_argument("--memory-mb", type=int, help="kill a candidate invocation whose process session RSS exceeds this many MiB")
     run.add_argument("--jobs", type=int, default=8, help="parallel candidate invocations")
     run.add_argument("--out-dir", default=str(DEFAULT_RUNS / "run"), help="output directory for run.json and frontier.tsv")
     run.add_argument("--baseline", help="existing baseline.json to report protected regressions against")

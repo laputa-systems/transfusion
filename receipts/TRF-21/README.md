@@ -1,129 +1,149 @@
-# TRF-21 — X10 slice 1: UTF-8-safe lexing, literal prefixes, const, checker diagnostics
+# X10 vertical semantic families (TRF-21)
 
-Scope: **macOS arm64 only** (`aarch64-apple-darwin`, Darwin 27.3.0, macOS 27.3).
-Slice of `lane/x10` commits `f48fe0f`, `0c8d4a5`, `16245b1`, `a0c9bfb` merged as
-one reviewable slice; the later `579d1d2` (record/enum/list/match/run parser
-families) and `b98518d` (receipt refresh) stay on `lane/x10` for a later slice.
-Production XSH (`apps/bxsh/compat`), scripts, pins, provenance, upstream, locks
-and build inputs are unchanged. No BPOZ source was copied. TRF-21 stays open:
-this is the first vertical semantic slice, not the completed language surface.
+Ticket: TRF-21 (P2), Campaign X10. Lane: `lane/x10` (worktree `.work/wt/x10`).
+Pinned reference: Rust XSH (`6aa5a740`) built into `.work/ref`:
 
-`<WT>` denotes the verification worktree and `<CACHE>` the shared repo-level
-`.work/cache` holding the verified devbuild seed; both are outside the committed
-tree. All receipts under `receipts/TRF-21/` are sanitized (`<run>`, `<WT>`,
-`<HOME>` placeholders).
+- reference `xsh`  `8e73634a55cc904b7373f4cebe94939064c84646c6436ae6e8dfac010259352c`
+- reference `xsht` `8e283d2be24ab41e2c4bc2ed97039bfe984a869a0e83be0e69e8179a3eaecce7`
 
-## Inputs and pins
+Candidate artifacts in this receipt (rebuilt after rebasing `lane/x10` onto
+`main` at `2e5de3e` and adding the enum/parser fixes):
 
-| Input | Value |
-| --- | --- |
-| Base `main` | `5a64d1b5c6b7123a8fe84ef5ea202aa9d1d8a429` |
-| Slice commits | `f48fe0f26b9ba633382abb8f7e70cf9763129ed2`, `0c8d4a537d3e2ea47733ba016d6ee19ef5573bb3`, `16245b1`, `a0c9bfb249d3369827b0a7cd0a428e0c7ada212b` |
-| Rust XSH target pin | `6aa5a740ab1fb218bad6ec161c96edbfda9d99c8` |
-| Foundation pin | `88c37ad65c5261e6b0ca11ace62347496119a425` |
-| Dev-store entry | identity `c580e06dc39b6550c04071477f3f0db493c24fd50b55a7bf7194e15fa868c770` (verified HIT) |
-| `stage4` compiler | SHA-256 `fc7812caebd233a66e066c2f31e897b6e431e97f6e432f02fb8704d0f7a75435` |
-| `out/xsh` | 433856 bytes, SHA-256 `0280c1a26d7f0849280ed456693a71b06b9ea342ebd89bcc7d7507218e4065c9` |
-| `out/xsht` | 483745 bytes, SHA-256 `aa1baf402efbc281853eb84458d146534e961723762cc2774a522e9b404550df` |
-| `x10-selection.tsv` | SHA-256 `a3547e41bd98bd51ea4c180c0a23eeedbd455a86fff9b44d1596cbf5319fcb85` |
-| `reference-set.json` | SHA-256 `463df68286d3c2d0aa8b92f7a9795f99ee8a99b146b8549512f5b0f776673d20` |
+- candidate `xsh`  `7b562401edfe6a5175b71cdb4a3d7d14e03814da3665a9d5e3016ff92ec4291e` (516,832 B)
+- candidate `xsht` `4eb869f433084b5ad905d9b82e712fbdd438c2b2d74932ec82e729820f99629f` (583,265 B)
 
-## What the slice changes
+The candidate pair is the canonical development chain build
+(`sh bootstrap/buildlib-tasks build.xsh run apps/build`), never the reference binaries.
 
-- Lexer (`lexer.blood`): UTF-8-safe source scanning; multi-byte source text
-  copied as whole scalars instead of feeding bytes >= 128 to
-  `std.text.push_byte` (which `requires b < 128`). That trap was the first
-  blocker for 5,299 native XSH test bodies. `0o` octal literals with explicit
-  `lex.invalid-octal` diagnostics; `0x…` lexes as `0` followed by an identifier
-  as in XSH; decimal integers flag overflow past the 64-bit signed range for
-  `check.int-literal`. Quoted literal prefixes `rx`, `fp`, `b`, `r`, `p`, `g`,
-  `e` lex as their own token kinds.
-- Parser (`parser.blood`): prefixed literal primaries (regex, bytes, glob, env,
-  path-format f-strings), `const` declarations with optional type annotation,
-  `proc`/`pure`/`export` item prefixes; escape decoding for `\n \r \t \0 \\ \"
-  \$ \xHH \u{…}` with `lex.invalid-escape` and `lex.invalid-string` diagnostics
-  (no hang on a backslash before a multi-byte scalar).
-- Checker (`checker.blood`): unresolved name and call, unknown module API and
-  unknown method with labels/help, bare `print <identifier>` with help,
-  duplicate names, display-conversion rejection; `help`/`note` diagnostics.
-- Lowering/IR/evaluator/value: `OP_DISPLAY`, display conversion for path,
-  regex and bytes values, const units.
-- `apps/bxsh/parity/x10-selection.tsv` and nine `x10-*` cases (four positive,
-  five reference-matched negative diagnostics).
+## Semantic families in this selection
 
-## Commands and results
+14 paired cases in [`apps/bxsh/parity/x10-selection.tsv`](../../apps/bxsh/parity/x10-selection.tsv),
+all recorded against the pinned reference and re-verified against the candidate
+artifacts above (`python3 scripts/oracle.py verify ...` → `pass: true`,
+`{"match": 14}`, no problems or warnings; see [`verify.json`](verify.json)).
 
-Run in `<WT>` (detached at `a0c9bfb`), with `XDG_CACHE_HOME=<CACHE>`,
-`HOME=<WT>/.work/home`, `TMPDIR=<WT>/.work/tmp`, `BLOOD_COLOR=never`:
+| family | cases | scope |
+|---|---|---|
+| escapes / literals | `x10-escape-ok`, `x10-escape-reject`, `x10-escape-reject-fstring`, `x10-literals-const-ok` | multibyte UTF-8 lexing, escapes, f-strings, const/prefixed literals, display diagnostics |
+| checker diagnostics | `x10-const-duplicate-reject`, `x10-unresolved-name-reject`, `x10-bare-print-ident-reject`, `x10-unknown-method-reject`, `x10-literal-display-reject` | duplicate module const, unresolved name, bare print identifier, unknown method, runtime display conversion |
+| proc / Result slice | `x10-return-when-ok` | bare `return`, `return when`, generic proc params, inferred `Result[Unit]` envelope, equality with `Ok()` |
+| map + callable values | `x10-map-callable-ok`, `x10-map-callable-type-reject` | `map.empty()`, typed `Map.set/get`, function references as first-class callable values, `Option` `?` unwrap, calling a value; negative: callable returns Int compared with Str reports `check.type-mismatch` |
+| membership | `x10-membership-ok`, `x10-membership-type-reject` | `in` / `not in` over `Str` and `Map` with absent-key/overlap negative assertions; negative: `1 in 2` reports `check.membership-type` |
+
+Negative controls inside the selection are the reject cases above; each must
+exit 2 with the reference's exact diagnostic (message, span, label) and no
+stdout effects. `x10-map-callable-type-reject` and `x10-membership-type-reject`
+also exercise the new checker paths in the opposite direction: valid probes
+exit 0, invalid probes fail closed rather than silently accepting.
+
+In addition, `checker.blood` types `run.text`/`run.bytes`/`run.status`/
+`run.plain` in the `run` form (`Str`/`Bytes`/`Int`/`Unit`), so the five
+`showcase/tests` files using `run.text` (bench, hosts-ping, hyperfine,
+perf-collapse, xfetch) now pass the checker instead of refusing at
+`check.in-operand` / `check.type-mismatch`. This is **checker typing only**:
+`run` command lowering/evaluation and process hosting remain unimplemented
+(X12a/TRF-23). At evaluation the `run.text` value is still not a `Str`, so the
+follow-on `assert "…" in output` traps with `membership on incompatible values`;
+those five tests are reported as `differ` below, not as matched.
+
+## Native frontier position
+
+Protected baseline on `main` at `2e5de3e` (`apps/bxsh/compat/frontier`,
+complete two-run ratchet, runs 5–6): **1 / 17,829 matched**
+(`tests/xsh/stdlib/cpu.xsh::test_cpu_count`), refused 17,828, differ 0.
+
+With the candidate artifacts above (bounded sweeps, `--jobs 2 --timeout 10
+--memory-mb 512`; the memory cap was added to `scripts/frontier.py` and
+`scripts/target_runner.py` in this branch after unbounded candidate runs grew
+to several GiB RSS):
+
+- File-scoped frontier run on the four native files touched by this slice
+  (`tests/xsh/callable-map.xsh`, `tests/xsh/generic-proc-bare-returns.xsh`,
+  `tests/xsh/assertion-report-message.xsh`,
+  `tests/xsh/full-inference-signal-iteration.xsh`):
+  **matched 7 / 7 tests, refused 0, differ 0**
+  (`.work/frontier-x10-files-c/run.json`, copied as
+  [`frontier-x10-files.run.json`](frontier-x10-files.run.json)).
+- Complete full-scope sweep over all 1,235 files / 17,829 tests: **matched 8,
+  refused 17,816, differ 5, 0 problems** — two complete bounded runs
+  (`.work/frontier-full-rebased-c/run.json` 23.6 s and
+  `.work/frontier-full-rebased-d/run.json` 53.1 s) agree on the full rows
+  digest and matched-outcome digest (`042f24bd…`); the second run checks
+  `apps/bxsh/compat/frontier/baseline.json` and reports protected `count 1`,
+  `matched 1`, `regressed []` (`cpu.xsh::test_cpu_count` preserved). Copied as
+  [`frontier-full.run.json`](frontier-full.run.json).
+  Matched ids: the 7 file-scoped tests above plus
+  `tests/xsh/stdlib/cpu.xsh::test_cpu_count`.
+  The 5 `differ` rows are the `showcase/tests` `run.text` files described
+  above (`outcome/passed-to-failed`, `membership on incompatible values`);
+  they were refused in the baseline and are now executed, not matched.
+- First-cause distribution of the full sweep (non-matching rows):
+  `refused/parse.unexpected-token` 11,798, `refused/load.file-not-found`
+  2,675, `refused/check.unknown-type` 1,918, `refused/check.unresolved-name`
+  1,303, `refused/check.unknown-method` 84, `refused/check.type-mismatch` 18,
+  `refused/check.bare-print-ident` 11, `refused/check.duplicate-name` 5,
+  `refused/check.unresolved-call` 4, `outcome/passed-to-failed` 5, `match` 8.
+- `python3 scripts/frontier.py self-test`: 12 controls pass, 0 failed, including
+  `runner/memory-cap-kills-session`.
+- `python3 scripts/oracle.py verify` on the S1 selection still passes 7/7.
+
+This full-scope pair is evidence for the X10 rebase; the two-run ratchet
+baseline itself is updated separately by the coordinator.
+
+## Remaining gaps (parked, not implemented in the evaluator)
+
+- Stdlib surface owned by X12a/TRF-23: `rx`/`Regex.matches`, `json.*`, `fs.*`
+  and `Path`/Result/Option methods, plus `Str.split` and the rest of the string
+  method set. D10 unchanged `ci_filter.xsh` still checks with 53 errors
+  (`check.unknown-method` 24, `check.type-mismatch` 12,
+  `check.unresolved-name` 11, `check.unresolved-call` 6), all in those missing
+  stdlib members; no evaluator-side library was added.
+- `fs_root_readlink_result.xsh` likewise needs `fs.tempdir/mkdir/symlink/write`
+  and `readlink_result` record/Result/Option semantics; not implemented here.
+- `run` command execution and process hosting (X12a); showcase tests using
+  `run.text` only have checker typing so far.
+- The rebased lane carries the D10 parser families (records, lists, match,
+  run), statement match-arm progress guard, enum backing-type/variant-value
+  parsing, and proc Result/generic/bare-return inference. Remaining parser
+  surface is still the largest single refusal bucket
+  (`refused/parse.unexpected-token` 11,798 tests); next vertical slices should
+  start from the nearest-to-passing native files rather than adding
+  parser-only constructs.
+
+## Reproduce
+
+Run from the repository's integration worktree; `REPO` is the repository root
+(its frozen reference source tree lives at `$REPO/.work/xsh-ref`).
 
 ```sh
-sh bootstrap/buildlib-tasks build.xsh run apps/build
-# dev-store HIT c580e06dc39b6550c04071477f3f0db493c24fd50b55a7bf7194e15fa868c770
-# stage4 build bxsh.main / bxsht.main rc=0
-```
-
-Oracle verification against the pinned Rust XSH reference (`.work/ref` in the main checkout),
-regenerating sanitized receipts:
-
-```sh
-python3 scripts/oracle.py record-reference --selection apps/bxsh/parity/x10-selection.tsv \
-  --reference-dir .work/ref --receipt-dir receipts/TRF-21/reference \
-  --scratch .work/oracle-x10-rec-scratch \
+REPO="$(pwd)"
+python3 scripts/oracle.py record-reference \
+  --selection apps/bxsh/parity/x10-selection.tsv --reference-dir .work/ref \
+  --receipt-dir receipts/TRF-21/reference --scratch .work/verify/scratch-r \
   --build-record receipts/oracle/build/reference-build.json \
   --out receipts/TRF-21/reference-set.json --sanitize-receipts
-# {"out": "receipts/TRF-21/reference-set.json", "cases": 9}
-
-python3 scripts/oracle.py verify --selection apps/bxsh/parity/x10-selection.tsv \
-  --reference-dir .work/ref --candidate-dir <WT>/.work/chain/out \
+python3 scripts/oracle.py verify \
+  --selection apps/bxsh/parity/x10-selection.tsv \
+  --reference-dir .work/ref --candidate-dir .work/chain/out \
   --reference-record receipts/TRF-21/reference-set.json \
   --build-record receipts/oracle/build/reference-build.json \
-  --receipt-dir receipts/TRF-21/verify --scratch .work/oracle-x10-ver-scratch \
-  --out receipts/TRF-21/verify.json --sanitize-receipts
-# {"pass": true, "problems": [], "verdicts": {"match": 9}, "warnings": []}
+  --receipt-dir receipts/TRF-21/verify --out receipts/TRF-21/verify.json \
+  --sanitize-receipts
+python3 scripts/frontier.py run \
+  --candidate .work/chain/out/xsht --candidate-xsh .work/chain/out/xsh \
+  --source "$REPO/.work/xsh-ref" \
+  --jobs 1 --timeout 10 --memory-mb 512 \
+  --file tests/xsh/callable-map.xsh \
+  --file tests/xsh/generic-proc-bare-returns.xsh \
+  --file tests/xsh/assertion-report-message.xsh \
+  --file tests/xsh/full-inference-signal-iteration.xsh \
+  --out-dir .work/frontier-x10-files
 
-python3 scripts/oracle.py verify --reference-dir .work/ref \
-  --candidate-dir <WT>/.work/chain/out \
-  --reference-record apps/bxsh/compat/reference/reference-set.json \
-  --build-record receipts/oracle/build/reference-build.json \
-  --receipt-dir .work/oracle-s1-a0 --scratch .work/oracle-s1-a0-scratch \
-  --out .work/oracle-s1-a0.json
-# {"pass": true, "problems": [], "verdicts": {"match": 7}, "warnings": []}
+# Complete bounded frontier sweep (two runs required for a ratchet):
+python3 scripts/frontier.py run \
+  --candidate .work/chain/out/xsht --candidate-xsh .work/chain/out/xsh \
+  --source "$REPO/.work/xsh-ref" \
+  --reference-dir apps/bxsh/compat/reference/native \
+  --baseline apps/bxsh/compat/frontier/baseline.json \
+  --jobs 2 --timeout 10 --memory-mb 512 --out-dir .work/frontier-run
 ```
-
-Negative controls (all reject on the candidate with exit 2 and match the
-pinned reference, no hang, no silent pass): `x10-escape-reject` and
-`x10-escape-reject-fstring` (`lex.invalid-escape` before a multi-byte scalar);
-`x10-const-duplicate-reject` (`check.duplicate-name`); `x10-unresolved-name-reject`
-(`check.unresolved-name`); `x10-bare-print-ident-reject` (`check.bare-print-ident`
-with help); `x10-unknown-method-reject` (`check.unknown-method` with label);
-`x10-literal-display-reject` (`check.display-conversion`).
-
-## Frontier evidence
-
-Full native compatibility sweep on this candidate (`scripts/frontier.py run`,
-`--timeout 10 --jobs 12`, frozen source `.work/xsh-ref`, 17,829 native test
-bodies) measured the updated first-cause distribution; see the captain's
-campaign record for the summary. A 24-file / 510-test probe showed zero
-regressions against `apps/bxsh/compat/frontier/baseline.json` on the same
-tests: the 359 tests whose verdict changed were previously
-`error/trap-requires_violation` at `std.text.push_byte` during lexing (they
-never reached the parser on `main`) and now reach the parser, exposing missing
-parser features (inline record types, two-argument `assert`, default
-parameters, leading-`+` continuation lines). Those are the next vertical
-targets, not regressions.
-
-## Files changed
-
-`apps/bxsh/src/{lexer,parser,checker,core,lower,ir,evaluator,value}.blood`,
-`apps/bxsh/parity/x10-selection.tsv`, `apps/bxsh/parity/cases/x10-*/main.xsh`,
-`receipts/TRF-21/*`.
-
-## Unsupported / deferred / gaps
-
-- Not in this slice: record/enum declarations, lists/comprehensions, `match`,
-  `run.*` and the rest of the D10 parser families (`579d1d2`, held on
-  `lane/x10` pending an `NK_SLICE` child-list trap fix).
-- Stdlib method backing (`split`, `lines`, `fields`, regex, json, env, fs,
-  process) is refused/unsupported until X12a (TRF-23) as steered.
-- D10 (TRF-30) is not yet run: it waits on TRF-23 and TRF-27.
-- No Linux/musl/ELF qualification; macOS arm64 only.
