@@ -187,15 +187,6 @@ Transfusion campaign backlog (macOS arm64 pass, 2026-12-22). Tickets mirror docs
 - **Effort:** L
 - **Blocked by:** TRF-22, TRF-24, TRF-25, TRF-26, TRF-28, TRF-29, TRF-30
 
-### TRF-32 · P2 · P10 startup/preparation/runtime attribution and matched benchmarks
-
-- **Area:** Campaign P10
-- **Where:** benchmarks/, docs/performance.md, receipts/P10/
-- **Problem:** No macOS arm64 baseline or attribution exists for startup, preparation, runtime or representative operations.
-- **Recommendation:** Establish cold/warm wall/CPU, peak RSS, allocations, artifact size and p50/p95 from raw alternating samples on an isolated native host against Rust XSH at compatible pins; attribute preparation stages before optimizing stable kernels; compare cache-disabled results and record no-regression evidence.
-- **Fix with:** make-it-fast
-- **Effort:** L
-
 ### TRF-19 · P3 · L17a terminal/PTY and identity contracts (Linux/ELF parts deferred)
 
 - **Area:** Campaign L17a
