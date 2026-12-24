@@ -234,12 +234,3 @@ Transfusion campaign backlog (macOS arm64 pass, 2026-12-22). Tickets mirror docs
 - **Fix with:** architect
 - **Effort:** L
 
-### TRF-36 · P3 · T03b harness self-test normalizer control is checkout-directory-name coupled
-
-- **Area:** Campaign T03b harness
-- **Where:** scripts/target_native.py
-- **Problem:** The native negative-control self-test `normalizer/host-paths-redacted` hardcodes the sample path `.work/t03b/na…` and expects `<lane-scratch>/na`, while `<lane-scratch>` is substituted for `<REPO_ROOT>/.work/<REPO_ROOT.name>`. It passes in a worktree named `t03b` but fails in any fresh worktree with another name (observed 11/12 during PR #1 fresh-worktree validation at d96fa22). The native verify gate is unaffected.
-- **Recommendation:** Build the sample from the actual worktree/scratch root rather than a hardcoded `.work/t03b` literal, then rerun `python3 scripts/target_native.py self-test --root tests/xsh` in a fresh worktree named other than t03b and expect 12/12 pass. Do not alter recorded reference outcomes or receipts.
-- **Fix with:** root-cause
-- **Effort:** S
-
