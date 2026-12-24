@@ -781,7 +781,25 @@ case "$step" in
                 die "dev-store: entry failed verification after sealing: $dev_entry"
             fi
         fi
-        apps_build_with "$dev_entry/stage4" "$dev_entry/std-store"
+        # Never hand the sealed entry's std-store to the compiler: Blood hardlinks
+        # std-store packs into its per-worktree k2-cache and chmods the linked pack
+        # inodes writable, which would mutate a sealed entry and invalidate it after
+        # the first build. Stage a fresh per-worktree copy and pass only that copy
+        # (BLOOD_STD_STORE); re-verify the sealed entry after the build.
+        dev_std_copy=$chain/dev-std-store
+        if [ -e "$dev_std_copy" ] || [ -L "$dev_std_copy" ]; then
+            chmod -R u+w "$dev_std_copy" 2>/dev/null || true
+            rm -rf -- "$dev_std_copy" || die "dev-store: cannot reset std-store copy $dev_std_copy"
+        fi
+        mkdir -p -- "$dev_std_copy" || die "dev-store: cannot create std-store copy $dev_std_copy"
+        cp -R "$dev_entry/std-store/." "$dev_std_copy/" ||
+            die "dev-store: cannot copy sealed std-store to $dev_std_copy"
+        printf 'dev-store\tstd-copy\t%s\n' "$dev_std_copy" >> "$log"
+        apps_build_with "$dev_entry/stage4" "$dev_std_copy"
+        if ! dev_verify_entry "$dev_entry" "$dev_identity_hash"; then
+            die "dev-store: sealed entry changed during build: $dev_entry"
+        fi
+        printf 'dev-store\tpost-build-verify\tOK\t%s\n' "$dev_entry" >> "$log"
         dev_total_elapsed=$(( $(date +%s) - dev_started ))
         printf 'dev-apps-build\ttotal_elapsed=%ss\n' "$dev_total_elapsed" >> "$log"
         say "dev-apps-build: total elapsed ${dev_total_elapsed}s"

@@ -84,6 +84,14 @@ identity input or symlink falls back to the full chain in the per-worktree `.wor
 the newly built artifacts against the same pinned digests, and seals the verified stage4 and
 std-store into the store with read-only permissions and an identity record.
 
+The sealed entry is never handed to the compiler directly: Blood hardlinks std-store packs into
+its per-worktree `k2-cache` and chmods the linked pack inodes writable, which would mutate a sealed
+entry and make the next verification fail. `dev-apps-build` copies the verified entry's std-store
+to the per-worktree `.work/chain/dev-std-store`, passes only that staged copy as
+`BLOOD_STD_STORE`, and re-verifies the sealed entry after the build (failing loudly if it
+changed). Lane check/test runs must also use `.work/chain/dev-std-store` (or their own copy),
+never the sealed entry's `std-store` path.
+
 | Variable | Meaning |
 | --- | --- |
 | `TRANSFUSION_DEV_STORE` | Absolute store path override; default is `<common-checkout>/.work/cache/devbuild`, resolved with `git rev-parse --git-common-dir` so linked worktrees of one clone share a verified compiler |
@@ -148,10 +156,11 @@ test staged libraries with the verified compiler after `apps/build`:
 ```sh
 export TRANSFUSION_CACHE=<common-checkout>/.work/cache   # linked worktrees only
 ENTRY=$(awk '$1 == "dev-store" && $2 == "HIT" { print $3 }' .work/chain/logs/dev-apps-build.log | tail -n 1)
+STD_STORE="$PWD/.work/chain/dev-std-store"   # writable per-worktree copy; never the sealed entry
 DB="$PWD/.work/chain/db-libs-check"
-(cd .work/chain/apps-ws && env BLOOD_STD_STORE="$ENTRY/std-store" BLOOD_OBJ_CACHE=0 \
+(cd .work/chain/apps-ws && env BLOOD_STD_STORE="$STD_STORE" BLOOD_OBJ_CACHE=0 \
     "$ENTRY/stage4" --db "$DB" --json check)
-(cd .work/chain/apps-ws && env BLOOD_STD_STORE="$ENTRY/std-store" BLOOD_OBJ_CACHE=0 \
+(cd .work/chain/apps-ws && env BLOOD_STD_STORE="$STD_STORE" BLOOD_OBJ_CACHE=0 \
     "$ENTRY/stage4" --db "$DB" --json test <libname>)
 ```
 
