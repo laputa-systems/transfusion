@@ -1,0 +1,2421 @@
+/// Style sheet parser: rules, selectors and values, parsed once into flat `Decl`s.
+///
+/// Functions take the text they read as `css` plus `base`, the text-space offset of `css[0]`, so ranges
+/// they keep stay valid for `text_of`.
+namespace bpdf
+
+pub const D_LEN: u8 = 1
+pub const D_KW: u8 = 2
+pub const D_NUM: u8 = 3
+pub const D_COLOR: u8 = 4
+pub const D_RAW: u8 = 5
+pub const D_IDX: u8 = 6
+pub const D_VAR: u8 = 7
+pub const D_SPAN: u8 = 8
+/// Text `a..a + b` holds something that is left out, which changes property `c`.
+pub const D_MISSING: u8 = 9
+
+pub const S_TAG: u8 = 1
+pub const S_CLASS: u8 = 2
+pub const S_ID: u8 = 3
+pub const S_ATTR: u8 = 4
+pub const S_PRED: u8 = 5
+pub const S_NOT: u8 = 6
+pub const S_IS: u8 = 7
+pub const S_ANY: u8 = 8
+pub const S_NEVER: u8 = 9
+pub const S_ROOT: u8 = 10
+pub const S_CHECKED: u8 = 11
+
+/// Relation of a compound to the one on its right.
+pub const C_DESC: u8 = 1
+pub const C_CHILD: u8 = 2
+pub const C_NEXT: u8 = 3
+pub const C_LATER: u8 = 4
+
+pub const PR_CHILD: u8 = 1
+pub const PR_LAST: u8 = 2
+pub const PR_TYPE: u8 = 3
+pub const PR_LAST_TYPE: u8 = 4
+pub const PR_EMPTY: u8 = 5
+pub const PR_HAS: u8 = 6
+
+/// One parsed component value; `kind` 0 means "not understood".
+@derive(Copy)
+pub struct Val {
+    pub kind: u8
+    pub a: i32
+    pub b: i32
+    pub c: i32
+    pub d: i32
+    pub ch: i32 = 0
+}
+
+pub const NOVAL: Val = Val { kind: 0, a: 0, b: 0, c: 0, d: 0 }
+
+/// A length in 1/1024 px, the unit of every parsed length (font sizes need more than 1/64).
+fn len_val(px: i32) -> Val { val(D_LEN, px, 0) }
+
+/// Where no element is at hand: 1/64 px with `em` and `rem` at 16px.
+fn abs64(v: Val) -> i32 { clamp64((v.a.to_i64() + (v.c.to_i64() + v.d.to_i64()) * 16384 / 10000) / 16) }
+fn kw_val(k: u8) -> Val { val(D_KW, k.to_i32(), 0) }
+
+pub fn Val.is_kw(v: Val, k: u8) -> bool { v.kind == D_KW && v.a == k.to_i32() }
+
+// ── scanning ────────────────────────────────────────────────────────────────
+
+/// Skips white space and comments.
+fn skip_ws(css: [u8], mut i: u64, to: u64) {
+    while i < to {
+        if is_space(css[i]) {
+            i += 1
+        } else if css[i] == '/' && i + 1 < to && css[i + 1] == '*' {
+            i += 2
+            while i + 1 < to && !(css[i] == '*' && css[i + 1] == '/') { i += 1 }
+            i = if i + 2 <= to { i + 2 } else { to }
+        } else {
+            return
+        }
+    }
+}
+
+/// First offset at or after `i` outside strings, comments and brackets where `css` has one of the two stop
+/// bytes, or `to`.
+fn find_top(css: [u8], i: u64, to: u64, stop: u8, stop2: u8) -> u64 {
+    let at = i
+    let depth: i32 = 0
+    while at < to {
+        let c = css[at]
+        if is_alpha(c) {
+            at += 1
+            continue
+        }
+        if depth == 0 && (c == stop || c == stop2) { return at }
+        if c == '"' || c == '\'' {
+            at += 1
+            while at < to && css[at] != c {
+                if css[at] == '\\' { at += 1 }
+                at += 1
+            }
+        } else if c == '(' || c == '[' || c == '{' {
+            depth += 1
+        } else if c == ')' || c == ']' || c == '}' {
+            if depth > 0 { depth -= 1 }
+        } else if c == '\\' {
+            at += 1
+        } else if c == '/' && at + 1 < to && css[at + 1] == '*' {
+            skip_ws(css, mut at, to)
+            continue
+        }
+        at += 1
+    }
+    to
+}
+
+/// The next component of a value: a word, a function with its arguments, a string, `,` or `/`.
+fn next_part(css: [u8], mut i: u64, to: u64) -> (u64, u64) {
+    skip_ws(css, mut i, to)
+    let a = i
+    if i >= to { return (a, a) }
+    if css[i] == ',' || css[i] == '/' {
+        i += 1
+        return (a, i)
+    }
+    while i < to {
+        let c = css[i]
+        if is_space(c) || c == ',' || c == '/' { break }
+        if c == '(' {
+            i = find_top(css, i + 1, to, ')', ')')
+            if i < to { i += 1 }
+            // `calc(1px)red` are two values.
+            break
+        } else if c == '"' || c == '\'' {
+            i += 1
+            while i < to && css[i] != c {
+                if css[i] == '\\' { i += 1 }
+                i += 1
+            }
+            if i < to { i += 1 } else { i = to }
+        } else {
+            i += 1
+        }
+    }
+    (a, i)
+}
+
+/// Reads a decimal number times 10000. `i` does not move when there is none.
+pub fn number(css: [u8], mut i: u64, to: u64) -> i64 {
+    let s = i
+    let neg = false
+    if i < to && (css[i] == '-' || css[i] == '+') {
+        neg = css[i] == '-'
+        i += 1
+    }
+    let v: i64 = 0
+    let digits: u64 = 0
+    while i < to && is_digit(css[i]) {
+        if v < 100000000000 { v = v * 10 + (css[i] - '0').to_i64() }
+        i += 1
+        digits += 1
+    }
+    v *= 10000
+    if i + 1 < to && css[i] == '.' && is_digit(css[i + 1]) {
+        i += 1
+        let unit: i64 = 1000
+        while i < to && is_digit(css[i]) {
+            v += (css[i] - '0').to_i64() * unit
+            unit /= 10
+            i += 1
+            digits += 1
+        }
+    }
+    if digits == 0 {
+        i = s
+        return 0
+    }
+    // Exponents, as in `1e3`; `1em` is not one.
+    if i + 1 < to && (css[i] | 32) == 'e' && (is_digit(css[i + 1]) || ((css[i + 1] == '-' || css[i + 1] == '+') && i + 2 < to && is_digit(css[i + 2]))) {
+        let down = css[i + 1] == '-'
+        i += if is_digit(css[i + 1]) { 1 } else { 2 }
+        let n: u64 = 0
+        while i < to && is_digit(css[i]) {
+            if n < 100 { n = n * 10 + (css[i] - '0').to_u64() }
+            i += 1
+        }
+        for _k in 0..n {
+            if down { v /= 10 } else if v < 100000000000000 { v *= 10 }
+        }
+    }
+    if v > 100000000000 { v = 100000000000 }
+    if neg { 0 - v } else { v }
+}
+
+const UNITS_H: [u32; 10] = [H_PX, H_PT, H_IN, H_CM, H_MM, H_Q, H_PC, H_DEG, H_TURN, H_RAD]
+const UNITS_M: [i32; 10] = [1024, 4096, 98304, 9830400, 983040, 245760, 16384, 1, 360, 572958]
+const UNITS_D: [i32; 10] = [10000, 30000, 10000, 2540000, 2540000, 2540000, 10000, 1, 1, 10000]
+
+/// A number with a unit at `css[a..b]`, as a length, percentage or plain number.
+fn dimension(e: Engine, css: [u8], a: u64, b: u64) -> Val {
+    let i = a
+    let v = number(css, mut i, b)
+    if i == a { return NOVAL }
+    if i == b { return val(D_NUM, clamp64(v), 0) }
+    if css[i] == '%' && i + 1 == b { return val(D_LEN, 0, clamp64(v / 10)) }
+    let u = hash_ci(css[i..b])
+    for k in 0..10u64 {
+        if UNITS_H[k] == u {
+            let r = clamp64(v * UNITS_M[k].to_i64() / UNITS_D[k].to_i64())
+            return if k < 7 { len_val(r) } else { val(D_NUM, r, 1) }
+        }
+    }
+    let vp: i32 = match u {
+        H_VW | H_DVW | H_SVW | H_LVW => e.opts.w,
+        H_VH | H_DVH | H_SVH | H_LVH => e.opts.h,
+        H_VMIN => imin(e.opts.w, e.opts.h),
+        H_VMAX => imax(e.opts.w, e.opts.h),
+        _ => -1,
+    }
+    if vp >= 0 { return len_val(clamp64(v * vp.to_i64() / 62500)) }
+    match u {
+        H_EM => Val { kind: D_LEN, a: 0, b: 0, c: clamp64(v), d: 0 },
+        H_REM => Val { kind: D_LEN, a: 0, b: 0, c: 0, d: clamp64(v) },
+        H_CH => Val { kind: D_LEN, a: 0, b: 0, c: 0, d: 0, ch: clamp64(v) },
+        H_EX => Val { kind: D_LEN, a: 0, b: 0, c: clamp64(v / 2), d: 0 },
+        H_LH => Val { kind: D_LEN, a: 0, b: 0, c: clamp64(v * 12 / 10), d: 0 },
+        H_FR => val(D_NUM, clamp64(v), 2),
+        _ => NOVAL,
+    }
+}
+
+// ── calc() ──────────────────────────────────────────────────────────────────
+
+fn lin(v: Val, f: i64, d: i64) -> Val {
+    Val {
+        kind: v.kind, a: clamp64(v.a.to_i64() * f / d), b: clamp64(v.b.to_i64() * f / d),
+        c: clamp64(v.c.to_i64() * f / d), d: clamp64(v.d.to_i64() * f / d), ch: clamp64(v.ch.to_i64() * f / d),
+    }
+}
+
+/// `x + y * sign`; numbers only add to numbers and lengths to lengths (a bare 0 fits both).
+fn add_vals(x: Val, y: Val, sign: i64) -> Val {
+    let kind = if x.kind == y.kind { x.kind } else if x.kind == D_NUM && x.a == 0 { y.kind } else if y.kind == D_NUM && y.a == 0 { x.kind } else { 0 }
+    Val {
+        kind, a: clamp64(x.a.to_i64() + y.a.to_i64() * sign), b: clamp64(x.b.to_i64() + y.b.to_i64() * sign),
+        c: clamp64(x.c.to_i64() + y.c.to_i64() * sign), d: clamp64(x.d.to_i64() + y.d.to_i64() * sign),
+        ch: clamp64(x.ch.to_i64() + y.ch.to_i64() * sign),
+    }
+}
+
+fn calc_sum(e: Engine, css: [u8], mut i: u64, to: u64, depth: u32) -> Val {
+    let acc = calc_product(e, css, mut i, to, depth)
+    loop {
+        skip_ws(css, mut i, to)
+        if i >= to || (css[i] != '+' && css[i] != '-') { break }
+        let sign: i64 = if css[i] == '-' { -1 } else { 1 }
+        i += 1
+        let r = calc_product(e, css, mut i, to, depth)
+        acc = add_vals(acc, r, sign)
+    }
+    acc
+}
+
+fn calc_product(e: Engine, css: [u8], mut i: u64, to: u64, depth: u32) -> Val {
+    let acc = calc_unit(e, css, mut i, to, depth)
+    loop {
+        skip_ws(css, mut i, to)
+        if i >= to || (css[i] != '*' && css[i] != '/') { break }
+        let div = css[i] == '/'
+        i += 1
+        let r = calc_unit(e, css, mut i, to, depth)
+        if r.kind == 0 || acc.kind == 0 { return NOVAL }
+        if div {
+            if r.kind != D_NUM || r.a == 0 { return NOVAL }
+            acc = lin(acc, 10000, r.a.to_i64())
+        } else if r.kind == D_NUM {
+            acc = lin(acc, r.a.to_i64(), 10000)
+        } else if acc.kind == D_NUM {
+            acc = lin(r, acc.a.to_i64(), 10000)
+        } else {
+            return NOVAL
+        }
+    }
+    acc
+}
+
+fn calc_unit(e: Engine, css: [u8], mut i: u64, to: u64, depth: u32) -> Val {
+    skip_ws(css, mut i, to)
+    if i >= to || depth > 16 { return NOVAL }
+    if css[i] == '(' {
+        let end = find_top(css, i + 1, to, ')', ')')
+        let k = i + 1
+        let v = calc_sum(e, css, mut k, end, depth + 1)
+        i = if end < to { end + 1 } else { to }
+        return v
+    }
+    let a = i
+    if is_alpha(css[i]) || (css[i] == '-' && i + 1 < to && is_alpha(css[i + 1])) {
+        while i < to && css[i] != '(' && !is_space(css[i]) { i += 1 }
+        let name = hash_ci(css[a..i])
+        if i >= to || css[i] != '(' { return NOVAL }
+        let end = find_top(css, i + 1, to, ')', ')')
+        let v = math_fn(e, css, name, i + 1, end, depth + 1)
+        i = if end < to { end + 1 } else { to }
+        return v
+    }
+    let j = a
+    let _v = number(css, mut j, to)
+    if j == a {
+        i = to
+        return NOVAL
+    }
+    while j < to && (is_alpha(css[j]) || css[j] == '%') { j += 1 }
+    i = j
+    dimension(e, css, a, j)
+}
+
+/// A length in 1/1024 px to compare it with others, as if fonts were 16px and percentages of the page.
+fn rough(e: Engine, v: Val) -> i64 { v.a.to_i64() + (v.c.to_i64() + v.d.to_i64() + v.ch.to_i64() / 2) * 16384 / 10000 + v.b.to_i64() * e.opts.w.to_i64() / 6250 }
+
+fn math_fn(e: Engine, css: [u8], name: u32, a: u64, b: u64, depth: u32) -> Val {
+    let i = a
+    if name == H_CALC || name == H_WEBKIT_CALC { return calc_sum(e, css, mut i, b, depth) }
+    if name != H_MIN && name != H_MAX && name != H_CLAMP { return NOVAL }
+    let vs: [Val; 3] = [NOVAL, NOVAL, NOVAL]
+    let n: u64 = 0
+    while i < b {
+        let end = find_top(css, i, b, ',', ',')
+        let v = calc_sum(e, css, mut i, end, depth)
+        if v.kind == 0 || n > 0 && v.kind != vs[0].kind { return NOVAL }
+        i = end + 1
+        if name == H_CLAMP {
+            if n < 3 { vs[n] = v }
+            n += 1
+        } else if n == 0 {
+            vs[0] = v
+            n = 1
+        } else {
+            if (rough(e, v) > rough(e, vs[0])) == (name == H_MAX) { vs[0] = v }
+        }
+    }
+    if name == H_CLAMP {
+        if n != 3 { return NOVAL }
+        let mid = rough(e, vs[1])
+        return if mid < rough(e, vs[0]) { vs[0] } else if mid > rough(e, vs[2]) { vs[2] } else { vs[1] }
+    }
+    if n == 0 { NOVAL } else { vs[0] }
+}
+
+// ── colours ─────────────────────────────────────────────────────────────────
+
+fn hex_digit(c: u8) -> u32 {
+    if is_digit(c) { return (c - '0').to_u32() }
+    let l: u8 = c | 32
+    if l >= 'a' && l <= 'f' { (l - 'a').to_u32() + 10 } else { 256 }
+}
+
+fn color_val(rgba: u32) -> Val { val(D_COLOR, rgba.to_i32(), 0) }
+
+/// A colour from channels where 255 is 2550000.
+fn rgb3(r: i64, g: i64, bl: i64, al: u32) -> Val { color_val((unit255(r) << 24) | (unit255(g) << 16) | (unit255(bl) << 8) | al) }
+
+fn unit255(v: i64) -> u32 {
+    let r = (v + 5000) / 10000
+    if r < 0 { 0 } else if r > 255 { 255 } else { r.to_u32() }
+}
+
+/// One channel of `rgb()`; `pct_of` is what 100% means, times 10000.
+fn channel(css: [u8], mut i: u64, to: u64, pct_of: i64) -> i64 {
+    while i < to && (is_space(css[i]) || css[i] == ',' || css[i] == '/') { i += 1 }
+    let s = i
+    let v = number(css, mut i, to)
+    if i < to && css[i] == '%' {
+        i += 1
+        return v * (pct_of / 100) / 10000
+    }
+    while i < to && is_alpha(css[i]) { i += 1 }
+    if i == s { i += 1 }
+    v
+}
+
+fn hsl(h0: i64, s: i64, l: i64) -> (i64, i64, i64) {
+    // h in degrees * 10000, s and l in 0..=10000.
+    let h = ((h0 % 3600000) + 3600000) % 3600000
+    let q = if l < 5000 { l * (10000 + s) / 10000 } else { l + s - l * s / 10000 }
+    let p = 2 * l - q
+    (hue(p, q, h + 1200000), hue(p, q, h), hue(p, q, h - 1200000))
+}
+
+fn hue(p: i64, q: i64, t0: i64) -> i64 {
+    let t = ((t0 % 3600000) + 3600000) % 3600000
+    let v = if t < 600000 { p + (q - p) * t / 600000 } else if t < 1800000 { q } else if t < 2400000 { p + (q - p) * (2400000 - t) / 600000 } else { p }
+    v * 255
+}
+
+/// `x` to the power of 1 / 2.4, for 0 < x < 2.
+fn pow24(x: f64) -> f64 {
+    let q = std.f64.sqrt(std.f64.sqrt(x))
+    // Cube root of q by Newton's method.
+    let y = 0.5 + q / 2.0
+    for _k in 0..4 { y = (2.0 * y + q / (y * y)) / 3.0 }
+    q * y * y
+}
+
+fn gamma(x: f64) -> u32 {
+    let v = if x <= 0.0031308 { x * 12.92 } else { 1.055 * pow24(x) - 0.055 }
+    let r = v * 255.0 + 0.5
+    if r < 0.0 { 0 } else if r > 255.0 { 255 } else { r.to_u32() }
+}
+
+/// OKLab to packed sRGB, clipped to the gamut.
+fn oklab(l: f64, a: f64, b: f64, alpha: u32) -> u32 {
+    let x = l + 0.3963377774 * a + 0.2158037573 * b
+    let y = l - 0.1055613458 * a - 0.0638541728 * b
+    let z = l - 0.0894841775 * a - 1.2914855480 * b
+    let l3 = x * x * x
+    let m3 = y * y * y
+    let s3 = z * z * z
+    let r = 4.0767416621 * l3 - 3.3077115913 * m3 + 0.2309699292 * s3
+    let g = -1.2684380046 * l3 + 2.6097574011 * m3 - 0.3413193965 * s3
+    let bl = -0.0041960863 * l3 - 0.7034186147 * m3 + 1.7076147010 * s3
+    rgb_of(r, g, bl, alpha)
+}
+
+fn rgb_of(r: f64, g: f64, bl: f64, alpha: u32) -> u32 { (gamma(r) << 24) | (gamma(g) << 16) | (gamma(bl) << 8) | alpha }
+
+/// The inverse of CIE Lab's f, scaled by a white point.
+fn lab_f(t: f64, w: f64) -> f64 { w * (if t > 0.20689655 { t * t * t } else { (116.0 * t - 16.0) / 903.2962963 }) }
+
+/// CIE Lab (D50) to packed sRGB.
+fn lab(l: f64, a: f64, b: f64, alpha: u32) -> u32 {
+    let fy = (l + 16.0) / 116.0
+    let x = lab_f(fy + a / 500.0, 0.96422)
+    let y = lab_f(fy, 1.0)
+    let z = lab_f(fy - b / 200.0, 0.82521)
+    rgb_of(3.1341359569958707 * x - 1.6173863321612538 * y - 0.4906619460083532 * z, -0.978795502912089 * x + 1.916254567259524 * y + 0.03344273116131949 * z, 0.07195537988411677 * x - 0.2289768264158322 * y + 1.405386058324125 * z, alpha)
+}
+
+/// `color-mix(in <space>, c1 p1, c2 p2)`, mixed in sRGB.
+fn color_mix(e: Engine, css: [u8], a: u64, b: u64) -> Val {
+    let i = find_top(css, a, b, ',', ',') + 1
+    let c: [u32; 2] = [0, 0]
+    let p: [i32; 2] = [-1, -1]
+    for k in 0..2u64 {
+        let end = find_top(css, i, b, ',', ',')
+        while goes_on(css, mut i, end) {
+            let v = next_val(e, css, 0, mut i, end)
+            if v.kind == D_COLOR && v.b == 0 { c[k] = v.a.to_u32() } else if v.kind == D_LEN && v.b >= 0 { p[k] = v.b } else { return NOVAL }
+        }
+        i = end + 1
+    }
+    let p0 = if p[0] >= 0 { p[0] } else if p[1] >= 0 { 100000 - p[1] } else { 50000 }
+    let p1 = if p[1] >= 0 { p[1] } else { 100000 - p0 }
+    if p0 + p1 <= 0 { return NOVAL }
+    color_val(blend(c[0], c[1], p0, p1, imax(p0 + p1, 100000)))
+}
+
+/// `p0` parts of colour `c0` and `p1` of `c1` out of `scale`, mixed premultiplied.
+fn blend(c0: u32, c1: u32, p0: i32, p1: i32, scale0: i32) -> u32 {
+    let scale = scale0.to_i64()
+    let a0 = (c0 & 255).to_i64() * p0.to_i64()
+    let a1 = (c1 & 255).to_i64() * p1.to_i64()
+    let at = a0 + a1
+    let out: u32 = 0
+    for k in 0..3u32 {
+        let sh: u32 = 24 - k * 8
+        let x = ((c0 >> sh) & 255).to_i64() * a0 + ((c1 >> sh) & 255).to_i64() * a1
+        let m = if at > 0 { (x + at / 2) / at } else { 0 }
+        out |= m.to_u32() << sh
+    }
+    out | ((at + scale / 2) / scale).to_u32()
+}
+
+fn color_fn(e: Engine, css: [u8], name: u32, a: u64, b: u64) -> Val {
+    // Nested colours call `value` again: a limit on the length keeps that shallow and quick.
+    if b > a + 1000 { return NOVAL }
+    let i = a
+    // `light-dark(a, b)` prints as `a`; a relative colour `rgb(from c ...)` as `c`, whatever the channels say.
+    let (x, y) = next_part(css, mut i, find_top(css, a, b, ',', ','))
+    if name == H_LIGHT_DARK { return value(e, css, 0, x, y) }
+    if hash_ci(css[x..y]) == H_FROM {
+        let c = next_val(e, css, 0, mut i, b)
+        if c.kind == D_COLOR && c.b == 0 {
+            let sl = find_top(css, i, b, '/', '/')
+            if sl < b {
+                let j = sl + 1
+                skip_ws(css, mut j, b)
+                if j < b && (is_digit(css[j]) || css[j] == '.' || css[j] == '+' || css[j] == '-') {
+                    return color_val((c.a.to_u32() & 0xffffff00) | alpha_of(css, mut j, b))
+                }
+            }
+        }
+        // `conic-gradient(from 45deg, ...)` is none.
+        if c.kind == D_COLOR { return c }
+    }
+    // `color(srgb r g b)` keeps `i` after the space's name; every space is read as sRGB.
+    if name != H_COLOR { i = a }
+    match name {
+        H_RGB | H_RGBA | H_COLOR => {
+            let m: i64 = if name == H_COLOR { 255 } else { 1 }
+            let pct: i64 = if name == H_COLOR { 10000 } else { 2550000 }
+            let r = channel(css, mut i, b, pct) * m
+            let g = channel(css, mut i, b, pct) * m
+            let bl = channel(css, mut i, b, pct) * m
+            rgb3(r, g, bl, alpha_of(css, mut i, b))
+        }
+        H_HSL | H_HSLA | H_HWB => {
+            let h = channel(css, mut i, b, 3600000)
+            let s = channel(css, mut i, b, 10000)
+            let l = channel(css, mut i, b, 10000)
+            let al = alpha_of(css, mut i, b)
+            if name != H_HWB {
+                let (r, g, bl) = hsl(h, s, l)
+                return rgb3(r, g, bl, al)
+            }
+            // hwb: a pure hue, mixed with white `s` and black `l`.
+            if s + l > 10000 {
+                s = s * 10000 / (s + l)
+                l = 10000 - s
+            }
+            let (r, g, bl) = hsl(h, 10000, 5000)
+            let f = 10000 - s - l
+            rgb3(r * f / 10000 + s * 255, g * f / 10000 + s * 255, bl * f / 10000 + s * 255, al)
+        }
+        H_OKLCH | H_OKLAB | H_LCH | H_LAB => {
+            let ok = name == H_OKLCH || name == H_OKLAB
+            let l = channel(css, mut i, b, if ok { 10000 } else { 1000000 }).to_f64() / 10000.0
+            let x = channel(css, mut i, b, if ok { 4000 } else if name == H_LAB { 1250000 } else { 1500000 }).to_f64() / 10000.0
+            let y = channel(css, mut i, b, if ok { 4000 } else { 1250000 }).to_f64() / 10000.0
+            let al = alpha_of(css, mut i, b)
+            if name == H_OKLCH || name == H_LCH {
+                let (sn, cs) = sin_cos(y * 0.017453292519943295)
+                y = x * sn
+                x = x * cs
+            }
+            color_val(if ok { oklab(l, x, y, al) } else { lab(l, x, y, al) })
+        }
+        H_COLOR_MIX => color_mix(e, css, a, b),
+        _ => NOVAL,
+    }
+}
+
+fn alpha_of(css: [u8], mut i: u64, to: u64) -> u32 {
+    while i < to && (is_space(css[i]) || css[i] == ',' || css[i] == '/') { i += 1 }
+    if i >= to { return 255 }
+    unit255(channel(css, mut i, to, 10000) * 255)
+}
+
+fn hex_color(css: [u8], a: u64, b: u64) -> Val {
+    let n = b - a
+    if n != 3 && n != 4 && n != 6 && n != 8 { return NOVAL }
+    let v: u32 = 0
+    for i in a..b {
+        let d = hex_digit(css[i])
+        if d > 15 { return NOVAL }
+        v = (v << 4) | d
+        if n < 5 { v = (v << 4) | d }
+    }
+    color_val(if n == 3 || n == 6 { (v << 8) | 255 } else { v })
+}
+
+/// Narrows `css[a..b]`, what stands in an `image-set()`, to the address of the image that Chromium prints: the one with the
+/// lowest resolution. Of those that differ in `type()` it is the last, since AVIF and WebP, which can't be read, come first.
+fn pick_set(css: [u8], mut a: u64, mut b: u64) -> i32 {
+    let i = a
+    let to = b
+    let best: i64 = 1000000000000
+    while i < to {
+        let end = find_top(css, i, to, ',', ',')
+        let (x, y) = next_part(css, mut i, end)
+        while i < end && !is_digit(css[i]) { i += 1 }
+        let v = if i < end { number(css, mut i, end) } else { 10000 }
+        // So many are `dpi`.
+        if v > 480000 { v /= 96 }
+        if v <= best {
+            best = v
+            a = x
+            b = y
+        }
+        i = end + 1
+    }
+    if css[b - 1] == ')' {
+        b -= 1
+        a = min(b, seek(css, a, b, '(') + 1)
+    }
+    (best / 1000).to_i32()
+}
+
+/// Parses one component value at `css[a..b]`.
+pub fn value(e: Engine, css: [u8], base: u32, a: u64, b: u64) -> Val {
+    if a >= b { return NOVAL }
+    let c = css[a]
+    if c == '#' { return hex_color(css, a + 1, b) }
+    if is_digit(c) || c == '.' || ((c == '-' || c == '+') && a + 1 < b && (is_digit(css[a + 1]) || css[a + 1] == '.')) { return dimension(e, css, a, b) }
+    if css[b - 1] == ')' {
+        let i = a
+        while css[i] != '(' && i < b - 1 { i += 1 }
+        if css[i] != '(' { return NOVAL }
+        let name = hash_ci(css[a..i])
+        let set = name == H_IMAGE_SET || name == H_WEBKIT_IMAGE_SET
+        if name == H_URL || set {
+            let from = i + 1
+            let to = b - 1
+            let res = if set { pick_set(css, mut from, mut to) } else { 0 }
+            let (x, y) = trim_range(css, from.to_u32(), to.to_u32())
+            if y > x + 1 && (css[x.to_u64()] == '"' || css[x.to_u64()] == '\'') {
+                x += 1
+                y -= 1
+            }
+            return Val { kind: D_SPAN, a: (base + x).to_i32(), b: (y - x).to_i32(), c: res, d: 0 }
+        }
+        let m = math_fn(e, css, name, i + 1, b - 1, 0)
+        if m.kind != 0 { return m }
+        return color_fn(e, css, name, i + 1, b - 1)
+    }
+    let h = hash_ci(css[a..b])
+    let k = find_hash(KW_HASH, h)
+    if k != NONE {
+        let id = KW_ID[k.to_u64()]
+        if id == K_TRANSPARENT { return color_val(0) }
+        if id == K_CURRENTCOLOR { return val(D_COLOR, 0, 1) }
+        return kw_val(id)
+    }
+    let q = find_hash(COLOR_HASH, h)
+    if q != NONE {
+        let j = q.to_u64() * 3
+        return color_val((COLOR_RGB[j].to_u32() << 24) | (COLOR_RGB[j + 1].to_u32() << 16) | (COLOR_RGB[j + 2].to_u32() << 8) | 255)
+    }
+    NOVAL
+}
+
+// ── declarations ────────────────────────────────────────────────────────────
+
+fn emit2(mut e: Engine, prop: u8, kind: u8, a: i32, b: i32, imp: bool) {
+    emit(mut e, prop, Val { kind, a, b, c: 0, d: 0 }, imp)
+}
+
+fn emit(mut e: Engine, prop: u8, v: Val, imp: bool) {
+    if v.kind == 0 { return }
+    // A bare 0 is a length wherever a length is expected; other numbers without a unit are ignored there.
+    let w = v
+    if v.kind == D_NUM && is_length_prop(prop) {
+        if v.a != 0 { return }
+        w = len_val(0)
+    }
+    push_decl(mut e.decls, Decl { prop, kind: w.kind, important: imp, layer: e.layer, a: w.a, b: w.b, c: w.c, d: w.d, ch: w.ch })
+}
+
+fn is_length_prop(p: u8) -> bool {
+    let i = (p >> 3).to_u64()
+    i < LEN_PROP.len() && ((LEN_PROP[i] >> (p & 7)) & 1) != 0
+}
+
+fn has_var(css: [u8], a: u64, b: u64) -> bool {
+    let i = a
+    while i + 4 <= b {
+        i = seek(css, i, b, 'v')
+        if i + 4 > b { return false }
+        if css[i + 1] == 'a' && css[i + 2] == 'r' && css[i + 3] == '(' { return true }
+        i += 1
+    }
+    false
+}
+
+/// Sets four consecutive longhands starting at `first` from a 1 to 4 value shorthand.
+fn box_values(mut e: Engine, css: [u8], base: u32, first: u8, a: u64, b: u64, imp: bool) {
+    let vs: [Val; 4] = [NOVAL, NOVAL, NOVAL, NOVAL]
+    let n: u64 = 0
+    let i = a
+    while n < 4 {
+        let (x, y) = next_part(css, mut i, b)
+        if x == y || css[x] == '/' { break }
+        vs[n] = value(e, css, base, x, y)
+        if vs[n].kind == 0 { return }
+        n += 1
+    }
+    if n == 0 { return }
+    let r = if n > 1 { vs[1] } else { vs[0] }
+    emit(mut e, first, vs[0], imp)
+    emit(mut e, first + 1, r, imp)
+    emit(mut e, first + 2, if n > 2 { vs[2] } else { vs[0] }, imp)
+    emit(mut e, first + 3, if n > 3 { vs[3] } else { r }, imp)
+}
+
+fn next_val(e: Engine, css: [u8], base: u32, mut i: u64, b: u64) -> Val {
+    let (x, y) = next_part(css, mut i, b)
+    value(e, css, base, x, y)
+}
+
+/// Whether another value follows.
+fn goes_on(css: [u8], mut i: u64, to: u64) -> bool {
+    skip_ws(css, mut i, to)
+    i < to
+}
+
+/// The next value; of an alignment, `safe center` becomes `K_SAFE`, `safe end` becomes `K_UNSAFE`, and `unsafe` goes.
+fn aligned(e: Engine, css: [u8], base: u32, mut i: u64, b: u64) -> Val {
+    let v = next_val(e, css, base, mut i, b)
+    let safe = v.is_kw(K_SAFE)
+    if safe || v.is_kw(K_UNSAFE) {
+        v = next_val(e, css, base, mut i, b)
+        if safe {
+            if v.is_kw(K_CENTER) { v.a = K_SAFE.to_i32() } else if v.is_kw(K_END) || v.is_kw(K_FLEX_END) { v.a = K_UNSAFE.to_i32() }
+        }
+    }
+    v
+}
+
+/// Two longhands from one or two values.
+fn pair_values(mut e: Engine, css: [u8], base: u32, p1: u8, p2: u8, a: u64, b: u64, imp: bool) {
+    let i = a
+    let v = aligned(e, css, base, mut i, b)
+    let w = aligned(e, css, base, mut i, b)
+    emit(mut e, p1, v, imp)
+    emit(mut e, p2, if w.kind == 0 { v } else { w }, imp)
+}
+
+fn is_border_style(k: i32) -> bool { (k >= K_SOLID.to_i32() && k <= K_OUTSET.to_i32()) || k == K_NONE.to_i32() }
+
+/// `border`, `border-top`, ...: width, style and colour in any order, for the sides in `mask`.
+fn border_values(mut e: Engine, css: [u8], base: u32, mask: u32, a: u64, b: u64, imp: bool) {
+    let w = kw_val(K_MEDIUM)
+    let s = kw_val(K_NONE)
+    let c = val(D_COLOR, 0, 1)
+    let i = a
+    while goes_on(css, mut i, b) {
+        let v = next_val(e, css, base, mut i, b)
+        if v.kind == D_COLOR {
+            c = v
+        } else if v.kind == D_LEN || v.kind == D_NUM {
+            w = v
+        } else if v.kind == D_KW && is_border_style(v.a) {
+            s = v
+        } else if v.kind == D_KW {
+            w = v
+        } else {
+            return
+        }
+    }
+    if mask >= 16 {
+        let p = mask.to_u8()
+        emit(mut e, p, w, imp)
+        emit(mut e, p + 1, s, imp)
+        emit(mut e, p + 2, c, imp)
+        return
+    }
+    for k in 0..4u8 {
+        if (mask >> k.to_u32()) % 2 == 1 {
+            emit(mut e, P_BORDER_TOP_WIDTH + k, w, imp)
+            emit(mut e, P_BORDER_TOP_STYLE + k, s, imp)
+            emit(mut e, P_BORDER_TOP_COLOR + k, c, imp)
+        }
+    }
+}
+
+/// Gradients: linear, radial and conic, then those that repeat.
+const GRADIENTS: [u32; 6] = [
+    H_LINEAR_GRADIENT, H_RADIAL_GRADIENT, H_CONIC_GRADIENT, H_REPEATING_LINEAR_GRADIENT, H_REPEATING_RADIAL_GRADIENT, H_REPEATING_CONIC_GRADIENT,
+]
+
+/// Words before the colour stops of a gradient; `Grad.how` has a bit for each. The others say what is the default.
+const HOW: [u32; 8] = [H_TOP, H_BOTTOM, H_RIGHT, H_LEFT, H_CIRCLE, H_CLOSEST_SIDE, H_CLOSEST_CORNER, H_FARTHEST_SIDE]
+
+/// Parses a gradient into `e.grads`; returns its index + 1, or 0.
+fn gradient(mut e: Engine, css: [u8], name: u32, a: u64, b: u64) -> u32 {
+    let kind = index_of(GRADIENTS, name)
+    if kind == NONE { return 0 }
+    let from = e.stops.len().to_u32()
+    let g = Grad { kind: (kind % 3).to_u8(), repeat: kind > 2, from, n: 0 }
+    if g.kind == 2 { g.angle = 0 }
+    let i = a
+    // More stops than this are of no use, and every box would go through them.
+    while i < b && e.stops.len() < from.to_u64() + 1000 {
+        let end = find_top(css, i, b, ',', ',')
+        let k = i
+        let v = next_val(e, css, 0, mut k, end)
+        if v.kind == D_COLOR {
+            // `currentColor` is not known here.
+            if v.b != 0 { e.odd = P_BACKGROUND_IMAGE }
+            for j in 0..2u32 {
+                let at = grad_len(next_val(e, css, 0, mut k, end))
+                let auto = at.is_auto()
+                if j > 0 && auto { break }
+                if !auto && at.px != 0 { g.fixed = true }
+                let alpha = v.a.to_u32() & 255
+                let n = e.stops.len()
+                if alpha == 0 { g.clear = true } else if g.alpha == 0 { g.alpha = alpha } else if g.alpha != alpha { g.alpha = 511 }
+                if n > from.to_u64() {
+                    // Between a clear stop and another only a hard edge does without a mask.
+                    let p = e.stops[n - 1]
+                    if (p.color & 255) != alpha && (auto || (at.px | at.pct) != 0 && (at.px != p.at.px || at.pct != p.at.pct)) { g.alpha = 511 }
+                }
+                push_stop(mut e.stops, Stop { color: v.a.to_u32(), at })
+            }
+        } else if i == a {
+            k = i
+            loop {
+                let (x, y) = next_part(css, mut k, end)
+                if x == y { break }
+                let h = hash_ci(css[x..y])
+                if h == H_AT {
+                    let p = position(e, css, 0, k, end, P_BACKGROUND_POSITION)
+                    g.at = [grad_len(p[0]), grad_len(p[1])]
+                    break
+                }
+                // Colours are mixed in sRGB, whatever a document asks for.
+                if h == H_IN { e.odd = P_BACKGROUND_IMAGE }
+                let bit = index_of(HOW, h)
+                if bit != NONE { g.how |= 1u32 << bit }
+                let v = value(e, css, 0, x, y)
+                if v.kind == D_NUM { g.angle = v.a }
+                if v.kind == D_LEN {
+                    g.size[1] = grad_len(v)
+                    // One length is a circle.
+                    if g.size[0].is_auto() { g.size[0] = g.size[1] }
+                }
+            }
+        } else { e.odd = P_BACKGROUND_IMAGE }
+        i = end + 1
+    }
+    let last = e.stops.len()
+    if last == from.to_u64() { return 0 }
+    if e.stops[from.to_u64()].at.is_auto() { e.stops[from.to_u64()].at = LEN_ZERO }
+    if e.stops[last - 1].at.is_auto() { e.stops[last - 1].at = Len { px: 0, pct: 100000 } }
+    g.n = last.to_u32() - from
+    push_grad(mut e, g) + 1
+}
+
+/// A length or angle in a gradient; an angle becomes a share of the circle.
+fn grad_len(v: Val) -> Len {
+    if v.kind == D_NUM { Len { px: 0, pct: v.a / 36 } } else if v.kind == D_LEN { Len { px: abs64(v), pct: v.b } } else { LEN_AUTO }
+}
+
+fn fn_name(css: [u8], a: u64, b: u64) -> (u32, u64) {
+    let i = a
+    while i < b && css[i] != '(' { i += 1 }
+    (hash_ci(css[a..i]), i + 1)
+}
+
+/// One layer of `background`, or if not the `whole` of it, of `background-image`.
+fn background(mut e: Engine, css: [u8], base: u32, a: u64, b: u64, whole: bool, imp: bool) {
+    // Too many styles would come from this one.
+    if e.layer == 16 { e.odd = P_BACKGROUND_IMAGE }
+    let color = color_val(0)
+    let image = kw_val(K_NONE)
+    let repeat = kw_val(K_REPEAT)
+    let origin = kw_val(K_PADDING_BOX)
+    let clip = kw_val(K_BORDER_BOX)
+    let boxed = false
+    let pos = a
+    let pos_end = a
+    let size = a
+    let size_end = a
+    let i = a
+    let slash = false
+    loop {
+        let (x, y) = next_part(css, mut i, b)
+        if x == y { break }
+        if css[x] == '/' {
+            slash = true
+            continue
+        }
+        let v = value(e, css, base, x, y)
+        if v.kind == D_COLOR {
+            color = v
+        } else if v.kind == D_SPAN {
+            image = v
+        } else if v.kind == 0 && css[y - 1] == ')' {
+            let (name, s) = fn_name(css, x, y)
+            let g = gradient(mut e, css, name, s, y - 1)
+            if g != 0 { image = val(D_SPAN, g.to_i32() - 1, -1) } else { e.odd = P_BACKGROUND_IMAGE }
+        } else if v.is_kw(K_FIXED) {
+            // Of the longhands that the next shorthand sets again.
+            e.odd = P_BACKGROUND_REPEAT
+        } else if v.kind == D_KW && v.a >= K_REPEAT.to_i32() && v.a <= K_REPEAT_Y.to_i32() {
+            repeat = v
+        } else if v.kind == D_KW && v.a >= K_BORDER_BOX.to_i32() && v.a <= K_CONTENT_BOX.to_i32() {
+            // A box alone is for both.
+            if !boxed { origin = v }
+            boxed = true
+            clip = v
+        } else if slash {
+            if size_end == a { size = x }
+            size_end = y
+        } else if place_len(v).kind != 0 {
+            if pos_end == a { pos = x }
+            pos_end = y
+        }
+    }
+    emit(mut e, P_BACKGROUND_IMAGE, image, imp)
+    if whole {
+        emit(mut e, P_BACKGROUND_COLOR, color, imp)
+        emit(mut e, P_BACKGROUND_REPEAT, repeat, imp)
+        emit(mut e, P_BACKGROUND_CLIP, clip, imp)
+        emit(mut e, P_BACKGROUND_ORIGIN, origin, imp)
+        place(mut e, css, base, P_BACKGROUND_SIZE, size, size_end, imp)
+        place(mut e, css, base, P_BACKGROUND_POSITION, pos, pos_end, imp)
+    }
+}
+
+/// A side as a length: `center` is 50%.
+fn place_len(v: Val) -> Val {
+    if v.kind != D_KW { return v }
+    let p = match v.a.to_u8() {
+        K_LEFT | K_TOP => 0,
+        K_CENTER => 50000,
+        K_RIGHT | K_BOTTOM => 100000,
+        _ => { return NOVAL }
+    }
+    val(D_LEN, 0, p)
+}
+
+/// Size or position of a background: `prop` for the x axis, and the property after it for the y axis.
+fn place(mut e: Engine, css: [u8], base: u32, prop: u8, a: u64, b: u64, imp: bool) {
+    let p = position(e, css, base, a, b, prop)
+    emit(mut e, prop, p[0], imp)
+    emit(mut e, prop + 1, p[1], imp)
+}
+
+/// The values of a size, or of a position as one length for each axis: up to four of them, or two when it is that of `transform-origin`.
+fn position(e: Engine, css: [u8], base: u32, a: u64, b: u64, prop: u8) -> [Val; 2] {
+    let n: u64 = 0
+    let i = a
+    while next_val(e, css, base, mut i, b).kind != 0 { n += 1 }
+    if n > 2 && prop != P_BACKGROUND_POSITION && prop != P_OBJECT_POSITION { n = 2 }
+    let size = prop == P_BACKGROUND_SIZE
+    // What is not said is centred; no value at all is the upper left corner.
+    let p = [if size { kw_val(K_AUTO) } else { val(D_LEN, 0, if n == 0 { 0 } else { 50000 }) }; 2]
+    let axis: u64 = 0
+    i = a
+    for k in 0..n {
+        let v = next_val(e, css, base, mut i, b)
+        if v.is_kw(K_CENTER) { continue }
+        if n < 3 { axis = k }
+        if v.kind == D_KW && !size {
+            axis = if v.is_kw(K_TOP) || v.is_kw(K_BOTTOM) { 1 } else { 0 }
+            v = place_len(v)
+        } else if n > 2 && p[axis].b != 0 {
+            // An offset from the right or lower edge.
+            v = Val { kind: D_LEN, a: 0 - v.a, b: 100000 - v.b, c: 0 - v.c, d: v.d, ch: 0 - v.ch }
+        }
+        p[axis] = v
+    }
+    p
+}
+
+/// Names of fonts that the standard ones stand in for: first those for Helvetica, then Times, then Courier.
+const FAMILIES: [u32; 33] = [
+    H_SANS_SERIF, H_ARIAL, H_HELVETICA, H_HELVETICA_NEUE, H_SYSTEM_UI, H_UI_SANS_SERIF, H_VERDANA, H_TAHOMA, H_SEGOE_UI, H_ROBOTO, H_INTER,
+    H_OPEN_SANS, H_LIBERATION_SANS, H_APPLE_SYSTEM, H_BLINKMACSYSTEMFONT, H_SERIF, H_TIMES, H_TIMES_NEW_ROMAN, H_GEORGIA, H_UI_SERIF, H_CAMBRIA,
+    H_GARAMOND, H_LIBERATION_SERIF, H_PALATINO, H_MONOSPACE, H_COURIER, H_COURIER_NEW, H_UI_MONOSPACE, H_CONSOLAS, H_MENLO, H_MONACO,
+    H_SFMONO_REGULAR, H_LIBERATION_MONO,
+]
+
+/// The standard font for a family list: the first name that is known. After it come whether the list is just
+/// `monospace`, and the names up to that one with their number: with `@font-face` they may turn out to be fonts.
+pub fn std_family(css: [u8], a: u64, b: u64) -> (i32, bool, [u32; 8], u64) {
+    let i = a
+    let names: [u32; 8] = [0; 8]
+    let n: u64 = 0
+    while i < b {
+        let end = find_top(css, i, b, ',', ',')
+        let h = family_name(css, i, end)
+        i = end + 1
+        if n < 8 {
+            names[n] = h
+            n += 1
+        }
+        let k = index_of(FAMILIES, h)
+        let found: i32 = if k == NONE { -1 } else if k < 15 { 0 } else if k < 24 { 1 } else { 2 }
+        if found >= 0 { return (found, h == H_MONOSPACE && n == 1 && i > b, names, n) }
+    }
+    (1, false, names, n)
+}
+
+/// A font family list as a number: the standard font, and above that the fonts of the document to try before.
+fn family_of(mut e: Engine, css: [u8], a: u64, b: u64) -> Val {
+    let (found, mono, names, n) = std_family(css, a, b)
+    let list = if e.fontful { family_list(mut e, names, n).to_i32() } else { 0 }
+    Val { kind: D_NUM, a: list * 4 + found, b: if mono { 1 } else { 0 }, c: 0, d: 0 }
+}
+
+fn font_shorthand(mut e: Engine, css: [u8], base: u32, a: u64, b: u64, imp: bool) {
+    let style = kw_val(K_NORMAL)
+    let variant = kw_val(K_NORMAL)
+    let weight = kw_val(K_NORMAL)
+    let i = a
+    while i < b {
+        let v = next_val(e, css, base, mut i, b)
+        if v.is_kw(K_ITALIC) || v.is_kw(K_OBLIQUE) {
+            style = v
+        } else if v.is_kw(K_SMALL_CAPS) {
+            variant = v
+        } else if v.is_kw(K_BOLD) || v.is_kw(K_BOLDER) || v.is_kw(K_LIGHTER) || (v.kind == D_NUM && v.a >= 1000000) {
+            weight = v
+        } else if v.kind == D_LEN || (v.kind == D_KW && v.a >= K_XX_SMALL.to_i32() && v.a <= K_LARGER.to_i32()) || v.is_kw(K_MEDIUM) {
+            let j = i
+            let (s, t) = next_part(css, mut j, b)
+            let lh = kw_val(K_NORMAL)
+            if s != t && css[s] == '/' {
+                lh = next_val(e, css, base, mut j, b)
+                i = j
+            }
+            emit(mut e, P_FONT_STYLE, style, imp)
+            emit(mut e, P_FONT_VARIANT_CAPS, variant, imp)
+            for p in P_FONT_VARIANT_NUMERIC..P_FONT_VARIATION_SETTINGS + 1 { emit(mut e, p, kw_val(K_NORMAL), imp) }
+            emit(mut e, P_FONT_WEIGHT, weight, imp)
+            emit(mut e, P_FONT_SIZE, v, imp)
+            emit(mut e, P_LINE_HEIGHT, lh, imp)
+            let f = family_of(mut e, css, i, b)
+            emit(mut e, P_FONT_FAMILY, f, imp)
+            return
+        } else if !v.is_kw(K_NORMAL) {
+            return
+        }
+    }
+}
+
+/// Emits `prop`, one of the three that name OpenType features or the axes of a variable font, for the value `css[a..b]`, which begins
+/// with `v`: as the place plus one of a list in `Engine.feats`, with `OFF` on the features to turn off, 10000 times its value behind
+/// each axis, and a 0 at the end.
+fn features(mut e: Engine, css: [u8], prop: u8, v: Val, a: u64, b: u64, imp: bool) {
+    if v.kind == D_KW && v.a > K_NONE.to_i32() && v.a <= K_REVERT.to_i32() {
+        emit(mut e, prop, v, imp)
+        return
+    }
+    let from = e.feats.len()
+    let i = a
+    while e.feats.len() < from + 64 {
+        let (p, q) = next_part(css, mut i, b)
+        if p == q { break }
+        let c = css[p]
+        let axes = prop == P_FONT_VARIATION_SETTINGS
+        if axes || prop == P_FONT_FEATURE_SETTINGS {
+            let n = e.feats.len()
+            if c == '"' || c == '\'' {
+                push_u32(mut e.feats, r32(css, p + 1))
+                if axes { push_u32(mut e.feats, 0) }
+            } else if n > from && c != ',' {
+                if axes { e.feats[n - 1] = value(e, css, 0, p, q).a.to_u32() }
+                // Of the words and numbers after a feature, only 0 and `off` make a difference.
+                else if c == '0' || q == p + 3 { e.feats[n - 1] |= OFF }
+            }
+            continue
+        }
+        let h = hash_ci(css[p..q])
+        let k = index_of(FEATURE_HASH, h)
+        if k == NONE {
+            if find_hash(KW_HASH, h) == NONE { e.odd = prop }
+        } else if (k < 8) == (prop == P_FONT_VARIANT_NUMERIC) && FEATURE_TAG[k.to_u64()] != 0 { push_u32(mut e.feats, FEATURE_TAG[k.to_u64()]) }
+    }
+    push_u32(mut e.feats, 0)
+    emit2(mut e, prop, D_IDX, from.to_i32() + 1, 0, imp)
+}
+
+fn one_track(e: Engine, css: [u8], a: u64, b: u64) -> Option<Track> {
+    let zero = LEN_ZERO
+    if css[b - 1] == ')' {
+        let (name, s) = fn_name(css, a, b)
+        if name == H_MINMAX {
+            let mid = find_top(css, s, b - 1, ',', ',')
+            let (x, y) = trim_range(css, s.to_u32(), mid.to_u32())
+            let lo = value(e, css, 0, x.to_u64(), y.to_u64())
+            let (p, q) = trim_range(css, (mid + 1).to_u32(), (b - 1).to_u32())
+            if p >= q { return .None }
+            let hi = one_track(e, css, p.to_u64(), q.to_u64())
+            if hi is .Some(most) {
+                let t = most
+                if t.kind == 4 { t = track(2, Len { px: BIG, pct: 0 }, 0) }
+                t.min = if lo.kind == D_LEN { Len { px: abs64(lo), pct: lo.b } } else if lo.kind == D_NUM { zero } else { LEN_AUTO }
+                return .Some(t)
+            }
+            return .None
+        }
+        if name == H_FIT_CONTENT {
+            let v = value(e, css, 0, s, b - 1)
+            return .Some(track(2, Len { px: imax(1, abs64(v)), pct: v.b }, 0))
+        }
+    }
+    let v = value(e, css, 0, a, b)
+    if v.kind == D_NUM && v.b == 2 { return .Some(track(1, zero, v.a / 10)) }
+    if v.kind == D_LEN {
+        return .Some(track(0, Len { px: abs64(v), pct: v.b }, 0))
+    }
+    if v.kind == D_NUM && v.a == 0 { return .Some(track(0, zero, 0)) }
+    if v.is_kw(K_AUTO) { return .Some(track(2, zero, 0)) }
+    if v.is_kw(K_MIN_CONTENT) { return .Some(track(3, zero, 0)) }
+    if v.is_kw(K_MAX_CONTENT) { return .Some(track(4, zero, 0)) }
+    .None
+}
+
+fn push_track(mut e: Engine, tr: Track) { e.tracks.push(tr) }
+fn push_area(mut e: Engine, a: Area) { e.areas.push(a) }
+pub fn push_u8(mut to: Vec<u8>, v: u8) { to.push(v) }
+
+/// Parses a track list; returns its index + 1 in `e.track_lists`, 0 for `none`.
+fn track_list(mut e: Engine, css: [u8], a: u64, b: u64) -> u32 {
+    let from = e.tracks.len()
+    let fill: u8 = 0
+    let i = a
+    loop {
+        let (x, y) = next_part(css, mut i, b)
+        if x == y { break }
+        if css[x] == '[' { continue }
+        if css[y - 1] == ')' {
+            let (name, s) = fn_name(css, x, y)
+            if name == H_REPEAT {
+                let mid = find_top(css, s, y - 1, ',', ',')
+                let j = s
+                skip_ws(css, mut j, mid)
+                let k0 = j
+                let count = number(css, mut j, mid) / 10000
+                if j == k0 {
+                    // auto-fill and auto-fit
+                    fill = if j + 8 <= mid && lower(css[j + 5]) == 'f' && lower(css[j + 6]) == 'i' && lower(css[j + 7]) == 't' { 2 } else { 1 }
+                    count = 1
+                }
+                if count > 200 { count = 200 }
+                for _r in 0..count {
+                    let p = mid + 1
+                    loop {
+                        let (u, v) = next_part(css, mut p, y - 1)
+                        if u == v { break }
+                        if css[u] == '[' { continue }
+                        let t = one_track(e, css, u, v)
+                        if t is .Some(tr) && e.tracks.len() - from < 1000 { push_track(mut e, tr) }
+                    }
+                }
+                continue
+            }
+        }
+        let t = one_track(e, css, x, y)
+        if t is .Some(tr) { push_track(mut e, tr) }
+    }
+    let n = e.tracks.len() - from
+    if n == 0 { return 0 }
+    e.track_lists.push(TrackList { from: from.to_u32(), n: n.to_u32(), fill })
+    e.track_lists.len().to_u32()
+}
+
+/// Parses `grid-template-areas`; returns the index + 1 of the template in `e.areas`, 0 for `none`.
+fn area_list(mut e: Engine, css: [u8], a: u64, b: u64) -> u32 {
+    let at = e.areas.len()
+    push_area(mut e, Area { name: 0, r0: 0, r1: 0, c0: 0, c1: 0 })
+    let i = a
+    while i < b {
+        let q = css[i]
+        i += 1
+        if q != '"' && q != '\'' { continue }
+        let row = e.areas[at].r1
+        e.areas[at].r1 = row + 1
+        let end = seek(css, i, b, q)
+        let col: i32 = 0
+        while i < end {
+            if is_space(css[i]) {
+                i += 1
+                continue
+            }
+            let s = i
+            while i < end && !is_space(css[i]) { i += 1 }
+            let name = hash_cs(css[s..i])
+            col += 1
+            if css[s] == '.' || col > 1000 { continue }
+            let k = at + 1
+            while k < e.areas.len() && e.areas[k].name != name { k += 1 }
+            if k == e.areas.len() { push_area(mut e, Area { name, r0: row, r1: row + 1, c0: col - 1, c1: col }) }
+            e.areas[k].r1 = row + 1
+            e.areas[k].c1 = imax(e.areas[k].c1, col)
+        }
+        e.areas[at].c1 = imax(e.areas[at].c1, col)
+        i = end + 1
+    }
+    if e.areas[at].c1 == 0 { return 0 }
+    // The template ends where the next one, or nothing, begins.
+    at.to_u32() + 1
+}
+
+/// `grid-column: a / b` and friends. Lines are numbers, spans are stored with `b = 3`.
+fn grid_lines(mut e: Engine, css: [u8], p1: u8, p2: u8, a: u64, b: u64, imp: bool) {
+    let mid = find_top(css, a, b, '/', '/')
+    let v = grid_line(e, css, a, mid)
+    emit(mut e, p1, v, imp)
+    let w = if mid < b { grid_line(e, css, mid + 1, b) } else { kw_val(K_AUTO) }
+    emit(mut e, p2, w, imp)
+}
+
+fn grid_line(e: Engine, css: [u8], a: u64, b: u64) -> Val {
+    let i = a
+    let (x, y) = next_part(css, mut i, b)
+    if x == y { return NOVAL }
+    if eq_ci(css[x..y], b"span") {
+        let v = next_val(e, css, 0, mut i, b)
+        return if v.kind == D_NUM { val(D_NUM, v.a, 3) } else { NOVAL }
+    }
+    value(e, css, 0, x, y)
+}
+
+/// Returns the index + 1 of the last shadow in the list.
+fn shadow_list(mut e: Engine, css: [u8], from: u64, b: u64, text: bool) -> u32 {
+    let a = from
+    let n: u32 = 0
+    while a < b && n < 16 {
+        let end = find_top(css, a, b, ',', ',')
+        if !shadow(mut e, css, a, end, a > from, text) { return 0 }
+        n += 1
+        a = end + 1
+    }
+    e.shadows.len().to_u32()
+}
+
+fn shadow(mut e: Engine, css: [u8], a: u64, end: u64, more: bool, text: bool) -> bool {
+    let ls: [i32; 4] = [0, 0, 0, 0]
+    let n: u64 = 0
+    let color = CUR
+    let inset = false
+    let i = a
+    while goes_on(css, mut i, end) {
+        let v = next_val(e, css, 0, mut i, end)
+        if v.kind == D_COLOR {
+            color = color_or_cur(v.a, v.b)
+        } else if !text && v.is_kw(K_INSET) {
+            inset = true
+        } else if (v.kind == D_LEN || v.kind == D_NUM) && n < (if text { 3u64 } else { 4 }) {
+            ls[n] = abs64(v)
+            n += 1
+        } else {
+            return false
+        }
+    }
+    if n < 2 || ls[2] < 0 { return false }
+    e.shadows.push(Shadow { x: ls[0], y: ls[1], blur: imin(64000, ls[2]), spread: ls[3], color, inset, more })
+    true
+}
+
+pub const NO_XFORM: Xform = Xform { m: IDENT, p: [0.0; 4] }
+
+/// `b` inside `a`.
+pub fn join(a: Xform, b: Xform) -> Xform {
+    let (m, p, q) = (a.m, a.p, b.p)
+    Xform { m: mul(b.m, m), p: [p[0] + m[0] * q[0] + m[2] * q[2], p[1] + m[0] * q[1] + m[2] * q[3], p[2] + m[1] * q[0] + m[3] * q[2], p[3] + m[1] * q[1] + m[3] * q[3]] }
+}
+
+/// The function `name` with its arguments at `css[k..to]`.
+fn transform(mut e: Engine, css: [u8], name: u32, mut k: u64, to: u64) -> Xform {
+    // The arguments as numbers, and the first two as lengths.
+    let v: [f64; 6] = [0.0; 6]
+    let l = [LEN_ZERO; 2]
+    let n: u64 = 0
+    while n < 6 {
+        let (c0, c1) = next_part(css, mut k, to)
+        if c0 == c1 { break }
+        if css[c0] == ',' { continue }
+        let w = value(e, css, 0, c0, c1)
+        v[n] = w.a.to_f64() / 10000.0
+        if n < 2 && w.kind == D_LEN {
+            l[n] = Len { px: abs64(w), pct: w.b }
+            if name == H_SCALE { v[n] = w.b.to_f64() / 100000.0 }
+        }
+        n += 1
+    }
+    let (s, c) = sin_cos(v[0] * 0.017453292519943295)
+    let x = NO_XFORM
+    match name {
+        H_ROTATE | H_ROTATEZ => x.m = [c, s, 0.0 - s, c, 0.0, 0.0],
+        H_SCALE => { x.m[0] = v[0]; x.m[3] = if n > 1 { v[1] } else { v[0] } }
+        H_SCALEX => x.m[0] = v[0],
+        H_SCALEY => x.m[3] = v[0],
+        H_SKEWX => x.m[2] = s / c,
+        H_SKEWY => x.m[1] = s / c,
+        H_SKEW => {
+            let (s2, c2) = sin_cos(v[1] * 0.017453292519943295)
+            x.m[2] = s / c
+            x.m[1] = s2 / c2
+        }
+        H_MATRIX => x.m = [v[0], v[1], v[2], v[3], v[4] * 64.0, v[5] * 64.0],
+        H_TRANSLATE | H_TRANSLATE3D | H_TRANSLATEX | H_TRANSLATEY => {
+            if name == H_TRANSLATEY { l = [LEN_ZERO, l[0]] }
+            x.m[4] = l[0].px.to_f64()
+            x.m[5] = l[1].px.to_f64()
+            x.p[0] = l[0].pct.to_f64() / 100000.0
+            x.p[3] = l[1].pct.to_f64() / 100000.0
+        }
+        // Without perspective, nothing shows how far away a box is.
+        H_TRANSLATEZ => {}
+        _ => e.odd = P_TRANSFORM,
+    }
+    x
+}
+
+fn transform_list(mut e: Engine, css: [u8], a: u64, b: u64) -> u32 {
+    let x = NO_XFORM
+    let i = a
+    loop {
+        let (from, to) = next_part(css, mut i, b)
+        if from == to { break }
+        let (name, k) = fn_name(css, from, to)
+        if k >= to { return 0 }
+        x = join(x, transform(mut e, css, name, mut k, to - 1))
+    }
+    push_xform(mut e, x)
+}
+
+/// `K_BORDER_BOX`, `K_PADDING_BOX`, or `K_CONTENT_BOX` if `t` names one, else 0.
+pub fn clip_box(t: [u8]) -> u8 {
+    let k = find_hash(KW_HASH, hash_ci(t))
+    if k == NONE { return 0 }
+    let id = KW_ID[k.to_u64()]
+    if id >= K_BORDER_BOX && id <= K_CONTENT_BOX && id != K_TEXT { id } else { 0 }
+}
+
+/// Validates `clip-path` and stores its span in `e.subs`, returning 1-based index (0 for unsupported).
+fn clip_decl(mut e: Engine, css: [u8], base: u32, a: u64, b: u64) -> u32 {
+    let j = a
+    let mask: u32 = 0
+    while goes_on(css, mut j, b) {
+        let (x, y) = next_part(css, mut j, b)
+        let bit: u32 = if css[y - 1] == ')' {
+            match fn_name(css, x, y).0 {
+                H_INSET | H_CIRCLE | H_ELLIPSE | H_POLYGON | H_PATH => 1,
+                _ => 4,
+            }
+        } else if clip_box(css[x..y]) != 0 { 2 } else { 4 }
+        if (mask & bit) != 0 || bit == 4 { e.odd = P_CLIP_PATH; return 0 }
+        mask |= bit
+    }
+    push_rep(mut e.subs, Rep { from: base + a.to_u32(), to: base + b.to_u32(), behind: false })
+    e.subs.len().to_u32()
+}
+
+/// Parses `mask-image` with a single linear, radial or conic gradient; warns and returns 0 for anything else.
+fn mask_decl(mut e: Engine, css: [u8], a: u64, b: u64) -> u32 {
+    let j = a
+    let (x, y) = next_part(css, mut j, b)
+    if x == y || css[y - 1] != ')' || goes_on(css, mut j, b) { e.odd = P_MASK_IMAGE; return 0 }
+    let (name, s) = fn_name(css, x, y)
+    let g = gradient(mut e, css, name, s, y - 1)
+    if e.odd == P_BACKGROUND_IMAGE || g == 0 { e.odd = P_MASK_IMAGE }
+    g
+}
+
+pub const F_GRAY: u32 = 0
+pub const F_BRIGHT: u32 = 1
+pub const F_INVERT: u32 = 2
+pub const F_CONTRAST: u32 = 3
+pub const F_SEPIA: u32 = 4
+
+const FILT_FN: [u32; 6] = [H_GRAYSCALE, H_BRIGHTNESS, H_INVERT, H_CONTRAST, H_SEPIA, H_OPACITY]
+
+/// Parses a CSS `filter` list into `e.feats` (header `opacity | (n_ops << 8)`, `drop-shadow` index, then packed color ops).
+fn filter_decl(mut e: Engine, css: [u8], a: u64, b: u64) -> u32 {
+    let op: i32 = 10000
+    let sh: u32 = 0
+    let ops: [u32; 16] = [0; 16]
+    let n: u64 = 0
+    let j = a
+    while goes_on(css, mut j, b) {
+        let (x, y) = next_part(css, mut j, b)
+        if css[y - 1] != ')' { e.odd = P_FILTER; return 0 }
+        let (name, s) = fn_name(css, x, y)
+        if name == H_DROP_SHADOW {
+            if shadow(mut e, css, s, y - 1, sh != 0, true) { sh = e.shadows.len().to_u32() } else { e.odd = P_FILTER }
+            continue
+        }
+        let k = index_of(FILT_FN, name)
+        if k == NONE { e.odd = P_FILTER; continue }
+        let p = s
+        let amt: i32 = if !goes_on(css, mut p, y - 1) { 10000 } else {
+            let v = next_val(e, css, 0, mut p, y - 1)
+            if goes_on(css, mut p, y - 1) { -1 }
+            else if v.kind == D_NUM { v.a }
+            else if v.kind == D_LEN && (v.a | v.c | v.d | v.ch) == 0 { v.b / 10 }
+            else { -1 }
+        }
+        if amt < 0 { e.odd = P_FILTER; continue }
+        let scale = k == F_BRIGHT || k == F_CONTRAST
+        amt = imin(if scale { 100000 } else { 10000 }, amt)
+        if k == 5 {
+            op = (op.to_i64() * amt.to_i64() / 10000).to_i32()
+        } else if n < 16 && amt != (if scale { 10000 } else { 0 }) {
+            ops[n] = (k << 24) | amt.to_u32()
+            n += 1
+        }
+    }
+    let op8 = ((op * 255 + 5000) / 10000).to_u32()
+    if (op8 == 255 && sh == 0 && n == 0) || e.feats.len() > 100000 { return 0 }
+    if n > 0 { e.has_filter = true }
+    let idx = e.feats.len().to_u32() + 1
+    push_u32(mut e.feats, op8 | (n.to_u32() << 8))
+    push_u32(mut e.feats, sh)
+    for k in 0..n { push_u32(mut e.feats, ops[k]) }
+    idx
+}
+
+/// Table-driven shorthands: `(prop, p1, p2)`. `p2 == 0` is a 4-side box starting at `p1`; `p2 == 255` is `border_values` with mask `p1`; else `pair_values(p1, p2)`.
+const SHORTS: [u8; 84] = [
+    P_MARGIN, P_MARGIN_TOP, 0, P_PADDING, P_PADDING_TOP, 0, P_BORDER_WIDTH, P_BORDER_TOP_WIDTH, 0,
+    P_BORDER_STYLE, P_BORDER_TOP_STYLE, 0, P_BORDER_COLOR, P_BORDER_TOP_COLOR, 0,
+    P_BORDER_RADIUS, P_BORDER_TOP_LEFT_RADIUS, 0, P_INSET, P_TOP, 0,
+    P_BORDER, 15, 255, P_BORDER_TOP, 1, 255, P_BORDER_RIGHT, 2, 255, P_BORDER_BOTTOM, 4, 255,
+    P_BORDER_LEFT, 8, 255, P_BORDER_INLINE, 10, 255, P_BORDER_BLOCK, 5, 255,
+    P_BORDER_INLINE_START, P_BORDER_INLINE_START_WIDTH, 255, P_BORDER_INLINE_END, P_BORDER_INLINE_END_WIDTH, 255,
+    P_COLUMN_RULE, P_COLUMN_RULE_WIDTH, 255, P_OUTLINE, P_OUTLINE_WIDTH, 255,
+    P_MARGIN_INLINE, P_MARGIN_INLINE_START, P_MARGIN_INLINE_END, P_MARGIN_BLOCK, P_MARGIN_TOP, P_MARGIN_BOTTOM,
+    P_PADDING_INLINE, P_PADDING_INLINE_START, P_PADDING_INLINE_END, P_PADDING_BLOCK, P_PADDING_TOP, P_PADDING_BOTTOM,
+    P_INSET_INLINE, P_INSET_INLINE_START, P_INSET_INLINE_END, P_INSET_BLOCK, P_TOP, P_BOTTOM,
+    P_GAP, P_ROW_GAP, P_COLUMN_GAP, P_PLACE_ITEMS, P_ALIGN_ITEMS, P_JUSTIFY_ITEMS,
+    P_PLACE_SELF, P_ALIGN_SELF, P_JUSTIFY_SELF, P_PLACE_CONTENT, P_ALIGN_CONTENT, P_JUSTIFY_CONTENT,
+]
+
+/// Reads the value `css[a..b]` of `prop`. `text`, `n` long, is what a warning calls the declaration: the cascade warns when
+/// part of it is left out and an element uses it.
+pub fn read_decl(mut e: Engine, css: [u8], base: u32, prop: u8, a: u32, b: u32, imp: bool, text: i32, n: i32) {
+    if prop == P_CONTENT { e.late = true }
+    if has_var(css, a.to_u64(), b.to_u64()) {
+        emit(mut e, prop, Val { kind: D_RAW, a: (base + a).to_i32(), b: (b - a).to_i32(), c: text, d: n }, imp)
+        return
+    }
+    e.odd = 0
+    let i = a
+    loop {
+        // The layers of a background one by one. Lists of other values start again when there are more images.
+        let end = if prop == P_BACKGROUND || prop >= P_BACKGROUND_IMAGE && prop <= P_BACKGROUND_ORIGIN { find_top(css, i.to_u64(), b.to_u64(), ',', ',').to_u32() } else { b }
+        parse_decl(mut e, css, base, prop, i, end, imp)
+        e.layer += 1
+        i = end + 1
+        if i > b {
+            if e.layer == 1 || prop == P_BACKGROUND || prop == P_BACKGROUND_IMAGE { break }
+            i = a
+        }
+        if e.layer == LAYERS { break }
+    }
+    e.layer = 0
+    if e.odd == 0 { return }
+    emit(mut e, 0, Val { kind: D_MISSING, a: text, b: n, c: e.odd.to_i32(), d: 0 }, imp)
+}
+
+/// So many layers a background can have.
+const LAYERS: u8 = 17
+
+/// Appends the longhand declarations of a value, and sets `Engine.odd` when it holds something that is left out.
+fn parse_decl(mut e: Engine, css: [u8], base: u32, prop: u8, a0: u32, b0: u32, imp: bool) {
+    let (sa, sb) = trim_range(css, a0, b0)
+    let a = sa.to_u64()
+    let b = sb.to_u64()
+    if a >= b { return }
+    if prop >= 192 {
+        let k: u64 = 0
+        while k < SHORTS.len() {
+            if SHORTS[k] == prop {
+                let p1 = SHORTS[k + 1]
+                let p2 = SHORTS[k + 2]
+                if p2 == 0 { box_values(mut e, css, base, p1, a, b, imp) } else if p2 == 255 { border_values(mut e, css, base, p1.to_u32(), a, b, imp) } else { pair_values(mut e, css, base, p1, p2, a, b, imp) }
+                return
+            }
+            k += 3
+        }
+    }
+    let i = a
+    let (x, y) = next_part(css, mut i, b)
+    let v = value(e, css, base, x, y)
+    if prop >= P_UNKNOWN {
+        // `none`, `normal`, `auto` and the like leave the page as it is.
+        if prop == P_UNKNOWN && (v.kind != D_KW || v.a > K_REVERT.to_i32()) { e.odd = prop }
+        return
+    }
+    match prop {
+        P_COLUMNS => {
+            // `<width> || <count>`, either `auto`.
+            let n = kw_val(K_AUTO)
+            let w = n
+            let j = a
+            while j < b {
+                let t = next_val(e, css, base, mut j, b)
+                if t.kind == D_NUM { n = t } else if t.kind == D_LEN { w = t }
+            }
+            emit(mut e, P_COLUMN_COUNT, n, imp)
+            emit(mut e, P_COLUMN_WIDTH, w, imp)
+        }
+        P_BACKGROUND => background(mut e, css, base, a, b, true, imp),
+        P_BACKGROUND_IMAGE => background(mut e, css, base, a, b, false, imp),
+        P_BACKGROUND_SIZE | P_BACKGROUND_POSITION | P_OBJECT_POSITION => place(mut e, css, base, prop, a, b, imp),
+        P_TRANSFORM_ORIGIN => place(mut e, css, base, P_TRANSFORM_ORIGIN_X, a, b, imp),
+        P_FONT => font_shorthand(mut e, css, base, a, b, imp),
+        P_FONT_VARIANT => {
+            let r = if v.is_kw(K_INHERIT) || v.is_kw(K_UNSET) { v } else { kw_val(K_NORMAL) }
+            let j = a
+            while j < b {
+                let w = next_val(e, css, base, mut j, b)
+                if w.is_kw(K_SMALL_CAPS) { r = w }
+            }
+            emit(mut e, P_FONT_VARIANT_CAPS, r, imp)
+            features(mut e, css, P_FONT_VARIANT_NUMERIC, v, a, b, imp)
+            features(mut e, css, P_FONT_VARIANT_LIGATURES, v, a, b, imp)
+        }
+        P_FONT_VARIANT_NUMERIC | P_FONT_VARIANT_LIGATURES | P_FONT_FEATURE_SETTINGS | P_FONT_VARIATION_SETTINGS => features(mut e, css, prop, v, a, b, imp),
+        P_FONT_FAMILY => {
+            let f = if v.is_kw(K_INHERIT) && y == b { v } else { family_of(mut e, css, a, b) }
+            emit(mut e, prop, f, imp)
+        }
+        P_FLEX => {
+            // none | auto | [grow [shrink] || basis]
+            let g = val(D_NUM, 10000, 0)
+            let s = g
+            let basis = len_val(0)
+            if v.is_kw(K_NONE) || v.is_kw(K_AUTO) || v.is_kw(K_INITIAL) {
+                basis = kw_val(K_AUTO)
+                if !v.is_kw(K_AUTO) { g.a = 0 }
+                if v.is_kw(K_NONE) { s.a = 0 }
+            } else {
+                let j = a
+                let nums: u32 = 0
+                while j < b {
+                    let w = next_val(e, css, base, mut j, b)
+                    if w.kind == D_NUM {
+                        if nums == 0 { g = w } else if nums == 1 { s = w } else { basis = len_val(0) }
+                        nums += 1
+                    } else if w.kind != 0 {
+                        basis = w
+                    }
+                }
+            }
+            emit(mut e, P_FLEX_GROW, g, imp)
+            emit(mut e, P_FLEX_SHRINK, s, imp)
+            emit(mut e, P_FLEX_BASIS, basis, imp)
+        }
+        P_FLEX_FLOW => {
+            let j = a
+            while j < b {
+                let w = next_val(e, css, base, mut j, b)
+                if w.kind == D_KW {
+                    let dir = w.a >= K_ROW.to_i32() && w.a <= K_COLUMN_REVERSE.to_i32()
+                    emit(mut e, if dir { P_FLEX_DIRECTION } else { P_FLEX_WRAP }, w, imp)
+                }
+            }
+        }
+        P_GRID_COLUMN => grid_lines(mut e, css, P_GRID_COLUMN_START, P_GRID_COLUMN_END, a, b, imp),
+        P_GRID_ROW => grid_lines(mut e, css, P_GRID_ROW_START, P_GRID_ROW_END, a, b, imp),
+        P_GRID_COLUMN_START | P_GRID_COLUMN_END | P_GRID_ROW_START | P_GRID_ROW_END => {
+            let w = grid_line(e, css, a, b)
+            emit(mut e, prop, w, imp)
+        }
+        P_GRID_AUTO_FLOW | P_GRID_TEMPLATE_COLUMNS | P_GRID_TEMPLATE_ROWS | P_GRID_AUTO_ROWS | P_GRID_AUTO_COLUMNS | P_GRID_TEMPLATE_AREAS | P_PAGE | P_BOX_SHADOW | P_TEXT_SHADOW | P_TRANSFORM | P_TRANSLATE | P_ROTATE | P_SCALE | P_CLIP_PATH | P_MASK_IMAGE | P_FILTER => {
+            if prop == P_PAGE && v.is_kw(K_AUTO) { return emit(mut e, prop, kw_val(K_INHERIT), imp) }
+            if v.kind == D_KW && v.a >= K_INHERIT.to_i32() && v.a <= K_REVERT.to_i32() {
+                emit(mut e, prop, v, imp)
+                return
+            }
+            let t: u32 = if prop == P_GRID_AUTO_FLOW {
+                let w = next_val(e, css, base, mut y, b)
+                (if v.is_kw(K_COLUMN) { 1u32 } else { 0 }) + (if v.is_kw(K_DENSE) || w.is_kw(K_DENSE) { 2u32 } else { 0 })
+            } else if prop == P_CLIP_PATH {
+                if v.is_kw(K_NONE) && y == b { 0 } else { clip_decl(mut e, css, base, a, b) }
+            } else if prop == P_MASK_IMAGE {
+                if v.is_kw(K_NONE) && y == b { 0 } else { mask_decl(mut e, css, a, b) }
+            } else if prop == P_FILTER {
+                if v.is_kw(K_NONE) && y == b { 0 } else { filter_decl(mut e, css, a, b) }
+            } else if prop == P_GRID_TEMPLATE_AREAS {
+                area_list(mut e, css, a, b)
+            } else if prop == P_PAGE {
+                hash_cs(css[a..b])
+            } else if prop == P_BOX_SHADOW || prop == P_TEXT_SHADOW {
+                if v.is_kw(K_NONE) { 0 } else { shadow_list(mut e, css, a, b, prop == P_TEXT_SHADOW) }
+            } else if prop >= P_TRANSFORM && prop <= P_SCALE {
+                if v.is_kw(K_NONE) { 0 } else if prop == P_TRANSFORM { transform_list(mut e, css, a, b) } else {
+                    let i = a
+                    let x = transform(mut e, css, if prop == P_TRANSLATE { H_TRANSLATE } else if prop == P_ROTATE { H_ROTATE } else { H_SCALE }, mut i, b)
+                    push_xform(mut e, x)
+                }
+            } else {
+                if v.is_kw(K_SUBGRID) { e.odd = prop }
+                track_list(mut e, css, a, b)
+            }
+            emit2(mut e, prop, D_IDX, t.to_i32(), 0, imp)
+        }
+        P_GRID_TEMPLATE => {
+            // `rows / columns`; area names stand between the row sizes, and each reader skips the other's parts.
+            let mid = find_top(css, a, b, '/', '/')
+            let rows = track_list(mut e, css, a, mid)
+            let cols = track_list(mut e, css, imin(mid.to_i32() + 1, b.to_i32()).to_u64(), b)
+            let areas = area_list(mut e, css, a, mid)
+            emit2(mut e, P_GRID_TEMPLATE_ROWS, D_IDX, rows.to_i32(), 0, imp)
+            emit2(mut e, P_GRID_TEMPLATE_COLUMNS, D_IDX, cols.to_i32(), 0, imp)
+            emit2(mut e, P_GRID_TEMPLATE_AREAS, D_IDX, areas.to_i32(), 0, imp)
+        }
+        P_GRID_AREA => {
+            if is_alpha(css[a]) && y == b && !v.is_kw(K_AUTO) {
+                emit2(mut e, prop, D_IDX, hash_cs(css[a..b]).to_i32(), 0, imp)
+                return
+            }
+            // Row start / column start / row end / column end.
+            let ps: [u8; 4] = [P_GRID_ROW_START, P_GRID_COLUMN_START, P_GRID_ROW_END, P_GRID_COLUMN_END]
+            let j = a
+            for p in ps {
+                let end = if j < b { find_top(css, j, b, '/', '/') } else { b }
+                let w = if j < b { grid_line(e, css, j, end) } else { kw_val(K_AUTO) }
+                emit(mut e, p, w, imp)
+                j = end + 1
+            }
+        }
+        P_LIST_STYLE | P_LIST_STYLE_TYPE => {
+            if prop == P_LIST_STYLE && !v.is_kw(K_INHERIT) {
+                emit(mut e, P_LIST_STYLE_TYPE, kw_val(K_DISC), imp)
+                emit(mut e, P_LIST_STYLE_POSITION, kw_val(K_OUTSIDE), imp)
+            }
+            let j = a
+            loop {
+                let (p, q) = next_part(css, mut j, b)
+                if p == q { break }
+                if css[p] == '"' || css[p] == '\'' {
+                    emit2(mut e, P_LIST_STYLE_TYPE, D_SPAN, (base + p.to_u32()).to_i32(), (q - p).to_i32(), imp)
+                    continue
+                }
+                let w = value(e, css, base, p, q)
+                if w.kind != D_KW { e.odd = P_LIST_STYLE_TYPE }
+                if w.kind == D_KW && (w.is_kw(K_NONE) || w.is_kw(K_INHERIT) || (w.a >= K_DISC.to_i32() && w.a <= K_DISCLOSURE_OPEN.to_i32())) {
+                    emit(mut e, P_LIST_STYLE_TYPE, w, imp)
+                }
+                if w.is_kw(K_INSIDE) || (w.is_kw(K_INHERIT) && prop == P_LIST_STYLE) { emit(mut e, P_LIST_STYLE_POSITION, w, imp) }
+            }
+        }
+        P_TEXT_DECORATION | P_TEXT_DECORATION_LINE => {
+            let bits: i32 = 0
+            let st = kw_val(K_SOLID)
+            let j = a
+            while j < b {
+                let w = next_val(e, css, base, mut j, b)
+                if w.is_kw(K_UNDERLINE) { bits |= 1 }
+                if w.is_kw(K_LINE_THROUGH) { bits |= 2 }
+                if w.is_kw(K_OVERLINE) { bits |= 4 }
+                if w.kind == D_KW && w.a >= K_SOLID.to_i32() && w.a <= K_DOUBLE.to_i32() { st = w }
+                if w.kind == D_COLOR { emit(mut e, P_TEXT_DECORATION_COLOR, w, imp) }
+                if w.kind == D_LEN { emit(mut e, P_TEXT_DECORATION_THICKNESS, w, imp) }
+                if w.kind == 0 { e.odd = P_TEXT_DECORATION_STYLE }
+            }
+            emit2(mut e, P_TEXT_DECORATION, D_NUM, bits, 0, imp)
+            if prop == P_TEXT_DECORATION { emit(mut e, P_TEXT_DECORATION_STYLE, st, imp) }
+        }
+        P_COUNTER_RESET | P_COUNTER_INCREMENT | P_COUNTER_SET => {
+            e.restyle = true
+            emit2(mut e, prop, D_SPAN, (base + sa).to_i32(), (sb - sa).to_i32(), imp)
+        }
+        P_CONTENT => if v.kind == D_KW { emit(mut e, prop, v, imp) } else { emit2(mut e, prop, D_SPAN, (base + sa).to_i32(), (sb - sa).to_i32(), imp) },
+        P_BORDER_SPACING => {
+            let w = next_val(e, css, base, mut i, b)
+            if v.kind == D_LEN || (v.kind == D_NUM && v.a == 0) {
+                let y = if w.kind == D_LEN || (w.kind == D_NUM && w.a == 0) { w.a } else { v.a }
+                emit2(mut e, prop, D_NUM, v.a, y, imp)
+            }
+        }
+        P_ASPECT_RATIO => {
+            let (p, q) = next_part(css, mut i, b)
+            let w = val(D_NUM, 10000, 0)
+            if q > p && css[p] == '/' { w = next_val(e, css, base, mut i, b) }
+            if v.kind == D_NUM && w.kind == D_NUM && w.a > 0 {
+                emit2(mut e, prop, D_NUM, clamp64(v.a.to_i64() * 10000 / w.a.to_i64()), 0, imp)
+            }
+        }
+        _ => {
+            // Browsers drop most values with a prefix as well, and of `appearance` only `none` counts.
+            let odd = v.kind == 0 && css[a] != '-' && prop != P_APPEARANCE
+            if v.is_kw(K_SAFE) || v.is_kw(K_UNSAFE) {
+                let j = a
+                v = aligned(e, css, base, mut j, b)
+            }
+            if prop >= P_MISSING {
+                odd = v.kind != D_KW || v.is_kw(MISSING[(prop - P_MISSING).to_u64()])
+                // One that does no harm still has to win over one that does.
+                v = val(D_NUM, 0, 0)
+            }
+            if odd { e.odd = prop }
+            emit(mut e, prop, v, imp)
+        }
+    }
+}
+
+/// Parses the declarations in `css[a..b]`. Nested rules other than matching `@media` are skipped.
+pub fn parse_decls(mut e: Engine, css: [u8], base: u32, a: u64, b: u64) {
+    let i = a
+    loop {
+        skip_ws(css, mut i, b)
+        if i >= b { return }
+        let end = find_top(css, i, b, ';', '{')
+        if end < b && css[end] == '{' {
+            let close = find_top(css, end + 1, b, '}', '}')
+            if css[i] == '@' {
+                let (name, s) = at_name(css, i, end)
+                if (name == H_MEDIA && media_matches(e, css[s..end])) || name == H_SUPPORTS { parse_decls(mut e, css, base, end + 1, close) }
+            }
+            i = if close < b { close + 1 } else { b }
+            continue
+        }
+        let colon = find_top(css, i, end, ':', ':')
+        if colon < end { one_decl(mut e, css, base, i, colon, end) }
+        i = end + 1
+    }
+}
+
+fn one_decl(mut e: Engine, css: [u8], base: u32, a: u64, colon: u64, end: u64) {
+    let (na, nb) = trim_range(css, a.to_u32(), colon.to_u32())
+    let (va, vb0) = trim_range(css, (colon + 1).to_u32(), end.to_u32())
+    let vb = vb0
+    let imp = false
+    // `!important`
+    if vb - va > 10 && (css[(vb - 1).to_u64()] | 32) == 't' {
+        let k = (vb - 9).to_u64()
+        if eq_ci(css[k..vb.to_u64()], b"important") {
+            while k > va.to_u64() && is_space(css[k - 1]) { k -= 1 }
+            if k > va.to_u64() && css[k - 1] == '!' {
+                imp = true
+                let (_s, t) = trim_range(css, va, (k - 1).to_u32())
+                vb = t
+            }
+        }
+    }
+    let name = css[na.to_u64()..nb.to_u64()]
+    let own = name.len() > 2 && name[0] == '-' && name[1] == '-'
+    let k = find_hash(PROP_HASH, hash_ci(name))
+    let prop = if k != NONE { PROP_ID[k.to_u64()] } else { P_UNKNOWN }
+    if own || e.first == 2 {
+        // Shapes have no margins and the like, which a rule for `*` often sets.
+        if prop > P_HEIGHT && prop < P_TRANSFORM || prop >= P_MARGIN && prop <= P_BACKGROUND { return }
+        prop = P_INK
+    } else if k == NONE {
+        // Vendor extensions are fine to ignore, also Microsoft Office's `mso-` and StarOffice's `so-`; anything else might have mattered.
+        let office = name.len() > 4 && eq_ci(name[0..4], b"mso-") || name.len() > 3 && eq_ci(name[0..3], b"so-")
+        if name.len() == 0 || name[0] == '-' || name[0] == '*' || name[0] == '_' || office { return }
+    }
+    if prop == P_INK {
+        emit(mut e, if own { 0 } else { P_INK }, Val { kind: D_VAR, a: (base + na).to_i32(), b: (nb - na).to_i32(), c: (base + va).to_i32(), d: (vb - va).to_i32() }, imp)
+        return
+    }
+    read_decl(mut e, css, base, prop, va, vb, imp, (base + na).to_i32(), imin((vb - na).to_i32(), 80))
+}
+
+// ── selectors ───────────────────────────────────────────────────────────────
+
+fn ident_end(css: [u8], i: u64, to: u64) -> u64 {
+    let at = i
+    while at < to {
+        let c = css[at]
+        if c == '\\' {
+            at += 2
+        } else if is_alpha(c) || is_digit(c) || c == '-' || c == '_' || c >= 128 {
+            at += 1
+        } else {
+            break
+        }
+    }
+    if at > to { to } else { at }
+}
+
+/// Case-sensitive hash of an identifier with its escapes removed.
+@overflow(wrap)
+fn ident_hash(s: [u8]) -> u32 {
+    let h: u32 = 0x811c9dc5
+    let i: u64 = 0
+    while i < s.len() {
+        if s[i] == '\\' && i + 1 < s.len() { i += 1 }
+        h = (h ^ s[i].to_u32()) * 0x01000193
+        i += 1
+    }
+    h
+}
+
+@inline
+pub fn bloom_bit(h: u32) -> u64 {
+    let one: u64 = 1
+    one << (h >> 26).to_u64()
+}
+
+@inline(never)
+fn push_pred(mut e: Engine, mut to: Vec<Part>, kind: u8, a: i32, b: i32, tag: u32 = 0) {
+    if kind == PR_TYPE || kind == PR_LAST_TYPE { e.use_type = true }
+    if kind != PR_CHILD {
+        e.late = true
+        if kind == PR_HAS { e.use_has = true } else { e.use_last = true }
+    }
+    let bit: u32 = 64
+    for i in 0..e.preds.len() {
+        let p = e.preds[i]
+        if p.kind == kind && p.a == a && p.b == b {
+            bit = i.to_u32()
+            break
+        }
+    }
+    if bit == 64 {
+        if e.preds.len() >= 64 {
+            e.warn |= W_SELECTOR
+        } else {
+            bit = e.preds.len().to_u32()
+            e.preds.push(Pred { kind, a, b, tag })
+        }
+    }
+    push_part(mut to, if bit > 63 { S_NEVER } else { S_PRED }, bit, 0, if kind == PR_CHILD { 0 } else { 1 })
+}
+
+/// `An+B`, `odd`, `even`.
+fn parse_nth(css: [u8], a: u64, b: u64) -> (i32, i32) {
+    let (x, y) = trim_range(css, a.to_u32(), b.to_u32())
+    let s = css[x.to_u64()..y.to_u64()]
+    if eq_ci(s, b"odd") { return (2, 1) }
+    if eq_ci(s, b"even") { return (2, 0) }
+    let i: u64 = 0
+    let av: i32 = 0
+    if s.len() > 1 && s[0] == '-' && (s[1] | 32) == 'n' {
+        av = -1
+        i = 2
+    } else if s.len() > 0 && (s[0] | 32) == 'n' {
+        av = 1
+        i = 1
+    } else {
+        let v = number(s, mut i, s.len()) / 10000
+        if i >= s.len() || (s[i] | 32) != 'n' { return (0, clamp64(v)) }
+        av = clamp64(v)
+        i += 1
+    }
+    let k: i32 = 0
+    let neg = false
+    while i < s.len() {
+        if s[i] == '-' { neg = true }
+        if is_digit(s[i]) && k < 1000000 { k = k * 10 + (s[i] - '0').to_i32() }
+        i += 1
+    }
+    (av, if neg { 0 - k } else { k })
+}
+
+pub struct SelInfo {
+    pub from: u32
+    pub to: u32
+    pub spec: u32
+    pub pseudo: u8
+    pub ok: bool
+}
+
+const PSEUDO_H: [u32; 5] = [H_BEFORE, H_AFTER, H_MARKER, H_FIRST_LETTER, H_FIRST_LINE]
+const PRED_H: [u32; 9] = [H_FIRST_CHILD, H_LAST_CHILD, H_FIRST_OF_TYPE, H_LAST_OF_TYPE, H_EMPTY, H_NTH_CHILD, H_NTH_LAST_CHILD, H_NTH_OF_TYPE, H_NTH_LAST_OF_TYPE]
+
+/// Parses one complex selector `css[a..b]` into `e.parts`, rightmost compound first (`mode` 2: relative `:has()` left to right).
+fn parse_selector(mut e: Engine, css: [u8], base: u32, a: u64, b: u64, depth: u32, mode: u8 = 0) -> SelInfo {
+    let local: Vec<Part> = []
+    let starts: Vec<u32> = []
+    let combs: Vec<u8> = []
+    let spec: u32 = 0
+    let pseudo: u8 = 0
+    let bad = SelInfo { from: 0, to: 0, spec: 0, pseudo: 0, ok: false }
+    let ok = true
+    let i = a
+    let comb: u8 = 0
+    skip_ws(css, mut i, b)
+    if i >= b || depth > 8 { return bad }
+    // A nested selector without `&` is relative to the parent: `& .x`, `& > .x`.
+    let lead = mode == 2
+    if depth == 0 && e.amp_to > e.amp_from && seek(css, a, b, '&') == b {
+        push_u32(mut starts, 0)
+        push_u8(mut combs, 0)
+        push_part(mut local, S_IS, e.amp_from, e.amp_to, late(e))
+        spec += e.amp_spec
+        lead = true
+    }
+    if lead {
+        comb = comb_of(css[i])
+        if comb != C_DESC {
+            i += 1
+            skip_ws(css, mut i, b)
+            if i >= b { ok = false }
+        }
+    }
+    while ok && i < b {
+        push_u32(mut starts, local.len().to_u32())
+        push_u8(mut combs, comb)
+        let any = false
+        let ctag: u32 = 0
+        while i < b {
+            let c = css[i]
+            if c == '&' {
+                i += 1
+                push_part(mut local, S_IS, e.amp_from, e.amp_to, late(e))
+                spec += e.amp_spec
+            } else if c == '*' {
+                i += 1
+                push_part(mut local, S_ANY, 0, 0, 0)
+            } else if c == '.' || c == '#' {
+                let end = ident_end(css, i + 1, b)
+                if end == i + 1 {
+                    any = false
+                    break
+                }
+                let h = ident_hash(css[i + 1..end])
+                push_part(mut local, if c == '.' { S_CLASS } else { S_ID }, base + (i + 1).to_u32(), (end - i - 1).to_u32(), h)
+                spec += if c == '.' { 256 } else { 65536 }
+                if c == '#' { e.use_id = true }
+                i = end
+            } else if c == '[' {
+                let end = find_top(css, i + 1, b, ']', ']')
+                let p = attr_part(css, base, i + 1, end)
+                if p.kind == S_ATTR { e.attr_bloom |= bloom_bit(hash_ci(css[(p.a - base).to_u64()..(p.a - base + (p.c >> 16)).to_u64()])) }
+                push_part_v(mut local, p)
+                spec += 256
+                e.use_attr = true
+                i = if end < b { end + 1 } else { b }
+            } else if c == ':' {
+                let el = i + 1 < b && css[i + 1] == ':'
+                if el && mode != 0 {
+                    any = false
+                    break
+                }
+                let s = if el { i + 2 } else { i + 1 }
+                let end = ident_end(css, s, b)
+                let name = hash_ci(css[s..end])
+                let args = end
+                let args_end = end
+                i = end
+                if end < b && css[end] == '(' {
+                    args = end + 1
+                    args_end = find_top(css, args, b, ')', ')')
+                    i = if args_end < b { args_end + 1 } else { b }
+                }
+                let add_spec: u32 = if el { 1 } else { 256 }
+                let ps = index_of(PSEUDO_H, name)
+                let pk = index_of(PRED_H, name)
+                if ps != NONE {
+                    pseudo = (ps + 1).to_u8()
+                    if pseudo == 4 { e.late = true }
+                    if pseudo != 3 && pseudo != 5 { add_spec = 1 }
+                } else if pk != NONE {
+                    let (p, q): (i32, i32) = if pk >= 5 { parse_nth(css, args, args_end) } else { (0, if pk == 4 { 0 } else { 1 }) }
+                    push_pred(mut e, mut local, (if pk >= 5 { pk - 4 } else { pk + 1 }).to_u8(), p, q)
+                } else {
+                    match name {
+                        H_ONLY_CHILD | H_ONLY_OF_TYPE => {
+                            let k = if name == H_ONLY_CHILD { PR_CHILD } else { PR_TYPE }
+                            push_pred(mut e, mut local, k, 0, 1)
+                            push_pred(mut e, mut local, k + 1, 0, 1)
+                        }
+                        H_ROOT | H_HOST => push_part(mut local, S_ROOT, 0, 0, 0),
+                        H_LINK | H_ANY_LINK => push_part(mut local, S_TAG, H_A, 0, 0),
+                        H_CHECKED => push_part(mut local, S_CHECKED, 0, 0, 0),
+                        H_NOT | H_IS | H_WHERE | H_MATCHES | H_WEBKIT_ANY | H_HAS => {
+                            add_spec = 0
+                            let is_has = name == H_HAS
+                            let good = !(is_has && mode != 0)
+                            let max: u32 = 0
+                            let subs: Vec<Rep> = []
+                            let k = args
+                            let sub_mode: u8 = if is_has { 2 } else if mode != 0 { 1 } else { 0 }
+                            while good && k < args_end {
+                                let stop = find_top(css, k, args_end, ',', ',')
+                                let r = parse_selector(mut e, css, base, k, stop, depth + 1, sub_mode)
+                                if (is_has || (name == H_NOT && mode != 0)) && (!r.ok || r.pseudo != 0 || stop + 1 == args_end) { good = false }
+                                if r.ok && r.pseudo == 0 {
+                                    push_rep(mut subs, Rep { from: r.from, to: r.to, behind: false })
+                                    if r.spec > max { max = r.spec }
+                                }
+                                k = stop + 1
+                            }
+                            if is_has && subs.len() == 0 { good = false }
+                            if good {
+                                let from = e.subs.len().to_u32()
+                                for r in subs { push_rep(mut e.subs, r) }
+                                let to_s = e.subs.len().to_u32()
+                                if is_has { push_pred(mut e, mut local, PR_HAS, from.to_i32(), to_s.to_i32(), ctag) }
+                                else { push_part(mut local, if name == H_NOT { S_NOT } else { S_IS }, from, to_s, late(e)) }
+                                if name != H_WHERE { spec += max }
+                            }
+                            if !good {
+                                any = false
+                                break
+                            }
+                        }
+                        _ => {
+                            // :hover, :focus, ::selection ... never apply on paper.
+                            push_part(mut local, S_NEVER, 0, 0, 0)
+                        }
+                    }
+                }
+                spec += add_spec
+            } else if is_alpha(c) || c == '\\' || c == '_' || c >= 128 {
+                let end = ident_end(css, i, b)
+                ctag = hash_ci(css[i..end])
+                push_part(mut local, S_TAG, ctag, 0, 0)
+                spec += 1
+                i = end
+            } else {
+                break
+            }
+            any = true
+        }
+        if !any { ok = false; break }
+        let j = i
+        skip_ws(css, mut i, b)
+        if i >= b { break }
+        comb = comb_of(css[i])
+        if comb == C_DESC && i == j { ok = false; break }
+        if comb != C_DESC {
+            i += 1
+            skip_ws(css, mut i, b)
+            if i >= b { ok = false; break }
+        }
+    }
+    if !ok { return bad }
+    let from = e.parts.len().to_u32()
+    let n = starts.len()
+    if e.sibs.len() + n > 65 {
+        for c in combs {
+            if c == C_NEXT || c == C_LATER {
+                e.warn |= W_SELECTOR
+                return bad
+            }
+        }
+    }
+    let right: u8 = 0
+    for step in 0..n {
+        let k = if mode == 2 { step } else { n - 1 - step }
+        let s = starts[k].to_u64()
+        let t = if k + 1 < n { starts[k + 1].to_u64() } else { local.len() }
+        let c_k = combs[k]
+        let cb = if mode == 2 { c_k } else { right }
+        if mode != 2 && (right == C_NEXT || right == C_LATER) {
+            push_rep(mut e.sibs, Rep { from: e.parts.len().to_u32(), to: NONE, behind: false })
+        }
+        for q in s..t {
+            let p = local[q]
+            if q == s { p.comb = cb }
+            push_part_v(mut e.parts, p)
+        }
+        if s == t { push_part_v(mut e.parts, Part { kind: S_ANY, comb: cb, a: 0, b: 0, c: 0, d: 0 }) }
+        right = c_k
+    }
+    for q in 0..e.sibs.len() {
+        if e.sibs[q].to == NONE { e.sibs[q].to = e.parts.len().to_u32() }
+    }
+    SelInfo { from, to: e.parts.len().to_u32(), spec, pseudo, ok: true }
+}
+
+@inline(never)
+fn push_part(mut to: Vec<Part>, kind: u8, a: u32, b: u32, c: u32) {
+    push_part_v(mut to, Part { kind, comb: 0, a, b, c, d: 0 })
+}
+
+/// Adds the test for a structural predicate.
+fn comb_of(c: u8) -> u8 { if c == '>' { C_CHILD } else if c == '+' { C_NEXT } else if c == '~' { C_LATER } else { C_DESC } }
+
+fn late(e: Engine) -> u32 { if e.late { 1 } else { 0 } }
+
+/// `[name]`, `[name=value]`, with `^ $ * ~ |` operators. `a` name, `b` value, `c` lengths, `d` operator.
+fn attr_part(css: [u8], base: u32, a: u64, b: u64) -> Part {
+    let (x, y) = trim_range(css, a.to_u32(), b.to_u32())
+    let n = ident_end(css, x.to_u64(), y.to_u64())
+    let i = n
+    skip_ws(css, mut i, y.to_u64())
+    if i >= y.to_u64() { return Part { kind: S_ATTR, comb: 0, a: base + x, b: 0, c: ((n.to_u32() - x) << 16), d: 0 } }
+    let op = css[i]
+    if op != '=' { i += 1 }
+    i += 1
+    if i > y.to_u64() { i = y.to_u64() }
+    let (p, q0) = trim_range(css, i.to_u32(), y)
+    let q = q0
+    let ci: u32 = 0
+    if q > p + 1 && (css[p.to_u64()] == '"' || css[p.to_u64()] == '\'') {
+        let c = css[p.to_u64()]
+        p += 1
+        let end = seek(css, p.to_u64(), q.to_u64(), c)
+        q = end.to_u32()
+        if end + 1 < q0.to_u64() {
+            let (fa, fb) = trim_range(css, (end + 1).to_u32(), q0)
+            if fb == fa + 1 && lower(css[fa.to_u64()]) == 'i' { ci = 256 }
+        }
+    } else if q > p + 2 && is_space(css[(q - 2).to_u64()]) && (lower(css[(q - 1).to_u64()]) == 'i' || lower(css[(q - 1).to_u64()]) == 's') {
+        if lower(css[(q - 1).to_u64()]) == 'i' { ci = 256 }
+        let (_p2, q2) = trim_range(css, p, q - 2)
+        q = q2
+    }
+    let nl = n.to_u32() - x
+    let vl = q - p
+    if nl > 0xffff || vl > 0xffff { return Part { kind: S_NEVER, comb: 0, a: 0, b: 0, c: 0, d: 0 } }
+    Part { kind: S_ATTR, comb: 0, a: base + x, b: base + p, c: (nl << 16) | vl, d: op.to_u32() | ci }
+}
+
+// ── rules and at-rules ──────────────────────────────────────────────────────
+
+fn at_name(css: [u8], a: u64, b: u64) -> (u32, u64) {
+    let i = a + 1
+    while i < b && !is_space(css[i]) && css[i] != '(' && css[i] != ':' { i += 1 }
+    (hash_ci(css[a + 1..i]), i)
+}
+
+/// Whether a media query list applies to this render.
+pub fn media_matches(e: Engine, q: [u8]) -> bool {
+    let i: u64 = 0
+    if q.len() == 0 { return true }
+    while i <= q.len() {
+        let end = find_top(q, i, q.len(), ',', ',')
+        if one_query(e, q, i, end) { return true }
+        i = end + 1
+    }
+    false
+}
+
+fn one_query(e: Engine, q: [u8], a: u64, b: u64) -> bool {
+    let i = a
+    let ok = true
+    let not = false
+    loop {
+        skip_ws(q, mut i, b)
+        if i >= b { break }
+        if q[i] == '(' {
+            let end = find_top(q, i + 1, b, ')', ')')
+            if !feature(e, q, i + 1, end) { ok = false }
+            i = end + 1
+            continue
+        }
+        let s = i
+        while i < b && !is_space(q[i]) && q[i] != '(' { i += 1 }
+        match hash_ci(q[s..i]) {
+            H_NOT => not = true,
+            H_PRINT => if (e.opts.flags & O_SCREEN) != 0 { ok = false },
+            H_SCREEN => if (e.opts.flags & O_SCREEN) == 0 { ok = false },
+            H_ALL | H_AND | H_ONLY => {}
+            _ => ok = false,
+        }
+    }
+    ok != not
+}
+
+fn feature(e: Engine, q: [u8], a: u64, b: u64) -> bool {
+    let i = a
+    skip_ws(q, mut i, b)
+    let s = i
+    i = ident_end(q, i, b)
+    let name = hash_ci(q[s..i])
+    skip_ws(q, mut i, b)
+    let op: u8 = if i < b { q[i] } else { 0 }
+    let eq = false
+    if i < b { i += 1 }
+    if i < b && q[i] == '=' {
+        eq = true
+        i += 1
+    }
+    let (x, y) = trim_range(q, i.to_u32(), b.to_u32())
+    let v = value(e, q, 0, x.to_u64(), y.to_u64())
+    let px = abs64(v)
+    let word = hash_ci(q[x.to_u64()..y.to_u64()])
+    match name {
+        H_MIN_WIDTH => e.opts.w >= px,
+        H_MAX_WIDTH => e.opts.w <= px,
+        H_MIN_HEIGHT => e.opts.h >= px,
+        H_MAX_HEIGHT => e.opts.h <= px,
+        H_WIDTH => if op == '>' { e.opts.w > px || (eq && e.opts.w == px) } else if op == '<' { e.opts.w < px || (eq && e.opts.w == px) } else { e.opts.w == px },
+        H_ORIENTATION => (word == H_LANDSCAPE) == (e.opts.w > e.opts.h),
+        H_PREFERS_COLOR_SCHEME => word == (if (e.opts.flags & O_DARK) != 0 { H_DARK } else { H_LIGHT }),
+        H_PREFERS_REDUCED_MOTION => word == (if (e.opts.flags & O_REDUCE) != 0 { H_REDUCE } else { H_NO_PREFERENCE }),
+        _ => false,
+    }
+}
+
+fn layer_order(mut e: Engine, name: u32) -> u32 {
+    for i in 0..e.layers.len() {
+        if e.layers[i] == name { return i.to_u32() + 1 }
+    }
+    push_u32(mut e.layers, name)
+    e.layers.len().to_u32()
+}
+
+/// Parses a whole sheet, `src[a..b]`.
+pub fn parse_sheet(mut e: Engine, src: [u8], a: u32, b: u32) {
+    parse_rules(mut e, src, a.to_u64(), b.to_u64(), 0xffff, 0)
+}
+
+fn parse_rules(mut e: Engine, css: [u8], a: u64, b: u64, layer: u32, depth: u32) {
+    let i = a
+    loop {
+        skip_ws(css, mut i, b)
+        if i >= b || depth > 16 { return }
+        // `<!--` and `-->` around old inline sheets
+        if css[i] == '<' || (css[i] == '-' && i + 2 < b && css[i + 1] == '-' && css[i + 2] == '>') {
+            // or `<![CDATA[` in an SVG.
+            i += if css[i] != '<' { 3 } else if i + 2 < b && css[i + 2] == '[' { 9 } else { 4 }
+            continue
+        }
+        if css[i] == '}' || css[i] == ';' {
+            i += 1
+            continue
+        }
+        let open = find_top(css, i, b, '{', ';')
+        if css[i] == '@' {
+            let (name, s) = at_name(css, i, open)
+            if open >= b || css[open] == ';' {
+                if name == H_LAYER {
+                    let k = s
+                    while k < open {
+                        let end = find_top(css, k, open, ',', ',')
+                        let (x, y) = trim_range(css, k.to_u32(), end.to_u32())
+                        let _o = layer_order(mut e, hash_cs(css[x.to_u64()..y.to_u64()]))
+                        k = end + 1
+                    }
+                }
+                if name == H_IMPORT { e.warn |= W_IMPORT }
+                i = open + 1
+                continue
+            }
+            let close = find_top(css, open + 1, b, '}', '}')
+            match name {
+                H_MEDIA => if media_matches(e, css[s..open]) { parse_rules(mut e, css, open + 1, close, layer, depth + 1) },
+                H_SUPPORTS => {
+                    let k = s
+                    skip_ws(css, mut k, open)
+                    if !(k + 3 < open && eq_ci(css[k..k + 3], b"not")) { parse_rules(mut e, css, open + 1, close, layer, depth + 1) }
+                }
+                H_LAYER => {
+                    let (x, y) = trim_range(css, s.to_u32(), open.to_u32())
+                    let o = layer_order(mut e, if x == y { open.to_u32() } else { hash_cs(css[x.to_u64()..y.to_u64()]) })
+                    parse_rules(mut e, css, open + 1, close, o, depth + 1)
+                }
+                // An SVG has no pages, and its text no fonts of its own.
+                H_PAGE => if e.part == 0 && e.first != 2 {
+                    let (x, y) = trim_range(css, s.to_u32(), open.to_u32())
+                    let t = css[x.to_u64()..y.to_u64()]
+                    let kind: u8 = if x == y { 0 } else if eq_ci(t, b":left") { 1 } else if eq_ci(t, b":right") { 2 } else if eq_ci(t, b":first") { 3 } else { 4 }
+                    let name = hash_cs(t)
+                    if kind == 0 || kind > 2 { add_mbox(mut e, kind, 17, name, (open + 1).to_u32(), close.to_u32()) }
+                    page_rule(mut e, css, open + 1, close, kind, name)
+                },
+                H_FONT_FACE => if e.first != 2 { font_face(mut e, css, open + 1, close) },
+                H_CONTAINER => e.warn |= W_SELECTOR,
+                H_PROPERTY => {
+                    let (nx, ny) = trim_range(css, s.to_u32(), open.to_u32())
+                    if ny > nx + 2 && css[nx.to_u64()] == '-' && css[nx.to_u64() + 1] == '-' {
+                        let k = open + 1
+                        while k < close {
+                            let end = find_top(css, k, close, ';', ';')
+                            let col = find_top(css, k, end, ':', ':')
+                            if col < end {
+                                let (px, py) = trim_range(css, k.to_u32(), col.to_u32())
+                                if hash_ci(css[px.to_u64()..py.to_u64()]) == H_INITIAL_VALUE {
+                                    let (vx, vy) = trim_range(css, (col + 1).to_u32(), end.to_u32())
+                                    let h = hash_cs(css[nx.to_u64()..ny.to_u64()])
+                                    e.prop_vars = push_var(mut e, VarDef { hash: h, name: nx, name_n: ny - nx, val: vx, val_n: vy - vx, next: e.prop_vars })
+                                }
+                            }
+                            k = end + 1
+                        }
+                    }
+                }
+                _ => {}
+            }
+            i = close + 1
+            continue
+        }
+        if open >= b || css[open] == ';' {
+            i = open + 1
+            continue
+        }
+        let close = find_top(css, open + 1, b, '}', '}')
+        let d0 = e.decls.len().to_u32()
+        // Nested selectors contain those around them.
+        if e.amp_to == e.amp_from { e.late = false }
+        parse_decls(mut e, css, 0, open + 1, close)
+        let d1 = e.decls.len().to_u32()
+        let nests = seek(css, open + 1, close, '{') < close
+        if d1 > d0 || nests {
+            let list: Vec<Rep> = []
+            let spec: u32 = 0
+            let k = i
+            while k < open {
+                let end = find_top(css, k, open, ',', ',')
+                let s = parse_selector(mut e, css, 0, k, end, 0)
+                if s.ok {
+                    if d1 > d0 { add_rule(mut e, s, d0, d1, layer, open + 1, close) }
+                    if nests && s.pseudo == 0 {
+                        push_rep(mut list, Rep { from: s.from, to: s.to, behind: false })
+                        if s.spec > spec { spec = s.spec }
+                    }
+                }
+                k = end + 1
+            }
+            // Every `&` tries all parents, and theirs, so a short sheet could keep the matching busy for ever.
+            let (from, to, old, before) = (e.amp_from, e.amp_to, e.amp_spec, e.amp_cost)
+            let cost = list.len()
+            for c in css[i..open] { if c == '&' { cost += 1 } }
+            cost *= before
+            if nests && cost > 1000 { e.warn |= W_SELECTOR }
+            if nests && list.len() > 0 && cost <= 1000 {
+                e.amp_cost = cost
+                e.amp_from = e.subs.len().to_u32()
+                for r in list { push_rep(mut e.subs, r) }
+                e.amp_to = e.subs.len().to_u32()
+                e.amp_spec = spec
+                parse_rules(mut e, css, open + 1, close, layer, depth + 4)
+                e.amp_from = from
+                e.amp_to = to
+                e.amp_spec = old
+                e.amp_cost = before
+            }
+        }
+        i = close + 1
+    }
+}
+
+/// Where the rules for class `key` are in `heads`; 0 stands for those without a class.
+pub fn bucket(key: u32) -> u64 { if key == 0 { 256 } else { (key >> 24).to_u64() } }
+
+fn add_rule(mut e: Engine, s: SelInfo, d0: u32, d1: u32, layer: u32, from: u64, to: u64) {
+    let bloom: u64 = 0
+    let tag: u32 = 0
+    let key: u32 = 0
+    for k in s.from..s.to {
+        let p = e.parts[k.to_u64()]
+        if k > s.from && p.comb != 0 { break }
+        if p.kind == S_CLASS {
+            bloom |= bloom_bit(p.c)
+            key = p.c
+        }
+        if p.kind == S_TAG { tag = p.a }
+        if p.kind == S_NEVER { return }
+    }
+    let prio = (layer.to_u64() << 32) | s.spec.to_u64()
+    let next = e.heads[bucket(key)]
+    e.heads[bucket(key)] = e.rules.len().to_u32()
+    e.rules.push(Rule { next, key, sel: s.from, sel_end: s.to, decl: d0, decl_end: d1, text: from.to_u32(), text_end: to.to_u32(), prio, bloom, tag_hash: tag, pseudo: s.pseudo, late: e.late })
+}
+
+const MBOX_HASH: [u32; 16] = [
+    H_TOP_LEFT, H_TOP_CENTER, H_TOP_RIGHT, H_BOTTOM_LEFT, H_BOTTOM_CENTER, H_BOTTOM_RIGHT,
+    H_LEFT_TOP, H_LEFT_MIDDLE, H_LEFT_BOTTOM, H_RIGHT_TOP, H_RIGHT_MIDDLE, H_RIGHT_BOTTOM,
+    H_TOP_LEFT_CORNER, H_TOP_RIGHT_CORNER, H_BOTTOM_LEFT_CORNER, H_BOTTOM_RIGHT_CORNER,
+]
+
+/// `@page { size: ..; margin: ..; @top-center { .. } }`: notes the margin boxes, or reads size and margins when `kind` is `PAGE_BOX`.
+pub fn page_rule(mut e: Engine, css: [u8], a: u64, b: u64, kind: u8, page: u32) {
+    let i = a
+    loop {
+        skip_ws(css, mut i, b)
+        if i >= b { return }
+        let end = find_top(css, i, b, ';', '{')
+        if end < b && css[end] == '{' {
+            // Margin boxes (`@top-center { .. }`, sides and corners).
+            let close = find_top(css, end + 1, b, '}', '}')
+            let (x, y) = trim_range(css, i.to_u32(), end.to_u32())
+            let at: u8 = 16
+            if y > x {
+                let h = hash_ci(css[x.to_u64() + 1..y.to_u64()])
+                for k in 0..16u64 { if MBOX_HASH[k] == h { at = k.to_u8() } }
+            }
+            if at < 16 && kind != PAGE_BOX { add_mbox(mut e, kind, at, page, (end + 1).to_u32(), close.to_u32()) }
+            i = close + 1
+            continue
+        }
+        let colon = find_top(css, i, end, ':', ':')
+        if colon < end {
+            let (x, y) = trim_range(css, i.to_u32(), colon.to_u32())
+            let name = hash_ci(css[x.to_u64()..y.to_u64()])
+            if kind != PAGE_BOX {
+                // Margin boxes inherit the page's font and colour.
+                if name == H_COLOR || (y >= x + 4 && eq_ci(css[x.to_u64()..x.to_u64() + 4], b"font")) { add_mbox(mut e, kind, 16, page, x, end.to_u32()) }
+            } else if name == H_SIZE {
+                page_size(mut e, css, colon + 1, end)
+            } else {
+                let d0 = e.decls.len()
+                one_decl(mut e, css, 0, i, colon, end)
+                for k in d0..e.decls.len() {
+                    let d = e.decls[k]
+                    if d.kind == D_MISSING { e.warn |= W_AT_PAGE }
+                    if d.kind != D_LEN { continue }
+                    let v = imax(0, abs64(Val { kind: D_LEN, a: d.a, b: 0, c: d.c, d: d.d }))
+                    match d.prop {
+                        P_MARGIN_TOP => e.opts.m_t = v,
+                        P_MARGIN_RIGHT => e.opts.m_r = v,
+                        P_MARGIN_BOTTOM => e.opts.m_b = v,
+                        P_MARGIN_LEFT => e.opts.m_l = v,
+                        _ => {}
+                    }
+                }
+                e.decls.truncate(d0)
+            }
+        }
+        i = end + 1
+    }
+}
+
+pub const PAGE_BOX: u8 = 255
+
+/// Keeps the list in the order of the cascade. Each margin box looks at every rule for each class of page, so there may not be many.
+fn add_mbox(mut e: Engine, kind: u8, at: u8, name: u32, from: u32, to: u32) {
+    if e.mboxes.len() < 64 { e.mboxes.push(MBox { kind, at, name, from, to }) }
+}
+
+const PAGE_H: [u32; 9] = [H_A3, H_A4, H_A5, H_A6, H_B5, H_LETTER, H_LEGAL, H_LEDGER, H_TABLOID]
+const PAGE_W: [i32; 9] = [71842, 50797, 35799, 25398, 42571, 52224, 52224, 67584, 67584]
+const PAGE_HT: [i32; 9] = [101594, 71842, 50797, 35799, 60472, 67584, 86016, 104448, 104448]
+
+fn page_size(mut e: Engine, css: [u8], a: u64, b: u64) {
+    let i = a
+    let w: i32 = 0
+    let h: i32 = 0
+    let turn: u8 = 0
+    loop {
+        let (x, y) = next_part(css, mut i, b)
+        if x == y { break }
+        let v = value(e, css, 0, x, y)
+        if v.kind == D_LEN {
+            if w == 0 { w = abs64(v) } else { h = abs64(v) }
+            continue
+        }
+        let name = hash_ci(css[x..y])
+        if name == H_LANDSCAPE { turn = 2 }
+        if name == H_PORTRAIT { turn = 1 }
+        for k in 0..9u64 {
+            if PAGE_H[k] == name {
+                w = PAGE_W[k]
+                h = PAGE_HT[k]
+            }
+        }
+    }
+    if w > 0 && h == 0 { h = w }
+    if turn == 0 && w == 0 { return }
+    e.css_w = imin(w, 1229000)
+    e.css_h = imin(h, 1229000)
+    e.css_turn = if turn != 0 { turn } else if w > h { 2 } else if w < h { 1 } else { 0 }
+}
+
+fn val(kind: u8, a: i32, b: i32) -> Val { Val { kind, a, b, c: 0, d: 0 } }
+
+fn track(kind: u8, len: Len, fr: i32) -> Track { Track { kind, len, fr, min: LEN_AUTO } }

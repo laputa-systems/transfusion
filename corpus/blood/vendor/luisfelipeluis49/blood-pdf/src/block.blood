@@ -1,0 +1,1555 @@
+/// Block layout: normal flow on the page strip, sizing, positioning.
+namespace bpdf
+
+pub fn flow_at(y: i32) -> Flow { Flow { y, pos: 0, neg: 0, brk: 0, first: AUTO } }
+
+/// Adds a margin to the ones that are still collapsing.
+@inline
+pub fn add_margin(mut f: Flow, m: i32) {
+    if m > f.pos { f.pos = m }
+    if m < f.neg { f.neg = m }
+}
+
+/// The page on which starts what follows the forced breaks in `f`.
+fn break_page(e: Engine, f: Flow) -> i32 { (if f.y > page_top(e, 0) { page_at(e, f.y - 1) + 1 } else { 1 }) + f.brk.to_i32() - 1 }
+
+/// Applies pending page breaks and margins: something with a place of its own comes next.
+pub fn settle(mut e: Engine, mut f: Flow) {
+    let m = f.pos + f.neg
+    f.pos = 0
+    f.neg = 0
+    if e.mono > 0 {
+        f.y = clamp64(f.y.to_i64() + m.to_i64())
+    } else if f.brk > 0 {
+        // Margins after a forced break stay.
+        f.y = clamp64(page_top(e, break_page(e, f)).to_i64() + e.res_top.to_i64() + m.to_i64())
+        f.brk = 0
+    } else {
+        // Margins after something taller than the page are dropped, but not those inside of what comes next.
+        if f.y == e.over {
+            m = 0
+            e.over = -1
+        }
+        // A margin that runs into a page end is cut off there.
+        let ny = clamp64(f.y.to_i64() + m.to_i64())
+        f.y = if m > 0 && f.y > page_top(e, 0) && ny >= page_end(e, f.y - 1) {
+            next_page(e, f.y - 1)
+        } else if e.res_top > 0 { imax(ny, page_start(e, f.y)) } else { clamp64(on_page(e, f.y).to_i64() + m.to_i64()) }
+    }
+    if f.first == AUTO { f.first = f.y }
+}
+
+/// Where something that comes next goes.
+fn settled(mut e: Engine, f: Flow) -> i32 {
+    let at = f
+    let over = e.over
+    settle(mut e, mut at)
+    e.over = over
+    at.y
+}
+
+/// State to return to when something has to be laid out again elsewhere.
+@derive(Copy)
+pub struct Snap {
+    pub items: u64
+    pub rep_items: u64
+    pub reps: u64
+    pub floats: u64
+    pub runs: u64
+    pub marks: u32
+    pub marker: u32
+    pub marker_text: u32
+    pub first_line: u32
+    pub ordinal: i32
+    pub low: i32
+    pub flow: Flow
+}
+
+pub fn snap(e: Engine, f: Flow) -> Snap {
+    Snap {
+        items: e.items.len(), rep_items: e.reps.len(), reps: e.rep_ranges.len(), floats: e.floats.len(), runs: e.runs.len(), marks: e.marks, marker: e.marker, marker_text: e.marker_text, first_line: e.first_line,
+        ordinal: e.ordinal, low: e.low, flow: f,
+    }
+}
+
+pub fn restore(mut e: Engine, mut f: Flow, s: Snap) {
+    e.items.truncate(s.items)
+    e.reps.truncate(s.rep_items)
+    e.rep_ranges.truncate(s.reps)
+    e.floats.truncate(s.floats)
+    e.runs.truncate(s.runs)
+    e.marks = s.marks
+    e.marker = s.marker
+    e.marker_text = s.marker_text
+    e.first_line = s.first_line
+    e.ordinal = s.ordinal
+    e.low = s.low
+    f = s.flow
+}
+
+/// Continues on the next page, whatever the pending margins were.
+fn turn_page(e: Engine, mut f: Flow) {
+    f.y = next_page(e, f.y)
+    f.pos = 0
+    f.neg = 0
+    f.brk = 0
+}
+
+pub fn shift_items(mut e: Engine, from: u64, to: u64, dx: i32, dy: i32) {
+    if dx == 0 && dy == 0 { return }
+    for k in from..to {
+        e.items[k].x = clamp64(e.items[k].x.to_i64() + dx.to_i64())
+        e.items[k].y = clamp64(e.items[k].y.to_i64() + dy.to_i64())
+    }
+}
+
+/// Resolved box edges: border plus padding, and the used margins (`auto` as 0).
+@derive(Copy)
+pub struct Edges {
+    pub t: i32
+    pub r: i32
+    pub b: i32
+    pub l: i32
+    pub mt: i32
+    pub mr: i32
+    pub mb: i32
+    pub ml: i32
+}
+
+pub fn edges(s: Style, cw: i32) -> Edges {
+    Edges {
+        t: s.bw.t + imax(0, s.len[10].of(cw)), r: s.bw.r + imax(0, s.len[11].of(cw)), b: s.bw.b + imax(0, s.len[12].of(cw)), l: s.bw.l + imax(0, s.len[13].of(cw)),
+        mt: s.len[6].of(cw), mr: s.len[7].of(cw), mb: s.len[8].of(cw), ml: s.len[9].of(cw),
+    }
+}
+
+/// Width of the border box of a block that fills its containing block, which is `cw` wide, or has a width of its own.
+pub fn box_w(s: Style, g: Edges, cw: i32) -> i32 {
+    let pads = g.l + g.r
+    clamp_w(s, if s.len[0].is_auto() { imax(cw - g.ml - g.mr, pads) } else { outer(s, s.len[0], cw, pads) }, cw, pads)
+}
+
+/// Where the border box of such a block starts when it is `w` wide and the containing block starts at `x`.
+pub fn box_x(e: Engine, sid: u32, s: Style, g: Edges, x: i32, cw: i32, w: i32) -> i32 {
+    let bx = x + g.ml
+    let free = cw - w - g.ml - g.mr
+    if free > 0 {
+        let l = s.len[9].is_auto()
+        let r = s.len[7].is_auto()
+        let p = e.styles[parent_of(e, sid).to_u64()]
+        // Under `<center>` and `align=center` blocks are centred, whatever their margins.
+        if l && !r { bx += free } else if l || !r && p.align == K__WEBKIT_CENTER { bx += free / 2 } else if !l && !r && (p.dir & 1) != 0 { bx += free }
+    }
+    bx
+}
+
+/// Turns a specified size into a border-box size; `pads` is border plus padding on that axis.
+@inline
+pub fn outer(s: Style, l: Len, base: i32, pads: i32) -> i32 {
+    let v = l.of(base)
+    if s.kw[17] == K_BORDER_BOX { imax(v, pads) } else { imax(0, v) + pads }
+}
+
+/// Applies min-width and max-width to a border-box width.
+pub fn clamp_w(s: Style, w0: i32, base: i32, pads: i32) -> i32 {
+    let w = w0
+    if !s.len[4].is_auto() { w = imin(w, outer(s, s.len[4], base, pads)) }
+    if !s.len[2].is_auto() { w = imax(w, outer(s, s.len[2], base, pads)) }
+    imax(w, pads)
+}
+
+/// Applies min-height and max-height to a border-box height; `cb` is the containing height or `AUTO`.
+pub fn clamp_h(s: Style, h0: i32, cb: i32, pads: i32) -> i32 {
+    let h = h0
+    if !s.len[5].is_auto() && (s.len[5].pct == 0 || cb != AUTO) { h = imin(h, outer(s, s.len[5], cb, pads)) }
+    if !s.len[3].is_auto() && (s.len[3].pct == 0 || cb != AUTO) { h = imax(h, outer(s, s.len[3], cb, pads)) }
+    h
+}
+
+pub fn is_block(d: u8) -> bool { d == K_BLOCK || d == K_FLEX || d == K_GRID || d == K_TABLE || d == K_LIST_ITEM || d == K_FLOW_ROOT || (d >= K_TABLE_ROW && d <= K_TABLE_CAPTION) }
+
+/// Whether an inline element holds a block somewhere, which makes it behave like a block.
+fn holds_block(e: Engine, n: u32) -> bool {
+    let end = e.nodes[n.to_u64()].next
+    let k = n + 1
+    while k < end {
+        let d = e.nodes[k.to_u64()]
+        k += 1
+        if d.tag == T_TEXT { continue }
+        let l = e.lite[d.sid.to_u64()]
+        if l.display == K_INLINE && !is_replaced(d.tag) { continue }
+        if is_block(l.display) && !l.special { return true }
+        k = d.next
+    }
+    false
+}
+
+pub fn out_of_line(s: Style) -> bool { s.kw[0] == K_ABSOLUTE || s.kw[0] == K_FIXED }
+
+fn block_level(e: Engine, n: u32) -> bool {
+    let d = e.nodes[n.to_u64()]
+    if d.tag == T_TEXT { return false }
+    let v = e.lite[d.sid.to_u64()].display
+    if v == K_INLINE { return d.next > n + 2 && !is_replaced(d.tag) && holds_block(e, n) }
+    is_block(v)
+}
+
+/// The block that the nodes `from..end` start with in the flow, or `NONE`.
+fn first_in(e: Engine, from: u32, end: u32) -> u32 {
+    let k = from
+    while k < end {
+        let d = e.nodes[k.to_u64()]
+        let s = e.styles[d.sid.to_u64()]
+        if if d.tag == T_TEXT { (d.flags & F_WS) == 0 } else { s.display != K_NONE && s.floated == 0 && !out_of_line(s) } { return if block_level(e, k) { k } else { NONE } }
+        k = d.next
+    }
+    NONE
+}
+
+/// Whether node `n`, or the first block in it through any number of levels, asks for a page break before itself.
+fn starts_with_break(e: Engine, n: u32) -> bool {
+    let k = n
+    while k != NONE {
+        if is_break(e, e.styles[e.nodes[k.to_u64()].sid.to_u64()].brk_before) { return true }
+        k = first_in(e, k + 1, e.nodes[k.to_u64()].next)
+    }
+    false
+}
+
+/// The `page` of the first box in block `n`, which decides about the page it starts on.
+pub fn page_of(e: Engine, n: u32) -> u32 {
+    let k = n
+    loop {
+        let s = e.styles[e.nodes[k.to_u64()].sid.to_u64()]
+        k = first_in(e, k + 1, e.nodes[k.to_u64()].next)
+        if k == NONE || in_columns(s) { return s.ix[8] }
+    }
+}
+
+/// Whether the content of a block goes on over pages with everything around it, whatever their widths.
+fn flows(e: Engine, s: Style) -> bool { (s.display == K_BLOCK || s.display == K_LIST_ITEM || s.display == K_INLINE) && !in_columns(s) && (s.wm & 8) == 0 && !(s.len[0].is_auto() && s.len[0].pct != 0) }
+
+/// Where the sheets for `name` are, or those without a name if it has none of its own.
+pub fn sheet_of(e: Engine, name: u32) -> u64 {
+    let k = e.sheets.len()
+    while k > 2 && e.sheets[k - 1].name != name { k -= 2 }
+    k - 2
+}
+
+pub fn push_run(mut e: Engine, name: u32) {
+    push_u32(mut e.runs, name)
+    push_u32(mut e.runs, sheet_of(e, name).to_u32())
+}
+
+/// Rows and the items of flex and grid boxes stay on the pages of the box around them, whatever their `page` is.
+@inline(never)
+pub fn same_page(mut e: Engine, sid: u32) {
+    if e.varied && e.mono == 0 && e.styles[sid.to_u64()].ix[8] != e.runs[e.runs.len() - 2] { e.warn |= W_NAMED }
+}
+
+/// Starts another page if what comes next has another `page` than what came before, and fits the content box `x`, `w` to its page.
+fn turn(mut e: Engine, sid: u32, n: u32, mut f: Flow, mut x: i32, mut w: i32) {
+    if !e.varied { return }
+    let name = if n == NONE { e.styles[sid.to_u64()].ix[8] } else { page_of(e, n) }
+    let was = e.runs[e.runs.len() - 2]
+    if name != was && e.plain {
+        // An empty box may be all there is on a page of another kind.
+        let k = break_page(e, f).to_u64()
+        if f.brk == 0 || e.runs.len() > 2 * k {
+            force_break(mut f)
+            k += 1
+        }
+        if k < 50000 {
+            while e.runs.len() < 2 * k { push_run(mut e, was) }
+            push_run(mut e, name)
+        }
+    }
+    refit(mut e, settled(mut e, f), mut x, mut w)
+}
+
+/// Whether a page break has to come before block-level node `n` at `f`.
+pub fn breaks_before(e: Engine, n: u32, f: Flow) -> bool {
+    e.has_breaks && e.mono == 0 && f.brk == 0 && e.low >= page_start(e, f.y) && starts_with_break(e, n)
+}
+
+/// Whether a page break is asked for at or in node `n`.
+pub fn holds_break(e: Engine, n: u32) -> bool {
+    if e.has_breaks && e.mono == 0 {
+        for k in n.to_u64()..e.nodes[n.to_u64()].next.to_u64() {
+            let s = e.nodes[k].sid.to_u64()
+            if e.nodes[k].tag != T_TEXT && (is_break(e, e.styles[s].brk_before) || is_break(e, e.styles[s].brk_after)) { return true }
+        }
+    }
+    false
+}
+
+/// Lays out the children `from..to` of a block container of style `sid` in the content box `x`, `w`.
+pub fn children(mut e: Engine, src: [u8], from: u32, to: u32, sid: u32, x0: i32, w0: i32, mut f: Flow) {
+    let x = x0
+    let w = w0
+    let fit = e.fit
+    let depth = e.path.len()
+    push_u32(mut e.path, sid)
+    let k = from
+    let any = false
+    let prev: Snap = snap(e, f)
+    let glue = false
+    let glue_from = from
+    while k < to {
+        // Inline content up to the next block; floats before it go first.
+        let s = k
+        let blank = true
+        let floats = false
+        while k < to {
+            let d = e.nodes[k.to_u64()]
+            if d.tag != T_TEXT {
+                if e.lite[d.sid.to_u64()].special && e.styles[d.sid.to_u64()].floated != 0 {
+                    if blank {
+                        if f.brk > 0 {
+                            turn(mut e, sid, first_in(e, k, to), mut f, mut x, mut w)
+                            settle(mut e, mut f)
+                        }
+                        refit(mut e, on_page(e, f.y), mut x, mut w)
+                        let _f = float(mut e, src, k, x, w, f, BIG)
+                        s = d.next
+                    } else {
+                        floats = true
+                    }
+                    k = d.next
+                    continue
+                }
+                // A positioned box does not end the line that it stands in.
+                if block_level(e, k) && (blank || !e.lite[d.sid.to_u64()].special || !out_of_line(e.styles[d.sid.to_u64()])) { break }
+                blank = blank && e.lite[d.sid.to_u64()].display == K_NONE
+                floats = floats || holds_float(e, k)
+            } else if (d.flags & F_WS) == 0 {
+                blank = false
+            }
+            k = d.next
+        }
+        if !blank {
+            turn(mut e, sid, NONE, mut f, mut x, mut w)
+            let i0 = e.items.len()
+            let l0 = e.lines.len()
+            let ind = if any { 0 } else { e.styles[sid.to_u64()].len[30].of(w) }
+            if e.marker != NONE && e.styles[e.marker.to_u64()].kw[22] == K_INSIDE { ind += marker_width(mut e, src) }
+            let y: i32 = AUTO
+            if floats || e.floats.len() > e.float0 {
+                settle(mut e, mut f)
+                y = f.y
+            } else if e.plain {
+                // The first page may have another width than the next.
+                let at = settled(mut e, f)
+                if page_at(e, at) == 0 { y = at }
+            }
+            let start = snap(e, f)
+            let now = e.fit
+            if e.mono == 0 { e.turn = NONE }
+            for pass in 0..2u32 {
+                lay_lines(mut e, src, s, k, sid, x, w, ind, y)
+                clamp_lines(mut e, src, i0, l0, x + w, sid)
+                place_lines(mut e, mut f, i0, l0, sid)
+                e.fit = now
+                if y == AUTO || e.mono > 0 || e.turn == NONE || pass == 1 { break }
+                // Once more, now that it is known which lines stand next to the floats of the next page.
+                restore(mut e, mut f, start)
+            }
+            any = true
+        }
+        if k >= to { break }
+        // A run of blocks.
+        let d = e.nodes[k.to_u64()]
+        let cs = e.styles[d.sid.to_u64()]
+        if breaks_before(e, k, f) { force_break(mut f) }
+        if !out_of_line(cs) { turn(mut e, sid, k, mut f, mut x, mut w) }
+        if e.marker != NONE && e.styles[e.marker.to_u64()].kw[22] == K_INSIDE && !e.lite[d.sid.to_u64()].special { lone_marker(mut e, src, mut f) }
+        let here = snap(e, f)
+        block(mut e, src, k, x, w, mut f)
+        // `break-after: avoid`: when this block starts a new page, its predecessor has to come along.
+        if (glue || (cs.brk_before == 2 && any)) && e.mono == 0 && e.retries < 3 && f.first != AUTO && here.flow.y > 0 && here.flow.brk == 0 && first_page(e, here, f) > page_at(e, here.flow.y - 1) && prev.flow.y != page_top(e, page_at(e, prev.flow.y)) && spend(mut e, k) {
+            e.retries += 1
+            restore(mut e, mut f, prev)
+            turn_page(e, mut f)
+            let j = glue_from
+            while j <= k {
+                if block_level(e, j) { block(mut e, src, j, x, w, mut f) }
+                j = e.nodes[j.to_u64()].next
+            }
+            e.retries -= 1
+        }
+        if !glue {
+            prev = here
+            glue_from = k
+        }
+        glue = cs.brk_after == 2
+        any = true
+        k = d.next
+    }
+    e.fit = fit
+    e.path.truncate(depth)
+}
+
+// ── floats ──────────────────────────────────────────────────────────────────
+
+/// Bottom edge of the floats that begin at index `from`, on side `side` (3 for both), or `y`.
+fn floats_end(e: Engine, from: u64, side: u8, y: i32) -> i32 {
+    let b = y
+    for k in from..e.floats.len() { if (e.floats[k].flags & side) != 0 { b = imax(b, e.floats[k].y + e.floats[k].h) } }
+    b
+}
+
+/// Finds the room that floats leave at `y` within `x`, `w`: `e.band_x`, `e.band_w` for the next `e.band_h`.
+pub fn band(mut e: Engine, y: i32, x: i32, w: i32) {
+    let l = x
+    let r = x + w
+    let end: i32 = BIG
+    let k = e.floats.len()
+    while k > e.float0 {
+        k -= 1
+        let q = e.floats[k]
+        // This one and all before it end above.
+        if q.b.to_i32() <= y { break }
+        if y >= q.y + q.h || y < q.y || q.x >= x + w || q.x + q.w <= x { continue }
+        end = imin(end, q.y + q.h)
+        if q.flags == 1 { l = imax(l, q.x + q.w) } else { r = imin(r, q.x) }
+    }
+    e.band_x = l
+    e.band_w = imax(0, r - l)
+    e.band_h = if end == BIG { 0 } else { end - y }
+}
+
+/// When box `n` begins with floats, the margins of the first block after them count already: they collapse with those
+/// of `n`, so they move its top, and the floats with it.
+fn lead_margins(e: Engine, n: u32, w: i32, mut f: Flow) {
+    let k = n + 1
+    let end = e.nodes[n.to_u64()].next
+    let floats = false
+    while k < end {
+        let d = e.nodes[k.to_u64()]
+        let l = e.lite[d.sid.to_u64()]
+        if d.tag == T_TEXT && (d.flags & F_WS) != 0 || d.tag != T_TEXT && l.display == K_NONE {
+            k = d.next
+            continue
+        }
+        if d.tag == T_TEXT || !floats && !l.special || !block_level(e, k) { return }
+        let s = e.styles[d.sid.to_u64()]
+        if s.floated != 0 || out_of_line(s) {
+            floats = floats || s.floated != 0
+            k = d.next
+            continue
+        }
+        if !floats || s.clear != 0 { return }
+        if e.standards || !e.at_top || (s.ua_margin & 1) == 0 { add_margin(mut f, s.len[6].of(w)) }
+        if s.clip || (l.display != K_BLOCK && l.display != K_LIST_ITEM) || edges(s, w).t > 0 { return }
+        k += 1
+        end = d.next
+    }
+}
+
+/// Places a floated box next to the flow; false when it is wider than `room`.
+pub fn float(mut e: Engine, src: [u8], n: u32, x: i32, w: i32, f: Flow, room: i32) -> bool {
+    let sid = e.nodes[n.to_u64()].sid
+    let s = e.styles[sid.to_u64()]
+    let g = edges(s, w)
+    let fw = used_width(mut e, src, n, s, w - g.ml - g.mr, w, g.l + g.r, false)
+    let ow = fw + g.ml + g.mr
+    if ow > room { return false }
+    let y = on_page(e, f.y) + f.pos + f.neg
+    let low = 0 - BIG
+    if e.floats.len() > e.float0 {
+        // Never above an earlier float.
+        let p = e.floats[e.floats.len() - 1]
+        y = imax(y, p.y)
+        low = p.b.to_i32()
+    }
+    if s.clear != 0 { y = floats_end(e, e.float0, s.clear, y) }
+    loop {
+        band(mut e, y, x, w)
+        if e.band_h == 0 || ow <= e.band_w { break }
+        y += e.band_h
+    }
+    e.band_h = 0
+    let i0 = e.items.len()
+    let h = unit(mut e, src, n, 0, 0, w, fw, AUTO)
+    let split = false
+    if e.mono == 0 && crosses(e, y, h) {
+        split = (s.brk_inside || h > room_after(e, y)) && !is_replaced(e.nodes[n.to_u64()].tag) && spend(mut e, n)
+        if !split && h <= room_after(e, y) { y = next_page(e, y) }
+    }
+    let at: i32 = 0
+    loop {
+        band(mut e, y, x, w)
+        at = if s.floated == 1 { e.band_x } else { e.band_x + e.band_w - ow }
+        e.band_h = 0
+        if !split {
+            shift_items(mut e, i0, e.items.len(), at, y)
+            break
+        }
+        // It goes on over the page end, unless it cannot even start before it.
+        e.items.truncate(i0)
+        let q = apart(mut e, src, n, at, y, w, fw, AUTO)
+        h = q.y + q.pos + q.neg - y
+        if q.first == AUTO || q.first < page_end(e, y) || y <= page_start(e, y) { break }
+        y = next_page(e, y)
+    }
+    push_item_v(mut e.floats, Item { kind: 0, flags: s.floated, font: 0, sid, x: at, y, w: ow, h, a: n, b: imax(low, y + h).to_u32() })
+    true
+}
+
+/// Whether a float stands somewhere inside inline element `n`.
+fn holds_float(e: Engine, n: u32) -> bool {
+    let end = e.nodes[n.to_u64()].next
+    let k = n
+    while k < end {
+        let d = e.nodes[k.to_u64()]
+        k += 1
+        if d.tag == T_TEXT { continue }
+        let l = e.lite[d.sid.to_u64()]
+        if l.special && e.styles[d.sid.to_u64()].floated != 0 { return true }
+        if l.display != K_INLINE { k = d.next }
+    }
+    false
+}
+
+/// Page on which the content laid out since `s` starts.
+fn first_page(e: Engine, s: Snap, f: Flow) -> i32 {
+    let y = f.y
+    for k in s.items..e.items.len() {
+        if e.items[k].kind == I_TEXT { y = imin(y, e.items[k].y) }
+    }
+    page_at(e, y)
+}
+
+pub fn force_break(mut f: Flow) {
+    f.brk += 1
+    f.pos = 0
+    f.neg = 0
+}
+
+/// Lays out block-level node `n` in a containing block of width `cw` at `x`.
+pub fn block(mut e: Engine, src: [u8], n: u32, x: i32, cw: i32, mut f: Flow) {
+    let sid = e.nodes[n.to_u64()].sid
+    let l = e.lite[sid.to_u64()]
+    if l.display == K_NONE { return }
+    if l.special {
+        let p = e.styles[sid.to_u64()].kw[0]
+        if p == K_ABSOLUTE || p == K_FIXED {
+            push_mark(mut e, n, x, f.y + f.pos + f.neg)
+            return
+        }
+    }
+    sized_block(mut e, src, n, x, cw, mut f, AUTO, AUTO)
+}
+
+/// Lays out box `n`, whatever its position, with border-box size `fw`, `fh` unless those are `AUTO`.
+pub fn sized_block(mut e: Engine, src: [u8], n: u32, x0: i32, cw0: i32, mut f: Flow, fw: i32, fh: i32) {
+    let d = e.nodes[n.to_u64()]
+    let l = e.lite[d.sid.to_u64()]
+    let s = e.styles[d.sid.to_u64()]
+    let x = imax(-100000000, imin(100000000, x0))
+    let cw = imax(-100000000, imin(100000000, cw0))
+    let g = edges(s, cw)
+    if s.clear != 0 && s.floated == 0 && e.floats.len() > e.float0 {
+        // The border edge goes below the floats; the margin may reach up beside them. An empty box that clears floats
+        // always keeps the margins around it apart, needed or not.
+        let end = floats_end(e, e.float0, s.clear, 0)
+        let at = f
+        add_margin(mut at, g.mt)
+        let y = at.y + at.pos + at.neg
+        if end > y || end > 0 && d.next == n + 1 {
+            settle(mut e, mut f)
+            f.y = imax(end, y) - g.mt
+        }
+    }
+    let start = snap(e, f)
+    let page0 = page_at(e, f.y)
+    let brk0 = f.brk
+    let plain = e.plain
+    let fit = e.fit
+    if fw != AUTO { e.plain = false }
+    e.above += start.marks
+    let tried: u8 = 0
+    loop {
+        e.marks = 0
+        block_box(mut e, src, n, s, x, cw, mut f, g, fw, fh)
+        if tried == 1 { e.retries -= 1 }
+        if e.mono > 0 || page_at(e, f.y) == page0 { break }
+        // Where it has to start instead.
+        let to: i32 = AUTO
+        if tried == 0 && e.retries < 3 {
+            let top = if f.first == AUTO { f.y } else { box_top(e, start, f) }
+            let h = f.y - top
+            let k = page_at(e, top)
+            let next = page_top(e, k + 1)
+            let y0 = start.flow.y
+            if e.plain && page_w(e, top) != e.fit {
+                // It has gone to the next page, which has another width, and not since another `page` starts in it.
+                if e.runs.len() == start.runs { turn_page(e, mut start.flow) }
+            } else if !s.brk_inside && h > 0 && page_at(e, f.y - 1) != k && h <= room_after(e, top) && top != page_start(e, top) {
+                // `break-inside: avoid`: try again from the top of the next page when it fits there.
+                start.flow.y = imax(y0, top)
+                turn_page(e, mut start.flow)
+            } else if e.plain && !flows(e, s) && page_w(e, next) < e.fit {
+                // The width of a table or flex box stays the same, so what it holds has to fit on both pages.
+                for i in start.items..e.items.len() { if e.items[i].kind != I_BOX && e.items[i].y > next { to = next } }
+            }
+            if start.flow.y != y0 { to = start.flow.y }
+            if to != AUTO && spend(mut e, n) {
+                short_by(mut e, top, h)
+                e.retries += 1
+                tried = 1
+            } else { to = AUTO }
+        }
+        if to == AUTO && tried < 2 && fw == AUTO && e.floats.len() > e.float0 && stays_beside(d, s) {
+            tried = 2
+            // A float that did not fit on the page before is in the way now: start beside it.
+            for k in e.float0..e.floats.len() {
+                let q = e.floats[k]
+                if page_at(e, q.y) > page0 && q.y > start.flow.y && q.y < f.y && q.x < e.last_x + e.last_w && q.x + q.w > e.last_x {
+                    start.flow.y = page_at(e, q.y) * e.page_h - 1
+                    turn_page(e, mut start.flow)
+                    to = start.flow.y
+                    break
+                }
+            }
+        }
+        if to == AUTO { break }
+        restore(mut e, mut f, start)
+        refit(mut e, to, mut x, mut cw)
+        g = edges(s, cw)
+    }
+    let i0 = start.items
+    if e.plain && e.items.len() > i0 && e.items[i0].kind == I_BOX && s.display != K_TABLE { split_box(mut e, i0, s) }
+    e.plain = plain
+    e.fit = fit
+    if (d.flags & F_ANCHOR) != 0 && e.has_anchor_links { push_note(mut e, I_ANCHOR, n) }
+    if d.tag >= TAG_H1 && d.tag <= TAG_H6 && (e.opts.flags & O_OUTLINE) != 0 { push_note(mut e, I_HEAD, n) }
+    let raised = s.kw[0] != K_STATIC || has_effect(s)
+    if e.marks > 0 && (raised || s.clip) {
+        let before = e.marks
+        place_marks(mut e, src, i0, d.sid)
+        // What a clipped box holds stays inside it, so all of it is raised.
+        if e.marks < before { raised = true }
+    }
+    if l.special {
+        relative(mut e, i0, s, cw)
+        effects(mut e, i0, d.sid)
+    }
+    if raised { raise(mut e, i0, d.sid) }
+    e.above -= start.marks
+    e.marks += start.marks
+    if is_break(e, s.brk_after) && e.mono == 0 && f.brk <= brk0 { force_break(mut f) }
+}
+
+/// Paints box `i0` in parts if it goes on over pages of other widths, each part as wide as the box is there.
+fn split_box(mut e: Engine, i0: u64, s: Style) {
+    let it = e.items[i0]
+    let end = it.y + it.h
+    let n = e.items.len()
+    let x: i32 = 0
+    let cw: i32 = 0
+    for k in page_at(e, it.y) + 1..imin(page_at(e, end - 1), imax(1, (e.runs.len() / 2).to_i32() - 1)) + 1 {
+        let fit = e.fit
+        refit(mut e, k * e.page_h, mut x, mut cw)
+        if e.fit == fit || e.fuel == 0 { continue }
+        e.fuel -= 1
+        let part = it
+        part.h = k * e.page_h - it.y
+        part.flags |= 32
+        add_item(mut e, part)
+        it.flags |= 16
+        it.y = page_top(e, k)
+        it.h = end - it.y
+        let g = edges(s, cw)
+        it.w = box_w(s, g, cw)
+        it.x = box_x(e, it.sid, s, g, x, cw, it.w)
+    }
+    e.items[i0] = it
+    let _n = sink_items(mut e, n, i0)
+}
+
+/// Marks the items from `i0` on as a box that is painted in turn with the positioned ones, after those that stand before it.
+fn raise(mut e: Engine, i0: u64, sid: u32) {
+    let s = e.styles[sid.to_u64()]
+    let n = e.items.len() - i0
+    if n == 0 || e.above == 0 && s.z == 0 || out_of_line(s) { return }
+    e.marks += 1
+    push_item(mut e, I_MARK, 1, sid, 0, 0, 0, 0, n.to_u32())
+}
+
+/// Moves the `n` items before `k` behind all others. When no index has to stay valid (`last`), those after them move instead if
+/// they are fewer: otherwise nested boxes would leave as many empty items behind on every level.
+pub fn lift(mut e: Engine, k: u64, n: u32, last: bool) {
+    let to = k - n.to_u64()
+    if last && e.items.len() - k <= n.to_u64() {
+        sink_items(mut e, k, to)
+        return
+    }
+    for i in to..k {
+        let it = e.items[i]
+        if it.kind == 0 || it.kind == I_MARK { continue }
+        e.items[i].kind = 0
+        add_item(mut e, it)
+    }
+}
+
+fn relative(mut e: Engine, i0: u64, s: Style, cw: i32) {
+    if s.kw[0] != K_RELATIVE { return }
+    let dx = if !s.len[21].is_auto() { s.len[21].of(cw) } else if !s.len[19].is_auto() { 0 - s.len[19].of(cw) } else { 0 }
+    let dy = if !s.len[18].is_auto() { s.len[18].of(0) } else if !s.len[20].is_auto() { 0 - s.len[20].of(0) } else { 0 }
+    e.last_x += dx
+    e.last_top += dy
+    shift_items(mut e, i0, e.items.len(), dx, dy)
+}
+
+/// Notes where the box laid out last starts: a link target or an outline entry.
+fn push_note(mut e: Engine, kind: u8, n: u32) {
+    push_item(mut e, kind, 0, 0, e.last_x, e.last_top, 0, 0, n)
+}
+
+/// Top of the border box laid out since `s`.
+fn box_top(e: Engine, s: Snap, f: Flow) -> i32 {
+    if e.items.len() > s.items && e.items[s.items].kind == I_BOX { return e.items[s.items].y }
+    if s.flow.first == AUTO { f.first } else { e.last_top }
+}
+
+/// Drops the lines after the last one that `line-clamp` allows, which then ends with an ellipsis. `end` is the right edge.
+fn clamp_lines(mut e: Engine, src: [u8], i0: u64, l0: u64, end: i32, sid: u32) {
+    let last = l0 + e.styles[sid.to_u64()].clamp.to_u64()
+    if last == l0 || e.lines.len() <= last { return }
+    e.lines.truncate(last)
+    let k = e.lines[last - 1].items.to_u64()
+    e.items.truncate(k)
+    while k > i0 {
+        k -= 1
+        let it = e.items[k]
+        if it.kind == I_TEXT {
+            let l = e.lite[it.sid.to_u64()]
+            // Cut between letters, not words.
+            l.wrap = false
+            ellipsis(mut e, src, k, l, it.x, end - it.x)
+            e.lines[last - 1].items = e.items.len().to_u32()
+            return
+        }
+    }
+}
+
+/// Opacity, transforms, `clip-path`, `mix-blend-mode`, `mask-image` and `filter` wrap the items of a box.
+fn effects(mut e: Engine, i0: u64, sid: u32) {
+    let s = e.styles[sid.to_u64()]
+    if e.items.len() == i0 || !has_effect(s) { return }
+    let kind = if s.ix[6] != 0 { I_XFORM } else { I_ALPHA }
+    let op = s.opacity
+    if s.ix[19] != 0 { op = ((op.to_u32() * (e.feats[(s.ix[19] - 1).to_u64()] & 255) + 127) / 255).to_u8() }
+    let font = blend_of(s) | (if s.ix[18] != 0 { 16u8 } else { 0 }) | (if s.ix[19] != 0 { 32u8 } else { 0 })
+    let head = Item { kind, flags: op, font, sid, x: e.last_x, y: e.last_top, w: imax(0, e.last_w), h: imax(0, e.last_h), a: s.ix[6], b: s.ix[17] }
+    wrap_items(mut e, i0, head)
+}
+
+/// Puts `head` before the items from `i0` and a matching `I_POP` after them.
+pub fn wrap_items(mut e: Engine, i0: u64, head: Item) {
+    add_item(mut e, head)
+    let k = e.items.len() - 1
+    while k > i0 {
+        e.items[k] = e.items[k - 1]
+        k -= 1
+    }
+    e.items[i0] = head
+    let pop = head
+    pop.kind = I_POP
+    pop.flags = 0
+    pop.font = 0
+    add_item(mut e, pop)
+}
+
+/// Whether box `d` has a layout of its own, so that it stands beside floats as a whole.
+fn stays_beside(d: Node, s: Style) -> bool { s.display != K_BLOCK && s.display != K_LIST_ITEM || s.clip || in_columns(s) || is_replaced(d.tag) }
+
+/// The style of the parent element, or style 0 (the root's) for the root.
+fn parent_of(e: Engine, sid: u32) -> u32 {
+    let up = e.ctxs[sid.to_u64()].parent
+    if up == NONE { 0 } else { up }
+}
+
+/// Whether `n` is laid out as a table. One that holds text and boxes but no part of a table (`display: table` is a way to
+/// make a box as wide as its content) is an ordinary box.
+fn is_table(e: Engine, n: u32) -> bool {
+    let d = e.nodes[n.to_u64()]
+    let v = e.lite[d.sid.to_u64()].display
+    if v != K_TABLE && v != K_INLINE_TABLE { return false }
+    let k = n + 1
+    let empty = true
+    while k < d.next {
+        let c = e.nodes[k.to_u64()]
+        let cv = e.lite[c.sid.to_u64()].display
+        if c.tag != T_TEXT && cv >= K_TABLE_ROW && cv <= K_TABLE_CAPTION { return true }
+        if (c.flags & F_WS) == 0 && (c.tag == T_TEXT || cv != K_NONE) { empty = false }
+        k = c.next
+    }
+    empty
+}
+
+/// The border box of a block, with everything in it.
+fn block_box(mut e: Engine, src: [u8], n: u32, s: Style, x0: i32, cw0: i32, mut f: Flow, g: Edges, fw: i32, fh: i32) {
+    let d = e.nodes[n.to_u64()]
+    let l = e.lite[d.sid.to_u64()]
+    let x = imax(-100000000, imin(100000000, x0))
+    let cw = imax(-100000000, imin(100000000, cw0))
+    let hpad = g.l + g.r
+    let replaced = is_replaced(d.tag)
+    let plain = e.plain
+    e.plain = plain && flows(e, s)
+    if fw == AUTO && e.floats.len() > e.float0 && stays_beside(d, s) {
+        // Boxes with a layout of their own stay beside floats.
+        band(mut e, settled(mut e, f), x, cw)
+        if e.band_h > 0 {
+            x = e.band_x
+            cw = e.band_w
+            e.band_h = 0
+            e.plain = false
+        }
+    }
+    // Width and horizontal position.
+    let w = fw
+    let tbl = Tbl { cells: 0, rows: 0, end: 0, cols: 0, ncols: 0, caption: NONE, w: 0, e: Quad { t: 0, r: 0, b: 0, l: 0 }, sx: 0, sy: 0, collapse: false, vert: false, horz: false, lined: false, spans: false, cspan: false }
+    let height: i32 = 0
+    let table = is_table(e, n)
+    let own = fw != AUTO || l.display == K_TABLE || l.display == K_INLINE_TABLE
+    if replaced {
+        let r = replaced_size(e, n, s, cw)
+        w = r.0
+        height = r.1
+    } else if table {
+        tbl = table_measure(mut e, src, n, s, imax(0, cw - g.ml - g.mr), cw, fw)
+        w = tbl.w
+    } else if fw == AUTO && (own || s.len[0].is_auto() && (s.len[0].pct != 0 || (s.wm & 8) != 0)) {
+        w = shrink_width(mut e, src, n, s, cw - g.ml - g.mr, cw, hpad)
+        // A table is never narrower than its content.
+        if own { w = imax(w, content_width(mut e, src, n, true) + hpad) }
+    } else if fw == AUTO {
+        w = box_w(s, g, cw)
+    }
+    let bx = if fw == AUTO { box_x(e, d.sid, s, g, x, cw, w) } else { x + g.ml }
+    // Without a doctype, default margins vanish where they meet the top of body or of a cell.
+    if f.first != AUTO { e.at_top = false }
+    let quirk = !e.standards && e.at_top && d.tag != TAG_FIGURE
+    add_margin(mut f, if quirk && (s.ua_margin & 1) != 0 { 0 } else { g.mt })
+    if d.tag == TAG_BODY { e.at_top = true }
+    let link0 = e.link
+    let ordinal0 = e.ordinal
+    let step0 = e.step
+    if d.tag == TAG_OL || d.tag == TAG_UL {
+        let (ord, st) = list_start(e, src, d, (n + 1).to_u64(), false)
+        e.ordinal = ord
+        e.step = st
+    }
+    if d.tag == TAG_A && attr(e, src, n, b"href").0 != NONE { e.link = n }
+    if l.display == K_LIST_ITEM {
+        let ins = s.kw[22] == K_INSIDE
+        list_marker(mut e, src, n, d.sid, if l.rtl { bx + w - (if ins { g.r } else { 0 }) } else { bx + (if ins { g.l } else { 0 }) })
+    }
+    if replaced {
+        e.first_line = NONE
+        let fresh = f.first == AUTO
+        settle(mut e, mut f)
+        if e.mono == 0 {
+            if crosses(e, f.y, height) {
+                short_by(mut e, f.y, height)
+                f.y = next_page(e, f.y)
+                if fresh { f.first = f.y }
+            }
+            if f.y + height > page_end(e, f.y) { e.over = f.y + height }
+        }
+        place_box(mut e, bx, f.y, w, height)
+        push_replaced(mut e, n, d.sid, bx, f.y, w, height, g)
+        if e.link != NONE { push_link(mut e, e.link, bx, f.y, w, height) }
+        f.y += height
+    } else if table {
+        e.first_line = NONE
+        settle(mut e, mut f)
+        table_layout(mut e, src, n, tbl, bx, mut f)
+        table_free(mut e, tbl)
+    } else {
+        framed(mut e, src, n, s, bx, w, mut f, g, own, fh)
+    }
+    e.link = link0
+    if d.tag == TAG_OL || d.tag == TAG_UL {
+        e.ordinal = ordinal0
+        e.step = step0
+    }
+    if e.marker != NONE && l.display == K_LIST_ITEM {
+        // An empty item still shows its marker.
+        lone_marker(mut e, src, mut f)
+    }
+    if e.mono == 0 { e.low = imax(f.y, 1) }
+    e.plain = plain
+    add_margin(mut f, if quirk && f.first == AUTO && (s.ua_margin & 2) != 0 { 0 } else { g.mb })
+    // At the end of a cell only those of paragraphs do.
+    if g.mb > 0 { e.ua_mb = if (d.tag == TAG_P || d.tag == TAG_PRE) && (s.ua_margin & 2) != 0 && f.pos == g.mb { g.mb } else { 0 } }
+}
+
+/// Puts the pending list marker on a line of its own.
+fn lone_marker(mut e: Engine, src: [u8], mut f: Flow) {
+    let l = e.lite[e.marker.to_u64()]
+    settle(mut e, mut f)
+    let i0 = e.items.len()
+    push_marker(mut e, src, baseline(l))
+    shift_items(mut e, i0, e.items.len(), 0, f.y)
+    f.y += l.lh
+}
+
+/// `x` on a page `w` wide, in proportion to the first page.
+@inline
+pub fn on_first(e: Engine, x: i32, w: i32) -> i32 { if w == e.page_w { x } else { clamp64(x.to_i64() * e.page_w.to_i64() / w.to_i64()) } }
+
+/// Remembers the border box of what was laid out last.
+@inline
+pub fn place_box(mut e: Engine, x: i32, y: i32, w: i32, h: i32) {
+    if e.mono == 0 { e.wide = imax(e.wide, on_first(e, x + w, e.fit)) }
+    e.last_x = x
+    e.last_top = y
+    e.last_w = w
+    e.last_h = h
+}
+
+/// Border, padding, background and content of a block, flex or grid box whose border box is `x`, `w`.
+///
+/// `own` boxes keep margins and floats inside; `fh` is a border-box height from outside, or `AUTO`.
+pub fn framed(mut e: Engine, src: [u8], n: u32, s: Style, x: i32, w: i32, mut f: Flow, g: Edges, own: bool, fh: i32) {
+    let d = e.nodes[n.to_u64()]
+    let l = e.lite[d.sid.to_u64()]
+    let flexy = l.display == K_FLEX || l.display == K_GRID || l.display == K_INLINE_FLEX || l.display == K_INLINE_GRID
+    let vert = (s.wm & 8) != 0
+    let multi = !flexy && !vert && in_columns(s)
+    let bfc = own || s.clip || l.display == K_FLOW_ROOT || flexy || multi || vert
+    let solid = g.t > 0 || bfc
+    // The border-box height when it does not depend on the content, and the least one.
+    let cb = e.cb_h
+    let pads = g.t + g.b
+    let hh = fh
+    if hh == AUTO && !s.len[1].is_auto() && (s.len[1].pct == 0 || cb != AUTO) { hh = clamp_h(s, outer(s, s.len[1], cb, pads), cb, pads) }
+    let start = n + 1
+    if d.tag == TAG_SELECT && s.tb_border {
+        if hh == AUTO {
+            let row: i32 = 0
+            for k in start..d.next { row = imax(row, row_height(e, k)) }
+            // An empty one has rows of 16px. The labels of groups are 2/64 px lower than options.
+            if row == 0 { row = 1024 }
+            hh = clamp_h(s, clamp64((row - 2).to_i64() * s.tb_pad.to_i64()) + pads, cb, pads)
+        }
+        start = first_row(e, n, hh - pads)
+    }
+    let least = clamp_h(s, if s.ratio > 0 { clamp64(w.to_i64() * 10000 / s.ratio.to_i64()) } else { 0 }, cb, pads)
+    let first0 = f.first
+    f.first = AUTO
+    if solid { settle(mut e, mut f) } else { lead_margins(e, n, w, mut f) }
+    let fl0 = e.first_line
+    if flexy || vert {
+        e.first_line = NONE
+    } else {
+        let q = e.ctxs[d.sid.to_u64()].pseudo[4]
+        if q != NONE { e.first_line = q }
+    }
+    let entry = snap(e, f)
+    let wide0 = e.wide
+    let float0 = e.float0
+    let limit = e.limit
+    let again = false
+    let top = f.y
+    let bg = e.items.len()
+    let leg = NONE
+    let leg_x: i32 = 0
+    let leg_w: i32 = 0
+    let leg_h: i32 = 0
+    let at0 = e.at_top
+    if d.tag == TAG_FIELDSET {
+        let c = n + 1
+        while c < d.next {
+            let cd = e.nodes[c.to_u64()]
+            if cd.tag == TAG_LEGEND {
+                let cs = e.styles[cd.sid.to_u64()]
+                if cs.display != K_NONE && cs.kw[0] != K_ABSOLUTE && cs.kw[0] != K_FIXED && cs.floated == 0 {
+                    leg = c
+                    break
+                }
+            }
+            c = cd.next
+        }
+    }
+    if bfc { e.float0 = e.floats.len() }
+    e.cb_h = if hh != AUTO { imax(0, hh - pads) } else { AUTO }
+    loop {
+        // Nothing passes an edge or gets into a layout of its own.
+        e.at_top = at0 && !flexy && (!solid || d.tag == TAG_BODY)
+        top = f.y
+        bg = e.items.len()
+        if l.paints { push_item(mut e, I_BOX, 0, d.sid, x, 0, w, 0, 0) }
+        let ix = x + g.l
+        let iw = imax(0, w - g.l - g.r)
+        if leg != NONE {
+            let ls = e.styles[e.nodes[leg.to_u64()].sid.to_u64()]
+            let lg = edges(ls, iw)
+            leg_w = used_width(mut e, src, leg, ls, iw - lg.ml - lg.mr, iw, lg.l + lg.r, false)
+            leg_x = ix + lg.ml
+            let free = iw - leg_w - lg.ml - lg.mr
+            if free > 0 {
+                if ls.len[9].is_auto() { leg_x += if ls.len[7].is_auto() { free / 2 } else { free } }
+                else if !ls.len[7].is_auto() && (s.dir & 1) != 0 { leg_x += free }
+            }
+            leg_h = unit(mut e, src, leg, leg_x - lg.ml, top, iw, leg_w, AUTO)
+            f.y = top + imax(leg_h, s.bw.t) + (g.t - s.bw.t)
+            f.first = top
+        } else if solid {
+            f.y += g.t
+            f.first = AUTO
+        }
+        if d.tag == TAG_PROGRESS || d.tag == TAG_METER {
+            let ih = imax(0, (if hh != AUTO { hh } else { 1024 }) - pads)
+            meter_bar(mut e, src, n, d.tag, ix, top + g.t, iw, ih)
+            f.y = top + g.t + ih
+            f.first = top
+        } else if flexy {
+            flex_or_grid(mut e, src, n, ix, iw, e.cb_h, imax(0, least - pads), mut f)
+        } else if vert {
+            let (vh, _lh) = vertical_box(mut e, src, n, ix, f.y, iw, e.cb_h, K_TOP)
+            f.y += vh
+        } else if multi && e.col_depth < 4 {
+            columns(mut e, src, n, ix, iw, mut f)
+        } else if leg != NONE {
+            if leg > n + 1 { children(mut e, src, n + 1, leg, d.sid, ix, iw, mut f) }
+            children(mut e, src, e.nodes[leg.to_u64()].next, d.next, d.sid, ix, iw, mut f)
+        } else {
+            children(mut e, src, start, d.next, d.sid, ix, iw, mut f)
+        }
+        if bfc {
+            let b = floats_end(e, e.float0, 3, f.y + f.pos + f.neg)
+            if b > f.y + f.pos + f.neg {
+                f.y = b
+                f.pos = 0
+                f.neg = 0
+                if f.first == AUTO { f.first = top }
+            }
+            e.floats.truncate(e.float0)
+        }
+        if e.mono > 0 || f.first == AUTO { break }
+        let below = f.pos + f.neg + g.b
+        if g.b > 0 && hh == AUTO && e.limit == limit && !e.loose && f.y + below > page_end(e, f.y - 1) && f.y + below >= top + least && spend(mut e, n) {
+            // The bottom padding does not fit: the last line or child goes to the next page with it.
+            short_by(mut e, f.y - 1, below + 1)
+            e.limit = f.y - 1
+            restore(mut e, mut f, entry)
+            if again { f.y = top }
+            continue
+        }
+        if !solid || again { break }
+        // The top edge must not stay behind on the previous page without any content, unless nothing stands before it there.
+        let from = page_start(e, top)
+        if page_at(e, f.first) == page_at(e, top) || imin(top, if own { top } else { entry.low }) <= from || !spend(mut e, n) { break }
+        restore(mut e, mut f, entry)
+        f.y = next_page(e, top)
+        again = true
+    }
+    e.at_top = at0
+    e.cb_h = cb
+    e.float0 = float0
+    e.limit = limit
+    if e.first_line != NONE { e.first_line = fl0 }
+    if !solid { top = if f.first == AUTO { f.y + f.pos + f.neg } else { f.first } }
+    if g.b > 0 || hh != AUTO || least > pads || bfc || solid && f.first == AUTO {
+        // The bottom edge ends margin collapsing with the last child.
+        if f.first != AUTO || solid {
+            f.y += f.pos + f.neg
+            f.pos = 0
+            f.neg = 0
+        } else {
+            settle(mut e, mut f)
+            top = f.y
+        }
+        // A height that does not come from the content goes on below what repeats at the top of the next page.
+        let ch = f.y + g.b - top
+        let h = if hh != AUTO { hh } else { clamp_h(s, imax(least, ch), cb, pads) }
+        f.y = if hh != AUTO || h > ch { flow_end(e, top, h) } else { top + h }
+        if f.first == AUTO { f.first = top }
+    }
+    if l.paints {
+        let dy = if leg != NONE { imax(0, (leg_h - s.bw.t) / 2) } else { 0 }
+        e.items[bg].y = top + dy
+        e.items[bg].h = imax(0, f.y - top - dy)
+        if leg != NONE {
+            e.items[bg].flags |= 8
+            e.items[bg].a = imax(0, leg_x - x).to_u32()
+            e.items[bg].b = leg_w.to_u32()
+        }
+    }
+    // Chromium's arrow of a closed `<select>`.
+    if d.tag == TAG_SELECT && !s.tb_border && s.kw[27] != K_NONE { push_item(mut e, I_DOT, 5, d.sid, x + w - 787, top + (f.y - top - 256) / 2, 480, 256, 0) }
+    if s.clip && s.kw[19] == K_ELLIPSIS {
+        let end = x + w - g.r
+        for k in bg..e.items.len() {
+            let it = e.items[k]
+            if it.kind != I_TEXT || it.x + it.w <= end { continue }
+            if it.x < end { ellipsis(mut e, src, k, e.lite[it.sid.to_u64()], it.x, end - it.x) } else { e.items[k].kind = 0 }
+        }
+    }
+    if s.clip {
+        // On pages of another width the box has another one, too.
+        let far = if e.plain && page_at(e, f.y - 1) > page_at(e, top) { 1000000 } else { 0 }
+        clip_items(mut e, bg + (if l.paints { 1 } else { 0 }), d.sid, x - far, top, w + 2 * far, f.y - top)
+    }
+    if s.clip { e.wide = wide0 }
+    place_box(mut e, x, top, w, f.y - top)
+    f.first = if first0 == AUTO && f.first != AUTO { top } else { first0 }
+}
+
+/// Height of an option or of a group's label in a list box, 0 for anything else.
+fn row_height(e: Engine, n: u32) -> i32 {
+    let d = e.nodes[n.to_u64()]
+    let l = e.lite[d.sid.to_u64()]
+    if (d.tag == TAG_OPTION || d.tag == TAG_OPTGROUP) && l.display != K_NONE { l.bt + l.pt + l.lh + l.pb + l.bb } else { 0 }
+}
+
+/// Where a list box begins that is scrolled to its first selected option, which then stands in the last row that fits.
+fn first_row(e: Engine, n: u32, h: i32) -> u32 {
+    let first = n + 1
+    for k in first..e.nodes[n.to_u64()].next {
+        if row_height(e, k) == 0 || e.styles[e.nodes[k.to_u64()].sid.to_u64()].tb_pad >= 0 { continue }
+        let row = k
+        let at = k + 1
+        let room = h + 64
+        while at > first {
+            at -= 1
+            let r = row_height(e, at)
+            room -= r
+            if room < 0 { break }
+            if r > 0 { row = at }
+        }
+        return row
+    }
+    first
+}
+
+pub fn has_radius(s: Style) -> bool {
+    let k: u64 = 14
+    while k < 18 {
+        if s.len[k].px > 0 || s.len[k].pct > 0 { return true }
+        k += 1
+    }
+    false
+}
+
+/// Reads a numeric attribute in 1/10000 units, or returns `def`.
+fn attr_num(e: Engine, src: [u8], n: u32, name: [u8], def: i32) -> i32 {
+    let (a, b) = attr(e, src, n, name)
+    if a == NONE { return def }
+    let v = value(e, src, 0, a.to_u64(), b.to_u64())
+    if v.kind == D_NUM { v.a } else { def }
+}
+
+/// Paints the filled bar of `<progress>` or `<meter>`.
+fn meter_bar(mut e: Engine, src: [u8], n: u32, tag: u8, x: i32, y: i32, w: i32, h: i32) {
+    let (va, _vb) = attr(e, src, n, b"value")
+    if va == NONE && tag == TAG_PROGRESS { return }
+    let lo = if tag == TAG_METER { attr_num(e, src, n, b"min", 0) } else { 0 }
+    let hi = attr_num(e, src, n, b"max", 10000)
+    if hi <= lo { return }
+    let v = imax(lo, imin(hi, attr_num(e, src, n, b"value", lo)))
+    let fw = clamp64(w.to_i64() * (v - lo).to_i64() / (hi - lo).to_i64())
+    if fw <= 0 || h <= 0 { return }
+    let col: u32 = if tag == TAG_PROGRESS { 0x0075ffff } else { 0x2da44eff }
+    if tag == TAG_METER {
+        let low = attr_num(e, src, n, b"low", lo)
+        let high = attr_num(e, src, n, b"high", hi)
+        let opt = attr_num(e, src, n, b"optimum", (lo + hi) / 2)
+        let r_v: i32 = if v < low { 0 } else if v > high { 2 } else { 1 }
+        let r_o: i32 = if opt < low { 0 } else if opt > high { 2 } else { 1 }
+        let d: i32 = if r_v > r_o { r_v - r_o } else { r_o - r_v }
+        if d == 1 { col = 0xe5a50aff } else if d == 2 { col = 0xc01c28ff }
+    }
+    push_item(mut e, I_RECT, 0, 0, x, y, fw, h, col)
+}
+
+fn clip_items(mut e: Engine, i0: u64, sid: u32, x: i32, y: i32, w: i32, h: i32) {
+    if e.items.len() == i0 { return }
+    let s = e.styles[sid.to_u64()]
+    let bx = x + s.bw.l
+    let by = y + s.bw.t
+    let bw = w - s.bw.l - s.bw.r
+    let bh = h - s.bw.t - s.bw.b
+    let inside = true
+    for k in i0..e.items.len() {
+        let it = e.items[k]
+        if it.kind == I_MARK { continue }
+        let up = if it.kind == I_TEXT { e.lite[it.sid.to_u64()].asc } else { 0 }
+        // Whatever lies fully outside is never seen.
+        if it.y - up >= by + bh && it.kind != I_POP { e.items[k].kind = 0 }
+        if it.x < bx || it.x + it.w > bx + bw || it.y - up < by || it.y + it.h * (if up > 0 { 0 } else { 1 }) > by + bh { inside = false }
+    }
+    if inside && !has_radius(s) { return }
+    wrap_items(mut e, i0, Item { kind: I_CLIP, flags: 255, font: 0, sid, x, y, w, h, a: 0, b: 0 })
+}
+
+/// Remembers the marker of list item `n` until its first line is known.
+fn list_marker(mut e: Engine, src: [u8], n: u32, sid: u32, x: i32) {
+    let d = e.nodes[n.to_u64()]
+    let msid = e.ctxs[sid.to_u64()].pseudo[2]
+    let ms = if msid != NONE { e.styles[msid.to_u64()] } else { e.styles[sid.to_u64()] }
+    e.ordinal = attr_int(e, src, n, b"value", e.ordinal, -1000000, 1000000)
+    e.marker_n = if (d.flags & F_READY) != 0 { d.w } else { e.ordinal }
+    e.marker_text = if (d.flags & (F_READY | F_ESC)) == (F_READY | F_ESC) { d.w.to_u32() } else { NONE }
+    e.marker = if ms.content == NONE || (e.styles[sid.to_u64()].list == K_NONE && e.marker_text == NONE) { NONE } else { sid }
+    e.marker_x = x
+    e.marker_node = n
+    e.ordinal += e.step
+}
+
+// ── shrink-to-fit and out-of-flow boxes ─────────────────────────────────────
+
+/// Border-box width of a box that is replaced, stretches to `avail`, or shrinks to its content.
+pub fn used_width(mut e: Engine, src: [u8], n: u32, s: Style, avail: i32, cw: i32, pads: i32, stretch: bool) -> i32 {
+    if is_replaced(e.nodes[n.to_u64()].tag) { return replaced_size(e, n, s, cw).0 }
+    if stretch && s.len[0].is_auto() && s.len[0].pct == 0 { return clamp_w(s, imax(pads, avail), cw, pads) }
+    shrink_width(mut e, src, n, s, avail, cw, pads)
+}
+
+/// Border-box width of a box that shrinks to its content within `avail`.
+pub fn shrink_width(mut e: Engine, src: [u8], n: u32, s: Style, avail0: i32, cw: i32, pads: i32) -> i32 {
+    let avail = if s.len[0].pct == 1 { 0 } else if s.len[0].pct == 2 { BIG } else { avail0 }
+    if !s.len[0].is_auto() { return clamp_w(s, outer(s, s.len[0], cw, pads), cw, pads) }
+    let max = content_width(mut e, src, n, false) + pads
+    let w = max
+    if max > avail {
+        let min = content_width(mut e, src, n, true) + pads
+        w = imax(min, imin(max, avail))
+    }
+    clamp_w(s, w, cw, pads)
+}
+
+/// Lays out an inline-level box at (0, 0) as a unit.
+fn make_atom(mut e: Engine, src: [u8], n: u32, s: Style, cw: i32) -> Atom {
+    let from = e.items.len()
+    let g = edges(s, cw)
+    let replaced = is_replaced(e.nodes[n.to_u64()].tag)
+    let w = used_width(mut e, src, n, s, cw - g.ml - g.mr, cw, g.l + g.r, false)
+    let h = unit(mut e, src, n, 0, 0, cw, w, AUTO)
+    // Baseline: that of the last line, or the bottom margin edge when there is no text. Check boxes stand on it.
+    let base = if e.nodes[n.to_u64()].tag == TAG_INPUT { h - g.mb } else { h }
+    if !s.clip && !replaced {
+        let k = e.items.len()
+        while k > from {
+            k -= 1
+            if e.items[k].kind == I_TEXT {
+                base = e.items[k].y
+                if s.display == K_INLINE_BLOCK { break }
+            }
+        }
+    }
+    Atom { from: from.to_u32(), to: e.items.len().to_u32(), w: w + g.ml + g.mr, h, base }
+}
+
+/// Lays out box `n` without page breaks, its margin box at (`x`, `y`); returns the height with margins.
+pub fn unit(mut e: Engine, src: [u8], n: u32, x: i32, y: i32, cw: i32, fw: i32, fh: i32) -> i32 {
+    // A list marker that still waits for its line belongs to one outside of this box.
+    let marker = e.marker
+    let node = e.marker_node
+    e.marker = NONE
+    e.mono += 1
+    let f = apart(mut e, src, n, x, y, cw, fw, fh)
+    e.mono -= 1
+    if e.marker_node == node { e.marker = marker }
+    f.y + f.pos + f.neg - y
+}
+
+/// Lays out box `n` apart from the flow around it, its margin box at (`x`, `y`).
+fn apart(mut e: Engine, src: [u8], n: u32, x: i32, y: i32, cw: i32, fw: i32, fh: i32) -> Flow {
+    let f = flow_at(y)
+    let line0 = e.lines.len()
+    let marks = e.marks
+    let cb = e.cb_h
+    let fl0 = e.first_line
+    let at0 = e.at_top
+    e.at_top = false
+    e.first_line = NONE
+    e.above += marks
+    e.marks = 0
+    sized_block(mut e, src, n, x, cw, mut f, fw, fh)
+    e.at_top = at0
+    e.first_line = fl0
+    e.above -= marks
+    e.marks += marks
+    e.cb_h = cb
+    e.lines.truncate(line0)
+    f
+}
+
+/// Lays out the out-of-flow boxes noted since `i0` against the padding box of the box laid out last.
+fn place_marks(mut e: Engine, src: [u8], i0: u64, sid: u32) {
+    let s = e.styles[sid.to_u64()]
+    let b = s.bw
+    let x = e.last_x + b.l
+    let y = e.last_top + b.t
+    let w = e.last_w - b.l - b.r
+    let h = e.last_h - b.t - b.b
+    let last = [e.last_x, e.last_top, e.last_w, e.last_h]
+    let n = e.items.len()
+    let under = if n > i0 && e.items[i0].kind == I_BOX { i0 + 1 } else { i0 }
+    for pass in 0..2u32 {
+        let from = e.items.len()
+        let scan = i0
+        loop {
+            // Only a positioned or transformed box holds the absolute ones.
+            let marks = next_marks(mut e, mut scan, n, pass == 0, if s.kw[0] != K_STATIC || s.ix[6] != 0 { 1 } else { 0 })
+            let left = marks.len()
+            if left == 0 { break }
+            for k in marks {
+                let m = e.items[k.to_u64()]
+                e.items[k.to_u64()].kind = 0
+                let at = e.items.len()
+                left -= 1
+                if m.flags == 1 { lift(mut e, k.to_u64(), m.a, left == 0 && scan == n && pass == 1 && !s.clip) } else { out_of_flow(mut e, src, m, x, y, w, h) }
+                if s.clip { clip_items(mut e, at, sid, last[0], last[1], last[2], last[3]) }
+            }
+        }
+        if pass == 0 { n += sink_items(mut e, from, under) }
+    }
+    place_box(mut e, last[0], last[1], last[2], last[3])
+}
+
+/// The boxes in `scan..to` that still have to be placed, in the order of their `z-index`; at most 2048 at a time. Those with
+/// a negative one (`below`) come first and all sink below the others together, since each move costs as much as it passes.
+/// `which`: 0 raised boxes, 1 also absolute ones, 2 all.
+pub fn next_marks(mut e: Engine, mut scan: u64, to: u64, below: bool, which: u8) -> Vec<u32> {
+    let out: Vec<u32> = []
+    while scan < to && out.len() < 2048 {
+        let m = e.items[scan]
+        if m.kind == I_MARK {
+            let z = e.styles[m.sid.to_u64()].z
+            if (!below || z < 0) && (m.flags == 1 || which == 2 || which == 1 && e.styles[m.sid.to_u64()].kw[0] != K_FIXED) {
+                let at = out.len()
+                push_u32(mut out, 0)
+                while at > 0 && e.styles[e.items[out[at - 1].to_u64()].sid.to_u64()].z > z {
+                    out[at] = out[at - 1]
+                    at -= 1
+                }
+                out[at] = scan.to_u32()
+            }
+        }
+        scan += 1
+    }
+    e.marks -= out.len().to_u32()
+    out
+}
+
+/// Moves the items from `from` on down to index `to`, which paints them earlier. Gives how many they are.
+pub fn sink_items(mut e: Engine, from: u64, to: u64) -> u64 {
+    let moved: Vec<Item> = []
+    for k in from..e.items.len() { push_item_v(mut moved, e.items[k]) }
+    let k = from
+    let n = moved.len()
+    if n == 0 { return 0 }
+    while k > to {
+        k -= 1
+        e.items[k + n] = e.items[k]
+    }
+    for i in 0..n { e.items[to + i] = moved[i] }
+    n
+}
+
+/// Lays out one absolutely positioned box in the containing block `bx`, `by`, `bw`, `bh`.
+pub fn out_of_flow(mut e: Engine, src: [u8], m: Item, bx: i32, by: i32, bw: i32, bh: i32) {
+    let s = e.styles[m.sid.to_u64()]
+    let g = edges(s, bw)
+    let i0 = e.items.len()
+    let pads = g.l + g.r
+    let l = s.len[21].of(bw)
+    let r = s.len[19].of(bw)
+    let room = bw - l - r - g.ml - g.mr
+    let w = used_width(mut e, src, m.a, s, room, bw, pads, !s.len[21].is_auto() && !s.len[19].is_auto())
+    let fh: i32 = if !is_replaced(e.nodes[m.a.to_u64()].tag) && s.len[1].is_auto() && !s.len[18].is_auto() && !s.len[20].is_auto() {
+        clamp_h(s, imax(g.t + g.b, bh - s.len[18].of(bh) - s.len[20].of(bh) - g.mt - g.mb), bh, g.t + g.b)
+    } else { AUTO }
+    let cb = e.cb_h
+    e.cb_h = bh
+    let h = unit(mut e, src, m.a, 0, 0, bw, w, fh)
+    e.cb_h = cb
+    let x = m.x
+    if !s.len[21].is_auto() {
+        x = bx + l
+        if !s.len[19].is_auto() && s.len[9].is_auto() && s.len[7].is_auto() { x += imax(0, room - w) / 2 }
+    } else if !s.len[19].is_auto() {
+        x = bx + bw - r - w - g.mr - g.ml
+    }
+    let y = m.y
+    if !s.len[18].is_auto() {
+        y = by + s.len[18].of(bh)
+        if !s.len[20].is_auto() && s.len[6].is_auto() && s.len[8].is_auto() { y += imax(0, bh - s.len[18].of(bh) - s.len[20].of(bh) - h) / 2 }
+    } else if !s.len[20].is_auto() {
+        y = by + bh - s.len[20].of(bh) - h
+    }
+    shift_items(mut e, i0, e.items.len(), x, y)
+}
+
+// ── intrinsic widths ────────────────────────────────────────────────────────
+
+/// Widths of a line that may or may not break: the widest finished piece and the current one, and the floats beside it.
+@derive(Copy)
+struct Run {
+    pub best: i32
+    pub cur: i32
+    pub space: i32
+    pub floats: i32
+}
+
+const NO_RUN: Run = Run { best: 0, cur: 0, space: 0, floats: 0 }
+
+fn end_run(mut r: Run) {
+    r.best = imax(r.best, clamp64((r.cur - r.space).to_i64() + r.floats.to_i64()))
+    r.floats = 0
+    r.cur = 0
+    r.space = 0
+}
+
+/// Lays out the children of vertical-writing box `n` in horizontal virtual space and rotates them by ±90°
+/// (unless `valign == 0`, which only measures); returns `(physical height, virtual block thickness)`.
+@inline(never)
+pub fn vertical_box(mut e: Engine, src: [u8], n: u32, x: i32, y: i32, iw: i32, ih0: i32, valign: u8) -> (i32, i32) {
+    let d = e.nodes[n.to_u64()]
+    let mode = e.styles[d.sid.to_u64()].wm & 7
+    let ih = ih0
+    if ih == AUTO {
+        let r = NO_RUN
+        run_width(mut e, src, n + 1, d.next, false, mut r)
+        end_run(mut r)
+        ih = r.best
+    }
+    let i0 = e.items.len()
+    let vf = flow_at(y)
+    e.mono += 1
+    children(mut e, src, n + 1, d.next, d.sid, x, ih, mut vf)
+    e.mono -= 1
+    let lh = vf.y + vf.pos + vf.neg - y
+    if valign != 0 && e.items.len() > i0 {
+        let ccw = mode == 4
+        let dx = if valign == K_MIDDLE {
+            if ccw { (iw - lh) / 2 } else { (iw + lh) / 2 }
+        } else if (mode == 2) != (valign == K_BOTTOM) {
+            if ccw { iw - lh } else { lh }
+        } else if ccw { 0 } else { iw }
+        let tx = dx - (iw + ih) / 2 + (if ccw { ih } else { 0 })
+        let ty = if ccw { (ih - iw) / 2 } else { (iw - ih) / 2 }
+        let xf = push_xform(mut e, Xform { m: [0.0, if ccw { -1.0 } else { 1.0 }, if ccw { 1.0 } else { -1.0 }, 0.0, tx.to_f64(), ty.to_f64()], p: [0.0; 4] })
+        wrap_items(mut e, i0, Item { kind: I_XFORM, flags: 255, font: 0, sid: d.sid, x, y, w: iw, h: ih, a: xf, b: 0 })
+    }
+    (ih, lh)
+}
+
+/// Min-content (`min`) or max-content width of the content box of `n`.
+pub fn content_width(mut e: Engine, src: [u8], n: u32, min: bool) -> i32 {
+    let d = e.nodes[n.to_u64()]
+    let s = e.styles[d.sid.to_u64()]
+    if (s.wm & 8) != 0 {
+        let g = edges(s, 0)
+        let ih = if !s.len[1].is_auto() && s.len[1].pct == 0 { imax(0, outer(s, s.len[1], 0, g.t + g.b) - g.t - g.b) } else { AUTO }
+        let f = flow_at(0)
+        let st = snap(e, f)
+        let (_vh, lh) = vertical_box(mut e, src, n, 0, 0, 0, ih, 0)
+        restore(mut e, mut f, st)
+        return lh
+    }
+    let v = e.lite[d.sid.to_u64()].display
+    if is_table(e, n) { return table_content_width(mut e, src, n, min) }
+    if v == K_FLEX || v == K_INLINE_FLEX || v == K_GRID || v == K_INLINE_GRID { return flex_content_width(mut e, src, n, min) }
+    let r = NO_RUN
+    run_width(mut e, src, n + 1, d.next, min, mut r)
+    end_run(mut r)
+    r.best
+}
+
+/// Outer width that `n` contributes to its container.
+pub fn outer_width(mut e: Engine, src: [u8], n: u32, min: bool) -> i32 {
+    let d = e.nodes[n.to_u64()]
+    let s = e.styles[d.sid.to_u64()]
+    let g = edges(s, 0)
+    if is_replaced(d.tag) { return replaced_size(e, n, s, if min && (s.len[0].pct != 0 || s.len[4].pct != 0) { 0 } else { AUTO }).0 + g.ml + g.mr }
+    let w = if !s.len[0].is_auto() && s.len[0].pct == 0 { outer(s, s.len[0], 0, g.l + g.r) } else { content_width(mut e, src, n, min) + g.l + g.r }
+    if !s.len[4].is_auto() && s.len[4].pct == 0 { w = imin(w, outer(s, s.len[4], 0, g.l + g.r)) }
+    if !s.len[2].is_auto() && s.len[2].pct == 0 { w = imax(w, outer(s, s.len[2], 0, g.l + g.r)) }
+    w + g.ml + g.mr
+}
+
+pub fn run_width(mut e: Engine, src: [u8], from: u32, to: u32, min: bool, mut r: Run) {
+    let k = from
+    while k < to {
+        let d = e.nodes[k.to_u64()]
+        let at = k
+        k = d.next
+        let l = e.lite[d.sid.to_u64()]
+        if d.tag == T_TEXT {
+            text_run_width(e, src, d, l, min, mut r)
+            continue
+        }
+        if l.display == K_NONE { continue }
+        if d.tag == TAG_BR {
+            end_run(mut r)
+            continue
+        }
+        let s = e.styles[d.sid.to_u64()]
+        if s.kw[0] == K_ABSOLUTE || s.kw[0] == K_FIXED { continue }
+        if l.display == K_INLINE && !is_replaced(d.tag) && !block_level(e, at) {
+            let g = edges(s, 0)
+            r.cur += g.l + g.ml
+            run_width(mut e, src, at + 1, d.next, min, mut r)
+            r.cur += g.r + g.mr
+            if g.r + g.mr > 0 { r.space = 0 }
+            continue
+        }
+        let w = outer_width(mut e, src, at, min)
+        if s.clear != 0 || min { end_run(mut r) }
+        if s.floated != 0 {
+            // Without a limit to the width, floats stand side by side.
+            r.floats = clamp64(r.floats.to_i64() + imax(0, w).to_i64())
+        } else if is_block(l.display) || l.display == K_INLINE && !is_replaced(d.tag) {
+            let beside = if stays_beside(d, s) { r.floats.to_i64() } else { 0 }
+            end_run(mut r)
+            r.best = imax(r.best, clamp64(beside + w.to_i64()))
+        } else {
+            r.cur = clamp64(r.cur.to_i64() + w.to_i64())
+            r.space = 0
+        }
+        if min { end_run(mut r) }
+    }
+}
+
+fn text_run_width(e: Engine, src: [u8], d: Node, l: Lite, min: bool, mut r: Run) {
+    let t = text_of(e, src, d.a, d.b)
+    if t.len() == 0 { return }
+    let sp = fu_px(space_w(e, l), l.fs)
+    if !min && !l.keep_ws {
+        let w = fu_px(if d.w >= 0 { d.w } else { text_width(e, t, l) }, l.fs) + 1
+        // Leading space after a space (or at the start) collapses.
+        if t[0] == ' ' && (r.cur == 0 || r.space > 0) { w -= sp }
+        if t.len() == 1 && t[0] == ' ' {
+            if r.cur > 0 && r.space == 0 {
+                r.cur += sp
+                r.space = sp
+            }
+            return
+        }
+        r.cur = clamp64(r.cur.to_i64() + w.to_i64())
+        r.space = if t[t.len() - 1] == ' ' { sp } else { 0 }
+        return
+    }
+    let i: u32 = 0
+    let to = t.len().to_u32()
+    while i < to {
+        let c = scan_line(e, t, i, to, l, BIG, 0, min)
+        if c.fits {
+            r.cur = clamp64(r.cur.to_i64() + fu_px(c.all, l.fs).to_i64() + 1)
+            r.space = if t[(to - 1).to_u64()] == ' ' && !l.keep_ws { sp } else { 0 }
+            return
+        }
+        r.cur = clamp64(r.cur.to_i64() + fu_px(c.w, l.fs).to_i64() + 1)
+        r.space = 0
+        end_run(mut r)
+        i = c.next
+    }
+}

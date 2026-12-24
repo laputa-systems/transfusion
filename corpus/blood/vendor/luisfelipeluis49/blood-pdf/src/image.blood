@@ -1,0 +1,986 @@
+/// Images: `data:` URIs and caller-supplied files, JPEG, PNG and GIF, and the size of replaced elements.
+namespace bpdf
+
+pub const IMG_NONE: u8 = 0
+pub const IMG_JPEG: u8 = 1
+/// PNG data that a PDF reader decodes by itself.
+pub const IMG_PNG: u8 = 2
+/// Samples that were decoded here, compressed again with PNG `Up` prediction.
+pub const IMG_RAW: u8 = 3
+pub const IMG_SVG: u8 = 4
+
+/// Value of a base64 digit (`-` and `_` included); 64 for anything else.
+fn b64_digit(c: u8) -> u8 {
+    if c >= 'A' && c <= 'Z' { return c - 'A' }
+    if c >= 'a' && c <= 'z' { return c - 'a' + 26 }
+    if c >= '0' && c <= '9' { return c - '0' + 52 }
+    if c == '+' || c == '-' { return 62 }
+    if c == '/' || c == '_' { return 63 }
+    64
+}
+
+const NO_IMAGE: Image = Image {
+    hash: 0, w: 0, h: 0, kind: IMG_NONE, comps: 3, bits: 8, data: 0, data_n: 0, pal: 0, pal_n: 0, mask: 0, mask_n: 0, invert: false, turn: 1, inline_src: false, color: 255, font: 0,
+}
+
+/// Loads the image at `url` once; returns its index in `e.images`.
+pub fn load_image(mut e: Engine, assets: [u8], url0: [u8]) -> u32 {
+    let (a, b) = trim_range(url0, 0, url0.len().to_u32())
+    let text = std.bytes.Bytes.new()
+    let url = url0[a.to_u64()..b.to_u64()]
+    let data = url.len() > 5 && eq_ci(url[0..5], b"data:")
+    if !data && seek(url, 0, url.len(), '&') < url.len() {
+        let i: u64 = 0
+        while i < url.len() {
+            let c: u32 = url[i].to_u32()
+            if c == '&' { c = entity(url, mut i, url.len()) } else { i += 1 }
+            add(mut text, c.to_u8())
+        }
+        url = text.view_of()
+    }
+    let hash = std.hash.wyhash(url, 7)
+    for k in 0..e.images.len() { if e.images[k].hash == hash { return k.to_u32() } }
+    let t = std.bytes.Bytes.new()
+    fetch(mut t, assets, url)
+    let m = NO_IMAGE
+    m.hash = hash
+    let n = t.len()
+    if n > 0 {
+        let d = t.view_of()
+        let magic = if n > 24 { r32(d, 0) } else { 0 }
+        if magic >> 16 == 0xffd8 {
+            jpeg(d, mut m)
+            if m.kind != IMG_NONE {
+                m.data = keep_blob(mut e, d)
+                m.data_n = n.to_u32()
+            }
+        } else if magic == 0x89504e47 {
+            png(mut e, d, mut m)
+        } else if magic == 0x47494638 {
+            gif(mut e, d, mut m)
+        } else if seek_text(d, 0, n, b"<svg") < n {
+            m.kind = IMG_SVG
+            m.data = keep_blob(mut e, d)
+            m.data_n = n.to_u32()
+            svg_size(d, mut m)
+        }
+    }
+    if m.kind == IMG_NONE {
+        if n > 0 || data {
+            note(mut e, 'b', url[0..imin(url.len().to_i32(), if data { 40 } else { 2000 }).to_u64()])
+        } else if url.len() > 0 {
+            note(mut e, 'i', url)
+        }
+    }
+    add_image(mut e, m)
+}
+
+/// Loads the image that element `d` shows. A canvas, a frame and a video without a poster are empty boxes, 300x150 unless
+/// `width` and `height` say otherwise.
+pub fn image_of(mut e: Engine, src: [u8], assets: [u8], d: Node) -> u32 {
+    let name: [u8] = if d.tag == TAG_IMG { b"src" } else if d.tag == TAG_VIDEO { b"poster" } else if d.tag == TAG_OBJECT { b"data" } else { b"" }
+    let (a, b) = attr_of(src, d, name)
+    let k = load_image(mut e, assets, if a == NONE { src[0..0] } else { src[a.to_u64()..b.to_u64()] })
+    if d.tag <= TAG_IMG || e.images[k.to_u64()].kind != IMG_NONE { return k }
+    let m = NO_IMAGE
+    m.invert = d.tag != TAG_CANVAS
+    m.w = canvas_dim(src, d, b"width", 300)
+    m.h = canvas_dim(src, d, b"height", 150)
+    add_image(mut e, m)
+}
+
+fn add_image(mut e: Engine, m: Image) -> u32 {
+    e.images.push(m)
+    (e.images.len() - 1).to_u32()
+}
+
+/// Registers the `<svg>` element `d`; those that look the same share one image.
+pub fn inline_svg(mut e: Engine, src: [u8], d: Node) -> u32 {
+    let a = d.a.to_u64() - 4
+    let b = d.w.to_u64()
+    let h = std.hash.wyhash(src[a..b], 0)
+    let seen = mix(h, d.sid.to_u64())
+    let q = e.svg_seen[seen & 255]
+    if ((q ^ seen) >> 24) == 0 { return (q & 0xffffff).to_u32() }
+    let own = e.svg_own.len()
+    let (look, base) = style_shapes(mut e, src, a, b, d.sid)
+    let st = e.styles[base.to_u64()]
+    let color = st.color
+    // The font matters only where there is text.
+    let font = if seek_text(src, a, b, b"<text") < b { (imax(1, imin(st.fs, 0xfffffff)).to_u32() << 4) + std_font(st.family, st.weight >= 600, st.italic).to_u32() } else { 0 }
+    let hash = mix(h, mix(look, color.to_u64() + (font.to_u64() << 32)))
+    let k: u64 = 0
+    while k < e.images.len() && e.images[k].hash != hash { k += 1 }
+    e.svg_seen[seen & 255] = (seen & ~0xffffff) | k
+    if k < e.images.len() {
+        e.svg_own.truncate(own)
+        return k.to_u32()
+    }
+    let m = NO_IMAGE
+    m.hash = hash
+    m.kind = IMG_SVG
+    m.data = a.to_u32()
+    m.data_n = (b - a).to_u32()
+    m.inline_src = true
+    m.color = color
+    m.font = font
+    svg_size(src[a..b], mut m)
+    add_image(mut e, m)
+}
+
+fn canvas_dim(src: [u8], d: Node, name: [u8], def: u32) -> u32 {
+    let (a, b) = attr_of(src, d, name)
+    if a == NONE { return def }
+    let (x, y) = trim_range(src, a, b)
+    let i = x.to_u64()
+    if i < y.to_u64() && src[i] == '+' { i += 1 }
+    if i >= y.to_u64() || !is_digit(src[i]) { return def }
+    let v: u32 = 0
+    while i < y.to_u64() && is_digit(src[i]) {
+        if v < 10000 { v = v * 10 + (src[i] - '0').to_u32() }
+        i += 1
+    }
+    v
+}
+
+/// The bytes behind `url`, a data URL or one of the caller's files.
+pub fn fetch(mut out: std.bytes.Bytes, assets: [u8], url: [u8]) {
+    if url.len() > 5 && eq_ci(url[0..5], b"data:") { data_uri(mut out, url) } else { find_asset(mut out, assets, url) }
+}
+
+/// Looks `url` up in the caller's files: repeated (name length, data length, name, data).
+fn find_asset(mut out: std.bytes.Bytes, assets: [u8], url: [u8]) {
+    let i: u64 = 0
+    while i + 8 <= assets.len() {
+        let n = std.bytes.load_u32_le(assets, i).to_u64()
+        let m = std.bytes.load_u32_le(assets, i + 4).to_u64()
+        i += 8
+        if i + n + m > assets.len() { return }
+        if eq_bytes(assets[i..i + n], url) {
+            add_all(mut out, assets[i + n..i + n + m])
+            return
+        }
+        i += n + m
+    }
+}
+
+fn data_uri(mut out: std.bytes.Bytes, u: [u8]) {
+    let i = seek(u, 0, u.len(), ',')
+    if i >= u.len() { return }
+    let b64 = i > 7 && eq_ci(u[i - 7..i], b";base64")
+    i += 1
+    let v: u32 = 0
+    let k: u32 = 0
+    while i < u.len() {
+        let c = u[i]
+        i += 1
+        if c == '%' && i + 1 < u.len() && hex_digit(u[i]) < 16 && hex_digit(u[i + 1]) < 16 {
+            c = (hex_digit(u[i]) * 16 + hex_digit(u[i + 1])).to_u8()
+            i += 2
+        }
+        if !b64 {
+            add(mut out, c)
+            continue
+        }
+        let d = b64_digit(c)
+        if d == 64 { continue }
+        v = (v << 6) | d.to_u32()
+        k += 1
+        if k == 4 {
+            // Straight on through the groups of four that follow.
+            let t: [u8; 768] = [0; 768]
+            let n: u64 = 0
+            loop {
+                t[n] = (v >> 16).to_u8()
+                t[n + 1] = (v >> 8).to_u8()
+                t[n + 2] = v.to_u8()
+                n += 3
+                if n >= 768 || i + 4 > u.len() { break }
+                let w: u32 = 0
+                let bad: u8 = 0
+                for c in u[i..i + 4] {
+                    let d = b64_digit(c)
+                    bad |= d
+                    w = (w << 6) | d.to_u32()
+                }
+                if bad >= 64 { break }
+                v = w
+                i += 4
+            }
+            add_all(mut out, t[0..n])
+            k = 0
+            v = 0
+        }
+    }
+    if k == 3 { add(mut out, (v >> 10).to_u8()) }
+    if k == 3 { add(mut out, (v >> 2).to_u8()) } else if k == 2 { add(mut out, (v >> 4).to_u8()) }
+}
+
+/// Reads size, components and orientation from the JPEG headers; the data is embedded as it is.
+fn jpeg(d: [u8], mut m: Image) {
+    let i: u64 = 2
+    while i + 9 < d.len() {
+        if d[i] != 0xff {
+            i += 1
+            continue
+        }
+        let c = d[i + 1]
+        if c == 0xff || c == 0 || c == 1 || (c >= 0xd0 && c <= 0xd8) {
+            i += if c == 0xff { 1 } else { 2 }
+            continue
+        }
+        let n = r16(d, i + 2).to_u64()
+        if c >= 0xc0 && c <= 0xcf && c != 0xc4 && c != 0xc8 && c != 0xcc {
+            m.bits = d[i + 4]
+            m.h = r16(d, i + 5)
+            m.w = r16(d, i + 7)
+            m.comps = if i + 9 < d.len() { d[i + 9] } else { 3 }
+            if m.w > 0 && m.h > 0 && (m.bits == 8 || m.bits == 12) && (m.comps == 1 || m.comps == 3 || m.comps == 4) { m.kind = IMG_JPEG }
+            // Photoshop stores CMYK inverted.
+            m.invert = m.comps == 4
+            if m.turn >= 5 {
+                let w = m.w
+                m.w = m.h
+                m.h = w
+            }
+            return
+        }
+        if c == 0xda { return }
+        if c == 0xe1 && n > 20 && i + 2 + n <= d.len() && d[i + 4] == 'E' && d[i + 5] == 'x' { m.turn = orientation(d[i + 10..i + 2 + n]) }
+        i += 2 + n
+    }
+}
+
+/// The orientation tag of an Exif block, 1 to 8.
+fn orientation(t: [u8]) -> u8 {
+    if t.len() < 14 { return 1 }
+    let le = t[0] == 'I'
+    let at = if le { std.bytes.load_u32_le(t, 4) } else { r32(t, 4) }.to_u64()
+    if at + 2 > t.len() { return 1 }
+    let n = if le { t[at].to_u64() } else { t[at + 1].to_u64() }
+    for k in 0..n {
+        let p = at + 2 + k * 12
+        if p + 12 > t.len() { return 1 }
+        let tag = if le { t[p].to_u32() + t[p + 1].to_u32() * 256 } else { r16(t, p) }
+        if tag == 0x112 {
+            let v = if le { t[p + 8] } else { t[p + 9] }
+            return if v >= 1 && v <= 8 { v } else { 1 }
+        }
+    }
+    1
+}
+
+fn png(mut e: Engine, d: [u8], mut m: Image) {
+    m.w = r32(d, 16)
+    m.h = r32(d, 20)
+    if d.len() < 33 || m.w == 0 || m.h == 0 || m.w > 20000 || m.h > 20000 || m.w * m.h > 64000000 {
+        // Such a size would only upset the layout.
+        m.w = 0
+        m.h = 0
+        return
+    }
+    let depth = d[24].to_u32()
+    let kind = d[25]
+    let lace = d[28] != 0
+    let i: u64 = 33
+    let z = std.bytes.Bytes.new()
+    let pal: [u8] = d[0..0]
+    let trns: [u8] = d[0..0]
+    let ended = false
+    while i + 12 <= d.len() {
+        let n = r32(d, i).to_u64()
+        let to = if i + 8 + n < d.len() { i + 8 + n } else { d.len() }
+        let body = d[i + 8..to]
+        match r32(d, i + 4) {
+            0x504c5445 => pal = body,
+            0x74524e53 => trns = body,
+            0x49444154 => add_all(mut z, body),
+            0x49454e44 => ended = true,
+            _ => {}
+        }
+        i = to + 4
+    }
+    // A file that was cut off would become a stream that readers complain about.
+    if !ended { return }
+    let comps: u32 = match kind {
+        0 | 3 => 1,
+        2 => 3,
+        4 => 2,
+        6 => 4,
+        _ => 0,
+    }
+    if comps == 0 || z.len() < 8 || !(depth == 8 || depth == 16 || (comps == 1 && (depth == 1 || depth == 2 || depth == 4))) { return }
+    if kind == 3 && pal.len() < 3 { return }
+    if !e.has_filter && kind < 4 && !lace && trns.len() == 0 && ((e.opts.flags >> 16) == 0 || (kind != 3 && depth >= 8)) {
+        // The reader can decode this one by itself.
+        m.kind = IMG_PNG
+        m.comps = comps.to_u8()
+        m.bits = depth.to_u8()
+        m.data = keep_blob(mut e, z.view_of())
+        m.data_n = z.len().to_u32()
+        if kind == 3 {
+            let k = if pal.len() / 3 > 256 { 768 } else { pal.len() / 3 * 3 }
+            m.pal = keep_blob(mut e, pal[0..k])
+            m.pal_n = k.to_u32()
+        }
+        return
+    }
+    let w = m.w.to_u64()
+    let h = m.h.to_u64()
+    let bpp = comps * depth
+    // Interlaced images come as seven smaller ones, with less than two rows for each of the whole one.
+    let total = ((w * bpp.to_u64() + 7) / 8 + (if lace { 4 } else { 1 })) * h + 14
+    // One byte unpacks to 1032 at most, so a small file cannot claim to be a large picture; also cap total decoded pixels.
+    if !room(mut e, mut m, if total / 1040 > z.len() || total > 32 << 20 { 1 << 32 } else { w * h }) { return }
+    let raw = zeros(total)
+    let _whole = inflate(z.view_of(), mut raw[..])
+    to_rgb(mut e, mut m, mut raw[..], depth, kind, comps, lace, pal, trns, 256, 0, 0, w, h)
+}
+
+/// Turns rows of samples into RGB and transparency. `kind` is that of PNG, or `GIF`, whose rows have no filter byte and may
+/// fill only a part of the picture, `fw` by `fh` pixels at `fx`, `fy`; its colour `see` is transparent.
+@inline(never)
+fn to_rgb(mut e: Engine, mut m: Image, mut raw: [u8], depth: u32, kind: u8, comps: u32, lace: bool, pal: [u8], trns: [u8], see: u64, fx: u64, fy: u64, fw: u64, fh: u64) {
+    let w = m.w.to_u64()
+    let h = m.h.to_u64()
+    let bpp = comps * depth
+    // What each value of a grey or palette image looks like, as RGBA.
+    let look: [u32; 257] = [0; 257]
+    if comps == 1 {
+        let shades = if depth < 8 { 1u32 << depth } else { 256 }
+        for v in 0..shades {
+            let q = v.to_u64()
+            if kind >= 3 {
+                if q * 3 + 2 < pal.len() { look[q] = (pal[q * 3].to_u32() << 24) | (pal[q * 3 + 1].to_u32() << 16) | (pal[q * 3 + 2].to_u32() << 8) }
+                look[q] |= if q < trns.len() { trns[q].to_u32() } else { 255 }
+            } else {
+                look[q] = v * 255 / (shades - 1) * 0x1010100
+                if trns.len() < 2 || v != trns[if depth == 16 { 0u64 } else { 1 }].to_u32() { look[q] |= 255 }
+            }
+        }
+    }
+    look[see] = 0
+    let keyed = comps == 3 && trns.len() > 5
+    let wide = (depth / 8).to_u64()
+    let rgb = zeros((w * 3 + 1) * h)
+    let mask = zeros((w + 1) * h)
+    let head: u64 = if kind == GIF { 0 } else { 1 }
+    let all: u8 = if kind == GIF && raw.len() < w * h { 0 } else { 255 }
+    let at: u64 = 0
+    let p: u32 = 0
+    while p < 7 {
+        // GIF keeps whole rows together, in the order of every other pass of Adam7.
+        let (x0, y0, dx, dy) = pass_of(lace, p)
+        if kind == GIF {
+            x0 = 0
+            dx = 1
+            p += 1
+        }
+        p += if lace { 1 } else { 7 }
+        let pw = (fw + dx - 1 - x0) / dx
+        let ph = (fh + dy - 1 - y0) / dy
+        if pw == 0 { continue }
+        let row = (pw * bpp.to_u64() + 7) / 8
+        let step = (if bpp < 8 { 1 } else { bpp / 8 }).to_u64()
+        for y in 0..ph {
+            if at + head + row > raw.len() { break }
+            if head > 0 { unfilter(mut raw, at, row, step, y == 0) }
+            let line = raw[at + head..at + head + row]
+            let q = (fy + y0 + y * dy) * (w + 1) + 1 + fx + x0
+            let o = (fy + y0 + y * dy) * (w * 3 + 1) + 1 + (fx + x0) * 3
+            for x in 0..pw {
+                let i = x * step
+                let px: u32 = 0
+                if comps == 1 {
+                    let v = if depth < 8 {
+                        let bit = x.to_u32() * depth
+                        (line[(bit / 8).to_u64()] >> (8 - depth - bit % 8).to_u8()) & ((1u32 << depth) - 1).to_u8()
+                    } else { line[i] }
+                    px = look[v.to_u64()]
+                } else if comps == 2 {
+                    px = line[i].to_u32() * 0x1010100 + line[i + wide].to_u32()
+                } else {
+                    px = (line[i].to_u32() << 24) | (line[i + wide].to_u32() << 16) | (line[i + 2 * wide].to_u32() << 8) | (if comps == 4 { line[i + 3 * wide].to_u32() } else { 255 })
+                    if keyed && px >> 8 == (trns[2 - wide].to_u32() << 16) | (trns[4 - wide].to_u32() << 8) | trns[6 - wide].to_u32() { px -= 255 }
+                }
+                rgb[o] = (px >> 24).to_u8()
+                rgb[o + 1] = (px >> 16).to_u8()
+                rgb[o + 2] = (px >> 8).to_u8()
+                mask[q] = px.to_u8()
+                all &= px.to_u8()
+                o += dx * 3
+                q += dx
+            }
+            at += row + head
+        }
+    }
+    m.kind = IMG_RAW
+    let (a, n) = pack(mut e, mut rgb, w * 3 + 1, h)
+    m.data = a
+    m.data_n = n
+    if all != 255 {
+        let (a2, n2) = pack(mut e, mut mask, w + 1, h)
+        m.mask = a2
+        m.mask_n = n2
+    }
+}
+
+const GIF: u8 = 9
+
+/// Whether the document may still have a picture of `px` pixels decoded; if not, the image has no size.
+fn room(mut e: Engine, mut m: Image, px: u64) -> bool {
+    if e.img_px.to_u64() + px > 8000000 {
+        m.w = 0
+        m.h = 0
+        return false
+    }
+    e.img_px += px.to_u32()
+    true
+}
+
+fn r16_le(d: [u8], i: u64) -> u64 { (std.bytes.load_u32_le(d, i) & 0xffff).to_u64() }
+
+/// How many bytes of palette follow `flags`.
+fn gif_colors(flags: u8) -> u64 { if flags >= 128 { 6 << (flags & 7).to_u64() } else { 0 } }
+
+/// The first frame of a GIF, on a transparent screen that grows to hold it. What a damaged file lacks stays transparent.
+fn gif(mut e: Engine, d: [u8], mut m: Image) {
+    let pal: u64 = 13
+    let pal_n = gif_colors(d[10])
+    let i = pal + pal_n
+    let see: u64 = 256
+    loop {
+        if i + 12 > d.len() { return }
+        if d[i] != 0x21 { break }
+        if d[i + 1] == 0xf9 { see = if d[i + 3] & 1 != 0 { d[i + 6].to_u64() } else { 256 } }
+        i += 2
+        while i < d.len() && d[i] != 0 { i += 1 + d[i].to_u64() }
+        i += 1
+    }
+    let x0 = r16_le(d, i + 1)
+    let y0 = r16_le(d, i + 3)
+    let fw = r16_le(d, i + 5)
+    let fh = r16_le(d, i + 7)
+    let flags = d[i + 9]
+    let w = r16_le(d, 6)
+    let h = r16_le(d, 8)
+    if x0 + fw > w { w = x0 + fw }
+    if y0 + fh > h { h = y0 + fh }
+    m.w = w.to_u32()
+    m.h = h.to_u32()
+    if d[i] != 0x2c || !room(mut e, mut m, w * h) { return }
+    i += 10
+    if flags >= 128 {
+        pal = i
+        pal_n = gif_colors(flags)
+        i += pal_n
+    }
+    let bits = if i < d.len() { d[i].to_u32() } else { 9 }
+    if bits > 8 { return }
+    let raw = zeros(fw * fh)
+    let o: u64 = 0
+    // Entry `k` of the LZW table is the string that starts at `at[k]` and one byte more.
+    let at: [u32; 4097] = [0; 4097]
+    let clear = 1u32 << bits
+    let n = clear + 1
+    let buf: u32 = 0
+    let have: u32 = 0
+    let left: u8 = 0
+    while i + 1 < d.len() {
+        i += 1
+        if left == 0 {
+            left = d[i]
+            if left == 0 { break }
+            continue
+        }
+        left -= 1
+        buf |= d[i].to_u32() << have
+        have += 8
+        loop {
+            // Codes grow with the table, up to 12 bits.
+            let size = 32 - (n - (n >> 12)).leading_zeros()
+            if have < size { break }
+            let code = buf & ((1 << size) - 1)
+            buf = buf >> size
+            have -= size
+            if code == clear {
+                n = clear + 1
+                continue
+            }
+            if n < 4096 {
+                n += 1
+                at[n.to_u64()] = o.to_u32()
+            }
+            if code > clear && (code >= n || code == clear + 1) {
+                i = d.len()
+                break
+            }
+            let k = at[code.to_u64()].to_u64()
+            let to = if code < clear { k } else { at[code.to_u64() + 1].to_u64() }
+            while k <= to && o < raw.len() {
+                raw[o] = if code < clear { code.to_u8() } else { raw[k] }
+                k += 1
+                o += 1
+            }
+        }
+    }
+    if o == 0 { return }
+    to_rgb(mut e, mut m, mut raw[0..o], 8, GIF, 1, flags & 64 != 0, d[pal..pal + pal_n], d[0..0], see, x0, y0, fw, fh)
+}
+
+const ADAM7: [u8; 28] = [0, 0, 8, 8, 4, 0, 8, 8, 0, 4, 4, 8, 2, 0, 4, 4, 0, 2, 2, 4, 1, 0, 2, 2, 0, 1, 1, 2]
+
+/// Origin and steps of one Adam7 pass.
+fn pass_of(lace: bool, p: u32) -> (u64, u64, u64, u64) {
+    if !lace { return (0, 0, 1, 1) }
+    let k = (p * 4).to_u64()
+    (ADAM7[k].to_u64(), ADAM7[k + 1].to_u64(), ADAM7[k + 2].to_u64(), ADAM7[k + 3].to_u64())
+}
+
+/// Undoes the filter of the `n` bytes after the one at `at`, which says how; `step` is the size of a pixel in bytes.
+@overflow(wrap)
+fn unfilter(mut t: [u8], at: u64, n: u64, step: u64, first: bool) {
+    let kind = t[at]
+    if kind == 0 { return }
+    // The last eight bytes of this row and of the one above.
+    let left: u64 = 0
+    let above: u64 = 0
+    let shift = step * 8 - 8
+    for i in at + 1..at + 1 + n {
+        let b: i32 = if first { 0 } else { t[i - n - 1].to_i32() }
+        let a = ((left >> shift) & 255).to_i32()
+        let c = ((above >> shift) & 255).to_i32()
+        let v = a
+        if kind == 4 {
+            // Whichever of the three is closest to a + b - c.
+            let t = 3 * c - a - b
+            let lo = if a < b { a } else { b }
+            let hi = a + b - lo
+            v = if t <= lo { hi } else if hi <= t { lo } else { c }
+        } else if kind == 3 {
+            v = (a + b) >> 1
+        } else if kind == 2 {
+            v = b
+        }
+        v = (t[i].to_i32() + v) & 255
+        t[i] = v.to_u8()
+        left = (left << 8) | v.to_u64()
+        above = (above << 8) | b.to_u64()
+    }
+}
+
+fn keep_blob(mut e: Engine, t: [u8]) -> u32 {
+    let at = e.blobs.len().to_u32()
+    add_all(mut e.blobs, t)
+    at
+}
+
+/// Compresses rows of `stride` bytes, the first of which is the filter byte, into `e.blobs`.
+@overflow(wrap)
+fn pack(mut e: Engine, mut t: Vec<u8>, stride: u64, h: u64) -> (u32, u32) {
+    let y = h
+    while y > 0 {
+        y -= 1
+        let o = y * stride
+        t[o] = 2
+        if y == 0 { break }
+        let k: u64 = 1
+        while k + 16 <= stride {
+            std.simd.u8x16.store(std.simd.u8x16.load(t[..], o + k) - std.simd.u8x16.load(t[..], o + k - stride), mut t[..], o + k)
+            k += 16
+        }
+        while k < stride {
+            t[o + k] = t[o + k] - t[o + k - stride]
+            k += 1
+        }
+    }
+    let at = e.blobs.len()
+    let table: Vec<u32> = Vec.filled(8192, 0)
+    deflate(t[0..t.len()], mut e.blobs, mut table, false)
+    (at.to_u32(), (e.blobs.len() - at).to_u32())
+}
+
+// ── replaced elements ───────────────────────────────────────────────────────
+
+fn scale_by(v: i32, a: i32, b: i32) -> i32 { if b <= 0 { v } else { clamp64(v.to_i64() * a.to_i64() / b.to_i64()) } }
+
+/// Fits `(nw, nh)` inside (`!cover`) or around (`cover`) `(iw, ih)`, keeping its aspect ratio.
+fn fit_box(iw: i32, ih: i32, nw: i32, nh: i32, cover: bool) -> (i32, i32) {
+    if (iw.to_i64() * nh.to_i64() > ih.to_i64() * nw.to_i64()) == cover { (iw, scale_by(nh, iw, nw)) } else { (scale_by(nw, ih, nh), ih) }
+}
+
+/// Border-box size of a replaced element. With `cw == AUTO` percentages count as `auto`.
+pub fn replaced_size(e: Engine, n: u32, s: Style, cw0: i32) -> (i32, i32) {
+    let cw = if cw0 == AUTO { 0 } else { cw0 }
+    let g = edges(s, cw)
+    let px = g.l + g.r
+    let py = g.t + g.b
+    let m = e.images[e.nodes[n.to_u64()].w.to_u64()]
+    let nw = m.w.to_i32() * 64
+    let nh = m.h.to_i32() * 64
+    // An SVG without a size of its own fills the width.
+    if m.kind == IMG_SVG && m.bits == 0 {
+        let w = if cw0 == AUTO { 19200 } else { imax(0, cw - px - g.ml - g.mr) }
+        nh = scale_by(nh, w, nw)
+        nw = w
+    }
+    if s.ratio > 0 { nh = clamp64(nw.to_i64() * 10000 / s.ratio.to_i64()) }
+    let auto_w = s.len[0].is_auto() || (cw0 == AUTO && s.len[0].pct != 0)
+    let auto_h = s.len[1].is_auto() || (e.cb_h == AUTO && s.len[1].pct != 0)
+    let w = if auto_w { nw } else { outer(s, s.len[0], cw, px) - px }
+    let h = if auto_h { nh } else { outer(s, s.len[1], e.cb_h, py) - py }
+    // The box of a frame or video has a size but no ratio.
+    if m.kind == IMG_NONE && m.invert {
+        nw = 0
+        nh = 0
+    }
+    if auto_w && !auto_h { w = scale_by(w, h, nh) }
+    if auto_h && !auto_w { h = scale_by(h, w, nw) }
+    let q = s
+    if cw0 == AUTO && s.len[4].pct != 0 { q.len[4] = LEN_AUTO }
+    let w1 = clamp_w(q, w + px, cw, px) - px
+    if w1 != w && auto_h { h = scale_by(h, w1, w) }
+    let h1 = clamp_h(s, h + py, e.cb_h, py) - py
+    if h1 != h && auto_w { w1 = scale_by(w1, h1, h) }
+    (w1 + px, h1 + py)
+}
+
+/// Applies `ops` in place to consecutive RGB byte triples in `buf[from..to]`.
+fn filter_rgb_bytes(ops: [u32], mut buf: [u8], from: u64, to: u64) {
+    let j = from
+    while j + 2 < to {
+        let c: [i32; 3] = [buf[j].to_i32(), buf[j + 1].to_i32(), buf[j + 2].to_i32()]
+        apply_ops(ops, false, mut c)
+        buf[j] = c[0].to_u8()
+        buf[j + 1] = c[1].to_u8()
+        buf[j + 2] = c[2].to_u8()
+        j += 3
+    }
+}
+
+/// Inflates and unfilters a PNG-filtered plane (`h` rows of `row` bytes + 1 filter byte); empty on error or limit.
+fn unpack_plane(e: Engine, src_a: u32, src_n: u32, h: u64, row: u64, step: u64) -> Vec<u8> {
+    let stride = row + 1
+    let total = stride * h
+    if total > 48 << 20 || total > src_n.to_u64() * 1040 { return [] }
+    let raw = zeros(total)
+    if !inflate(blob(e, src_a, src_n), mut raw[..]) { return [] }
+    for y in 0..h { unfilter(mut raw[..], y * stride, row, step, y == 0) }
+    raw
+}
+
+/// Applies any active colour `filter` on `sid` (and its ancestors) to image `k`, returning the filtered image index.
+@inline(never)
+pub fn filtered_image(mut e: Engine, k: u32, sid: u32) -> u32 {
+    if !e.has_filter || (e.opts.flags & O_PROBE) != 0 { return k }
+    let m = e.images[k.to_u64()]
+    if m.kind == IMG_NONE { return k }
+    let h = m.hash
+    let ops: [u32; 32] = [0; 32]
+    let n: u64 = 0
+    let u = sid
+    let steps: u32 = 0
+    while u != NONE && steps < 128 {
+        steps += 1
+        let f = e.styles[u.to_u64()].ix[19]
+        if f != 0 {
+            let at = (f - 1).to_u64()
+            let cnt = ((e.feats[at] >> 8) & 255).to_u64()
+            for j in 0..cnt {
+                if n < 32 {
+                    let op = e.feats[at + 2 + j]
+                    ops[n] = op
+                    h = mix(h, op.to_u64())
+                    n += 1
+                }
+            }
+        }
+        u = e.ctxs[u.to_u64()].parent
+    }
+    if n == 0 { return k }
+    if m.kind == IMG_SVG {
+        note(mut e, 'c', b"filter on SVG")
+        return k
+    }
+    for j in 0..e.images.len() { if e.images[j].hash == h { return j.to_u32() } }
+    m.hash = h
+    if m.kind == IMG_JPEG {
+        let d: [f64; 2] = [0.0, 1.0]
+        for j in 0..n {
+            let a = (ops[j] & 0xffffff).to_f64() / 10000.0
+            let op = ops[j] >> 24
+            if m.comps == 4 || op == F_SEPIA || (op == F_GRAY && m.comps != 1) {
+                note(mut e, 'c', b"filter on JPEG")
+                return k
+            }
+            for q in 0..2u64 {
+                d[q] = fmax(-100.0, fmin(100.0, match op {
+                    F_BRIGHT => d[q] * a,
+                    F_INVERT => a + (1.0 - 2.0 * a) * d[q],
+                    F_CONTRAST => 0.5 + (d[q] - 0.5) * a,
+                    _ => d[q],
+                }))
+            }
+        }
+        m.invert = true
+        m.color = (d[0] * 10000.0).to_i32().to_u32()
+        m.font = (d[1] * 10000.0).to_i32().to_u32()
+    } else {
+        let w = m.w.to_u64()
+        let h0 = m.h.to_u64()
+        if m.kind != IMG_RAW || e.img_px.to_u64() + w * h0 > 8000000 { return k }
+        let ostride = w * 3 + 1
+        let raw = unpack_plane(e, m.data, m.data_n, h0, w * 3, 3)
+        if raw.len() == 0 { return k }
+        e.img_px += (w * h0).to_u32()
+        for y in 0..h0 { filter_rgb_bytes(ops[0..n], mut raw[..], y * ostride + 1, (y + 1) * ostride) }
+        let (a, dn) = pack(mut e, mut raw, ostride, h0)
+        m.data = a
+        m.data_n = dn
+    }
+    add_image(mut e, m)
+}
+
+/// Adds the items of a replaced element whose border box is `x`, `y`, `w`, `h`.
+pub fn push_replaced(mut e: Engine, n: u32, sid: u32, x: i32, y: i32, w: i32, h: i32, g: Edges) {
+    let l = e.lite[sid.to_u64()]
+    let s = e.styles[sid.to_u64()]
+    if l.paints || filter_shadow(e, s) != 0 { push_item(mut e, I_BOX, 64, sid, x, y, w, h, 0) }
+    let k = e.nodes[n.to_u64()].w.to_u32()
+    let m = e.images[k.to_u64()]
+    let iw = w - g.l - g.r
+    let ih = h - g.t - g.b
+    if iw <= 0 || ih <= 0 || l.hidden { return }
+    if m.kind == IMG_NONE {
+        if m.invert { e.warn |= W_ELEMENT }
+        return
+    }
+    let dw = iw
+    let dh = ih
+    if s.kw[9] == K_CONTAIN || s.kw[9] == K_COVER || s.kw[9] == K_SCALE_DOWN || s.kw[9] == K_NONE {
+        let nw = m.w.to_i32() * 64
+        let nh = m.h.to_i32() * 64
+        if s.kw[9] == K_NONE || (s.kw[9] == K_SCALE_DOWN && nw <= iw && nh <= ih) {
+            dw = nw
+            dh = nh
+        } else {
+            let (fw, fh) = fit_box(iw, ih, nw, nh, s.kw[9] == K_COVER)
+            dw = fw
+            dh = fh
+        }
+    }
+    let i0 = e.items.len()
+    add_item(mut e, Item { kind: I_IMAGE, flags: 0, font: 0, sid, x: x + g.l + s.len[31].of(iw - dw), y: y + g.t + s.obj_y.of(ih - dh), w: dw, h: dh, a: k, b: n })
+    if has_radius(s) || dw > iw || dh > ih { wrap_items(mut e, i0, Item { kind: I_CLIP, flags: 255, font: 0, sid, x, y, w, h, a: 0, b: 0 }) }
+}
+
+// ── painting ────────────────────────────────────────────────────────────────
+
+/// Shows image `k` in the box with the lower left corner `x`, `y` (1/64 px, y upwards).
+fn draw_image(e: Engine, mut pdf: Pdf, k: u32, x: i32, y: i32, w: i32, h: i32) {
+    let m = e.images[k.to_u64()]
+    if m.kind == IMG_NONE || w <= 0 || h <= 0 { return }
+    flush(mut pdf)
+    set_alpha(mut pdf, 255)
+    if pdf.pen.alpha != 255 { pdf.faded = true }
+    while pdf.imgs.len() < e.images.len() {
+        push_u32(mut pdf.imgs, 0)
+        push_u32(mut pdf.img_sz, 0)
+        push_u32(mut pdf.img_sz, 0)
+    }
+    let ku = k.to_u64()
+    if pdf.imgs[ku] == 0 { pdf.imgs[ku] = new_obj(mut pdf) }
+    let pw = (if m.turn >= 5 { h } else { w }).to_u32()
+    let ph = (if m.turn >= 5 { w } else { h }).to_u32()
+    if pw > pdf.img_sz[ku * 2] { pdf.img_sz[ku * 2] = pw }
+    if ph > pdf.img_sz[ku * 2 + 1] { pdf.img_sz[ku * 2 + 1] = ph }
+    puts(mut pdf, b"q ")
+    let a: [f64; 6] = [0.0, 0.0, 0.0, 0.0, x.to_f64(), (y - pdf.pen.off * 4).to_f64()]
+    let fw = w.to_f64()
+    let fh = h.to_f64()
+    if m.kind == IMG_SVG {
+        let sx = fw / m.mask.to_f64()
+        let sy = fh / m.mask_n.to_f64()
+        let ax: f64 = 0.5
+        let ay: f64 = 0.5
+        if !m.invert {
+            let slice = m.turn > 16
+            if slice {
+                rect_path(mut pdf, x, y, w, h)
+                puts(mut pdf, b"W n\n")
+            }
+            sx = if slice { fmax(sx, sy) } else { fmin(sx, sy) }
+            sy = sx
+            if m.turn > 0 {
+                let p = m.turn - 1
+                ax = (p & 3).to_f64() * 0.5
+                ay = ((p >> 2) & 3).to_f64() * 0.5
+            }
+        }
+        a = [sx * 1000.0, 0.0, 0.0, sy * -1000.0, a[4] + (fw - m.mask.to_f64() * sx) * ax - m.pal.to_i32().to_f64() * sx, a[5] + fh - (fh - m.mask_n.to_f64() * sy) * ay + m.pal_n.to_i32().to_f64() * sy]
+    } else {
+        // Exif orientations: 5 and up are lying on their side.
+        let fx = m.turn == 2 || m.turn == 3 || m.turn == 5 || m.turn == 8
+        let fy = m.turn == 3 || m.turn == 4 || m.turn == 5 || m.turn == 6
+        let u = if fx { 0.0 - fw } else { fw }
+        let v = if fy { 0.0 - fh } else { fh }
+        if m.turn < 5 { a = [u, 0.0, 0.0, v, a[4], a[5]] } else { a = [0.0, v, u, 0.0, a[4], a[5]] }
+        if fx { a[4] = a[4] + fw }
+        if fy { a[5] = a[5] + fh }
+    }
+    for v in a { put_fine(mut pdf, v / 4.0) }
+    put_key(mut pdf, b"cm/I", k)
+    puts(mut pdf, b" Do Q\n")
+}
+
+fn blob(e: Engine, a: u32, n: u32) -> [u8] from { e } { e.blobs.view_range(a.to_u64(), (a + n).to_u64()) }
+
+/// Whole-number downsample factor for `px` source pixels printed at `size` (1/64 px) under `scale` and `dpi`.
+fn dpi_step(px: u32, size: u32, scale: i32, dpi: u32) -> u32 {
+    let lim = (imin(size.to_i32(), 20000000).to_f64() * imax(655, scale).to_f64() * dpi.to_f64() / 402653184.0).to_i32()
+    let m = imax(1, lim).to_u32()
+    (px + m - 1) / m
+}
+
+/// Downsamples one 8- or 16-bit PNG-filtered plane (`comps` channels) by whole factors `(fx, fy)` via box averaging.
+@inline(never)
+@overflow(wrap)
+fn shrink_plane(mut e: Engine, src_a: u32, src_n: u32, w: u32, h: u32, comps: u32, wide: u32, fx: u32, fy: u32) -> (u32, u32) {
+    let step = comps * wide
+    let row = w * step
+    let stride = row + 1
+    let raw = unpack_plane(e, src_a, src_n, h.to_u64(), row.to_u64(), step.to_u64())
+    if raw.len() == 0 { return (0, 0) }
+    let nw = w / fx
+    let nh = h / fy
+    let ostride = nw * comps + 1
+    let out = zeros(ostride.to_u64() * nh.to_u64())
+    let cnt = fx * fy
+    let half = cnt / 2
+    for oy in 0..nh {
+        let orow = oy * ostride + 1
+        for ox in 0..nw {
+            for c in 0..comps {
+                let sum: u32 = 0
+                for dy in 0..fy {
+                    let r = (oy * fy + dy) * stride + 1 + c * wide
+                    for dx in 0..fx { sum += raw[(r + (ox * fx + dx) * step).to_u64()].to_u32() }
+                }
+                out[(orow + ox * comps + c).to_u64()] = ((sum + half) / cnt).to_u8()
+            }
+        }
+    }
+    pack(mut e, mut out, ostride.to_u64(), nh.to_u64())
+}
+
+/// The object of image `k`.
+fn image_object(mut e: Engine, src: [u8], mut pdf: Pdf, k: u64) {
+    let m = e.images[k]
+    let dpi = e.opts.flags >> 16
+    if dpi > 0 && (m.kind == IMG_PNG || m.kind == IMG_RAW) && k * 2 + 1 < pdf.img_sz.len() {
+        let pw = pdf.img_sz[k * 2]
+        let ph = pdf.img_sz[k * 2 + 1]
+        if pw > 0 && ph > 0 {
+            let fx = dpi_step(m.w, pw, e.opts.scale, dpi)
+            let fy = dpi_step(m.h, ph, e.opts.scale, dpi)
+            if fx > 1 || fy > 1 {
+                let (a, n) = shrink_plane(mut e, m.data, m.data_n, m.w, m.h, m.comps.to_u32(), (m.bits / 8).to_u32(), fx, fy)
+                if n > 0 {
+                    let ok = true
+                    if m.mask_n > 0 {
+                        let (ma, mn) = shrink_plane(mut e, m.mask, m.mask_n, m.w, m.h, 1, 1, fx, fy)
+                        if mn > 0 { m.mask = ma; m.mask_n = mn } else { ok = false }
+                    }
+                    if ok {
+                        m.w = m.w / fx
+                        m.h = m.h / fy
+                        m.data = a
+                        m.data_n = n
+                        m.bits = 8
+                    }
+                }
+            }
+        }
+    }
+    if m.kind == IMG_SVG {
+        let text = std.bytes.Bytes.new()
+        if !m.inline_src { add_all(mut text, blob(e, m.data, m.data_n)) }
+        begin_obj(mut pdf, pdf.imgs[k])
+        puts(mut pdf, b"<</Type/XObject/Subtype/Form/Resources 3 0 R")
+        if pdf.faded { puts(mut pdf, b"/Group<</S/Transparency>>") }
+        puts(mut pdf, b"/BBox[")
+        let x = m.pal.to_i32()
+        let y = m.pal_n.to_i32()
+        for v in [x, y, x + m.mask.to_i32(), y + m.mask_n.to_i32()] {
+            put_op(mut pdf, v, b" ")
+        }
+        put(mut pdf, ']')
+        let t = if m.inline_src { src } else { text.view_of() }
+        let vbw = m.mask.to_f64() / 1000.0
+        let vbh = m.mask_n.to_f64() / 1000.0
+        let sx = if vbw > 0.0 { m.w.to_f64() / vbw } else { 1.0 }
+        let sy = if vbh > 0.0 { m.h.to_f64() / vbh } else { 1.0 }
+        let osc = if m.invert { std.f64.sqrt(sx * sy) } else if m.turn > 16 { fmax(sx, sy) } else { fmin(sx, sy) }
+        paint_svg(mut e, t, m, mut pdf, [vbw, vbh], osc)
+        return
+    }
+    let mask = 0
+    if m.mask_n > 0 {
+        mask = new_obj(mut pdf)
+        begin_obj(mut pdf, mask)
+        image_dict(mut pdf, m.w, m.h, 8)
+        puts(mut pdf, b"/ColorSpace/DeviceGray")
+        samples(mut pdf, m.w, 1, 8, blob(e, m.mask, m.mask_n))
+    }
+    begin_obj(mut pdf, pdf.imgs[k])
+    // The stored picture lies on its side.
+    let side = m.turn >= 5
+    image_dict(mut pdf, if side { m.h } else { m.w }, if side { m.w } else { m.h }, m.bits)
+    if mask != 0 { put_obj_ref(mut pdf, b"/SMask ", mask) }
+    puts(mut pdf, b"/ColorSpace")
+    if m.pal_n > 0 {
+        put_key(mut pdf, b"[/Indexed/DeviceRGB ", m.pal_n / 3 - 1)
+        put(mut pdf, '<')
+        for c in blob(e, m.pal, m.pal_n) { put_hex(mut pdf, c) }
+        puts(mut pdf, b">]")
+    } else {
+        puts(mut pdf, if m.comps == 1 { b"/DeviceGray" } else if m.comps == 3 { b"/DeviceRGB " } else { b"/DeviceCMYK" })
+    }
+    if m.kind != IMG_JPEG {
+        samples(mut pdf, m.w, m.comps, m.bits, blob(e, m.data, m.data_n))
+        return
+    }
+    if m.invert {
+        if m.comps == 4 {
+            puts(mut pdf, b"/Decode[1 0 1 0 1 0 1 0]")
+        } else {
+            puts(mut pdf, b"/Decode[")
+            for _c in 0..m.comps.to_u32() {
+                put_op(mut pdf, m.color.to_i32() / 10, b" ")
+                put_op(mut pdf, m.font.to_i32() / 10, b" ")
+            }
+            put(mut pdf, ']')
+        }
+    }
+    puts(mut pdf, b"/Filter/DCTDecode")
+    let at = begin_stream(mut pdf)
+    puts(mut pdf, blob(e, m.data, m.data_n))
+    end_stream(mut pdf, at)
+}
+
+fn image_dict(mut pdf: Pdf, w: u32, h: u32, bits: u8) {
+    put_key(mut pdf, b"<</Type/XObject/Subtype/Image/Width ", w)
+    put_key(mut pdf, b"/Height ", h)
+    put_key(mut pdf, b"/BitsPerComponent ", bits.to_u32())
+}
+
+/// Compressed samples with PNG prediction: the rest of an image object.
+fn samples(mut pdf: Pdf, w: u32, comps: u8, bits: u8, t: [u8]) {
+    put_key(mut pdf, b"/Filter/FlateDecode/DecodeParms<</Predictor 15/Colors ", comps.to_u32())
+    put_key(mut pdf, b"/BitsPerComponent ", bits.to_u32())
+    put_key(mut pdf, b"/Columns ", w)
+    puts(mut pdf, b">>")
+    let at = begin_stream(mut pdf)
+    puts(mut pdf, t)
+    end_stream(mut pdf, at)
+}

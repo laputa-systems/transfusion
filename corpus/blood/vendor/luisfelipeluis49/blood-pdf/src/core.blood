@@ -1,0 +1,1416 @@
+/// Shared data model of the renderer.
+///
+/// Units: every length is an `i32` in 1/64 CSS px (Chromium's `LayoutUnit`), font sizes are 1/1024 px and
+/// text advances are 1/1000 em. The document is laid out on one continuous vertical strip in which page
+/// `p` covers `[p * page_h, (p + 1) * page_h)`.
+///
+/// Text lives either in the caller's input (`src`) or in `Engine.gen` for text that had to be rewritten.
+/// A text offset with `GEN` set points into `gen`.
+namespace bpdf
+
+pub const AUTO: i32 = -2147483647
+pub const NONE: u32 = 0xffffffff
+pub const GEN: u32 = 0x80000000
+pub const BIG: i32 = 1000000000
+
+/// A length `px + pct% of a base`. `px == AUTO` means `auto` / `none`.
+@derive(Copy, Eq)
+pub struct Len {
+    pub px: i32
+    /// Percent times 1000.
+    pub pct: i32
+}
+
+pub const LEN_AUTO: Len = Len { px: -2147483647, pct: 0 }
+pub const LEN_ZERO: Len = Len { px: 0, pct: 0 }
+
+@inline
+pub fn Len.is_auto(l: Len) -> bool { l.px == AUTO }
+
+/// The length against `base`; `auto` gives 0.
+@inline
+pub fn Len.of(l: Len, base: i32) -> i32 {
+    if l.pct == 0 { return if l.px == AUTO { 0 } else { l.px } }
+    clamp_len(l.px.to_i64() + base.to_i64() * l.pct.to_i64() / 100000)
+}
+
+/// Keeps a CSS length small enough that sums and 1/1024-px scaling cannot overflow `i32`.
+@inline
+pub fn clamp_len(v: i64) -> i32 {
+    if v > 62500000 { return 62500000 }
+    if v < -62500000 { return -62500000 }
+    v.to_i32()
+}
+
+/// Keeps a computed coordinate far away from `i32` overflow, whatever the input says.
+@inline
+pub fn clamp64(v: i64) -> i32 {
+    if v > 1000000000 { return 1000000000 }
+    if v < -1000000000 { return -1000000000 }
+    v.to_i32()
+}
+
+@inline
+pub fn imax(a: i32, b: i32) -> i32 { if a > b { a } else { b } }
+@inline
+pub fn imin(a: i32, b: i32) -> i32 { if a < b { a } else { b } }
+
+// ── nodes ───────────────────────────────────────────────────────────────────
+
+pub const T_TEXT: u8 = 255
+/// Printable ASCII without `& ( ) \` and without two spaces in a row: usable as is.
+pub const F_PLAIN: u8 = 1
+/// Only white space.
+pub const F_WS: u8 = 2
+/// Element with an `id` or `name`.
+pub const F_ANCHOR: u8 = 4
+/// Text ready for layout; `F_ESC` when it needs escaping or another font on output.
+pub const F_READY: u8 = 8
+pub const F_ESC: u8 = 16
+/// Table cell with a `colspan` or `rowspan` attribute.
+pub const F_SPAN: u8 = 32
+/// Stands between the parts of a table and has to go before the table.
+pub const F_STRAY: u8 = 64
+/// Text contains right-to-left characters and needs bidi reordering.
+pub const F_RTL: u8 = 128
+
+/// One element or text run, in document order. The children of `n` are `n + 1 .. next`.
+@derive(Copy)
+pub struct Node {
+    pub tag: u8
+    pub flags: u8
+    /// Index into `Engine.styles`.
+    pub sid: u32
+    /// First node after this subtree.
+    pub next: u32
+    /// Text: start offset. Element: offset of its attributes.
+    pub a: u32
+    /// Text: end offset. Element: offset of the closing `>`.
+    pub b: u32
+    /// Scratch: a measured width.
+    pub w: i32
+}
+
+/// An open element while parsing or restyling.
+@derive(Copy)
+pub struct Open {
+    pub node: u32
+    pub tag: u8
+    pub sid: u32
+    /// Length of its name in the source, 0 when it is not there.
+    pub name_n: u32
+    /// Element children seen so far, and in total (while restyling).
+    pub kids: u32
+    pub total: u32
+    /// `Ctx.sibm` of the last child, and of all children so far.
+    pub near: u64
+    pub far: u64
+    /// First entry of this element in `Engine.types`.
+    pub types: u32
+    /// One past its last node before `restyle`. Of a table while parsing: one more than where its own begin in `Engine.strays`, or 0.
+    pub end: u32
+    /// List counter step (`1` or `-1` in `<ol reversed>`).
+    pub step: i32 = 1
+}
+
+/// A start tag seen before below the same parent: equal text gives the same element again without parsing it.
+@derive(Copy)
+pub struct Memo {
+    /// Offset of the name, its length, and the length up to and including the `>`.
+    pub at: u32
+    pub name_n: u32
+    pub n: u32
+    pub sid: u32
+    pub hash: u32
+    pub tag: u8
+    pub flags: u8
+    pub void: bool
+    /// Open elements implicitly closed before this tag is pushed.
+    pub pop: u8
+    /// Next one below the same parent style, and how many there are from here on.
+    pub next: u32
+    pub count: u32
+}
+
+/// How many children of one type an open element has: seen so far and in total.
+@derive(Copy)
+pub struct Kind {
+    pub hash: u32
+    pub seen: u32
+    pub total: u32
+}
+
+// ── display list ────────────────────────────────────────────────────────────
+
+pub const I_TEXT: u8 = 1
+pub const I_BOX: u8 = 2
+pub const I_RECT: u8 = 3
+pub const I_LINK: u8 = 4
+pub const I_HEAD: u8 = 5
+pub const I_ANCHOR: u8 = 6
+pub const I_REPEAT: u8 = 7
+pub const I_IMAGE: u8 = 8
+pub const I_CLIP: u8 = 9
+pub const I_POP: u8 = 10
+pub const I_XFORM: u8 = 11
+pub const I_ALPHA: u8 = 12
+pub const I_MARK: u8 = 13
+pub const I_SVG: u8 = 14
+/// List bullet: `flags` 0 disc, 1 circle, 2 square.
+pub const I_DOT: u8 = 15
+/// One repeated table row, expanded directly into the content stream.
+pub const I_ROW: u8 = 16
+
+/// Text needs escaping.
+pub const FL_ESC: u8 = 4
+/// Text run is reversed (RTL visual order).
+pub const FL_RTL: u8 = 8
+
+/// One painted thing. `y` is a strip coordinate: the top edge for boxes, the baseline for text.
+@derive(Copy)
+pub struct Item {
+    pub kind: u8
+    pub flags: u8
+    pub font: u8
+    pub sid: u32
+    pub x: i32
+    pub y: i32
+    pub w: i32
+    pub h: i32
+    pub a: u32
+    pub b: u32
+}
+
+/// `Engine.items[from..to]` moved out of the flow and painted wherever an `I_REPEAT` says.
+@derive(Copy)
+pub struct Rep {
+    pub from: u32
+    pub to: u32
+    /// Goes below the content.
+    pub behind: bool
+}
+
+// ── styles ──────────────────────────────────────────────────────────────────
+
+/// Four sides, in CSS order.
+@derive(Copy)
+pub struct Quad {
+    pub t: i32
+    pub r: i32
+    pub b: i32
+    pub l: i32
+}
+
+/// The computed style of one element context. The fields in use most come first, in the declared order:
+/// a small offset takes a byte less at every access.
+@derive(Copy)
+@repr(C)
+pub struct Style {
+    /// 0 sans, 1 serif, 2 mono, 3.. custom families.
+    pub family: u8
+    /// From 1 to 1000; what is 600 at least is bold.
+    pub weight: i32
+    pub italic: bool
+    pub small_caps: bool
+    pub no_kern: bool = false
+    /// The size came from an absolute length, so `monospace` does not shrink it.
+    pub abs_size: bool
+    pub mono_only: bool
+    /// 0 normal, 1 factor (times 10000), 2 length.
+    pub lh_kind: u8
+    pub align: u8
+    pub align_last: u8
+    /// Bit 0 underline, 1 line-through, 2 overline.
+    pub deco: u8
+    pub ws: u8
+    pub tab_size: u8
+    pub list: u8
+    pub hidden: bool
+    pub orphans: u8
+    pub widows: u8
+    pub break_word: u8
+    pub keep_all: bool = false
+    /// The enclosing table's `border` and `cellpadding` attributes. In a `<select>`, `tb_border`
+    /// means that it is a list box, and `tb_pad` is the number of its rows.
+    pub tb_border: bool
+
+    pub display: u8
+    pub valign: u8
+    /// Bit 0: top margin is UA default; bit 1: bottom margin is UA default (dropped in quirks mode).
+    pub ua_margin: u8 = 0
+    /// `grid-auto-flow`: 1 fills columns first, 2 is dense.
+    pub flow: u8
+    pub brk_before: u8
+    pub brk_after: u8
+    pub brk_inside: bool
+    pub clip: bool
+    pub opacity: u8
+    pub has_content: bool
+    /// `display` was inline before positioning made it a block.
+    pub was_inline: bool
+    /// 1 left, 2 right; `clear` can be both.
+    pub floated: u8
+    pub clear: u8
+    /// `line-clamp`, 0 for none.
+    pub clamp: u8
+    /// Writing mode: 0 horizontal-tb, 1 vertical-rl, 2 vertical-lr, 3 sideways-rl, 4 sideways-lr; bit 3 marks entry into vertical.
+    pub wm: u8
+    /// Bit 0: `direction: rtl` (inherited); bits 1..2: bidi mode of this element (1 isolate, 2 override, 3 isolate-auto).
+    pub dir: u8 = 0
+    pub text_wrap: u8 = K_WRAP
+    pub kw: [u8; 32]
+    /// Pixels of the background image for one of the page, times 10, or 0.
+    pub bg_res: u8
+    pub tb_pad: i16
+    /// Stacking order (`z-index`).
+    pub z: i16
+    /// `column-count` (0 for `auto`), `column-width` (`AUTO`), `column-rule-width`.
+    pub col_n: u16
+    pub bw: Quad
+    pub color: u32
+    /// Font size in 1/1024 px.
+    pub fs: i32
+    pub lh: i32
+    pub deco_thick: i32
+    pub deco_off: i32
+    pub creset: u32
+    pub creset_n: u32
+    pub cinc: u32
+    pub cinc_n: u32
+    pub cset: u32
+    pub cset_n: u32
+    pub lspace: i32
+    pub wspace: i32
+    pub list_str: u32
+    pub list_str_n: u32
+    pub bspace_x: i32
+    pub bspace_y: i32
+    /// Head of the custom property list, or `NONE`.
+    pub vars: u32
+    /// Heads of the lists of declarations for SVG shapes, in `Engine.vars` as well: its own with those of the parent, and the parent's.
+    pub ink: u32
+    pub ink_up: u32
+    pub valign_px: i32
+    pub bg: u32
+    /// Offset and length of a `url(...)` background; after `prepare_text` the offset is its index in `Engine.images`.
+    /// With a length of `NONE` it is the index of a gradient in `Engine.grads`, and without one there is no image.
+    pub bg_url: u32
+    pub bg_url_n: u32
+    pub bg_w: Len
+    /// The style with the background's next layer, which lies on this one, or 0.
+    pub more: u32
+    pub grow: i32
+    pub shrink: i32
+    pub order: i32
+    pub gc_s: i32
+    pub gc_e: i32
+    pub gc_span: i32
+    pub gr_s: i32
+    pub gr_e: i32
+    pub gr_span: i32
+    pub content: u32
+    pub content_n: u32
+    pub ratio: i32
+    pub col_w: i32
+    pub rule_w: i32
+    /// `outline-width`, `outline-offset`.
+    pub out_w: i32
+    pub out_off: i32
+    pub len: [Len; 32]
+    /// `object-position`; the other half is `len[31]`.
+    pub obj_y: Len
+    pub ix: [u32; 20]
+    pub bc: [u32; 8]
+}
+
+/// The part of a style that the hot path reads, with every length already resolved.
+@derive(Copy)
+pub struct Lite {
+    /// Index into the width tables: family * 4 + bold + 2 * italic.
+    pub font: u8
+    pub align: u8
+    pub align_last: u8
+    pub ws: u8
+    pub tab_size: u8
+    pub transform: u8
+    pub valign: u8
+    pub display: u8
+    /// Has a background, border or shadow of its own.
+    pub paints: bool
+    /// Lines may wrap.
+    pub wrap: bool
+    /// White space is kept (`pre`, `pre-wrap`, `pre-line`).
+    pub keep_ws: bool
+    /// Positioned, translucent, transformed or floated.
+    pub special: bool
+    pub hidden: bool
+    pub small_caps: bool
+    pub no_kern: bool
+    pub no_liga: bool
+    /// `word-break: keep-all`.
+    pub keep_all: bool = false
+    pub rtl: bool = false
+    pub deco: u8
+    pub deco_color: u32
+    pub deco_thick: i32
+    pub deco_off: i32
+    pub fs: i32
+    pub asc: i32
+    pub desc: i32
+    /// Used line height.
+    pub lh: i32
+    /// Letter and word spacing in 1/1000 em.
+    pub lspace: i32
+    pub wspace: i32
+    pub bt: i32
+    pub br: i32
+    pub bb: i32
+    pub bl: i32
+    pub color: u32
+    pub bg: u32
+    /// Paddings without their percentages.
+    pub pt: i32
+    pub pr: i32
+    pub pb: i32
+    pub pl: i32
+    /// The background is a plain colour.
+    pub flat: bool
+    /// Has what few table cells and rows have: sizes, percentages, indents, page breaks.
+    pub sized: bool
+}
+
+/// What a style was computed for: enough to match selectors against an element and its ancestors.
+@derive(Copy)
+pub struct Ctx {
+    pub parent: u32
+    /// Selectors left of a `+` / `~` that the previous sibling / any earlier sibling matches (see `Engine.sibs`).
+    pub near: u64
+    pub far: u64
+    /// Those that this element matches.
+    pub sibm: u64
+    pub key: u64
+    /// Hash of the tag and the attributes that matter, wherever the element stands.
+    pub own: u64
+    pub tag_hash: u32
+    pub tag: u8
+    /// Structural predicates that hold (see `Engine.preds`).
+    pub bits: u64
+    pub cls: u32
+    pub cls_n: u32
+    pub id: u32
+    pub id_n: u32
+    pub sty: u32
+    pub sty_n: u32
+    /// Raw attribute text, only compared when a sheet uses attribute selectors.
+    pub attrs: u32
+    pub attrs_n: u32
+    pub bloom: u64
+    /// Pseudo-element styles: `::before`, `::after`, `::marker`, `::first-letter`, `::first-line`.
+    pub pseudo: [u32; 5]
+    /// First `Memo` of its children.
+    pub memo: u32
+}
+
+// ── style sheets ────────────────────────────────────────────────────────────
+
+/// One parsed declaration. `kind` says how to read `a..d`.
+@derive(Copy)
+pub struct Decl {
+    pub prop: u8
+    pub kind: u8
+    pub important: bool
+    /// Of a background with several layers: the first one that it is for.
+    pub layer: u8
+    pub a: i32
+    pub b: i32
+    pub c: i32
+    pub d: i32
+    /// `ch` units times 10000 on top of a length.
+    pub ch: i32 = 0
+}
+
+@derive(Copy)
+pub struct Rule {
+    /// First part of the selector (rightmost compound first) and one past its last part.
+    pub sel: u32
+    pub sel_end: u32
+    pub decl: u32
+    pub decl_end: u32
+    /// The text of its declarations. Once the shapes of an SVG have needed them, the declarations made of it, and `decl_end` is `NONE`.
+    pub text: u32
+    pub text_end: u32
+    /// (layer, specificity): higher wins, later wins ties.
+    pub prio: u64
+    pub bloom: u64
+    pub tag_hash: u32
+    /// 0 the element, 1 ::before, 2 ::after.
+    pub pseudo: u8
+    /// The next older rule of the same bucket in `Engine.heads`.
+    pub next: u32
+    /// Hash of the rightmost class, or 0.
+    pub key: u32
+    /// Takes the second pass: it looks at later siblings, adds content or styles a first letter.
+    pub late: bool
+}
+
+@derive(Copy)
+pub struct Part {
+    /// `S_PRED`, `S_IS` and `S_NOT` have 1 in `c` when only the second pass can tell.
+    pub kind: u8
+    /// 0 same compound, else how this compound relates to the one on its right.
+    pub comb: u8
+    pub a: u32
+    pub b: u32
+    pub c: u32
+    pub d: u32
+}
+
+@derive(Copy)
+pub struct Pred {
+    pub kind: u8
+    pub a: i32
+    pub b: i32
+    /// For `PR_HAS`: required anchor tag hash, or 0 for any tag.
+    pub tag: u32 = 0
+}
+
+@derive(Copy)
+pub struct VarDef {
+    /// `hash_cs` of the name.
+    pub hash: u32
+    pub name: u32
+    pub name_n: u32
+    pub val: u32
+    pub val_n: u32
+    pub next: u32
+}
+
+@derive(Copy)
+pub struct Grad {
+    /// 0 linear, 1 radial, 2 conic.
+    pub kind: u8
+    pub repeat: bool = false
+    /// Some stop has a place in px, so they depend on the size of the box.
+    pub fixed: bool = false
+    /// The opacity of all stops that are not clear, or 511 when it changes along the way and takes a soft mask.
+    pub alpha: u32 = 0
+    /// Some stop is clear.
+    pub clear: bool = false
+    /// The words before the stops, one bit for each in `HOW`.
+    pub how: u32 = 0
+    /// In 1/10000 degree.
+    pub angle: i32 = 1800000
+    /// Centre, and the radii if they are given.
+    pub at: [Len; 2] = [Len { px: 0, pct: 50000 }; 2]
+    pub size: [Len; 2] = [LEN_AUTO; 2]
+    pub from: u32
+    pub n: u32
+}
+
+/// A pattern of an SVG: the tile `<pattern>` element at offset `at`, `w` by `h`, or gradient `grad` when `at` is `NONE`.
+@derive(Copy)
+pub struct Pat {
+    pub at: u32
+    pub grad: u32
+    /// The pattern's index in `Pdf.pats`, that of the gradient in `Pdf.uses`.
+    pub k: u32
+    pub depth: u8
+    pub w: f64
+    pub h: f64
+    pub m: [f64; 6]
+}
+
+@derive(Copy)
+pub struct Stop {
+    pub color: u32
+    /// The colour at its end, in a piece of a gradient (see `pieces`).
+    pub to: u32 = 0
+    /// `auto` between two others when it is left out.
+    pub at: Len
+}
+
+@derive(Copy)
+pub struct Shadow {
+    pub x: i32
+    pub y: i32
+    pub blur: i32
+    pub spread: i32
+    pub color: u32
+    pub inset: bool
+    /// Not the first of its list: the one before it lies on top.
+    pub more: bool
+}
+
+/// A grid track: `kind` 0 length, 1 fr (`v` times 1000), 2 auto (`len` limits its growth), 3 min-content, 4 max-content; `min` for minmax().
+@derive(Copy)
+pub struct Track {
+    pub kind: u8
+    pub len: Len
+    pub fr: i32
+    pub min: Len
+}
+
+@derive(Copy)
+pub struct TrackList {
+    pub from: u32
+    pub n: u32
+    /// 1 when the list repeats to fill the container (auto-fill), 2 when empty tracks go away (auto-fit).
+    pub fill: u8
+}
+
+/// A named area of a grid template: first and last-plus-one row and column. A template is a range of these,
+/// the first of which has name 0 and the size of the whole.
+@derive(Copy)
+pub struct Area {
+    pub name: u32
+    pub r0: i32
+    pub r1: i32
+    pub c0: i32
+    pub c1: i32
+}
+
+/// A 2D transform `[a b c d e f]`, offsets in 1/64 px, and what to add to them: `e += p[0] * width + p[1] * height`, `f += p[2] * width + p[3] * height`.
+@derive(Copy)
+pub struct Xform {
+    pub m: [f64; 6]
+    pub p: [f64; 4]
+}
+
+// ── inline layout ───────────────────────────────────────────────────────────
+
+pub const Q_TEXT: u8 = 1
+pub const Q_OPEN: u8 = 2
+pub const Q_CLOSE: u8 = 3
+pub const Q_BR: u8 = 4
+pub const Q_ATOM: u8 = 5
+pub const Q_MARK: u8 = 6
+pub const Q_WBR: u8 = 7
+pub const Q_FLOAT: u8 = 8
+
+/// A flattened piece of inline content.
+@derive(Copy)
+pub struct Inl {
+    pub kind: u8
+    pub flags: u8
+    pub sid: u32
+    /// Text range; atom index; node of a mark.
+    pub a: u32
+    pub b: u32
+    /// Open and close: margin, border and padding on that side.
+    pub w: i32
+    /// How far the baseline is raised above the line's.
+    pub rise: i32
+    /// The enclosing `<a href>` node, or `NONE`.
+    pub link: u32
+}
+
+/// An inline box that is laid out as a whole: its items were placed at (0, 0).
+@derive(Copy)
+pub struct Atom {
+    pub from: u32
+    pub to: u32
+    pub w: i32
+    pub h: i32
+    /// Distance from its top to its baseline.
+    pub base: i32
+}
+
+/// A piece of a line; `x` and `w` are in 1/1024 px.
+@derive(Copy)
+pub struct Frag {
+    pub inl: u32
+    pub sid: u32
+    pub a: u32
+    pub b: u32
+    pub x: i32
+    pub w: i32
+    pub flags: u8 = 0
+}
+
+/// A finished line: its height and one past its last item.
+@derive(Copy)
+pub struct Line {
+    pub h: i32
+    /// Negative before it is placed for the space down to the end of a float.
+    pub y: i32
+    pub items: u32
+}
+
+/// Where block layout stands: the strip position plus what has not been applied yet.
+@derive(Copy)
+pub struct Flow {
+    pub y: i32
+    /// Largest positive and smallest negative margin still collapsing.
+    pub pos: i32
+    pub neg: i32
+    /// Page breaks asked for but not taken yet.
+    pub brk: u32
+    /// Where the first thing after a reset was placed, or `AUTO`.
+    pub first: i32
+}
+
+/// A table cell.
+@derive(Copy)
+pub struct Cell {
+    pub node: u32
+    pub sid: u32
+    pub col: u32
+    pub span: u32
+    pub rows: u32
+    /// The only child when it is a single text run, else `NONE`.
+    pub text: u32
+    /// Border widths that count for layout, after collapsing.
+    pub bw: Quad
+    pub h: i32
+    /// Its items.
+    pub from: u32
+    pub to: u32
+}
+
+@derive(Copy)
+pub struct Row {
+    pub node: u32
+    pub sid: u32
+    pub from: u32
+    pub to: u32
+    /// 0 head, 1 body, 2 foot.
+    pub group: u8
+    /// Style and node of the row group.
+    pub gsid: u32
+    pub gnode: u32
+    pub y: i32
+    pub h: i32
+    /// The height that cells spanning rows or the table ask for, and whether the row has one of its own.
+    pub least: i32
+    pub fixed: bool
+    /// A cell that spans more rows starts here.
+    pub spans: bool
+    /// Its items, once laid out.
+    pub i0: u32
+    pub i1: u32
+    /// Stride `d` (1..3) by which this row and its neighbours matched earlier rows.
+    pub same_d: u8
+    /// Header index in `Engine.reps` for this row's template, or `NONE`.
+    pub tpl: u32
+}
+
+@derive(Copy)
+pub struct Col {
+    pub min: i32
+    pub max: i32
+    /// Percent times 1000, 0 when none.
+    pub pct: i32
+    /// Has a width in px.
+    pub fixed: bool
+    pub x: i32
+    pub w: i32
+}
+
+/// A font from `@font-face`. Places are offsets into the font, which starts at `Engine.blobs[at]`.
+@derive(Copy)
+pub struct Face {
+    /// Hash of the family's name.
+    pub name: u32
+    pub italic: bool
+    /// The weights it is for, and whether the rule states them. If not, a variable font has all that are in it.
+    pub lo: i32
+    pub hi: i32
+    pub stated: bool = false
+    pub url: u32
+    pub url_n: u32
+    /// Range in `Engine.feats` of `(lo, hi)` code-point pairs from `unicode-range`, empty when unrestricted.
+    pub ur_a: u16 = 0
+    pub ur_b: u16 = 0
+    /// 0 not needed so far, 1 loaded, 2 unusable, 4 skipped by `unicode-range`.
+    pub state: u8
+    pub at: u64
+    pub n: u64
+    /// The character map, and whether it is one for 32-bit characters.
+    pub map: u64
+    pub wide: bool
+    pub glyphs: u32
+    /// The `head` table, and the outlines.
+    pub head: u64 = 0
+    pub loca: u64 = 0
+    pub glyf: u64 = 0
+    pub glyf_n: u64 = 0
+    /// Advance widths, and for how many glyphs.
+    pub hmtx: u64
+    pub metrics: u32
+    pub upem: i32
+    pub asc: i32
+    pub desc: i32
+    pub gap: i32
+    /// Glyphs with a code of two bytes so far.
+    pub cids: u32
+    /// Whether it lacks letters of ASCII, and the standard font that shows the ones it lacks.
+    pub gaps: bool = false
+    pub std: u8 = 0
+    /// Offset of the CFF CharStrings INDEX inside the `CFF ` table, or 0 for TrueType.
+    pub cff_cs: u32 = 0
+    /// Where it stands on the axes of a variable font (see `axes`), in `Engine.lookups` from here up to `look_a`.
+    pub vary: u32 = 0
+    /// What it uses of `Engine.lookups`, and a checksum of that; the `kern` table when no lookups do its work.
+    pub look_a: u32 = 0
+    pub look_b: u32 = 0
+    pub sum: u32 = 0
+    pub kern_tab: u32 = 0
+    /// Hash of the features and axes asked for (see `variant`), and which face shows them: this one, or the plain one if it looks
+    /// the same. The style that asked last.
+    pub feats: u32 = 0
+    pub shown: u8 = 0
+    pub sid: u32 = 0
+    /// Has real small capitals.
+    pub smcp: bool = false
+    /// A feature that was asked for and can't be done, or 0.
+    pub odd: u32 = 0
+}
+
+/// A family name in a list; `next` is the one to try after it: its place in `Engine.fams` plus one, or 0.
+@derive(Copy)
+pub struct Fam {
+    pub name: u32
+    pub next: u32
+}
+
+/// A character that WinAnsi lacks, in a certain face.
+@derive(Copy)
+pub struct Glyph {
+    pub cp: u32
+    /// Number in the font, and code in the PDF.
+    pub gid: u16
+    pub cid: u16
+    pub w: u16
+    pub face: u8
+    /// See `class_of`; 4 is kerning.
+    pub cls: u8
+    /// A ligature: length of the laid-out text it stands for, which starts at `Engine.blobs[cp]`.
+    pub n: u8 = 0
+}
+
+/// An image, decoded far enough to embed. Offsets point into `Engine.blobs`.
+@derive(Copy)
+pub struct Image {
+    /// Hash of its URL.
+    pub hash: u64
+    pub w: u32
+    pub h: u32
+    pub kind: u8
+    /// Colour components and bits per component. An SVG has 0 bits when it states no width, and 0 components when it has only a view box.
+    pub comps: u8
+    pub bits: u8
+    pub data: u32
+    pub data_n: u32
+    /// Palette.
+    pub pal: u32
+    pub pal_n: u32
+    /// Opacity samples.
+    pub mask: u32
+    pub mask_n: u32
+    pub invert: bool
+    /// Exif orientation.
+    pub turn: u8
+    /// The data is part of the document itself.
+    pub inline_src: bool
+    /// What `currentColor` means in an SVG, and the font it inherits (see `paint_svg`).
+    pub color: u32
+    pub font: u32
+}
+
+/// Options that the host resolves, in 1/64 px. `Engine.sheets` has them with what `@page` makes of them.
+@derive(Copy)
+pub struct Opts {
+    pub flags: u32
+    pub page_w: i32
+    pub page_h: i32
+    pub m_t: i32
+    pub m_r: i32
+    pub m_b: i32
+    pub m_l: i32
+    /// Content scale times 65536.
+    pub scale: i32
+    /// Where the document, the header template, the footer template and the date end in the input.
+    /// Entries for the PDF's information dictionary follow.
+    pub main_end: u32
+    pub head_end: u32
+    pub foot_end: u32
+    pub date_end: u32
+    /// Room for content on a page, in layout px (after `scale`); in the options that of the first page, or 0 when it is not known yet.
+    pub w: i32 = 0
+    pub h: i32 = 0
+    /// The `page` that this is for, and which of its pages: 0 any, 1 left ones, 2 right ones, 3 the first one.
+    pub name: u32 = 0
+    pub class: u8 = 0
+    /// Where this is in `Engine.sheets`.
+    pub id: u32 = 0
+}
+
+/// A header or footer laid out for page numbers with `digits` digits: a range of `Engine.reps`, and one of
+/// `Engine.numbers`, which says where in `gen` the page number stands. It is for the pages that `Engine.sheets[sheet]` is for.
+@derive(Copy)
+pub struct Band {
+    pub sheet: u32
+    pub digits: u32
+    pub from: u32
+    pub to: u32
+    pub num: u32
+    pub num_end: u32
+    /// 0 for a template; 4 for margin boxes on every page, 5 on left, 6 on right pages and 7 on the first.
+    pub which: u8
+}
+
+/// A margin box (`at` 0 to 15, see `MBOX_HASH`) or a font or colour declaration of the page (`at` 16) in an `@page` rule:
+/// `kind` 0 for every page, 1 `:left`, 2 `:right`, 3 `:first`, 4 for the pages called `name`; declarations in `src[from..to]`.
+/// `at` 17 is the whole rule.
+@derive(Copy)
+pub struct MBox {
+    pub kind: u8
+    pub at: u8
+    pub name: u32
+    pub from: u32
+    pub to: u32
+}
+
+pub const O_BACKGROUND: u32 = 1
+pub const O_CSS_PAGE: u32 = 2
+pub const O_SCREEN: u32 = 4
+/// Only finds out which images are missing.
+pub const O_PROBE: u32 = 8
+pub const O_OUTLINE: u32 = 16
+pub const O_COMPRESS: u32 = 32
+/// Compress when the document has 50 pages at most: then it costs a millisecond at most.
+pub const O_COMPRESS_SHORT: u32 = 64
+/// A cross-reference table and no object streams, for js/post.js.
+pub const O_CLASSIC: u32 = 128
+/// `Page.emulateMediaFeatures()`: `prefers-color-scheme: dark`, `prefers-reduced-motion: reduce`.
+pub const O_DARK: u32 = 256
+pub const O_REDUCE: u32 = 512
+/// Emit a tagged PDF structure tree and marked content sequences.
+pub const O_TAGGED: u32 = 1024
+
+/// Everything one render owns. Created per call, dropped at its end. Ordered like `Style`.
+@repr(C)
+pub struct Engine {
+    pub items: Vec<Item>
+    pub styles: Vec<Style>
+    pub nodes: Vec<Node>
+    pub lite: Vec<Lite>
+    /// Page breaks are off inside something that is placed as a whole.
+    pub mono: u32
+    pub page_h: i32
+    /// Bit set of warnings raised so far, and details for the host.
+    pub warn: u32
+    /// Height of the containing block when it is definite, else `AUTO`.
+    pub cb_h: i32
+    /// Nodes that may still be laid out a second time; without it the work doubles with every level of nesting.
+    pub fuel: u32
+    /// Out-of-flow boxes waiting for their containing block.
+    pub marks: u32
+    /// Height reserved at the top and bottom of every page by repeated table groups.
+    pub res_top: i32
+    pub res_bot: i32
+    pub open: Vec<Open>
+    pub memos: Vec<Memo>
+    pub reps: Vec<Item>
+    pub rep_ranges: Vec<Rep>
+    /// Margin boxes of floats: `flags` 1 left, 2 right; `b` is the lowest bottom edge up to this one.
+    pub floats: Vec<Item>
+    pub ctxs: Vec<Ctx>
+    pub ctab: Vec<u32>
+    pub gen: std.bytes.Bytes
+    pub blobs: std.bytes.Bytes
+
+    pub rules: Vec<Rule>
+    pub parts: Vec<Part>
+    pub decls: Vec<Decl>
+    pub preds: Vec<Pred>
+    pub vars: Vec<VarDef>
+    pub prop_vars: u32 = NONE
+    pub grads: Vec<Grad>
+    pub stops: Vec<Stop>
+    pub shadows: Vec<Shadow>
+    pub tracks: Vec<Track>
+    pub areas: Vec<Area>
+    pub track_lists: Vec<TrackList>
+    pub xforms: Vec<Xform>
+    pub layers: Vec<u32>
+    /// Selector lists of `:not()` / `:is()`.
+    pub subs: Vec<Rep>
+    /// Selector parts left of each `+` and `~`; the index is the bit in `Ctx.near`.
+    pub sibs: Vec<Rep>
+    pub types: Vec<Kind>
+
+    // Stacks: whoever pushes truncates back when done.
+    pub inls: Vec<Inl>
+    pub atoms: Vec<Atom>
+    pub frags: Vec<Frag>
+    pub lines: Vec<Line>
+    pub boxes: Vec<u32>
+    pub cells: Vec<Cell>
+    pub trows: Vec<Row>
+    pub cols: Vec<Col>
+    pub images: Vec<Image>
+    /// Whether there may be `@font-face` rules at all.
+    pub fontful: bool
+    pub faces: Vec<Face>
+    pub fams: Vec<Fam>
+    /// For each face the glyphs of the 256 bytes, then their advance widths.
+    pub codes: Vec<u16>
+    /// Those of the standard fonts.
+    pub widths: Vec<u16>
+    pub glyphs: Vec<Glyph>
+    /// Where a character is in `glyphs`: a hash table of `character << 24 | (face + 1) << 16 | (index + 1)`; 0 is free. For
+    /// ligatures see `glyph_for`.
+    pub gtab: Vec<u64>
+    pub kcache: Vec<u64>
+    /// Where each face stands on its axes, and where its lookups are in the font (see `find_lookups`).
+    pub lookups: Vec<u32>
+    /// The features and axes that styles ask for (see `features`).
+    pub feats: Vec<u32>
+    /// Steps that `look_up` has taken.
+    pub work: u32
+    /// And those that `points_of` and `moved` have taken.
+    pub steps: u32 = 0
+    pub found: u32
+    /// Fonts given to serve characters that no other font has: 1 there are some, 2 one is wanted, 3 they are loaded.
+    pub spare: u8 = 0
+    /// What text in each standard font is set in: that font, or a face the caller gave in its place, plus 12.
+    pub stand: [u8; 12] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]
+    /// Hash and offset of every `id` in the SVG being painted.
+    pub svg_ids: Vec<u64>
+    /// Patterns that the SVG being painted uses, written after its form.
+    pub svg_pats: Vec<Pat>
+    /// Declarations for elements in SVGs: where the attributes of the element begin, in order, and the place in `vars`, the
+    /// least important one last. What a whole SVG inherits stands at its `<`. In an image file every place has `svg_base` added.
+    pub svg_own: Vec<u64>
+    pub svg_base: u64 = 0
+    /// Inline SVGs by a hash of source and style: 40 bits of it, and the place in `images`.
+    pub svg_seen: Vec<u64>
+    /// Work that may still go into the styles of shapes.
+    pub svg_fuel: u64 = 100_000_000
+    pub slots: Vec<Slot>
+    pub bands: Vec<Band>
+    pub numbers: Vec<u32>
+    pub mboxes: Vec<MBox>
+    /// Style of the document's root, which margin boxes inherit.
+    pub page_sid: u32
+    /// Length of the input; margin boxes are written after it.
+    pub src_n: u64
+
+    pub opts: Opts
+    /// What `@page` makes of `opts`, in pairs for any page and for the first one: without a name, then for each name.
+    pub sheets: Vec<Opts>
+    /// The `page` and the place in `sheets` of every page, in pairs. The last one goes on to the end.
+    pub runs: Vec<u32>
+    /// Some pages differ from others. Those with less room for content start lower on the strip.
+    pub varied: bool
+    /// So far all boxes around are blocks in normal flow, which may go on over different pages: their styles.
+    pub plain: bool
+    pub path: Vec<u32>
+    /// How wide the page is that the widths at hand are for.
+    pub fit: i32
+    /// Room for content on the first page and on the highest one, in layout px.
+    pub page_w: i32
+    /// All has to be done once more, with the options as they are now.
+    pub redo: bool
+    /// The scale is smaller than asked for already, since the content was wider than the page.
+    pub shrunk: bool
+    /// The rightmost border edge of a box in the flow, painted or not (see `on_first`).
+    pub wide: i32
+    /// Where one page ends earlier, to leave room for a padding; `BIG` for nowhere.
+    pub limit: i32
+    /// Where the content laid out last ends. What starts on a later page has nothing before it there.
+    pub low: i32
+    /// Where the last line or image ends that ran over the end of a page.
+    pub over: i32
+    /// Bottom paddings may go on without their content, which happens beside an item that goes on.
+    pub loose: bool
+    /// The line that starts a new page, in a paragraph beside floats.
+    pub turn: u32
+    /// The enclosing `<a href>` node, or `NONE`.
+    pub link: u32
+    /// How many marks wait in the boxes around the one at hand, so before it in the document.
+    pub above: u32
+    /// Nesting of relayouts, to keep hostile input from multiplying work.
+    pub retries: u32
+    /// List item whose marker still needs its first line: style, right edge, number, custom text offset and node.
+    pub marker: u32
+    pub marker_x: i32
+    pub marker_n: i32
+    pub marker_text: u32
+    pub marker_node: u32
+    /// Pending `::first-line` style for the next formatted line, or `NONE`.
+    pub first_line: u32
+    /// Generated marker text offsets and list item nodes in pairs, when tagged.
+    pub marker_gen: Vec<u32>
+    /// Counters in scope: name hash, value and the depth of the element that reset them.
+    pub counters: Vec<Counter>
+    pub qdepth: u32
+    /// Where the closed `<select>` that is being read stands in `open`, or 0.
+    pub select: u64
+    /// What stood between the parts of the open tables, with `next` counted in this list. See `Open.end`.
+    pub strays: Vec<Node>
+    /// Formatting elements that were still open when element `again_at` of `open` ended. They go on with the next text.
+    pub again: Vec<Node>
+    pub again_at: u64
+    pub standards: bool
+    /// Still at the top of `body` or a table cell (through wrappers), and pending UA bottom margin.
+    pub at_top: bool
+    pub ua_mb: i32
+    pub amp_from: u32
+    pub amp_to: u32
+    pub amp_spec: u32
+    pub amp_cost: u64
+    pub ordinal: i32
+    /// What the next list item adds to `ordinal`.
+    pub step: i32
+    pub has_breaks: bool
+    /// Document uses RTL direction, RTL text, `<bdo>` or `<bdi>`.
+    pub has_rtl: bool = false
+    /// Table rows shaped like one before them may reuse what it painted; off where every cell needs its own structure.
+    pub fast_rows: bool
+    /// High-water marks kept alive in `cells`, `trows` and `cols` for `I_ROW` items.
+    pub keep_cells: u64
+    pub keep_rows: u64
+    pub keep_cols: u64
+    /// Border box of what was laid out last.
+    pub last_x: i32
+    pub last_top: i32
+    pub last_w: i32
+    pub last_h: i32
+    /// First float of the current formatting context.
+    pub float0: u64
+    /// Room beside floats for the next `band_h` of lines.
+    pub band_x: i32
+    pub band_w: i32
+    pub band_h: i32
+        /// Engine state while laying out columns.
+    pub col: Cols
+    pub col_depth: u8
+
+    /// What is being parsed: 0 the document, 1 the header, 2 the footer template, for page numbers of `digits` digits.
+    pub part: u8
+    pub digits: u32
+    pub pages: u32
+    pub head_done: bool
+    pub html_attrs: u32
+    pub html_attrs_end: u32
+    pub title: u32
+    pub title_end: u32
+    pub lang: u32
+    pub lang_end: u32
+
+    /// Which selector features the sheets use.
+    pub use_id: bool
+    pub use_attr: bool
+    /// Bloom filter of the attribute names in selectors.
+    pub attr_bloom: u64
+    /// Newest rule of each bucket: 256 by the hash of the rightmost class, and one for rules without a class.
+    pub heads: Vec<u32>,
+    pub use_last: bool
+    pub use_type: bool
+    pub use_has: bool
+    /// Some style in the document uses a colour `filter`.
+    pub has_filter: bool = false
+    /// The style sheet rule being read takes the second pass (see `Rule.late`).
+    pub late: bool
+    /// A second pass over the tree is needed (see `restyle`). Until then new entries of `ctxs` have no style.
+    pub restyle: bool
+    /// 1 before that pass, 0 in it, 2 for shapes in an SVG, whose declarations stay text.
+    pub first: u32
+    /// Entries of `ctxs` before this one were made without a sheet that came later.
+    pub stale: u32
+    /// Keeps the styles in `ctab` apart from those made with other style sheets.
+    pub salt: u64 = 0
+    pub has_anchor_links: bool
+    pub root_fs: i32
+    /// `@page` size (0 when absent), whether it stands upright (1) or not (2), and margins (`AUTO` when absent).
+    pub css_w: i32
+    pub css_h: i32
+    pub css_turn: u8
+
+    /// Total pixels decoded from alpha/interlaced PNGs so far.
+    pub img_px: u32
+    /// Property that the declaration being read cannot give its full value, or 0.
+    pub odd: u8
+    /// Layer of the background that is being read.
+    pub layer: u8
+    /// Marks that were looked at for a warning; there is a limit, since many elements may share a rule with many marks.
+    pub looks: u32
+    /// The first characters that no font has.
+    pub lost: Vec<u32>
+    /// First and last page to write, in pairs; empty for all pages.
+    pub ranges: Vec<u32>
+    /// Details, one per line: `i` and the URL of an image that was not found, `c` and CSS that is left out, `m` and the
+    /// number of a character that no font has, or `s` when it needs shaping.
+    pub notes: std.bytes.Bytes
+}
+
+/// Bits of `Engine.warn`; js/engine.js has their texts.
+/// One for each standard font, from this one on.
+pub const W_GLYPH: u32 = 0x10000
+pub const W_AT_PAGE: u32 = 2
+pub const W_IMPORT: u32 = 4
+pub const W_TABLE: u32 = 8
+pub const W_DEPTH: u32 = 32
+@derive(Copy)
+pub struct Cols {
+    pub n: i32
+    pub h1: i32
+    pub hm: i32
+    pub last: i32
+    pub hb: i32
+    pub need: i32
+}
+
+@derive(Copy)
+pub struct Counter {
+    pub name: u32
+    pub value: i32
+    pub depth: u32
+}
+
+pub const W_SELECTOR: u32 = 64
+pub const W_SVG: u32 = 128
+pub const W_ELEMENT: u32 = 512
+pub const W_PAGES: u32 = 1024
+pub const W_NAMED: u32 = 2048
+
+pub fn Engine.new(opts: Opts, hint: u64) -> Engine {
+    let nodes: Vec<Node> = Vec.with_capacity(hint / 6 + 64)
+    let items: Vec<Item> = Vec.with_capacity(hint / 32 + 64)
+    let widths: Vec<u16> = Vec.filled(WIDTHS_LEN, 0)
+    let raw = zeros(WIDTHS_LEN)
+    let _ok = inflate(WIDTH_Z, mut raw[0..WIDTHS_LEN])
+    for k in 0..WIDTHS_LEN { widths[k] = WIDTH_VAL[raw[k].to_u64()] }
+    for c in 0..256u64 {
+        if c != 32 && ((cls_of(c.to_u8()) & 0x3f) != 0 || c == 0xad || c == 1 || c == 0) {
+            for r in 0..7u64 { widths[r * 256 + c] = widths[r * 256 + c] | 0x8000 }
+        }
+    }
+    Engine {
+        nodes, open: [], memos: [], items, reps: [], rep_ranges: [], floats: [],
+        styles: [], lite: [], ctxs: [], ctab: Vec.filled(256, NONE),
+        gen: std.bytes.Bytes.new(), blobs: std.bytes.Bytes.new(),
+        rules: [], parts: [], decls: [], preds: [],
+        vars: [], grads: [], stops: [], shadows: [], tracks: [], track_lists: [], areas: [], xforms: [], layers: [], subs: [], sibs: [], types: [],
+        inls: [], atoms: [], frags: [], lines: [], boxes: [], cells: [], trows: [], cols: [], images: [], fontful: false, faces: [], fams: [], codes: [], widths, glyphs: [], gtab: [], kcache: [], lookups: [], feats: [], work: 0, found: 0, svg_ids: [], svg_pats: [], svg_own: [], svg_seen: Vec.filled(256, 0), slots: [], bands: [], numbers: [], mboxes: [], page_sid: 0, src_n: hint,
+        opts, sheets: [], runs: [], varied: false, plain: false, path: [], fit: 0, page_w: 0, page_h: 0, mono: 0, res_top: 0, res_bot: 0, limit: BIG, low: -1, over: -1, loose: false, turn: NONE, link: NONE, marks: 0, above: 0, retries: 0, marker: NONE, marker_x: 0, marker_n: 0, marker_text: NONE, marker_node: NONE, first_line: NONE, marker_gen: [], counters: [], qdepth: 0, select: 0, strays: [], again: [], again_at: 0, standards: false, at_top: false, ua_mb: 0, amp_from: 0, amp_to: 0, amp_spec: 0, amp_cost: 1, ordinal: 1, step: 1, has_breaks: false, fast_rows: (opts.flags & O_TAGGED) == 0, keep_cells: 0, keep_rows: 0, keep_cols: 0, redo: false, shrunk: false, wide: 0,
+        last_x: 0, last_top: 0, last_w: 0, last_h: 0, cb_h: AUTO, fuel: 0, float0: 0, band_x: 0, band_w: 0, band_h: 0, col: Cols { n: 0, h1: 0, hm: 0, last: BIG, hb: 0, need: 0 }, col_depth: 0, img_px: 0,
+        part: 0, digits: 0, pages: 0, head_done: false, html_attrs: 0, html_attrs_end: 0, title: 0, title_end: 0, lang: 0, lang_end: 0,
+        use_id: false, use_attr: false, attr_bloom: 0, heads: Vec.filled(257, NONE), use_last: false, use_type: false, use_has: false, late: false, restyle: false, first: 1, stale: 0,
+        has_anchor_links: false, root_fs: 16384, css_w: 0, css_h: 0, css_turn: 0, odd: 0, layer: 0, looks: 0, warn: 0, lost: [], ranges: [], notes: std.bytes.Bytes.new(),
+    }
+}
+
+// Appending to the engine's lists. A copy of the library's `push` at each place would cost about 100 bytes.
+
+pub fn push_var(mut e: Engine, v: VarDef) -> u32 {
+    e.vars.push(v)
+    (e.vars.len() - 1).to_u32()
+}
+
+/// Appends a prepared paint item.
+pub fn add_item(mut e: Engine, it: Item) { push_item_v(mut e.items, it) }
+
+/// Appends a repeated paint item.
+pub fn add_rep(mut e: Engine, it: Item) { push_item_v(mut e.reps, it) }
+
+pub fn push_item_v(mut v: Vec<Item>, x: Item) { v.push(x) }
+
+/// Adds a paint item that needs neither a font nor a text range.
+pub fn push_item(mut e: Engine, kind: u8, flags: u8, sid: u32, x: i32, y: i32, w: i32, h: i32, a: u32) {
+    add_item(mut e, Item { kind, flags, font: 0, sid, x, y, w, h, a, b: 0 })
+}
+
+/// Ends a line of height `h` after the items placed so far.
+pub fn push_line(mut e: Engine, h: i32) { push_line_at(mut e, h, 0, e.items.len().to_u32()) }
+
+pub fn push_line_at(mut e: Engine, h: i32, y: i32, items: u32) {
+    e.lines.push(Line { h, y, items })
+}
+
+pub fn push_inl(mut e: Engine, kind: u8, flags: u8, sid: u32, a: u32, b: u32, w: i32, rise: i32, link: u32) {
+    e.inls.push(Inl { kind, flags, sid, a, b, w, rise, link })
+}
+
+pub fn push_frag(mut e: Engine, inl: u64, sid: u32, a: u32, b: u32, x: i32, w: i32, flags: u8 = 0) {
+    e.frags.push(Frag { inl: inl.to_u32(), sid, a, b, x, w, flags })
+}
+
+pub fn add_node(mut to: Vec<Node>, n: Node) { to.push(n) }
+
+pub fn push_node(mut e: Engine, tag: u8, flags: u8, sid: u32, next: u32, a: u32, b: u32, w: i32) {
+    e.nodes.push(Node { tag, flags, sid, next, a, b, w })
+}
+
+/// Appends to a byte string. Each copy of the library's version costs over 100 bytes, so all but the busiest code calls these.
+pub fn add(mut t: std.bytes.Bytes, c: u8) { t.push_byte(c) }
+
+pub fn add_all(mut t: std.bytes.Bytes, s: [u8]) { t.push_bytes(s) }
+
+pub fn push_u32(mut v: Vec<u32>, x: u32) { v.push(x) }
+
+pub fn zeros(n: u64) -> Vec<u8> { Vec.filled(n, 0) }
+
+pub fn push_u64(mut v: Vec<u64>, x: u64) { v.push(x) }
+
+pub fn push_decl(mut v: Vec<Decl>, x: Decl) { v.push(x) }
+
+pub fn push_rep(mut v: Vec<Rep>, x: Rep) { v.push(x) }
+
+pub fn push_part_v(mut v: Vec<Part>, x: Part) { v.push(x) }
+
+pub fn push_stop(mut v: Vec<Stop>, x: Stop) { v.push(x) }
+
+/// Returns the index of the new gradient.
+pub fn push_grad(mut e: Engine, g: Grad) -> u32 {
+    e.grads.push(g)
+    (e.grads.len() - 1).to_u32()
+}
+
+pub fn push_xform(mut e: Engine, m: Xform) -> u32 {
+    e.xforms.push(m)
+    e.xforms.len().to_u32()
+}
+
+fn min(a: u64, b: u64) -> u64 { if a < b { a } else { b } }
+
+/// Sine and cosine to about nine digits.
+pub fn sin_cos(x: f64) -> (f64, f64) {
+    let q = std.f64.floor(x * 0.6366197723675814 + 0.5)
+    let r = x - q * 1.5707963267948966
+    let z = r * r
+    let s = r * (1.0 - z / 6.0 * (1.0 - z / 20.0 * (1.0 - z / 42.0 * (1.0 - z / 72.0))))
+    let c = 1.0 - z / 2.0 * (1.0 - z / 12.0 * (1.0 - z / 30.0 * (1.0 - z / 56.0 * (1.0 - z / 90.0))))
+    match q.to_i64() & 3 {
+        0 => (s, c),
+        1 => (c, 0.0 - s),
+        2 => (0.0 - s, 0.0 - c),
+        _ => (0.0 - c, s),
+    }
+}
+
+/// The first `b` in `t[i..to]`, or `to`.
+pub fn seek(t: [u8], i: u64, to: u64, b: u8) -> u64 {
+    let want = std.simd.u8x16.splat(b)
+    let at = i
+    while at < to {
+        let v = if at + 16 <= t.len() { std.simd.u8x16.load(t, at) } else { std.simd.u8x16.load_tail(t, at, 0) }
+        let m = std.simd.boolx16.bitmask(v == want)
+        if m != 0 { return min(to, at + m.trailing_zeros().to_u64()) }
+        at += 16
+    }
+    to
+}
+
+/// The first `what` in `t[i..to]`, or `to`.
+pub fn seek_text(t: [u8], from: u64, to: u64, what: [u8]) -> u64 {
+    let n = what.len()
+    let i = from
+    while i + n <= to {
+        i = seek(t, i, to - n + 1, what[0])
+        if i + n > to { break }
+        if eq_bytes(t[i..i + n], what) { return i }
+        i += 1
+    }
+    to
+}
+
+/// Adds a line to `notes`. Images come here once each; CSS only counts when it is not there already.
+pub fn note(mut e: Engine, kind: u8, t: [u8]) {
+    let n = e.notes.len()
+    if kind == 'c' && n > 4000 { return }
+    add(mut e.notes, kind)
+    for c in t { add(mut e.notes, if c == '\n' { ' ' } else { c }) }
+    add(mut e.notes, '\n')
+    if kind != 'c' { return }
+    let to = e.notes.len()
+    if seek_text(e.notes.view_range(0, n), 0, n, e.notes.view_range(n, to)) < n { e.notes.truncate(n) }
+}
+
+/// A copy of a text range.
+pub fn copy_text(e: Engine, src: [u8], a: u32, n: u32) -> std.bytes.Bytes {
+    let t = std.bytes.Bytes.new()
+    add_all(mut t, text_of(e, src, a, a + n))
+    t
+}
+
+// ── small text helpers ──────────────────────────────────────────────────────
+
+/// The bytes of a text range, wherever it lives.
+@inline
+pub fn text_of(e: Engine, src: [u8], a: u32, b: u32) -> [u8] from { e, src } {
+    if (a & GEN) != 0 { e.gen.view_range((a & 0x7fffffff).to_u64(), (b & 0x7fffffff).to_u64()) } else { src[a.to_u64()..b.to_u64()] }
+}
+
+@inline
+pub fn is_space(c: u8) -> bool { c == ' ' || c == '\n' || c == '\t' || c == '\r' || c == 12 }
+
+@inline
+pub fn is_alpha(c: u8) -> bool {
+    let l: u8 = c | 32
+    l >= 'a' && l <= 'z'
+}
+
+@inline
+pub fn is_digit(c: u8) -> bool { c >= '0' && c <= '9' }
+
+@inline
+pub fn lower(c: u8) -> u8 { if c >= 'A' && c <= 'Z' { c | 32 } else { c } }
+
+/// FNV-1a over ASCII-lowercased bytes, as `tools/gen-tables.mjs` computes it.
+@overflow(wrap)
+pub fn hash_ci(s: [u8]) -> u32 {
+    let h: u32 = 0x811c9dc5
+    for c in s { h = (h ^ lower(c).to_u32()) * 0x01000193 }
+    h
+}
+
+@overflow(wrap)
+pub fn hash_cs(s: [u8]) -> u32 {
+    let h: u32 = 0x811c9dc5
+    for c in s { h = (h ^ c.to_u32()) * 0x01000193 }
+    h
+}
+
+/// Position of `h` in a sorted table, or `NONE`.
+pub fn find_hash(table: [u32], h: u32) -> u32 {
+    let lo: u64 = 0
+    let hi: u64 = table.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if table[mid] < h { lo = mid + 1 } else { hi = mid }
+    }
+    if lo < table.len() && table[lo] == h { lo.to_u32() } else { NONE }
+}
+
+/// The place of `h` in a short table, or `NONE`.
+pub fn index_of(table: [u32], h: u32) -> u32 {
+    for k in 0..table.len() { if table[k] == h { return k.to_u32() } }
+    NONE
+}
+
+pub fn eq_ci(a: [u8], lit: [u8]) -> bool {
+    if a.len() != lit.len() { return false }
+    for i in 0..a.len() {
+        if lower(a[i]) != lit[i] { return false }
+    }
+    true
+}
+
+pub fn eq_bytes(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+pub fn trim_range(s: [u8], a: u32, b: u32) -> (u32, u32) {
+    let i = a
+    let j = b
+    while i < j && is_space(s[i.to_u64()]) { i += 1 }
+    while j > i && is_space(s[(j - 1).to_u64()]) { j -= 1 }
+    (i, j)
+}

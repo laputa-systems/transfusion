@@ -1,0 +1,375 @@
+/// Deflate: a decoder for PNG data and a fast encoder for what the PDF embeds.
+namespace bpdf
+
+struct Bits {
+    pub buf: u64
+    pub n: u32
+    pub at: u64
+}
+
+/// Tops the bit buffer up to at least 56 bits; past the end of `src` it reads zeros.
+@inline
+@overflow(wrap)
+fn refill(src: [u8], mut b: Bits) {
+    while b.n <= 56 {
+        if b.at < src.len() { b.buf |= src[b.at].to_u64() << b.n.to_u64() }
+        b.at += 1
+        b.n += 8
+    }
+}
+
+@inline
+@overflow(wrap)
+fn take(mut b: Bits, n: u32) -> u32 {
+    let v = b.buf & ((1u64 << n.to_u64()) - 1)
+    b.buf = b.buf >> n.to_u64()
+    b.n -= n
+    v.to_u32()
+}
+
+/// A canonical Huffman code: codes of up to 9 bits decode with one look-up of `symbol * 16 + length`.
+struct Huff {
+    pub fast: [u16; 512]
+    pub count: [u16; 16]
+    pub sym: [u16; 288]
+}
+
+fn new_huff() -> Huff { Huff { fast: [0; 512], count: [0; 16], sym: [0; 288] } }
+
+fn build_huff(mut h: Huff, lens: [u8]) {
+    h.count = [0; 16]
+    h.fast = [0; 512]
+    for l in lens { h.count[l.to_u64()] += 1 }
+    h.count[0] = 0
+    let offs: [u16; 16] = [0; 16]
+    let next: [u32; 16] = [0; 16]
+    for k in 1..16u64 {
+        offs[k] = offs[k - 1] + h.count[k - 1]
+        next[k] = ((next[k - 1] + h.count[k - 1].to_u32()) << 1) & 0xffff
+    }
+    for s in 0..lens.len() {
+        let l = lens[s].to_u32()
+        if l == 0 { continue }
+        let lk = l.to_u64()
+        h.sym[offs[lk].to_u64() % 288] = s.to_u16()
+        offs[lk] += 1
+        let code = next[lk]
+        next[lk] += 1
+        if l > 9 { continue }
+        let r = (code << (32 - l)).reverse_bits()
+        while r < 512 {
+            h.fast[r.to_u64()] = s.to_u16() * 16 + l.to_u16()
+            r += 1u32 << l
+        }
+    }
+}
+
+@inline
+fn decode_sym(mut b: Bits, h: Huff) -> u32 {
+    let f = h.fast[b.buf & 511].to_u32()
+    if f != 0 {
+        let _v = take(mut b, f & 15)
+        return f >> 4
+    }
+    let code: u32 = 0
+    let first: u32 = 0
+    let index: u32 = 0
+    for l in 1..16u64 {
+        code |= take(mut b, 1)
+        let c = h.count[l].to_u32()
+        if code < first + c { return h.sym[((index + code - first) % 288).to_u64()].to_u32() }
+        index += c
+        first = (first + c) << 1
+        code = code << 1
+    }
+    999
+}
+
+const LEN_BASE: [u16; 29] = [3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258]
+const DIST_BASE: [u16; 30] = [1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537, 2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577]
+
+fn len_extra(s: u32) -> u32 { if s < 8 || s == 28 { 0 } else { (s - 4) / 4 } }
+fn dist_extra(s: u32) -> u32 { if s < 4 { 0 } else { (s - 2) / 2 } }
+
+/// Decompresses the zlib stream `src` until `out` is full. False when the data ends early or is damaged.
+pub fn inflate(src: [u8], mut out: [u8]) -> bool {
+    let b = Bits { buf: 0, n: 0, at: 2 }
+    let n = out.len()
+    let o: u64 = 0
+    let lit = new_huff()
+    let dist = new_huff()
+    loop {
+        refill(src, mut b)
+        let last = take(mut b, 1)
+        let kind = take(mut b, 2)
+        if kind == 3 || b.at > src.len() + 16 { return false }
+        if kind == 0 {
+            // Stored as it is, from the next whole byte on.
+            let at = b.at - (b.n / 8).to_u64()
+            if at + 4 > src.len() { return false }
+            let len = src[at].to_u64() + src[at + 1].to_u64() * 256
+            at += 4
+            if len > src.len() - at { len = src.len() - at }
+            if len > n - o { len = n - o }
+            let _c = std.slice.copy_bytes(mut out[o..o + len], src[at..at + len])
+            o += len
+            b = Bits { buf: 0, n: 0, at: at + len }
+        } else {
+            let lens: [u8; 320] = [0; 320]
+            let nl: u64 = 288
+            let nd: u64 = 30
+            if kind == 1 {
+                for k in 0..288u64 { lens[k] = if k < 144 { 8 } else if k < 256 { 9 } else if k < 280 { 7 } else { 8 } }
+                for k in 288..318u64 { lens[k] = 5 }
+            } else {
+                nl = take(mut b, 5).to_u64() + 257
+                nd = take(mut b, 5).to_u64() + 1
+                let nc = take(mut b, 4).to_u64() + 4
+                if nl > 286 { return false }
+                let order: [u8; 19] = [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15]
+                let cl: [u8; 19] = [0; 19]
+                for k in 0..nc {
+                    refill(src, mut b)
+                    cl[order[k].to_u64()] = take(mut b, 3).to_u8()
+                }
+                build_huff(mut lit, cl[0..19])
+                let k: u64 = 0
+                while k < nl + nd {
+                    refill(src, mut b)
+                    let s = decode_sym(mut b, lit)
+                    if s < 16 {
+                        lens[k] = s.to_u8()
+                        k += 1
+                        continue
+                    }
+                    if s > 18 || (s == 16 && k == 0) { return false }
+                    let v: u8 = if s == 16 { lens[k - 1] } else { 0 }
+                    let rep = if s == 16 { 3 + take(mut b, 2) } else if s == 17 { 3 + take(mut b, 3) } else { 11 + take(mut b, 7) }
+                    for _r in 0..rep {
+                        if k >= nl + nd { return false }
+                        lens[k] = v
+                        k += 1
+                    }
+                }
+            }
+            build_huff(mut lit, lens[0..nl])
+            build_huff(mut dist, lens[nl..nl + nd])
+            loop {
+                refill(src, mut b)
+                let s = decode_sym(mut b, lit)
+                if s < 256 {
+                    if o >= n { return true }
+                    out[o] = s.to_u8()
+                    o += 1
+                    continue
+                }
+                if s == 256 { break }
+                if s > 285 || b.at > src.len() + 16 { return false }
+                s -= 257
+                let len = LEN_BASE[s.to_u64()].to_u64() + take(mut b, len_extra(s)).to_u64()
+                let d = decode_sym(mut b, dist)
+                if d > 29 { return false }
+                let back = DIST_BASE[d.to_u64()].to_u64() + take(mut b, dist_extra(d)).to_u64()
+                if back > o { return false }
+                let to = o + len
+                if back >= 8 {
+                    while o < to && o + 8 <= n {
+                        std.bytes.store_u64_le_slice(mut out, o, std.bytes.load_u64_le(out, o - back))
+                        o += 8
+                    }
+                    if o > to { o = to }
+                }
+                while o < to {
+                    if o >= n { return true }
+                    out[o] = out[o - back]
+                    o += 1
+                }
+            }
+        }
+        if last == 1 { return o == n }
+    }
+}
+
+// ── encoder ─────────────────────────────────────────────────────────────────
+
+const HEAD_BITS: u64 = 739
+const HEAD_CODE: [u8; 93] = [237, 253, 7, 96, 35, 71, 150, 30, 12, 56, 135, 118, 206, 217, 126, 182, 229, 53, 121, 6, 10, 175, 114, 213, 90, 150, 77, 206, 144, 187, 227, 27, 141, 70, 195, 214, 233, 236, 213, 218, 238, 1, 154, 96, 83, 64, 55, 167, 187, 161, 209, 156, 115, 206, 57, 156, 115, 206, 57, 231, 156, 115, 206, 57, 231, 156, 179, 199, 243, 170, 26, 4, 64, 128, 34, 103, 32, 158, 180, 55, 188, 127, 7, 149, 235, 123, 223, 11, 245, 170, 0, 253, 6]
+const CODE_LEN: [u8; 158] = [221, 221, 221, 221, 221, 214, 221, 221, 221, 221, 221, 221, 221, 221, 221, 221, 212, 221, 218, 219, 136, 220, 119, 117, 84, 85, 85, 85, 85, 219, 218, 218, 141, 152, 137, 184, 155, 205, 169, 169, 169, 137, 166, 172, 220, 189, 186, 221, 109, 121, 103, 120, 104, 168, 119, 102, 152, 102, 118, 154, 154, 220, 221, 221, 221, 221, 221, 221, 221, 221, 221, 221, 221, 221, 221, 205, 221, 221, 221, 221, 221, 221, 221, 221, 221, 221, 221, 221, 221, 221, 221, 221, 221, 221, 221, 221, 221, 221, 221, 221, 221, 221, 221, 221, 221, 221, 221, 221, 221, 221, 221, 221, 221, 221, 221, 221, 221, 221, 221, 221, 221, 221, 221, 221, 221, 221, 221, 221, 217, 73, 85, 118, 120, 119, 120, 135, 138, 152, 121, 138, 172, 186, 156, 200, 190, 121, 85, 85, 85, 85, 67, 67, 68, 84, 84, 117, 167, 222]
+
+/// Compresses `src` to a zlib stream: one block with the canned codes above. Matches are taken from the last distance
+/// used, which in content streams is mostly one row back, or from a one-entry hash table. `table` has 8192 entries and
+/// may still hold those of earlier calls: a candidate is only taken after comparing its bytes.
+@overflow(wrap)
+pub fn deflate(src: [u8], mut out: std.bytes.Bytes, mut table: Vec<u32>, text: bool) {
+    let z: Vec<u8> = []
+    let o = deflate_to(src, mut z, mut table, text)
+    add_all(mut out, z[0..o])
+}
+
+@overflow(wrap)
+pub fn deflate_to(src: [u8], mut z: Vec<u8>, mut table: Vec<u32>, text: bool) -> u64 {
+    let n = src.len()
+    let need = n * 2 + 256
+    if z.len() < need { z = zeros(need) }
+    z[0] = 0x78
+    z[1] = 0x01
+    let codes: [u32; 316] = [0; 316]
+    // Content streams get the canned codes, anything else the fixed ones of the format.
+    let lens: [u8; 316] = [0; 316]
+    for s in 0..316u64 {
+        lens[s] = if text { (CODE_LEN[s >> 1] >> ((s & 1) * 4).to_u8()) & 15 } else if s < 144 { 8 } else if s < 256 { 9 } else if s < 280 { 7 } else if s < 286 { 8 } else { 5 }
+    }
+    canon(mut codes, lens, 0, 286)
+    canon(mut codes, lens, 286, 30)
+    let o: u64 = 2
+    let buf: u64 = 0
+    let bits: u64 = 0
+    if text {
+        for k in 0..HEAD_CODE.len() { z[o + k] = HEAD_CODE[k] }
+        o += HEAD_BITS / 8
+        bits = HEAD_BITS % 8
+        buf = z[o].to_u64() & ((1u64 << bits) - 1)
+    } else {
+        buf = 3
+        bits = 3
+    }
+    let i: u64 = 0
+    let last: u64 = 0
+    while i < n {
+        let len: u64 = 0
+        let back: u64 = 0
+        if i + 8 <= n {
+            let w = std.bytes.load_u64_le(src, i)
+            let h = (((w << 24) * 0x9e3779b185ebca87) >> 51)
+            if last != 0 && i >= last {
+                let l = eq_run(src, i - last, i)
+                if l >= 4 { len = l; back = last }
+            }
+            // Entries hold the position plus one.
+            let p = table[h].to_u64()
+            table[h] = i.to_u32() + 1
+            if p > 0 && p <= i && i + 1 - p <= 32768 && len < 64 {
+                let l = eq_run(src, p - 1, i)
+                if l >= 4 && l > len { len = l; back = i + 1 - p }
+            }
+        }
+        let token: u64 = 0
+        let used: u64 = 0
+        if len == 0 {
+            let c = codes[src[i].to_u64()]
+            token = (c >> 8).to_u64()
+            used = (c & 255).to_u64()
+            i += 1
+        } else {
+            // Length code, its extra bits, distance code, its extra bits.
+            let l = len - 3
+            let e: u64 = 0
+            let s: u64 = 257 + l
+            if len == 258 {
+                s = 285
+                l = 0
+            } else if l >= 8 {
+                e = 29 - l.to_u32().leading_zeros().to_u64()
+                s = 261 + 4 * e + ((l >> e) & 3)
+            }
+            let c = codes[s]
+            token = (c >> 8).to_u64()
+            used = (c & 255).to_u64()
+            token |= (l & ((1u64 << e) - 1)) << used
+            used += e
+            let d = back - 1
+            let f: u64 = 0
+            let t: u64 = d
+            if d >= 4 {
+                f = 30 - d.to_u32().leading_zeros().to_u64()
+                t = 2 * f + 2 + ((d >> f) & 1)
+            }
+            let c2 = codes[286 + t]
+            token |= (c2 >> 8).to_u64() << used
+            used += (c2 & 255).to_u64()
+            token |= (d & ((1u64 << f) - 1)) << used
+            used += f
+            let end = i + len
+            for k in end - 2..end {
+                if k + 8 <= n {
+                    let w = std.bytes.load_u64_le(src, k)
+                    table[(((w << 24) * 0x9e3779b185ebca87) >> 51)] = k.to_u32() + 1
+                }
+            }
+            i = end
+            last = back
+        }
+        buf |= token << bits
+        bits += used
+        std.bytes.store_u64_le_slice(mut z[..], o, buf)
+        o += bits >> 3
+        buf = buf >> (bits & 56)
+        bits &= 7
+    }
+    let c = codes[256]
+    buf |= (c >> 8).to_u64() << bits
+    bits += (c & 255).to_u64()
+    std.bytes.store_u64_le_slice(mut z[..], o, buf)
+    o += (bits + 7) >> 3
+    // Adler-32
+    let a: u32 = 1
+    let s: u32 = 0
+    let k: u64 = 0
+    while k < n {
+        let end = if k + 5552 < n { k + 5552 } else { n }
+        while k + 8 <= end {
+            let w = std.bytes.load_u64_le(src, k)
+            for j in 0..8u64 {
+                a += ((w >> (j * 8)) & 255).to_u32()
+                s += a
+            }
+            k += 8
+        }
+        while k < end {
+            a += src[k].to_u32()
+            s += a
+            k += 1
+        }
+        a %= 65521
+        s %= 65521
+    }
+    for v in [s >> 8, s, a >> 8, a] {
+        z[o] = v.to_u8()
+        o += 1
+    }
+    o
+}
+
+/// Canonical Huffman codes of the `n` symbols from `from` on, as `bits << 8 | length` in output order.
+@overflow(wrap)
+fn canon(mut codes: [u32; 316], lens: [u8; 316], from: u64, n: u64) {
+    let count: [u32; 16] = [0; 16]
+    for s in from..from + n { count[lens[s].to_u64() & 15] += 1 }
+    // The fixed code of the format also counts the symbols 286 and 287, which never occur.
+    if from == 0 && lens[0] == 8 && lens[285] == 8 { count[8] += 2 }
+    let next: [u32; 16] = [0; 16]
+    for l in 1..15u64 { next[l + 1] = (next[l] + count[l]) << 1 }
+    for s in from..from + n {
+        let l = lens[s].to_u32() & 15
+        codes[s] = ((next[l.to_u64()] << (32 - l)).reverse_bits() << 8) | l
+        next[l.to_u64()] += 1
+    }
+}
+
+/// How many bytes, up to 258, are equal at `a` and at the later place `b`.
+@inline
+@overflow(wrap)
+fn eq_run(src: [u8], a: u64, b: u64) -> u64 {
+    let n = src.len()
+    let k: u64 = 0
+    while k < 258 && b + k + 8 <= n {
+        let x = std.bytes.load_u64_le(src, a + k) ^ std.bytes.load_u64_le(src, b + k)
+        if x != 0 {
+            k += x.trailing_zeros() / 8
+            return if k < 258 { k } else { 258 }
+        }
+        k += 8
+    }
+    while k < 258 && b + k < n && src[a + k] == src[b + k] { k += 1 }
+    if k < 258 { k } else { 258 }
+}
