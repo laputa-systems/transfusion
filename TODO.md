@@ -217,15 +217,6 @@ Transfusion campaign backlog (macOS arm64 pass, 2026-12-22). Tickets mirror docs
 - **Fix with:** make-it-fast
 - **Effort:** L
 
-### TRF-37 · P2 · T06 review follow-ups: oracle relative scratch, canonical replay receipt, RUSTC_WRAPPER and receipt hygiene
-
-- **Area:** Campaign T06
-- **Where:** scripts/oracle.py, scripts/reference-recheck.py, receipts/, docs/
-- **Problem:** Independent T06 review (PASS WITH FINDINGS) found non-blocking tooling and receipt-hygiene defects: F1 oracle.py accepts a relative --scratch and pollutes the observed filesystem (false invalid-reference/self-test failure); F2 committed S1/T06 receipts lack the canonical stage4-binary differential replay (now in receipts/T06-review/evidence); F3 S1 README timing note is stale and raw hash is informational; F4 ambient RUSTC_WRAPPER changes the xsh-test-helper rebuild digest; F5 classification heuristic notes/timeout delta; F6 committed receipts retain absolute home paths and T06 README sanitization wording overstates.
-- **Recommendation:** Fix F1 with an absolute-path normalization at the single scratch entry point plus a relative-scratch regression test; commit a sanitized canonical stage4 replay receipt referenced from S1/T06 READMEs (F2); correct S1 README timing note and mark raw_sha256 informational for xsht-test cases (F3); document RUSTC_WRAPPER="" and add an optional helper-digest preflight (F4); record fixture reasons, fix the atime wording, make the failed-rerun host-limit branch strict with a negative control, and note the 60s→120s timeout delta (F5); sanitize new receipts and state exactly what was sanitized in T06 README without rewriting historical evidence unless explicitly verified (F6). Keep frozen compatibility receipts and pins unchanged.
-- **Fix with:** root-cause
-- **Effort:** M
-
 ### TRF-19 · P3 · L17a terminal/PTY and identity contracts (Linux/ELF parts deferred)
 
 - **Area:** Campaign L17a
