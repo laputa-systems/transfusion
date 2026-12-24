@@ -8,7 +8,12 @@ no BPOZ source was copied; no child process falls back to another interpreter.
 `<WT>` in the staged logs is the per-worktree lane directory and `<REL>` is a
 clean absolute relocated tree under the host temporary directory, both outside the
 repository. The raw logs remain in the ignored per-worktree `.work/` and temporary
-scratch; only path-sanitized copies are committed here.
+scratch; the logs staged under `receipts/T06/` use those placeholders. Historical
+receipts staged before T06 (`receipts/T00`, `T01`, `T02a`, `T02b`, `T03b`,
+`receipts/oracle`) are frozen provenance and were not rewritten: 69 of their files
+still contain absolute home-directory paths (listed in
+`receipts/T06-review/evidence/committed-path-scan.txt`). Newly staged follow-up
+receipts are sanitized; see `receipts/T06/followup/README.md`.
 
 ## Inputs and pins
 
@@ -28,7 +33,13 @@ scratch; only path-sanitized copies are committed here.
 The reference binaries were rebuilt from the extracted pinned target source at
 `laputa-systems/xsh@6aa5a740ab1fb218bad6ec161c96edbfda9d99c8` into the ignored
 `.work/xsh-ref` / `.work/ref`; every rerun receipt records `matches_pin: true` with
-these exact digests for all three tools. Frozen T03b receipts under
+these exact digests for all three tools. On this host the rebuild requires
+`RUSTC_WRAPPER=""`: the ambient Cargo `rustc-wrapper = kache` changes
+`xsh-test-helper` to `165b2ac378557ff40818177617ffdac839a9a443e8d8984d9cf2fbcdb993d5db`
+(517872 B) instead of the pinned `cfac5478…`; see `receipts/oracle/build/README.md`.
+`oracle.py verify` and `self-test` record a non-fatal
+`reference-helper-digest-mismatch` warning when the helper beside `--reference-dir`
+differs from the pin. Frozen T03b receipts under
 `apps/bxsh/compat/reference/` and `apps/bxsh/compat/inventory/` were read only and
 are unchanged in this lane.
 
@@ -157,6 +168,16 @@ Reproducibility as observed, without over-claiming:
   384192 / 450577 bytes and reproduce across runs; the S1 scratch script's exact
   flags were not reconstructed (see gaps).
 
+Canonical stage4 differential replay (review finding F2): the canonical
+`apps/build` stage4 binaries (`out/xsh` 384192 B
+`9eac94fbcdc142d810e1fa30167bacb184410570d85be2e22a1453992bfe31de`, `out/xsht`
+450577 B `8fbf4a7560568bb7d3101de6af82ba07d2d143b9c44425eb87c6070a7f5f96e1`)
+were replayed through `oracle.py verify` with `pass: true` and 7/7 `match`.
+The summary, paired `cases/reference`/`cases/candidate` receipts, path-selection
+receipts, case table and log are staged in [`oracle-verify-stage4/`](oracle-verify-stage4/);
+review-vs-staged SHA-256 checks are in
+[`oracle-verify-stage4/digest-check.txt`](oracle-verify-stage4/digest-check.txt).
+
 ## B. Reference disposition classification
 
 T03b's frozen native baseline recorded 16,164 passed, 1,278 skipped, 299
@@ -167,7 +188,7 @@ untouched.
 
 ### Method and evidence
 
-`scripts/reference-recheck.py` has three subcommands:
+`scripts/reference-recheck.py` has four subcommands:
 
 - `select` reads `apps/bxsh/compat/reference/native/*.jsonl` and selects only the
   non-passing test bodies into [`classification/selection.json`](classification/selection.json)
@@ -191,6 +212,20 @@ untouched.
   environment_class, proposed_status, rerun_variant, rerun_outcome, rerun_unconfined,
   rerun_git, rerun_qualified, reference_evidence, rerun_evidence, notes`) and
   [`classification/summary.json`](classification/summary.json).
+- `self-test` exercises 23 positive and negative controls for `is_host_limit` and
+  `report`, writing [`classification/negative-controls.json`](classification/negative-controls.json)
+  and [`classification/negative-controls.log`](classification/negative-controls.log).
+
+`run` defaults to `--per-test-timeout 120`. The frozen T03b native baseline used a
+60 s per-test timeout; all 11 rows classified `timeout-budget` depend on that
+delta. The T06 review reran exactly those 11 IDs at 60 s and all 11 passed in
+59.8 s ([`receipts/T06-review/evidence/classification-timeout-rerun.log`](../T06-review/evidence/classification-timeout-rerun.log),
+[`classification-timeout-rerun.json`](../T06-review/evidence/classification-timeout-rerun.json)),
+confirming the classification. A failed rerun is never classified `host-blocked`
+from free text alone: `FAILED_RERUN_HOST_LIMIT_ALLOWLIST` is currently empty and a
+test ID must be explicitly listed (with probe evidence) before a failed rerun can
+be a host limit; a failed rerun whose output contains `operation not permitted`
+stays `genuine-failure` (negative controls above).
 
 ### Rerun outcomes per root and variant
 
@@ -242,7 +277,7 @@ both `test_uu_chgrp_preserve_root` and `test_uu_chgrp_preserve_root_symlink` pas
 | `timeout-budget` | 11 | 11 environment-resolved |
 | `toolchain-xcrun-cache-denied` | 4 | 4 environment-resolved |
 | `host-path-depth` | 2 | 2 environment-resolved (short-scratch `qualified` pass) |
-| `host-filesystem-sensitive` | 2 | 2 host-blocked (`test_cp_preserve_mode_and_nanosecond_times`, `test_cp_preserves_timestamps_captured_before_source_reads`: host filesystem updates atime on read; failure reproduces under every improved variant and was measured with `/usr/bin/stat` and `fs.stat` probes) |
+| `host-filesystem-sensitive` | 2 | 2 host-blocked (`test_cp_preserve_mode_and_nanosecond_times`, `test_cp_preserves_timestamps_captured_before_source_reads`: host filesystem updates atime on read; improved-variant reruns alternate — `unconfined` passed `test_cp_preserves_timestamps_captured_before_source_reads`, `qualified` passed `test_cp_preserve_mode_and_nanosecond_times`, `git` failed both — consistent with host atime-on-read nondeterminism; measured with `/usr/bin/stat` and `fs.stat` probes, see `receipts/T06-review/evidence/atime-cp-probe.txt`) |
 
 All 387 non-passing T03b outcomes are environment-induced; none is a genuine
 reference language failure and none becomes a BXSH contract. The 136 host-blocked
@@ -370,10 +405,13 @@ digests match the chain- and clean-run digests in Part A.
 - **S1 scratch app digests (400752 / 467073 bytes) were not reproduced** by the
   canonical `apps/build` task, which yields reproducible 384192 / 450577-byte
   binaries from the stage4 compiler and stage3 std-store; S1's scratch build flags
-  are not recorded in its receipt.
+  are not recorded in its receipt. The canonical stage4 differential replay is
+  staged in [`oracle-verify-stage4/`](oracle-verify-stage4/).
 - **Clean-scratch run reused the verified seed archive cache** in `.work/cache`
   (verified by `check`); the seed was not re-downloaded and the Buildlib runtime was
   already extracted. Networking is never used by the chain or app steps.
-- A final `git diff --stat`-level audit of staged receipts against the raw
-  `.work/` logs was done by path sanitization only; timing figures are as recorded
-  in the staged logs and vary with host load.
+- T06's staged logs were sanitized against the raw `.work/` logs at staging time
+  (`<WT>`/`<REL>` placeholders); historical receipts staged before T06 were not
+  rewritten and 69 still contain absolute home-directory paths (see the note at
+  the top of this README and `receipts/T06/followup/README.md`). Timing figures are
+  as recorded in the staged logs and vary with host load.

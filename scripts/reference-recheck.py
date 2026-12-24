@@ -32,6 +32,12 @@ a fixture that depends on host filesystem atime-on-read semantics) and
 host limit. A skip is never treated as a pass and a host limit is never
 classified as a language contract.
 
+A `failed` rerun is never classified host-blocked from free text alone: only a
+test ID explicitly listed in FAILED_RERUN_HOST_LIMIT_ALLOWLIST (currently empty;
+each entry needs a probe receipt and review decision) with a residual
+process-list or toolchain/xcrun reason is a host limit. `operation not permitted`
+in a failed rerun stays a genuine failure.
+
 Usage:
   python3 scripts/reference-recheck.py select --reference-native DIR --out FILE
   python3 scripts/reference-recheck.py run --variant V --root ROOT --ids FILE \
@@ -39,14 +45,22 @@ Usage:
       --out FILE
   python3 scripts/reference-recheck.py report --reference-native DIR \
       --reruns DIR --out TSV --summary JSON
+  python3 scripts/reference-recheck.py self-test --out FILE
+
+`run` defaults to `--per-test-timeout 120`; the frozen T03b baseline used 60 s
+(see receipts/T06/README.md). `self-test` runs the classifier's positive and
+negative controls, including the failed-rerun allow-list rule.
 """
 import argparse
+import contextlib
 import hashlib
+import io
 import json
 import os
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 
@@ -60,26 +74,48 @@ SCHEMA_REF = "transfusion.compat.native-file-receipt/v1"
 SCHEMA_RERUN = "transfusion.t06.reference-recheck/v1"
 SCHEMA_DISPOSITION = "transfusion.t06.reference-disposition/v1"
 
-# Native bodies whose frozen failure is a host path-depth artifact: the scene
-# walks a fixed number of `..` components, so a deep checkout path resolves an
-# ancestor inside the tree instead of `/` and the recursive chgrp walk exceeds
-# the 5s fixture timeout. Passing evidence under a short scratch path resolves
-# them; there is no language contract at issue.
+# Native bodies whose frozen failure is a host path-depth artifact. Why each
+# is listed: the scene walks a fixed number of `..` components, so a deep
+# per-worktree checkout path resolves an ancestor inside the tree instead of
+# `/` and the recursive chgrp walk exceeds the 5 s fixture timeout. Probe
+# receipt: receipts/T06/classification/probes/chgrp-short-probe.json (the
+# `qualified` short-scratch rerun passes both test IDs in 0.7 s with all three
+# pinned reference binaries matching their pins, 2/2 passed). There is no
+# language contract at issue.
 PATH_DEPTH_FIXTURES = frozenset({
     "core/tests/test-uu-chgrp.xsh::test_uu_chgrp_preserve_root",
     "core/tests/test-uu-chgrp.xsh::test_uu_chgrp_preserve_root_symlink",
 })
 
-# Native bodies whose failure is a host filesystem property: the fixture sets a
-# source atime and then asserts a copy preserves it, but this host filesystem
-# updates atime when the source is read (measured directly with /usr/bin/stat,
-# fs.stat and fs.read_text in the T06 probes). The failure reproduces under
-# every improved variant and records host atime-on-read semantics, not a
-# language contract; independent disposition review decides what happens next.
+# Native bodies whose failure is a host filesystem property. Why each is
+# listed: both fixtures set a source atime (1400000000123456789 ns) and then
+# assert a copy preserves it, but this host filesystem updates atime when the
+# source is read: the probe receipt
+# receipts/T06-review/evidence/atime-cp-probe.txt shows `before_read`
+# 1400000000123456789 vs `after_read` 1798085615084011454 (measured with
+# stat/fs.stat/fs.read_text). The recorded improved-variant reruns alternate
+# run to run: `unconfined` passed
+# test_cp_preserves_timestamps_captured_before_source_reads while `qualified`
+# passed test_cp_preserve_mode_and_nanosecond_times, and `git` failed both;
+# the probe reruns also alternate ok/FAILED for the first fixture on the same
+# host. Neither fixture passes consistently across variants, so they record
+# host atime-on-read nondeterminism, not a language contract; independent
+# disposition review decides what happens next.
 HOST_FILESYSTEM_FIXTURES = frozenset({
     "core/tests/test-cp.xsh::test_cp_preserve_mode_and_nanosecond_times",
     "core/tests/test-cp.xsh::test_cp_preserves_timestamps_captured_before_source_reads",
 })
+
+# A failed re-run is never inferred to be a host limit from free text alone:
+# only the test IDs explicitly listed here (each with a recorded probe receipt
+# and an independent disposition review) may be classified `host-blocked` from
+# a failed outcome, and only for the residual denial classes named in
+# `is_host_limit`. The list is intentionally empty today: the two
+# `host-blocked|failed` rows in the T06 disposition are the atime cp fixtures,
+# which are classified by HOST_FILESYSTEM_FIXTURES instead. Add a test ID here
+# only with its probe receipt and review decision.
+FAILED_RERUN_HOST_LIMIT_ALLOWLIST = frozenset()
+FAILED_RERUN_HOST_LIMIT_CLASSES = frozenset({"process-list-denied", "toolchain-xcrun-cache-denied"})
 
 # Pinned reference binaries from apps/bxsh/compat/reference/receipts.json.
 PINNED_REFERENCE = {
@@ -374,9 +410,17 @@ def classify_mode_failure(text):
     return None
 
 
-def is_host_limit(outcome, reason):
-    """True when a re-run outcome is a host limitation rather than a result."""
+def is_host_limit(outcome, reason, test_id=None, allowlist=None):
+    """True when a re-run outcome is a host limitation rather than a result.
+
+    A `failed` outcome is host-blocked only when its test ID is explicitly in
+    FAILED_RERUN_HOST_LIMIT_ALLOWLIST (or the passed `allowlist`) *and* the
+    reason classifies as a residual process-list or toolchain/xcrun denial.
+    Free text alone -- for example `operation not permitted`, which classifies
+    as sandbox-denied -- can never turn a failed rerun into a host limit; it
+    stays a genuine failure."""
     lowered = (reason or "").lower()
+    allowed = FAILED_RERUN_HOST_LIMIT_ALLOWLIST if allowlist is None else allowlist
     if outcome == "cancelled":
         return True
     if outcome == "skipped":
@@ -386,7 +430,9 @@ def is_host_limit(outcome, reason):
             return True
         return False
     if outcome == "failed":
-        return classify_environment(reason) in ("process-list-denied", "toolchain-xcrun-cache-denied")
+        if test_id is None or test_id not in allowed:
+            return False
+        return classify_environment(reason) in FAILED_RERUN_HOST_LIMIT_CLASSES
     return False
 
 
@@ -432,7 +478,7 @@ def cmd_report(args):
             proposed = "host-blocked" if original_env else "required-parity"
         elif rerun_outcome == "passed":
             proposed = "environment-resolved"
-        elif rerun_outcome == "skipped" or is_host_limit(rerun_outcome, rerun_reason):
+        elif rerun_outcome == "skipped" or is_host_limit(rerun_outcome, rerun_reason, row["test_id"]):
             # A skipped body is not a pass: the improved environment lifted the
             # sandbox denial but the host still cannot represent the fixture.
             proposed = "host-blocked"
@@ -455,7 +501,10 @@ def cmd_report(args):
         elif row["test_id"] in HOST_FILESYSTEM_FIXTURES:
             proposed = "host-blocked"
             notes = ("host-filesystem-sensitive: host filesystem updates atime on read; "
-                     "failure reproduces under the improved variants, so it is not a BXSH contract")
+                     "improved-variant reruns alternate (unconfined passed "
+                     "test_cp_preserves_timestamps_captured_before_source_reads, qualified "
+                     "passed test_cp_preserve_mode_and_nanosecond_times, git failed both), "
+                     "so it is not a BXSH contract")
         else:
             # Still failing under the improved environment with no known host
             # limit: a genuine reference failure.
@@ -546,6 +595,176 @@ def cmd_report(args):
     print(json.dumps(summary, indent=1, sort_keys=True))
 
 
+def cmd_self_test(args):
+    """Negative and positive controls for the disposition classifier.
+
+    Proves that a failed re-run is never turned into host-blocked by free text
+    alone: a failed rerun whose output contains `operation not permitted`, or
+    `process-list`, stays a genuine failure unless its test ID is explicitly
+    allow-listed. Exercises the allow-list escape hatch with a synthetic ID so
+    the branch is tested without authorising any real test ID.
+    """
+    controls = []
+
+    def check(name, condition, detail):
+        controls.append({"control": name, "ok": bool(condition), "detail": detail})
+
+    synthetic_id = "synth/tests/test-a.xsh::failed_process_list_allowlisted"
+    allowlist = frozenset({synthetic_id})
+    operation_text = '{"detail": "open failed: operation not permitted", "kind": "test_failure"}'
+    process_text = '{"detail": "process-list denied by sandbox", "kind": "test_failure"}'
+    xcrun_text = '{"detail": "xcrun_db cache file could not be created", "kind": "test_failure"}'
+
+    # 1. Direct controls on is_host_limit with the committed empty allow-list.
+    check("failed-operation-not-permitted-not-host-limit",
+          not is_host_limit("failed", operation_text, "core/tests/test-x.sh::t"),
+          "failed rerun containing 'operation not permitted' is not a host limit")
+    check("failed-process-list-not-allowlisted-not-host-limit",
+          not is_host_limit("failed", process_text, "core/tests/test-x.sh::t"),
+          "failed rerun containing 'process-list' without an allow-list entry is not a host limit")
+    check("failed-xcrun-not-allowlisted-not-host-limit",
+          not is_host_limit("failed", xcrun_text, "core/tests/test-x.sh::t"),
+          "failed rerun containing xcrun cache text without an allow-list entry is not a host limit")
+    check("failed-process-list-allowlisted-is-host-limit",
+          is_host_limit("failed", process_text, synthetic_id, allowlist=allowlist),
+          "explicit allow-list entry plus process-list denial is a host limit")
+    check("failed-xcrun-allowlisted-is-host-limit",
+          is_host_limit("failed", xcrun_text, synthetic_id, allowlist=allowlist),
+          "explicit allow-list entry plus xcrun denial is a host limit")
+    check("failed-operation-not-permitted-allowlisted-still-not-host-limit",
+          not is_host_limit("failed", operation_text, synthetic_id, allowlist=allowlist),
+          "sandbox-denied text is never a host-limit class, even when allow-listed")
+    check("skipped-utf8-is-host-limit",
+          is_host_limit("skipped", '{"detail": "the filesystem refuses file names that are not valid UTF-8"}', "core/tests/test-x.sh::t"),
+          "non-UTF-8 skip remains host-blocked")
+    check("skipped-pid-namespace-is-host-limit",
+          is_host_limit("skipped", '{"detail": "process group is outside the PID namespace"}', "core/tests/test-x.sh::t"),
+          "PID namespace skip remains host-blocked")
+    check("skipped-other-is-not-host-limit",
+          not is_host_limit("skipped", '{"detail": "unrelated fixture skip"}', "core/tests/test-x.sh::t"),
+          "other skips are not inferred to be host limits")
+    check("cancelled-is-host-limit",
+          is_host_limit("cancelled", '{"detail": "cancelled: process work was canceled by signal 15"}', "core/tests/test-x.sh::t"),
+          "cancelled rerun remains host-blocked")
+    check("passed-is-not-host-limit",
+          not is_host_limit("passed", "", "core/tests/test-x.sh::t"),
+          "passed rerun is not a host limit")
+
+    # 2. End-to-end controls through cmd_report over synthetic receipts.
+    frozen = {
+        "synth/tests/test-a.xsh::failed_operation_not_permitted": {
+            "outcome": "failed", "reason": operation_text, "blocked_reason": "", "rerun": ("failed", operation_text),
+        },
+        "synth/tests/test-a.xsh::failed_process_list_not_allowlisted": {
+            "outcome": "failed", "reason": process_text, "blocked_reason": "", "rerun": ("failed", process_text),
+        },
+        synthetic_id: {
+            "outcome": "failed", "reason": process_text, "blocked_reason": "process-list-denied", "rerun": ("failed", process_text),
+        },
+        "synth/tests/test-a.xsh::skipped_utf8": {
+            "outcome": "failed", "reason": "sandbox denied", "blocked_reason": "sandbox-denied",
+            "rerun": ("skipped", '{"detail": "the filesystem refuses file names that are not valid UTF-8"}'),
+        },
+        "synth/tests/test-a.xsh::passed_after_improved": {
+            "outcome": "failed", "reason": "sandbox denied", "blocked_reason": "sandbox-denied",
+            "rerun": ("passed", ""),
+        },
+        "synth/tests/test-a.xsh::failed_timeout": {
+            "outcome": "timed_out", "reason": "timeout", "blocked_reason": "",
+            "rerun": ("failed", '{"detail": "timeout: process timed out", "kind": "test_failure"}'),
+        },
+    }
+    expected = {
+        "synth/tests/test-a.xsh::failed_operation_not_permitted": "genuine-failure",
+        "synth/tests/test-a.xsh::failed_process_list_not_allowlisted": "genuine-failure",
+        synthetic_id: "genuine-failure",
+        "synth/tests/test-a.xsh::skipped_utf8": "host-blocked",
+        "synth/tests/test-a.xsh::passed_after_improved": "environment-resolved",
+        "synth/tests/test-a.xsh::failed_timeout": "genuine-failure",
+    }
+
+    def run_report(work):
+        out = work / "disposition.tsv"
+        summary = work / "summary.json"
+        with contextlib.redirect_stdout(io.StringIO()):
+            cmd_report(argparse.Namespace(
+                reference_native=str(work / "native"), reruns=str(work / "reruns"),
+                out=str(out), summary=str(summary)))
+        lines = out.read_text(encoding="utf-8").splitlines()
+        header = lines[0].split("\t")
+        rows = {}
+        for line in lines[1:]:
+            values = line.split("\t")
+            row = dict(zip(header, values))
+            rows[row["test_id"]] = row
+        return rows, json.loads(summary.read_text(encoding="utf-8"))
+
+    global FAILED_RERUN_HOST_LIMIT_ALLOWLIST
+    saved_allowlist = FAILED_RERUN_HOST_LIMIT_ALLOWLIST
+    try:
+        with tempfile.TemporaryDirectory(prefix="reference-recheck-selftest-") as tmp:
+            work = Path(tmp)
+            (work / "native").mkdir()
+            (work / "reruns").mkdir()
+            origins = [{"outcome": item["outcome"], "test_id": test_id,
+                        **(({"reason": item["reason"]} if item["reason"] else {})),
+                        **(({"blocked_reason": item["blocked_reason"]} if item["blocked_reason"] else {}))}
+                       for test_id, item in sorted(frozen.items())]
+            (work / "native" / "synth__tests.jsonl").write_text(
+                json.dumps({"root": "synth/tests", "path": "synth/tests/test-a.xsh", "outcomes": origins}) + "\n",
+                encoding="utf-8")
+            rerun_outcomes = {test_id: {"outcome": item["rerun"][0],
+                                       **(({"reason": item["rerun"][1]}) if item["rerun"][1] else {})}
+                              for test_id, item in sorted(frozen.items())}
+            (work / "reruns" / "git-synth.json").write_text(
+                json.dumps({"schema": SCHEMA_RERUN, "variant": "git", "root": "synth/tests", "outcomes": rerun_outcomes}) + "\n",
+                encoding="utf-8")
+            rows, summary = run_report(work)
+            for test_id, want in expected.items():
+                got = rows[test_id]["proposed_status"]
+                check("report:%s" % test_id.split("::")[-1], got == want,
+                      "proposed_status=%s expected=%s" % (got, want))
+            check("report:operation-not-permitted-category",
+                  rows["synth/tests/test-a.xsh::failed_operation_not_permitted"]["category"] == "genuine-reference-behavior",
+                  "category=%s" % rows["synth/tests/test-a.xsh::failed_operation_not_permitted"]["category"])
+            check("report:process-list-not-allowlisted-category",
+                  rows["synth/tests/test-a.xsh::failed_process_list_not_allowlisted"]["category"] == "genuine-reference-behavior",
+                  "category=%s" % rows["synth/tests/test-a.xsh::failed_process_list_not_allowlisted"]["category"])
+            check("report:genuine-failure-count",
+                  summary["by_proposed_status"].get("genuine-failure") == 4,
+                  "by_proposed_status=%s" % json.dumps(summary["by_proposed_status"], sort_keys=True))
+            # With an explicit allow-list entry the same process-list failure is
+            # classified host-blocked; operation not permitted stays genuine.
+            FAILED_RERUN_HOST_LIMIT_ALLOWLIST = allowlist
+            rows_allowed, summary_allowed = run_report(work)
+            check("report:allowlisted-process-list-failed-becomes-host-blocked",
+                  rows_allowed[synthetic_id]["proposed_status"] == "host-blocked",
+                  "proposed_status=%s" % rows_allowed[synthetic_id]["proposed_status"])
+            check("report:allowlisted-operation-not-permitted-stays-genuine-failure",
+                  rows_allowed["synth/tests/test-a.xsh::failed_operation_not_permitted"]["proposed_status"] == "genuine-failure",
+                  "proposed_status=%s" % rows_allowed["synth/tests/test-a.xsh::failed_operation_not_permitted"]["proposed_status"])
+            check("report:allowlisted-genuine-failure-count",
+                  summary_allowed["by_proposed_status"].get("genuine-failure") == 3,
+                  "by_proposed_status=%s" % json.dumps(summary_allowed["by_proposed_status"], sort_keys=True))
+    finally:
+        FAILED_RERUN_HOST_LIMIT_ALLOWLIST = saved_allowlist
+
+    record = {
+        "schema": "transfusion.t06.reference-recheck-selftest/v1",
+        "allowlist_committed": sorted(saved_allowlist),
+        "allowlist_synthetic": sorted(allowlist),
+        "controls": controls,
+        "controls_count": len(controls),
+        "failed_controls": [item["control"] for item in controls if not item["ok"]],
+        "all_ok": all(item["ok"] for item in controls),
+    }
+    out = Path(args.out)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_text(json.dumps(record, indent=1, sort_keys=True) + "\n", encoding="utf-8")
+    print(json.dumps({"out": str(out), "controls": len(controls), "all_ok": record["all_ok"]}, sort_keys=True))
+    return 0 if record["all_ok"] else 1
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     sub = parser.add_subparsers(dest="command", required=True)
@@ -574,6 +793,10 @@ def main(argv=None):
     report.add_argument("--out", required=True)
     report.add_argument("--summary", required=True)
     report.set_defaults(func=cmd_report)
+
+    selftest = sub.add_parser("self-test", help="negative and positive controls for the disposition classifier")
+    selftest.add_argument("--out", required=True)
+    selftest.set_defaults(func=cmd_self_test)
 
     args = parser.parse_args(argv)
     args.func(args)

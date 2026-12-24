@@ -17,6 +17,13 @@ or harness file was copied. No case falls back to another interpreter.
 | Reference record | `apps/bxsh/compat/reference/reference-set.json` SHA-256 `fbc1c24e19f0301a1f32eb55a02e326ce74085b3f1b8c54832d69dc2d6f683e2` |
 | Seed compiler | Blood `0.0.19 (#54f5e63e)` at `.work/seed-root/blood`, isolated store `.work/bxsh/store` |
 
+Reference rebuild note: the pinned reference binaries were rebuilt from
+`laputa-systems/xsh@6aa5a740ab1fb218bad6ec161c96edbfda9d99c8` with
+`RUSTC_WRAPPER=""` on this host; the ambient Cargo `rustc-wrapper = kache`
+produces a non-pinned `xsh-test-helper` digest (`165b2ac3…` instead of
+`cfac5478…`). Commands, expected digests and the preflight warning are documented
+in [`receipts/oracle/build/README.md`](../oracle/build/README.md).
+
 ## Build
 
 The app build is not yet a Buildlib task; wiring it into `build.xsh` belongs
@@ -127,11 +134,29 @@ sentinel-first PATH layout with these exact binary digests.
 The same `verify` invocation reran the reference binaries into
 `receipts/oracle/verify/cases/reference/` to produce the paired comparison.
 Six of the seven reference observations are byte-identical to the committed
-`HEAD` receipts. `s1-test-declaration` raw stdout differs only in the per-test
-elapsed time token (`2ms` in the committed receipt, `5ms` in the rerun); the
-documented `xsht-test` report normalization drops that token, and the
-normalized comparison is a match. Stable reference outcome hashes are
-unchanged.
+`HEAD` receipts. `s1-test-declaration` raw stdout includes a per-run elapsed
+token: observed `3ms` in the committed
+`receipts/oracle/cases/reference/s1-test-declaration.json` (117 bytes, stdout
+SHA-256 `9eebbf7f53b8755e01c0270664e1a7e0dc70f2f8784144ed762c2d5283726213`) and
+`1ms` in the fresh stage4 replay (117 bytes, SHA-256
+`cb9c5fba77f8ba01a19dfccb010ccf699905aa75e3d6b96c6f183b4530947a1a`). The
+documented `xsht-test` report normalization drops that token; normalized stdout
+SHA-256 `db2e40663d362b426320637f618bce5cffd86477792333f33c23034d010d9bf8` is
+the comparison key, and drift is gated on `stable_sha256`
+`499632c393333d2456380c482361d0c111402287507f70a93331fb9d98262251`, which is
+equal in both. `raw_sha256` in `apps/bxsh/compat/reference/reference-set.json`
+is informational for `xsht-test` cases. The normalized comparison is a match
+and stable reference outcome hashes are unchanged.
+
+Canonical stage4 replay (T06 review follow-up F2): the canonical `apps/build`
+stage4 binaries (`xsh` 384,192 B
+`9eac94fbcdc142d810e1fa30167bacb184410570d85be2e22a1453992bfe31de`; `xsht`
+450,577 B `8fbf4a7560568bb7d3101de6af82ba07d2d143b9c44425eb87c6070a7f5f96e1`)
+were replayed through `oracle.py verify` and matched 7/7 (`pass: true`). The
+sanitized summary, paired reference/candidate case receipts, path-selection
+receipts, case table, log and review-vs-staged digest check are staged in
+[`receipts/T06/oracle-verify-stage4/`](../T06/oracle-verify-stage4/) and
+referenced from [`receipts/T06/README.md`](../T06/README.md).
 
 ## Gaps and limits
 
