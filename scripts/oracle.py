@@ -42,6 +42,13 @@ MUTANTS_ROOT = CONTROLS_ROOT / "mutants"
 DEFAULT_SCRATCH = REPO / ".work/oracle/runs"
 TOOLCHAIN_BIN = Path.home() / ".rustup/toolchains/nightly-2026-11-09-aarch64-apple-darwin/bin"
 SCOPE = "macos-arm64"
+# Pinned xsh-test-helper digest (receipts/oracle/build/reference-build.json,
+# receipts/T03b/README.md). Built from the pinned XSH source with no rustc
+# wrapper; the host's ambient Cargo rustc-wrapper (kache) changes it. Verify
+# records a warning, never a failure, when the helper beside --reference-dir
+# has a different digest.
+PINNED_REFERENCE_HELPER_SHA256 = "cfac5478257d511edf3b2989cf3940d8f1f5bed121700acda6716e73bbd39722"
+PINNED_REFERENCE_HELPER_SIZE = 517872
 
 # BPOZ test_report normalization, used only for xsht-test stdout comparison.
 TEST_HEADER = re.compile(rb"^running (\d+) tests?$")
@@ -81,6 +88,72 @@ def write_json(path, obj):
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(obj, indent=2, sort_keys=True, ensure_ascii=False) + "\n", encoding="utf-8")
+
+
+def _sanitize_string(value, replacements):
+    for prefix, placeholder in replacements:
+        if value == prefix:
+            return placeholder
+        if value.startswith(prefix + os.sep):
+            return placeholder + value[len(prefix):]
+    return value
+
+
+def _sanitize_value(value, replacements):
+    if isinstance(value, dict):
+        out = {key: _sanitize_value(item, replacements) for key, item in value.items()}
+        runtime = out.get("runtime")
+        if isinstance(runtime, dict) and isinstance(runtime.get("run_dir"), str):
+            runtime["run_dir"] = "<run>"
+        return out
+    if isinstance(value, list):
+        return [_sanitize_value(item, replacements) for item in value]
+    if isinstance(value, str):
+        return _sanitize_string(value, replacements)
+    return value
+
+
+def sanitize_receipt(obj, replacements):
+    """Return a copy of `obj` with host-local absolute paths replaced by
+    placeholders. A receipt's runtime.run_dir becomes exactly '<run>', the same
+    placeholder observation.environment already uses for the per-case run
+    directory; other staged paths use '<scratch>', the worktree '<WT>' and the
+    home directory '<HOME>'. raw_sha256/stable_sha256 cover the observation (which
+    already carries placeholders), so sanitization never changes digests."""
+    if replacements is None:
+        return obj
+    return _sanitize_value(obj, replacements)
+
+
+def write_receipt_json(path, obj, replacements):
+    write_json(path, sanitize_receipt(obj, replacements))
+
+
+def sanitize_replacements(args, scratch_root=None):
+    """Placeholder replacements for --sanitize-receipts, or None when off."""
+    if not getattr(args, "sanitize_receipts", False):
+        return None
+    replacements = [(str(REPO.resolve()), "<WT>"), (str(Path.home().resolve()), "<HOME>")]
+    if scratch_root is not None:
+        replacements.insert(0, (str(Path(scratch_root).resolve()), "<scratch>"))
+    return replacements
+
+
+def helper_digest_warning(reference_dir):
+    """Non-fatal warning when the xsh-test-helper beside --reference-dir does
+    not match the pinned digest (an ambient Cargo rustc-wrapper such as kache
+    changes it; rebuild with RUSTC_WRAPPER='' -- see receipts/oracle/build/README.md)."""
+    helper = Path(reference_dir) / "xsh-test-helper"
+    if not helper.exists():
+        return None
+    digest = sha256_file(helper)
+    if digest == PINNED_REFERENCE_HELPER_SHA256:
+        return None
+    return (
+        "reference-helper-digest-mismatch: %s sha256=%s size=%d expected=%s size=%d; "
+        "rebuild with RUSTC_WRAPPER='' on this host"
+        % (repo_rel(helper), digest, helper.stat().st_size, PINNED_REFERENCE_HELPER_SHA256, PINNED_REFERENCE_HELPER_SIZE)
+    )
 
 
 def load_json(path):
@@ -335,9 +408,13 @@ def observe(case, role, binary_dir, cases_root, links, scratch_root, keep=False)
     timeout_ms = int(case["timeout_ms"])
     if not binary.exists():
         raise FileNotFoundError("tool %s missing in binary dir %s" % (tool, binary_dir))
-    scratch_root = Path(scratch_root)
+    # Absolute at this single entry point: mkdtemp() echoes the directory it
+    # was given, so a relative scratch root would produce a relative run_dir,
+    # a relative TMPDIR/HOME and (because the child cwd is the staged program)
+    # scratch files written inside the observed program tree.
+    scratch_root = Path(scratch_root).resolve()
     scratch_root.mkdir(parents=True, exist_ok=True)
-    run_dir = Path(tempfile.mkdtemp(prefix="%s-%s-" % (case["id"], role), dir=str(scratch_root)))
+    run_dir = Path(tempfile.mkdtemp(prefix="%s-%s-" % (case["id"], role), dir=str(scratch_root))).resolve()
     runtime = {
         "run_dir": str(run_dir),
         "started_utc": now_utc(),
@@ -886,7 +963,7 @@ def cmd_verify_source(args):
     commit = pins["target"]
     xsh_repo = Path(args.xsh_repo).resolve()
     extracted = Path(args.extracted).resolve()
-    scratch = Path(args.scratch)
+    scratch = Path(args.scratch).resolve()
     scratch.mkdir(parents=True, exist_ok=True)
     archive_dir = Path(tempfile.mkdtemp(prefix="xsh-archive-", dir=str(scratch)))
     try:
@@ -942,7 +1019,7 @@ def cmd_verify_source(args):
             "differences": differences[:20],
             "recorded_utc": now_utc(),
         }
-        write_json(args.out, record)
+        write_receipt_json(args.out, record, sanitize_replacements(args, scratch))
         print(json.dumps({"out": str(args.out), "matches": record["matches"], "files": len(actual), "archive_sha256": archive_sha256}))
         return 0 if record["matches"] else 1
     finally:
@@ -992,11 +1069,13 @@ def cmd_record_reference(args):
     selection = load_selection(Path(args.selection))
     links = load_links(Path(args.links))
     reference_dir = Path(args.reference_dir).resolve()
+    scratch = Path(args.scratch).resolve()
+    replacements = sanitize_replacements(args, scratch)
     reference_cases = {}
     for case in selection:
-        envelope = observe(case, "reference", reference_dir, Path(args.cases_root), links, Path(args.scratch))
+        envelope = observe(case, "reference", reference_dir, Path(args.cases_root), links, scratch)
         out_path = Path(args.receipt_dir) / "cases" / "reference" / (case["id"] + ".json")
-        write_json(out_path, envelope)
+        write_receipt_json(out_path, envelope, replacements)
         reference_cases[case["id"]] = {
             "kind": case["kind"],
             "entry": case["entry"],
@@ -1032,7 +1111,7 @@ def cmd_record_reference(args):
         "cases": reference_cases,
         "note": "raw_sha256 covers the canonical JSON of observation only; xsht-test stdout contains measured test wall time, so reference drift is checked against stable_sha256 (same fields with stdout normalized for xsht-test)",
     }
-    write_json(args.out, record)
+    write_receipt_json(args.out, record, replacements)
     print(json.dumps({"out": str(args.out), "cases": len(reference_cases)}))
     return 0
 
@@ -1044,10 +1123,16 @@ def cmd_verify(args):
     links = load_links(Path(args.links))
     reference_dir = Path(args.reference_dir).resolve()
     candidate_dir = Path(args.candidate_dir).resolve()
+    scratch = Path(args.scratch).resolve()
+    replacements = sanitize_replacements(args, scratch)
     record = load_json(args.reference_record)
     build = load_json(args.build_record)
 
     problems = []
+    warnings = []
+    helper_warning = helper_digest_warning(reference_dir)
+    if helper_warning:
+        warnings.append(helper_warning)
     if record["selection"]["sha256"] != sha256_file(selection_path):
         problems.append("selection-drift")
     if record.get("links", {}).get("sha256") != sha256_file(args.links):
@@ -1074,8 +1159,8 @@ def cmd_verify(args):
             summary_cases.append({"case": case["id"], "pass": False, "verdict": "missing-reference-record", "labels": ["missing-reference-record"]})
             all_pass = False
             continue
-        ref_env = observe(case, "reference", reference_dir, Path(args.cases_root), links, Path(args.scratch))
-        cand_env = observe(case, "candidate", candidate_dir, Path(args.cases_root), links, Path(args.scratch))
+        ref_env = observe(case, "reference", reference_dir, Path(args.cases_root), links, scratch)
+        cand_env = observe(case, "candidate", candidate_dir, Path(args.cases_root), links, scratch)
         reference_receipts.append(ref_env)
         candidate_receipts.append(cand_env)
         live_stable = stable_sha256(ref_env["observation"])
@@ -1100,12 +1185,12 @@ def cmd_verify(args):
             all_pass = False
         for role, env in (("reference", ref_env), ("candidate", cand_env)):
             out_path = Path(args.receipt_dir) / "cases" / role / (case["id"] + ".json")
-            write_json(out_path, env)
+            write_receipt_json(out_path, env, replacements)
 
     if args.path_receipts_dir:
         path_dir = Path(args.path_receipts_dir)
-        write_json(path_dir / "path-selection-candidate.json", path_selection_receipt("candidate", candidate_dir))
-        write_json(path_dir / "path-selection-reference.json", path_selection_receipt("reference", reference_dir))
+        write_receipt_json(path_dir / "path-selection-candidate.json", path_selection_receipt("candidate", candidate_dir), replacements)
+        write_receipt_json(path_dir / "path-selection-reference.json", path_selection_receipt("reference", reference_dir), replacements)
 
     summary = {
         "schema": "transfusion.oracle.verify/v1",
@@ -1117,6 +1202,7 @@ def cmd_verify(args):
         "reference_build_sha256": sha256_file(args.build_record),
         "reference_record_sha256": sha256_file(args.reference_record),
         "problems": problems,
+        "warnings": warnings,
         "cases": summary_cases,
         "pass": all_pass and all(item.get("pass") for item in summary_cases),
         "verdict_counts": {},
@@ -1126,8 +1212,8 @@ def cmd_verify(args):
     for item in summary_cases:
         counts[item["verdict"]] = counts.get(item["verdict"], 0) + 1
     summary["verdict_counts"] = counts
-    write_json(args.out, summary)
-    print(json.dumps({"out": str(args.out), "pass": summary["pass"], "verdicts": counts, "problems": problems}, sort_keys=True))
+    write_receipt_json(args.out, summary, replacements)
+    print(json.dumps({"out": str(args.out), "pass": summary["pass"], "verdicts": counts, "problems": problems, "warnings": warnings}, sort_keys=True))
     return 0 if summary["pass"] else 1
 
 
@@ -1149,8 +1235,9 @@ def cmd_self_test(args):
     selection_by_id = {case["id"]: case for case in selection}
     links = load_links(Path(args.links))
     out_dir = Path(args.out_dir)
-    scratch = Path(args.scratch)
+    scratch = Path(args.scratch).resolve()
     scratch.mkdir(parents=True, exist_ok=True)
+    replacements = sanitize_replacements(args, scratch)
     out_dir.mkdir(parents=True, exist_ok=True)
     cases_root = Path(args.cases_root)
     controls_root = Path(args.controls_root)
@@ -1181,6 +1268,7 @@ def cmd_self_test(args):
             path_receipts_dir=str(out_dir),
             scratch=str(scratch / "positive"),
             out=str(positive_out),
+            sanitize_receipts=getattr(args, "sanitize_receipts", False),
         )
     )
     positive_summary = load_json(positive_out)
@@ -1236,13 +1324,13 @@ def cmd_self_test(args):
         if name == "wrong-value":
             wrong_value_dir = cand_dir
 
-    write_json(out_dir / "negative-candidates.json", {
+    write_receipt_json(out_dir / "negative-candidates.json", {
         "schema": "transfusion.oracle.negative-candidates/v1",
         "scope": SCOPE,
         "pins": {"foundation": pins["foundation"], "target": pins["target"]},
         "reference_binaries": {name: build["binaries"][name]["sha256"] for name in ("xsh", "xsht")},
         "controls": candidate_entries,
-    })
+    }, replacements)
 
     # 3. Invalid reference controls: timeout, crash/signal, overflow.
     invalid_reference_controls = [
@@ -1311,12 +1399,12 @@ def cmd_self_test(args):
     summary["negative_references"].append({"control": "reference-overflow", "expected_label": "reference-overflow", "verdict": verdict["verdict"], "labels": verdict["labels"], "ok": ok})
     if not ok:
         summary["all_expected"] = False
-    write_json(out_dir / "negative-references.json", {
+    write_receipt_json(out_dir / "negative-references.json", {
         "schema": "transfusion.oracle.negative-references/v1",
         "scope": SCOPE,
         "pins": {"foundation": pins["foundation"], "target": pins["target"]},
         "controls": invalid_entries,
-    })
+    }, replacements)
 
     # 4. Nested-interpreter sentinel: separate PATH selection receipts for
     #    candidate and reference; a nested xsh/xsht invocation through PATH fails.
@@ -1366,22 +1454,27 @@ def cmd_self_test(args):
                                             "verdict": verdict["verdict"], "labels": verdict["labels"], "ok": ok})
         if not ok:
             summary["all_expected"] = False
-    write_json(out_dir / "nested-sentinel.json", {
+    write_receipt_json(out_dir / "nested-sentinel.json", {
         "schema": "transfusion.oracle.nested-sentinel/v1",
         "scope": SCOPE,
         "pins": {"foundation": pins["foundation"], "target": pins["target"]},
         "controls": nested_entries,
-    })
-    write_json(out_dir / "path-selection-reference.json", path_selection_receipt("reference", reference_dir))
-    write_json(out_dir / "path-selection-candidate.json", path_selection_receipt("candidate", delegate_dir))
+    }, replacements)
+    write_receipt_json(out_dir / "path-selection-reference.json", path_selection_receipt("reference", reference_dir), replacements)
+    write_receipt_json(out_dir / "path-selection-candidate.json", path_selection_receipt("candidate", delegate_dir), replacements)
     if wrong_value_dir is not None:
-        write_json(out_dir / "path-selection-candidate-mutant.json", path_selection_receipt("candidate", wrong_value_dir))
+        write_receipt_json(out_dir / "path-selection-candidate-mutant.json", path_selection_receipt("candidate", wrong_value_dir), replacements)
 
     summary["recorded_utc"] = now_utc()
     summary["reference_record_sha256"] = sha256_file(args.reference_record)
     summary["reference_build_sha256"] = sha256_file(args.build_record)
-    write_json(out_dir / "self-test-summary.json", summary)
-    print(json.dumps({"out": str(out_dir / "self-test-summary.json"), "all_expected": summary["all_expected"]}, sort_keys=True))
+    warnings = []
+    helper_warning = helper_digest_warning(reference_dir)
+    if helper_warning:
+        warnings.append(helper_warning)
+    summary["warnings"] = warnings
+    write_receipt_json(out_dir / "self-test-summary.json", summary, replacements)
+    print(json.dumps({"out": str(out_dir / "self-test-summary.json"), "all_expected": summary["all_expected"], "warnings": warnings}, sort_keys=True))
     return 0 if summary["all_expected"] else 1
 
 
@@ -1667,6 +1760,7 @@ def main(argv=None):
     p.add_argument("--extracted", required=True)
     p.add_argument("--scratch", default=str(REPO / ".work/oracle/verify"))
     p.add_argument("--out", required=True)
+    p.add_argument("--sanitize-receipts", action="store_true", help="replace host-local absolute paths with <WT>/<HOME>/<run> placeholders")
     p.set_defaults(func=cmd_verify_source)
 
     p = sub.add_parser("donor-state", help="record the read-only BPOZ donor checkout state")
@@ -1683,6 +1777,7 @@ def main(argv=None):
     p.add_argument("--scratch", default=str(DEFAULT_SCRATCH))
     p.add_argument("--build-record", required=True)
     p.add_argument("--out", required=True)
+    p.add_argument("--sanitize-receipts", action="store_true", help="replace host-local absolute paths with <WT>/<HOME>/<run> placeholders")
     p.set_defaults(func=cmd_record_reference)
 
     p = sub.add_parser("verify", help="verify a candidate against recorded pinned reference")
@@ -1697,6 +1792,7 @@ def main(argv=None):
     p.add_argument("--path-receipts-dir", default=None)
     p.add_argument("--scratch", default=str(DEFAULT_SCRATCH))
     p.add_argument("--out", required=True)
+    p.add_argument("--sanitize-receipts", action="store_true", help="replace host-local absolute paths with <WT>/<HOME>/<run> placeholders")
     p.set_defaults(func=cmd_verify)
 
     p = sub.add_parser("self-test", help="run positive and negative controls")
@@ -1709,6 +1805,7 @@ def main(argv=None):
     p.add_argument("--build-record", required=True)
     p.add_argument("--out-dir", required=True)
     p.add_argument("--scratch", default=str(REPO / ".work/oracle/selftest"))
+    p.add_argument("--sanitize-receipts", action="store_true", help="replace host-local absolute paths with <WT>/<HOME>/<run> placeholders")
     p.set_defaults(func=cmd_self_test)
 
     p = sub.add_parser("donor-bridge", help="run the externally pinned BPOZ harness in place on the selection")
