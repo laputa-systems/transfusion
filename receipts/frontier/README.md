@@ -1,10 +1,11 @@
 # Compatibility frontier — measured baselines (macOS arm64)
 
-This directory holds three ratcheted baselines over the same frozen native
+This directory holds four ratcheted baselines over the same frozen native
 reference (1,235 files, 17,829 test bodies): the initial baseline at `main`
 `5a64d1b` (runs 1–2), the refreshed baseline at `main` `016a178` after X10
-slice 1 (runs 3–4), and the first nonzero protected baseline at `main`
-`ec9f20c` after the ambient `cpu.count()` vertical slice (runs 5–6).
+slice 1 (runs 3–4), the first nonzero protected baseline at `main` `ec9f20c`
+after the ambient `cpu.count()` vertical slice (runs 5–6), and the X10
+integration baseline at `main` `81908d8` (runs 7–8, protected 8).
 
 Ticket: TRF-42 (P1). Harness: [`scripts/frontier.py`](../../scripts/frontier.py)
 (merged in `ce1984b`). Frozen reference: `apps/bxsh/compat/reference/native`
@@ -192,27 +193,106 @@ By reference root (matched 1 in `tests/xsh`):
 | `bench/codemode/harness_xsh/tests` | 74 | 0 | 74 | 0 |
 | `formal/tests/scripts` | 45 | 0 | 45 | 0 |
 
+## X10 integration baseline — `main` `81908d8` (runs 7–8)
+
+PR #18 merged the rebased X10 slices: D10 parser families (records, lists,
+match, run), statement match-arm progress guard, enum backing types/variant
+values, enum/record registration, proc inferred Result/generic/bare returns,
+typed Map/callable values and membership, and a candidate RSS memory cap in
+the frontier harness (`--memory-mb`). Candidate pair rebuilt from that tree:
+
+- `xsh`  `7b562401edfe6a5175b71cdb4a3d7d14e03814da3665a9d5e3016ff92ec4291e` (516,832 B)
+- `xsht` `4eb869f433084b5ad905d9b82e712fbdd438c2b2d74932ec82e729820f99629f` (583,265 B)
+
+Both runs are complete bounded sweeps (`--jobs 2 --timeout 10 --memory-mb 512`):
+
+| run | elapsed s | scope | matched | refused | differ | problems | run.json |
+|---|---|---|---|---|---|---|---|
+| 7 | 23.6 | 1,235 files / 17,829 tests (complete, full scope) | 8 | 17,816 | 5 | none | [`run-7/run.json`](run-7/run.json) |
+| 8 | 53.1 | 1,235 files / 17,829 tests (complete, full scope) | 8 | 17,816 | 5 | none | [`run-8/run.json`](run-8/run.json) |
+
+Runs 7 and 8 agree on `counts`, `first_cause`, and `matched_sha256`
+(`042f24bd…`), and wrote the identical `frontier.tsv`
+(`sha256 3b54357b2f710bf00b69e91592b2e4e5cc6a082b8505cfc063e18630226067dd`,
+3,982,061 B — committed as `apps/bxsh/compat/frontier/frontier.tsv.gz`,
+`sha256 57f1013ec391fb1f987ed7cf1104e2907b602a4dabf31251d2e3e62eb3cee13a`,
+282,684 B). `python3 scripts/frontier.py ratchet --run receipts/frontier/run-7/run.json --run receipts/frontier/run-8/run.json`
+updated `apps/bxsh/compat/frontier/{baseline.json,passing.txt,frontier.tsv.gz,summary.json}`:
+
+- **matched 8 / 17,829, protected outcomes: 8** (all `passed`; none removed
+  from the run-5/6 baseline; `added_this_confirm` = the 7 new ids below)
+- refused 17,816, differ 5
+- `python3 scripts/frontier.py verify` → `verify: ok`
+
+Protected ids (8): the preserved `tests/xsh/stdlib/cpu.xsh::test_cpu_count` plus
+seven from the four X10 files:
+
+| file | protected tests |
+|---|---|
+| `tests/xsh/assertion-report-message.xsh` | `test_captured_integer_comparison_assertion_keeps_rendered_operands`, `test_comparison_assertion_renders_optional_message_and_operands` |
+| `tests/xsh/callable-map.xsh` | `test_empty_map_stores_typed_callable` |
+| `tests/xsh/full-inference-signal-iteration.xsh` | `test_diverging_pattern_success_does_not_supply_a_value`, `test_diverging_return_branch_keeps_its_owner`, `test_generic_iteration_keeps_diverging_pattern_value` |
+| `tests/xsh/generic-proc-bare-returns.xsh` | `generic_proc_bare_returns_preserve_unit` |
+
+The 5 `differ` rows are the `showcase/tests` `run.text` files
+(`test-bench`, `test-hosts-ping`, `test-hyperfine`, `test-perf-collapse`,
+`test-xfetch`): they now pass the checker (and execute) but `run` command
+lowering/evaluation and process hosting remain unimplemented (X12a/TRF-23), so
+`assert "…" in output` traps (`membership on incompatible values`). They were
+refused in run-5/6 and are not protected.
+
+First-cause distribution (non-matching rows):
+
+| first cause | tests | share | note |
+|---|---|---|---|
+| `refused/parse.unexpected-token` | 11,798 | 66.2% | parser breadth is still the dominant bucket |
+| `refused/load.file-not-found` | 2,675 | 15.0% | module/import loading not yet wired in the sweeps |
+| `refused/check.unknown-type` | 1,918 | 10.8% | stdlib/ambient types (`RelPath`, `Set`, etc.) |
+| `refused/check.unresolved-name` | 1,303 | 7.3% | ambient modules/functions (`fs`, `test`, etc.) |
+| `refused/check.unknown-method` | 84 | 0.5% | stdlib methods |
+| `refused/check.type-mismatch` | 18 | 0.1% | |
+| `refused/check.bare-print-ident` | 11 | 0.1% | |
+| `outcome/passed-to-failed` | 5 | <0.1% | showcase `run.text` tests |
+| `refused/check.duplicate-name` | 5 | <0.1% | |
+| `refused/check.unresolved-call` | 4 | <0.1% | |
+| `match` | 8 | <0.1% | protected |
+
+By reference root (matched 8, all in `tests/xsh`):
+
+| root | tests | matched | refused | differ |
+|---|---|---|---|---|
+| `core/tests` | 10,374 | 0 | 10,374 | 0 |
+| `tests/xsh` | 6,032 | 8 | 6,024 | 0 |
+| `dev/tests` | 1,216 | 0 | 1,216 | 0 |
+| `showcase/tests` | 88 | 0 | 83 | 5 |
+| `bench/codemode/harness_xsh/tests` | 74 | 0 | 74 | 0 |
+| `formal/tests/scripts` | 45 | 0 | 45 | 0 |
+
 ## Negative controls
 
 [`selftest.json`](selftest.json) records `python3 scripts/frontier.py self-test`
-(macOS arm64, BXSH's own fixtures): 11 controls, 0 failed. Controls cover
+(macOS arm64, BXSH's own fixtures): 12 controls, 0 failed. Controls cover
 matched-outcome judging, refusal and trap attribution, timeout handling, row-count
 integrity, ratchet refusal on incomplete runs, on disagreeing candidate artifacts,
-on disagreeing outcomes, and on protected-outcome regressions, plus acceptance of
-two agreeing runs.
+on disagreeing outcomes, and on protected-outcome regressions, acceptance of
+two agreeing runs, and `runner/memory-cap-kills-session` (session RSS cap kills a
+runaway candidate invocation and reports the cap detail).
 
 ## Reproduce
 
 ```sh
 python3 scripts/frontier.py run \
   --candidate .work/chain/out/xsht --candidate-xsh .work/chain/out/xsh \
-  --source .work/xsh-ref --jobs 12 --timeout 10 --out-dir receipts/frontier/run-N
+  --source .work/xsh-ref --jobs 2 --timeout 10 --memory-mb 512 \
+  --out-dir receipts/frontier/run-N
 python3 scripts/frontier.py ratchet \
   --run receipts/frontier/run-1/run.json --run receipts/frontier/run-2/run.json
 # or, for the refreshed baseline:
 # python3 scripts/frontier.py ratchet --run receipts/frontier/run-3/run.json --run receipts/frontier/run-4/run.json
 # or, for the first nonzero protected baseline:
 # python3 scripts/frontier.py ratchet --run receipts/frontier/run-5/run.json --run receipts/frontier/run-6/run.json
+# or, for the X10 integration baseline:
+# python3 scripts/frontier.py ratchet --run receipts/frontier/run-7/run.json --run receipts/frontier/run-8/run.json
 python3 scripts/frontier.py verify
 ```
 
