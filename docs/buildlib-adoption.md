@@ -39,6 +39,8 @@ No Buildlib HEAD code is used and no module is vendored into the repository.
 | Task | Status in this pass |
 | --- | --- |
 | `bootstrap/acquire` | Implemented: verifies or explicitly fetches the pinned macOS arm64 Blood seed into the isolated cache (effect `network`, `write`) |
+| `bootstrap/build` | Implemented: B1 compiler chain from the locked seed through the Stage-2 gate to stage4 with isolated stores under `.work/chain` (`scripts/bootstrap-chain.sh`) |
+| `apps/build` | Implemented: the compiler chain plus `bxsh.main -> out/xsh` and `bxsht.main -> out/xsht` built by the stage4 compiler and sealed stage3 std-store |
 | `check` | Implemented: vendored bootstrap pins, lock contents, pristine source manifest and cached seed size/SHA-256 (`scripts/bootstrap-check.sh`) |
 | `lint`, `test-unit`, `graph`, `export-check`, `parity`, `progress`, `frontier`, `qualify`, `bench`, `refresh-plan`, `refresh-verify`, `dist` | Visible nonzero failure: each runs `scripts/bootstrap-unimplemented.sh TASK` and exits 78. None reports a pass. |
 
