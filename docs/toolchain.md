@@ -53,10 +53,42 @@ Every generated store stays under this worktree's ignored `.work/` directory:
 | `.work/blood-git/` | Fetched Blood Git object store used only to verify the pristine source tree |
 | `.work/tmp/` | Disposable scratch (`TMPDIR`) |
 | `.work/home/` | Isolated `HOME` for chain and relocation checks |
-| `.work/chain/` | B1 compiler stage stores, std-stores, app outputs and per-step logs (`bootstrap/build`, `apps/build`) |
+| `.work/chain/` | Per-worktree B1 compiler stage stores, std-stores, app outputs (`out/xsh`, `out/xsht`) and per-step logs (`bootstrap/build`, `apps/build` fallback) |
+| `<common-checkout>/.work/cache/devbuild/` | Shared verified dev-build store keyed by input identity: immutable stage4 compiler, sealed stage3 std-store and identity record (see below); gitignored |
 
 Set `XDG_CACHE_HOME=$PWD/.work/cache` and `TMPDIR=$PWD/.work/tmp` for launcher runs; the task
 `bootstrap/acquire` verifies or fetches the seed into `.work/cache/seed`.
+
+### Verified dev-build store (TRF-38)
+
+Ordinary app builds (`apps/build`) do not replay the compiler chain when a verified entry exists.
+They compute a content-addressed identity digest from: the actual working-tree digest of
+`upstream/blood` (every file SHA-256 in sorted path order plus executable bits), `locks/blood.json`,
+`locks/toolchain.json` (present or an `absent` marker; this repository currently has no separate
+toolchain lock file, and `bootstrap/buildlib-tasks.lock` is hashed too), `provenance/blood-source.*`,
+`bootstrap/buildlib-tasks`, `bootstrap/buildlib-tasks.lock`, `build.xsh`,
+`scripts/bootstrap-chain.sh`, `scripts/acquire-seed.sh`, `scripts/macho-content.py`,
+`scripts/bootstrap-macho.sh`, the host CLI identity (`Darwin/arm64`, `/usr/bin/clang --version`)
+and the pinned expected stage3/stage4/std-store digests from `receipts/T06/README.md`.
+
+Before every use the stored `stage4` (41742035 bytes, SHA-256 `fc7812ca…`), the sealed
+`std-store` tree manifest (SHA-256 `f644ab0b…`, `sysroot.k2` 9049 bytes, SHA-256 `406c1d60…`),
+the entry manifest and the read-only mode bits are re-verified against those pinned constants; a
+manifest alone is never trusted. A missing entry, digest mismatch, writable/extra entry, changed
+identity input or symlink falls back to the full chain in the per-worktree `.work/chain`, verifies
+the newly built artifacts against the same pinned digests, and seals the verified stage4 and
+std-store into the store with read-only permissions and an identity record.
+
+| Variable | Meaning |
+| --- | --- |
+| `TRANSFUSION_DEV_STORE` | Absolute store path override; default is `<common-checkout>/.work/cache/devbuild`, resolved with `git rev-parse --git-common-dir` so linked worktrees of one clone share a verified compiler |
+| `TRANSFUSION_DEV_IDENTITY_PROBE` | Test-only identity probe; when non-empty its SHA-256 is appended to the identity inputs so an identity change can be demonstrated without mutating pinned files (unset for normal builds) |
+
+`bootstrap/build` (`chain-reproduce` and the `chain-*` steps) is the explicit full-chain
+qualification path. It replays every chain step in the per-worktree `.work/chain` (set
+`TRANSFUSION_CHAIN=$PWD/.work/chain-clean TRANSFUSION_TMP=$PWD/.work/tmp-clean` for an empty
+starting scratch), never computes the dev identity and never reads or writes the dev store; its
+stage and std-store digests remain those recorded in `receipts/T06/README.md`.
 
 ## Pinned Blood inputs (never change during this work)
 
@@ -83,23 +115,27 @@ sh bootstrap/buildlib-tasks build.xsh run check
 ```
 
 `Makefile` forwards to the same launcher. The catalog exposes the roadmap task names:
-`bootstrap/acquire`, `bootstrap/build`, `apps/build`, `check`, `lint`, `test-unit`, `graph`,
-`export-check`, `parity`, `progress`, `frontier`, `qualify`, `bench`, `refresh-plan`,
-`refresh-verify`, `dist`. `bootstrap/acquire`, `bootstrap/build`, `apps/build` and `check` have
-real implementations; every other task runs `scripts/bootstrap-unimplemented.sh` and exits 78,
-never a fake pass.
+`bootstrap/acquire`, `bootstrap/build`, `apps/build`, `apps/dev-store`, `check`, `lint`,
+`test-unit`, `graph`, `export-check`, `parity`, `progress`, `frontier`, `qualify`, `bench`,
+`refresh-plan`, `refresh-verify`, `dist`. `bootstrap/acquire`, `bootstrap/build`, `apps/build`,
+`apps/dev-store` and `check` have real implementations; every other task runs
+`scripts/bootstrap-unimplemented.sh` and exits 78, never a fake pass.
 
 `bootstrap/build` builds the B1 compiler chain from the locked seed through the Stage-2 gate
 (seed load -> stage1 -> gate -> stage2 -> stage3 -> stage4) with isolated stores under
-`.work/chain`; `apps/build` additionally builds `bxsh.main -> out/xsh` and
-`bxsht.main -> out/xsht` with the stage4 compiler and sealed stage3 std-store
-([bootstrap-chain.sh](../scripts/bootstrap-chain.sh), [receipts/T06/README.md](../receipts/T06/README.md)):
+`.work/chain`; `apps/build` builds `bxsh.main -> out/xsh` and `bxsht.main -> out/xsht` from the
+verified shared dev store, falling back to the full chain and sealing verified artifacts on a miss
+or changed identity. `apps/dev-store` verifies the store entry for the current inputs without
+building and exits nonzero when it is missing or fails verification
+([bootstrap-chain.sh](../scripts/bootstrap-chain.sh), [receipts/T06/README.md](../receipts/T06/README.md),
+[receipts/T06/devbuild/README.md](../receipts/T06/devbuild/README.md)):
 
 ```sh
 export XDG_CACHE_HOME="$PWD/.work/cache" HOME="$PWD/.work/home" \
        TMPDIR="$PWD/.work/tmp" BLOOD_COLOR=never
-sh bootstrap/buildlib-tasks build.xsh run bootstrap/build
-sh bootstrap/buildlib-tasks build.xsh run apps/build
+sh bootstrap/buildlib-tasks build.xsh run bootstrap/build   # full chain qualification
+sh bootstrap/buildlib-tasks build.xsh run apps/build        # verified dev store fast path
+sh bootstrap/buildlib-tasks build.xsh run apps/dev-store    # verify store entry only
 ```
 
 See [buildlib-adoption.md](buildlib-adoption.md) for the cold/warm evidence and the Stuff

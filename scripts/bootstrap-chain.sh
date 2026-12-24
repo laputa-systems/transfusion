@@ -2,8 +2,9 @@
 # Native macOS arm64 B1 compiler chain and S1 app build, one step per invocation.
 # Every step runs from build.xsh through the approved Buildlib launcher:
 #
-#   sh bootstrap/buildlib-tasks build.xsh run bootstrap/build   # seed -> stage1 -> gate -> stage2 -> stage3 -> stage4
-#   sh bootstrap/buildlib-tasks build.xsh run apps/build        # bxsh.main -> xsh, bxsht.main -> xsht
+#   sh bootstrap/buildlib-tasks build.xsh run bootstrap/build   # full chain qualification (never reads dev store)
+#   sh bootstrap/buildlib-tasks build.xsh run apps/build        # verified dev store fast path -> xsh/xsht
+#   sh bootstrap/buildlib-tasks build.xsh run apps/dev-store    # verify the dev store entry only
 #
 # usage: scripts/bootstrap-chain.sh STEP
 #
@@ -15,6 +16,14 @@
 # .work/chain: staged workspace, per-step --db stores, sealed std stores, isolated
 # HOME/TMPDIR/XDG_CACHE_HOME/BLOOD_OBJ_CACHE and step logs. A clean checkout plus an
 # empty .work/chain reproduces the chain from the seed.
+#
+# TRF-38 dev fast path: dev-apps-build verifies a content-addressed entry under the
+# shared (default: common checkout .work/cache/devbuild, override TRANSFUSION_DEV_STORE)
+# store before every use. On a missing/invalid identity key it runs the full chain in
+# .work/chain, verifies the chain artifacts against the pinned T06 digests, seals the
+# immutable entry (read-only mode bits) and builds the apps from the sealed store.
+# `bootstrap/build` (chain-reproduce and the chain-* steps) never computes the dev
+# identity or reads the dev store.
 set -eu
 LC_ALL=C
 export LC_ALL
@@ -61,6 +70,14 @@ sha256_file() {
     fi
 }
 
+sha256_stream() {
+    if command -v shasum >/dev/null 2>&1; then
+        shasum -a 256 | awk '{print $1}'
+    else
+        sha256sum | awk '{print $1}'
+    fi
+}
+
 # run_logged LOG CWD CMD...: run one command from CWD with stdout/stderr captured into LOG
 # (and echoed), recording the exact argv, exit status and elapsed wall seconds. The raw
 # streams of the last command stay in LOG.out and LOG.err for JSON assertions.
@@ -102,6 +119,422 @@ artifacts() {
     note "$logfile" shasum -a 256 "$@"
     note "$logfile" file "$@"
     note "$logfile" otool -L "$@"
+}
+
+# --- TRF-38 verified dev-build store (macOS arm64 only) ----------------------------
+# Pinned expected chain artifacts (receipts/T06/README.md). The identity digest and
+# every stored entry are verified against these constants; a store entry is never
+# trusted on its own manifest alone.
+dev_schema=1
+dev_expected_stage3_bytes=41742035
+dev_expected_stage3_sha256=dc15d7b97f9bcb880e17801fffe954809796992ae91091d446ae8307f6413ce4
+dev_expected_stage4_bytes=41742035
+dev_expected_stage4_sha256=fc7812caebd233a66e066c2f31e897b6e431e97f6e432f02fb8704d0f7a75435
+dev_expected_std_manifest_sha256=f644ab0b46cd11626f363c01de581f6512504cd9b3078c02d183e18acd6c28bb
+dev_expected_std_sysroot_bytes=9049
+dev_expected_std_sysroot_sha256=406c1d601230325576353580fb6dfc27002513f1512ac60c38565b01275b1d2a
+dev_lock_dir=
+dev_stage_dir=
+dev_identity_file=
+dev_identity_hash=
+
+dev_store_dir() {
+    if [ -n "${TRANSFUSION_DEV_STORE:-}" ]; then
+        case "$TRANSFUSION_DEV_STORE" in
+            /*) printf '%s\n' "$TRANSFUSION_DEV_STORE" ;;
+            *) die "TRANSFUSION_DEV_STORE must be an absolute path: $TRANSFUSION_DEV_STORE" ;;
+        esac
+        return
+    fi
+    common=$(git -C "$root" rev-parse --git-common-dir 2>/dev/null || true)
+    if [ -n "$common" ]; then
+        case "$common" in
+            /*) ;;
+            *) common=$root/$common ;;
+        esac
+        common_root=$(CDPATH='' cd -- "$(dirname -- "$common")" 2>/dev/null && pwd) || common_root=
+        if [ -n "$common_root" ]; then
+            printf '%s\n' "$common_root/.work/cache/devbuild"
+            return
+        fi
+    fi
+    printf '%s\n' "$cache/devbuild"
+}
+
+# Actual working-tree snapshot digest of upstream/blood: every file's SHA-256 in
+# sorted path order plus the executable-bit file list.
+dev_source_tree_digest() {
+    ( cd "$root/upstream/blood" &&
+      {
+          find . -type f -exec shasum -a 256 -- {} + | LC_ALL=C sort -k 2
+          printf '%s\n' '--executable--'
+          find . -type f \( -perm -0100 -o -perm -0010 -o -perm -0001 \) -print | LC_ALL=C sort
+      } | sha256_stream )
+}
+
+# Compute the identity breakdown into $log_dir/dev-identity.tsv and its SHA-256.
+dev_identity_compute() {
+    dev_identity_file=$log_dir/dev-identity.tsv
+    if [ -d "$root/upstream/blood" ] && [ ! -L "$root/upstream/blood" ]; then
+        dev_source_digest=$(dev_source_tree_digest)
+    else
+        dev_source_digest=absent
+    fi
+    dev_probe_sha=absent
+    if [ -n "${TRANSFUSION_DEV_IDENTITY_PROBE:-}" ]; then
+        dev_probe_sha=$(printf '%s' "$TRANSFUSION_DEV_IDENTITY_PROBE" | sha256_stream)
+    fi
+    dev_host_value=$(uname -s)/$(uname -m)
+    dev_cc_value=$(/usr/bin/clang --version 2>/dev/null | head -n 1 || true)
+    {
+        printf 'devbuild-identity-schema\t%s\n' "$dev_schema"
+        printf 'host\t%s\n' "$dev_host_value"
+        printf 'host_cc\t%s\n' "$dev_cc_value"
+        printf 'input\tupstream/blood-tree\t%s\n' "$dev_source_digest"
+        for dev_rel in \
+            provenance/blood-source.sha256 \
+            provenance/blood-source.manifest.tsv \
+            provenance/blood-source.executable.txt \
+            locks/blood.json \
+            locks/toolchain.json \
+            bootstrap/buildlib-tasks \
+            bootstrap/buildlib-tasks.lock \
+            build.xsh \
+            scripts/bootstrap-chain.sh \
+            scripts/acquire-seed.sh \
+            scripts/macho-content.py \
+            scripts/bootstrap-macho.sh; do
+            dev_file=$root/$dev_rel
+            if [ -f "$dev_file" ] && [ ! -L "$dev_file" ]; then
+                printf 'input\t%s\t%s\n' "$dev_rel" "$(sha256_file "$dev_file")"
+            else
+                printf 'input\t%s\tabsent\n' "$dev_rel"
+            fi
+        done
+        printf 'expected\tstage3_bytes\t%s\n' "$dev_expected_stage3_bytes"
+        printf 'expected\tstage3_sha256\t%s\n' "$dev_expected_stage3_sha256"
+        printf 'expected\tstage4_bytes\t%s\n' "$dev_expected_stage4_bytes"
+        printf 'expected\tstage4_sha256\t%s\n' "$dev_expected_stage4_sha256"
+        printf 'expected\tstd_store_manifest_sha256\t%s\n' "$dev_expected_std_manifest_sha256"
+        printf 'expected\tstd_store_sysroot_k2_bytes\t%s\n' "$dev_expected_std_sysroot_bytes"
+        printf 'expected\tstd_store_sysroot_k2_sha256\t%s\n' "$dev_expected_std_sysroot_sha256"
+        printf 'probe\ttransfusion-dev-identity-probe\t%s\n' "$dev_probe_sha"
+    } > "$dev_identity_file"
+    dev_identity_hash=$(sha256_file "$dev_identity_file")
+}
+
+# Canonical tree manifest digest: sorted relative paths, directories as `d`, regular
+# files as `f<TAB>bytes<TAB>sha256<TAB>path`. Symlinks and special entries are refused.
+dev_tree_manifest_digest() {
+    dev_tree_dir=$1
+    if [ ! -d "$dev_tree_dir" ] || [ -L "$dev_tree_dir" ]; then
+        return 1
+    fi
+    dev_tree_odd=$(find "$dev_tree_dir" \( -type l -o \( ! -type d -a ! -type f \) \) -print 2>/dev/null | head -n 1)
+    if [ -n "$dev_tree_odd" ]; then
+        return 1
+    fi
+    dev_manifest_tmp=$tmp/dev-tree-manifest.$$
+    rm -f -- "$dev_manifest_tmp"
+    (
+        cd "$dev_tree_dir" || exit 1
+        find . -mindepth 1 -print | LC_ALL=C sort | while IFS= read -r p; do
+            r=${p#./}
+            if [ -d "$p" ] && [ ! -L "$p" ]; then
+                printf 'd\t%s\n' "$r"
+            elif [ -f "$p" ] && [ ! -L "$p" ]; then
+                sz=$(wc -c < "$p" | tr -d ' ')
+                sh=$(sha256_file "$p")
+                printf 'f\t%s\t%s\t%s\n' "$sz" "$sh" "$r"
+            fi
+        done
+    ) > "$dev_manifest_tmp" || { rm -f -- "$dev_manifest_tmp"; return 1; }
+    dev_manifest_digest=$(sha256_file "$dev_manifest_tmp")
+    rm -f -- "$dev_manifest_tmp"
+    printf '%s\n' "$dev_manifest_digest"
+}
+
+dev_entry_manifest_text() {
+    printf 'devbuild-store-schema\t%s\n' "$dev_schema"
+    printf 'identity\t%s\n' "$1"
+    printf 'stage3_bytes\t%s\n' "$dev_expected_stage3_bytes"
+    printf 'stage3_sha256\t%s\n' "$dev_expected_stage3_sha256"
+    printf 'stage4_bytes\t%s\n' "$dev_expected_stage4_bytes"
+    printf 'stage4_sha256\t%s\n' "$dev_expected_stage4_sha256"
+    printf 'std_store_manifest_sha256\t%s\n' "$dev_expected_std_manifest_sha256"
+    printf 'std_store_sysroot_k2_bytes\t%s\n' "$dev_expected_std_sysroot_bytes"
+    printf 'std_store_sysroot_k2_sha256\t%s\n' "$dev_expected_std_sysroot_sha256"
+}
+
+dev_reject() {
+    printf 'dev-store: REJECT identity=%s entry=%s: %s\n' "$dev_verify_id" "$dev_verify_entry_path" "$*" >> "$log"
+}
+
+dev_check_stored_file() { # path bytes sha label
+    dev_cf_path=$1
+    dev_cf_bytes=$2
+    dev_cf_sha=$3
+    dev_cf_label=$4
+    if [ ! -f "$dev_cf_path" ] || [ -L "$dev_cf_path" ]; then
+        dev_reject "$dev_cf_label is missing or a symlink"
+        return 1
+    fi
+    dev_cf_actual_bytes=$(wc -c < "$dev_cf_path" | tr -d ' ')
+    if [ "$dev_cf_actual_bytes" != "$dev_cf_bytes" ]; then
+        dev_reject "$dev_cf_label bytes $dev_cf_actual_bytes != expected $dev_cf_bytes"
+        return 1
+    fi
+    dev_cf_actual_sha=$(sha256_file "$dev_cf_path")
+    if [ "$dev_cf_actual_sha" != "$dev_cf_sha" ]; then
+        dev_reject "$dev_cf_label sha256 $dev_cf_actual_sha != expected $dev_cf_sha"
+        return 1
+    fi
+    return 0
+}
+
+dev_verify_entry() { # entry id
+    dev_verify_entry_path=$1
+    dev_verify_id=$2
+    if [ ! -d "$dev_verify_entry_path" ] || [ -L "$dev_verify_entry_path" ]; then
+        dev_reject 'entry directory is missing or a symlink'
+        return 1
+    fi
+    dev_top=$(cd "$dev_verify_entry_path" || exit 1; for dev_child in * .[!.]* ..?*; do
+        [ -e "$dev_child" ] || [ -L "$dev_child" ] || continue
+        printf '%s\n' "$dev_child"
+    done | LC_ALL=C sort | tr '\n' ' ')
+    if [ "$dev_top" != 'manifest.tsv stage4 std-store ' ]; then
+        dev_reject "unexpected top-level entries: $dev_top"
+        return 1
+    fi
+    if [ ! -x "$dev_verify_entry_path/stage4" ]; then
+        dev_reject 'stage4 is not executable'
+        return 1
+    fi
+    dev_check_stored_file "$dev_verify_entry_path/stage4" "$dev_expected_stage4_bytes" "$dev_expected_stage4_sha256" stage4 || return 1
+    if [ ! -d "$dev_verify_entry_path/std-store" ] || [ -L "$dev_verify_entry_path/std-store" ]; then
+        dev_reject 'std-store directory is missing or a symlink'
+        return 1
+    fi
+    dev_check_stored_file "$dev_verify_entry_path/std-store/sysroot.k2" "$dev_expected_std_sysroot_bytes" "$dev_expected_std_sysroot_sha256" std-store/sysroot.k2 || return 1
+    dev_std_manifest=$(dev_tree_manifest_digest "$dev_verify_entry_path/std-store") || {
+        dev_reject 'std-store contains symlinks or unsupported entries'
+        return 1
+    }
+    if [ "$dev_std_manifest" != "$dev_expected_std_manifest_sha256" ]; then
+        dev_reject "std-store manifest sha256 $dev_std_manifest != expected $dev_expected_std_manifest_sha256"
+        return 1
+    fi
+    if [ ! -f "$dev_verify_entry_path/manifest.tsv" ] || [ -L "$dev_verify_entry_path/manifest.tsv" ]; then
+        dev_reject 'manifest.tsv is missing or a symlink'
+        return 1
+    fi
+    dev_expected_manifest=$(dev_entry_manifest_text "$dev_verify_id")
+    dev_stored_manifest=$(cat "$dev_verify_entry_path/manifest.tsv")
+    if [ "$dev_stored_manifest" != "$dev_expected_manifest" ]; then
+        dev_reject 'manifest.tsv does not match the current identity and expected digests'
+        return 1
+    fi
+    dev_writable=$(find "$dev_verify_entry_path" \( -perm -0200 -o -perm -0020 -o -perm -0002 \) -print 2>/dev/null | head -n 1)
+    if [ -n "$dev_writable" ]; then
+        dev_reject "store entry is writable at $dev_writable"
+        return 1
+    fi
+    printf 'dev-store: verify-ok identity=%s entry=%s\n' "$dev_verify_id" "$dev_verify_entry_path" >> "$log"
+    return 0
+}
+
+dev_verify_chain_outputs() {
+    dev_chain_bad=
+    if [ ! -f "$chain/stage3" ] || [ -L "$chain/stage3" ]; then
+        dev_chain_bad="stage3 missing or symlink"
+    elif [ "$(wc -c < "$chain/stage3" | tr -d ' ')" != "$dev_expected_stage3_bytes" ]; then
+        dev_chain_bad="stage3 bytes $(wc -c < "$chain/stage3" | tr -d ' ') != expected $dev_expected_stage3_bytes"
+    elif [ "$(sha256_file "$chain/stage3")" != "$dev_expected_stage3_sha256" ]; then
+        dev_chain_bad="stage3 sha256 $(sha256_file "$chain/stage3") != expected $dev_expected_stage3_sha256"
+    elif [ ! -x "$chain/stage4" ] || [ -L "$chain/stage4" ]; then
+        dev_chain_bad="stage4 missing, symlinked or not executable"
+    elif [ "$(wc -c < "$chain/stage4" | tr -d ' ')" != "$dev_expected_stage4_bytes" ]; then
+        dev_chain_bad="stage4 bytes $(wc -c < "$chain/stage4" | tr -d ' ') != expected $dev_expected_stage4_bytes"
+    elif [ "$(sha256_file "$chain/stage4")" != "$dev_expected_stage4_sha256" ]; then
+        dev_chain_bad="stage4 sha256 $(sha256_file "$chain/stage4") != expected $dev_expected_stage4_sha256"
+    elif [ ! -f "$chain/std-store-stage3/sysroot.k2" ] || [ -L "$chain/std-store-stage3/sysroot.k2" ]; then
+        dev_chain_bad="stage3 std-store sysroot.k2 missing or symlink"
+    elif [ "$(wc -c < "$chain/std-store-stage3/sysroot.k2" | tr -d ' ')" != "$dev_expected_std_sysroot_bytes" ]; then
+        dev_chain_bad="stage3 std-store sysroot.k2 bytes $(wc -c < "$chain/std-store-stage3/sysroot.k2" | tr -d ' ') != expected $dev_expected_std_sysroot_bytes"
+    elif [ "$(sha256_file "$chain/std-store-stage3/sysroot.k2")" != "$dev_expected_std_sysroot_sha256" ]; then
+        dev_chain_bad="stage3 std-store sysroot.k2 sha256 $(sha256_file "$chain/std-store-stage3/sysroot.k2") != expected $dev_expected_std_sysroot_sha256"
+    else
+        dev_chain_std_manifest=$(dev_tree_manifest_digest "$chain/std-store-stage3") || dev_chain_std_manifest=invalid
+        if [ "$dev_chain_std_manifest" != "$dev_expected_std_manifest_sha256" ]; then
+            dev_chain_bad="stage3 std-store manifest sha256 $dev_chain_std_manifest != expected $dev_expected_std_manifest_sha256"
+        fi
+    fi
+    if [ -n "$dev_chain_bad" ]; then
+        printf 'dev-store: REFUSE SEAL identity=%s: %s\n' "$dev_identity_hash" "$dev_chain_bad" >> "$log"
+        printf 'dev-store: REFUSE SEAL: %s\n' "$dev_chain_bad" >&2
+        return 1
+    fi
+    printf 'dev-seal-input\tstage3\t%s\t%s\n' "$dev_expected_stage3_bytes" "$dev_expected_stage3_sha256" >> "$log"
+    printf 'dev-seal-input\tstage4\t%s\t%s\n' "$dev_expected_stage4_bytes" "$dev_expected_stage4_sha256" >> "$log"
+    printf 'dev-seal-input\tstd-store-manifest\t%s\n' "$dev_expected_std_manifest_sha256" >> "$log"
+    printf 'dev-seal-input\tstd-store-sysroot.k2\t%s\t%s\n' "$dev_expected_std_sysroot_bytes" "$dev_expected_std_sysroot_sha256" >> "$log"
+    return 0
+}
+
+dev_cleanup() {
+    if [ -n "${dev_stage_dir:-}" ] && [ -d "$dev_stage_dir" ]; then
+        chmod -R u+w "$dev_stage_dir" 2>/dev/null || true
+        rm -rf -- "$dev_stage_dir" 2>/dev/null || true
+    fi
+    if [ -n "${dev_lock_dir:-}" ] && [ -d "$dev_lock_dir" ]; then
+        rm -rf -- "$dev_lock_dir" 2>/dev/null || true
+    fi
+}
+
+dev_lock() {
+    if [ -L "$dev_store" ]; then
+        die "dev-store: refusing symlinked store root: $dev_store"
+    fi
+    mkdir -p -- "$dev_store/entries" "$dev_store/locks" "$dev_store/identities" ||
+        die "dev-store: cannot create store directories under $dev_store"
+    for dev_dir in entries locks identities; do
+        [ ! -L "$dev_store/$dev_dir" ] || die "dev-store: refusing symlinked store directory: $dev_store/$dev_dir"
+    done
+    dev_lock_dir=$dev_store/locks/populate.lock
+    dev_lock_wait=0
+    while ! mkdir -- "$dev_lock_dir" 2>/dev/null; do
+        dev_lock_owner=
+        if [ -f "$dev_lock_dir/pid" ]; then
+            dev_lock_owner=$(cat "$dev_lock_dir/pid" 2>/dev/null || true)
+        fi
+        if [ -n "$dev_lock_owner" ] && ! kill -0 "$dev_lock_owner" 2>/dev/null; then
+            rm -rf -- "$dev_lock_dir" 2>/dev/null || true
+            continue
+        fi
+        if [ "$dev_lock_wait" -ge 1800 ]; then
+            die "dev-store: timed out waiting for populate lock $dev_lock_dir"
+        fi
+        sleep 1
+        dev_lock_wait=$((dev_lock_wait + 1))
+    done
+    printf '%s\n' "$$" > "$dev_lock_dir/pid"
+    printf 'dev-store: acquired populate lock %s\n' "$dev_lock_dir" >> "$log"
+}
+
+dev_unlock() {
+    if [ -n "${dev_lock_dir:-}" ] && [ -d "$dev_lock_dir" ]; then
+        rm -rf -- "$dev_lock_dir" 2>/dev/null || true
+    fi
+    dev_lock_dir=
+}
+
+dev_run_chain_step() {
+    dev_step_name=$1
+    dev_step_started=$(date +%s)
+    dev_step_rc=0
+    env TRANSFUSION_CHAIN="$chain" TRANSFUSION_CACHE="$cache" TRANSFUSION_TMP="$tmp" \
+        sh "$root/scripts/bootstrap-chain.sh" "$dev_step_name" \
+        > "$log_dir/dev-chain-$dev_step_name.log" 2>&1 || dev_step_rc=$?
+    dev_step_elapsed=$(( $(date +%s) - dev_step_started ))
+    printf 'dev-chain-step\t%s\trc=%s\telapsed=%ss\n' "$dev_step_name" "$dev_step_rc" "$dev_step_elapsed" >> "$log"
+    say "dev-chain: $dev_step_name rc=$dev_step_rc elapsed=${dev_step_elapsed}s"
+    if [ "$dev_step_rc" -ne 0 ]; then
+        tail -n 40 "$log_dir/dev-chain-$dev_step_name.log" >&2 || true
+        die "dev-chain step $dev_step_name failed (rc=$dev_step_rc)"
+    fi
+}
+
+dev_seal_entry() {
+    dev_seal_id=$1
+    mkdir -p -- "$dev_store/entries" "$dev_store/identities" ||
+        die "dev-store: cannot create store directories under $dev_store"
+    dev_stage_dir=$dev_store/entries/.seal.$dev_seal_id.$$
+    rm -rf -- "$dev_stage_dir"
+    mkdir -p -- "$dev_stage_dir/std-store" || die "dev-store: cannot create staging directory $dev_stage_dir"
+    cp "$chain/stage4" "$dev_stage_dir/stage4" || die "dev-store: cannot stage stage4"
+    cp -R "$chain/std-store-stage3/." "$dev_stage_dir/std-store/" || die "dev-store: cannot stage std-store"
+    dev_entry_manifest_text "$dev_seal_id" > "$dev_stage_dir/manifest.tsv" || die "dev-store: cannot write entry manifest"
+    chmod 555 "$dev_stage_dir/stage4" || die "dev-store: cannot seal stage4 permissions"
+    chmod 444 "$dev_stage_dir/manifest.tsv" || die "dev-store: cannot seal manifest permissions"
+    find "$dev_stage_dir/std-store" -type d -exec chmod 555 {} + || die "dev-store: cannot seal std-store directory permissions"
+    find "$dev_stage_dir/std-store" -type f -exec chmod 444 {} + || die "dev-store: cannot seal std-store file permissions"
+    chmod 555 "$dev_stage_dir" || die "dev-store: cannot seal entry directory permissions"
+    dev_verify_entry "$dev_stage_dir" "$dev_seal_id" || die "dev-store: staged entry failed verification; refusing to publish"
+    dev_target=$dev_store/entries/$dev_seal_id
+    if [ -e "$dev_target" ] || [ -L "$dev_target" ]; then
+        chmod -R u+w "$dev_target" 2>/dev/null || true
+        rm -rf -- "$dev_target" || die "dev-store: cannot replace invalid entry $dev_target"
+    fi
+    mv "$dev_stage_dir" "$dev_target" || die "dev-store: cannot publish entry $dev_target"
+    dev_stage_dir=
+    dev_verify_entry "$dev_target" "$dev_seal_id" || die "dev-store: published entry failed verification: $dev_target"
+    dev_identity_record=$dev_store/identities/$dev_seal_id.tsv
+    cat "$dev_identity_file" > "$dev_identity_record.tmp.$$" || die "dev-store: cannot write identity record"
+    chmod 444 "$dev_identity_record.tmp.$$"
+    rm -f -- "$dev_identity_record" 2>/dev/null || true
+    mv "$dev_identity_record.tmp.$$" "$dev_identity_record" || die "dev-store: cannot publish identity record"
+    printf 'dev-seal\tidentity\t%s\n' "$dev_seal_id" >> "$log"
+    printf 'dev-seal\tentry\t%s\n' "$dev_target" >> "$log"
+    printf 'dev-seal\tstage4\t%s\t%s\n' "$dev_expected_stage4_bytes" "$dev_expected_stage4_sha256" >> "$log"
+    printf 'dev-seal\tstd-store-manifest\t%s\n' "$dev_expected_std_manifest_sha256" >> "$log"
+    printf 'dev-seal\tstd-store-sysroot.k2\t%s\t%s\n' "$dev_expected_std_sysroot_bytes" "$dev_expected_std_sysroot_sha256" >> "$log"
+    printf 'dev-seal\tidentity-record\t%s\n' "$dev_identity_record" >> "$log"
+}
+
+dev_populate() {
+    dev_lock
+    dev_entry=$dev_store/entries/$dev_identity_hash
+    if dev_verify_entry "$dev_entry" "$dev_identity_hash"; then
+        printf 'dev-populate\tsealed-by-other-lane\t%s\n' "$dev_entry" >> "$log"
+        say "dev-populate: another lane sealed $dev_entry while waiting for the lock"
+        dev_unlock
+        return 0
+    fi
+    dev_chain_started=$(date +%s)
+    for dev_step in seed-extract closure-ws load stage1-build stage1-check stage1-std-store \
+        stage2-gate stage2-check stage2-check-fresh stage3-build stage3-std-store \
+        stage4-build reproduce; do
+        dev_run_chain_step "$dev_step"
+    done
+    dev_chain_elapsed=$(( $(date +%s) - dev_chain_started ))
+    printf 'dev-chain\ttotal_elapsed=%ss\n' "$dev_chain_elapsed" >> "$log"
+    say "dev-populate: full chain finished in ${dev_chain_elapsed}s; verifying artifacts for sealing"
+    dev_verify_chain_outputs || die 'dev-store: chain artifacts do not match pinned expected digests; refusing to seal'
+    dev_seal_started=$(date +%s)
+    dev_seal_entry "$dev_identity_hash"
+    dev_seal_elapsed=$(( $(date +%s) - dev_seal_started ))
+    printf 'dev-seal\ttotal_elapsed=%ss\n' "$dev_seal_elapsed" >> "$log"
+    say "dev-populate: sealed verified artifacts in ${dev_seal_elapsed}s"
+    dev_unlock
+}
+
+apps_build_with() { # compiler std_store
+    apps_compiler=$1
+    apps_std_store=$2
+    [ -x "$apps_compiler" ] || die "app compiler missing at $apps_compiler"
+    [ -f "$apps_std_store/sysroot.k2" ] || die "app std-store has no sysroot.k2 at $apps_std_store"
+    rm -rf -- "$chain/apps-ws" "$chain/out" "$chain/db-apps"
+    mkdir -p -- "$chain/apps-ws" "$chain/out"
+    cp -R "$root/apps/bxsh" "$chain/apps-ws/bxsh"
+    cp -R "$root/apps/bxsht" "$chain/apps-ws/bxsht"
+    printf 'Workspace { members: ["bxsh", "bxsht"] }\n' > "$chain/apps-ws/workspace.blood"
+    note "$log" shasum -a 256 "$root/apps/bxsh/package.blood" "$root/apps/bxsht/package.blood"
+    run_logged "$log" "$chain/apps-ws" env BLOOD_STD_STORE="$apps_std_store" BLOOD_OBJ_CACHE=0 \
+        "$apps_compiler" --db "$chain/db-apps" --json build bxsh.main -o "$chain/out/xsh"
+    jq -e '.ok == true and .route == "query-v2"' "$log.out" >/dev/null ||
+        die "xsh build JSON is not an ok query-v2 receipt"
+    run_logged "$log" "$chain/apps-ws" env BLOOD_STD_STORE="$apps_std_store" BLOOD_OBJ_CACHE=0 \
+        "$apps_compiler" --db "$chain/db-apps" --json build bxsht.main -o "$chain/out/xsht"
+    jq -e '.ok == true and .route == "query-v2"' "$log.out" >/dev/null ||
+        die "xsht build JSON is not an ok query-v2 receipt"
+    [ -x "$chain/out/xsh" ] || die "app binary missing at $chain/out/xsh"
+    [ -x "$chain/out/xsht" ] || die "app binary missing at $chain/out/xsht"
+    artifacts "$log" "$chain/out/xsh" "$chain/out/xsht"
+    note "$log" python3 "$root/scripts/macho-content.py" "$chain/out/xsh" "$chain/out/xsht"
+    note "$log" sh "$root/scripts/bootstrap-macho.sh" "$chain/out/xsh" "$chain/out/xsht"
+    printf 'app\tout/xsh\t%s\t%s\n' "$(wc -c < "$chain/out/xsh" | tr -d ' ')" "$(sha256_file "$chain/out/xsh")" >> "$log"
+    printf 'app\tout/xsht\t%s\t%s\n' "$(wc -c < "$chain/out/xsht" | tr -d ' ')" "$(sha256_file "$chain/out/xsht")" >> "$log"
 }
 
 seed_archive() {
@@ -279,25 +712,62 @@ case "$step" in
         # the sealed stage3 std-store, exactly like an out-of-tree consumer mounts its store.
         [ -x "$chain/stage4" ] || die "stage4 compiler missing at $chain/stage4"
         [ -f "$chain/std-store-stage3/sysroot.k2" ] || die "stage3 std-store has no sysroot.k2"
-        rm -rf -- "$chain/apps-ws" "$chain/out" "$chain/db-apps"
-        mkdir -p -- "$chain/apps-ws" "$chain/out"
-        cp -R "$root/apps/bxsh" "$chain/apps-ws/bxsh"
-        cp -R "$root/apps/bxsht" "$chain/apps-ws/bxsht"
-        printf 'Workspace { members: ["bxsh", "bxsht"] }\n' > "$chain/apps-ws/workspace.blood"
-        note "$log" shasum -a 256 "$root/apps/bxsh/package.blood" "$root/apps/bxsht/package.blood"
-        run_logged "$log" "$chain/apps-ws" env BLOOD_STD_STORE="$chain/std-store-stage3" BLOOD_OBJ_CACHE=0 \
-            "$chain/stage4" --db "$chain/db-apps" --json build bxsh.main -o "$chain/out/xsh"
-        jq -e '.ok == true and .route == "query-v2"' "$log.out" >/dev/null ||
-            die "xsh build JSON is not an ok query-v2 receipt"
-        run_logged "$log" "$chain/apps-ws" env BLOOD_STD_STORE="$chain/std-store-stage3" BLOOD_OBJ_CACHE=0 \
-            "$chain/stage4" --db "$chain/db-apps" --json build bxsht.main -o "$chain/out/xsht"
-        jq -e '.ok == true and .route == "query-v2"' "$log.out" >/dev/null ||
-            die "xsht build JSON is not an ok query-v2 receipt"
-        [ -x "$chain/out/xsh" ] || die "app binary missing at $chain/out/xsh"
-        [ -x "$chain/out/xsht" ] || die "app binary missing at $chain/out/xsht"
-        artifacts "$log" "$chain/out/xsh" "$chain/out/xsht"
-        note "$log" python3 "$root/scripts/macho-content.py" "$chain/out/xsh" "$chain/out/xsht"
-        note "$log" sh "$root/scripts/bootstrap-macho.sh" "$chain/out/xsh" "$chain/out/xsht"
+        apps_build_with "$chain/stage4" "$chain/std-store-stage3"
+        ;;
+    dev-apps-build)
+        # TRF-38 fast path: verify the content-addressed dev store entry for the current
+        # identity; on a miss or failed verification run the full chain and seal a verified
+        # immutable entry, then build the apps from the verified store artifacts. Per-worktree
+        # outputs stay in .work/chain (apps workspace, db and out/xsh, out/xsht).
+        dev_started=$(date +%s)
+        trap 'dev_cleanup' 0
+        trap 'dev_cleanup; exit 129' HUP
+        trap 'dev_cleanup; exit 130' INT
+        trap 'dev_cleanup; exit 131' QUIT
+        trap 'dev_cleanup; exit 143' TERM
+        dev_store=$(dev_store_dir)
+        dev_identity_compute
+        dev_entry=$dev_store/entries/$dev_identity_hash
+        printf 'dev-store\t%s\n' "$dev_store" >> "$log"
+        printf 'dev-identity\t%s\n' "$dev_identity_hash" >> "$log"
+        while IFS= read -r dev_id_line; do
+            printf 'identity-input\t%s\n' "$dev_id_line" >> "$log"
+        done < "$dev_identity_file"
+        say "dev-apps-build: store $dev_store identity $dev_identity_hash"
+        if dev_verify_entry "$dev_entry" "$dev_identity_hash"; then
+            printf 'dev-store\tHIT\t%s\n' "$dev_entry" >> "$log"
+            say "dev-apps-build: verified store HIT $dev_entry"
+        else
+            printf 'dev-store\tMISS-OR-INVALID\t%s\n' "$dev_entry" >> "$log"
+            say "dev-apps-build: store miss or verification failure; full chain fallback"
+            dev_populate
+            dev_entry=$dev_store/entries/$dev_identity_hash
+            if ! dev_verify_entry "$dev_entry" "$dev_identity_hash"; then
+                die "dev-store: entry failed verification after sealing: $dev_entry"
+            fi
+        fi
+        apps_build_with "$dev_entry/stage4" "$dev_entry/std-store"
+        dev_total_elapsed=$(( $(date +%s) - dev_started ))
+        printf 'dev-apps-build\ttotal_elapsed=%ss\n' "$dev_total_elapsed" >> "$log"
+        say "dev-apps-build: total elapsed ${dev_total_elapsed}s"
+        ;;
+    dev-store-check)
+        dev_store=$(dev_store_dir)
+        dev_identity_compute
+        dev_entry=$dev_store/entries/$dev_identity_hash
+        printf 'dev-store\t%s\n' "$dev_store" >> "$log"
+        printf 'dev-identity\t%s\n' "$dev_identity_hash" >> "$log"
+        while IFS= read -r dev_id_line; do
+            printf 'identity-input\t%s\n' "$dev_id_line" >> "$log"
+        done < "$dev_identity_file"
+        if dev_verify_entry "$dev_entry" "$dev_identity_hash"; then
+            printf 'dev-store-check\tOK\t%s\n' "$dev_entry" >> "$log"
+            printf 'dev-store-check: OK identity=%s entry=%s\n' "$dev_identity_hash" "$dev_entry"
+        else
+            printf 'dev-store-check\tREJECTED\t%s\n' "$dev_entry" >> "$log"
+            printf 'dev-store-check: REJECTED identity=%s entry=%s (see %s)\n' "$dev_identity_hash" "$dev_entry" "$log" >&2
+            exit 1
+        fi
         ;;
     *)
         die "unknown step: $step"
