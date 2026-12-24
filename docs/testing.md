@@ -57,6 +57,21 @@ live in the ignored reference build directory:
 REF=.work/oracle/reference/src/target/aarch64-apple-darwin/verification
 ```
 
+Reference rebuilds must use `RUSTC_WRAPPER=""` on this host so
+`xsh-test-helper` matches the pinned digest (`cfac5478…`, 517872 B); the ambient
+Cargo `rustc-wrapper = kache` produced a non-pinned helper (`165b2ac3…`) in the
+T06 review. See `receipts/oracle/build/README.md`. `verify` and `self-test`
+record a non-fatal `reference-helper-digest-mismatch` warning in the receipt
+when the helper beside `--reference-dir` differs from the pin.
+
+`--scratch` is resolved to an absolute path at entry (`observe`, `verify`,
+`record-reference`, `self-test`), so a relative path never creates scratch
+inside a staged program tree. When staging new receipts, pass
+`--sanitize-receipts` to `record-reference`, `verify`, `verify-source` or
+`self-test`: `runtime.run_dir` becomes `<run>` (the placeholder already used by
+`observation.environment`), worktree/home/scratch paths become
+`<WT>`/`<HOME>`/`<scratch>`, and observation hashes are unchanged.
+
 Pins and provenance checks:
 
 ```sh
@@ -366,8 +381,10 @@ Envelope around an observation:
 - `schema`, `case`, `role`, `kind`
 - `observation`: the above object
 - `raw_sha256`: SHA-256 of the canonical JSON of `observation` (exact)
-- `runtime`: run directory (relative/absolute), start timestamp, pid/pgid,
-  duration, cleanup status, host summary
+- `runtime`: run directory, start timestamp, pid/pgid, duration, cleanup status,
+  host summary. With `--sanitize-receipts`, `runtime.run_dir` is staged as
+  `<run>` (the same placeholder `observation.environment` uses); historical
+  receipts staged before that option remain unchanged
 
 `reference-set.json` stores each case's `raw_sha256`, `stable_sha256`,
 observation and receipt path. `stable_sha256` covers the comparison core
@@ -375,7 +392,11 @@ observation and receipt path. `stable_sha256` covers the comparison core
 digest, `fs`, `effects`, `sentinel`); for `xsht-test` only, the stdout
 comparison key is the time-normalized test report. Reference drift is
 checked against `stable_sha256`, so the measured test-runner wall time does
-not create false drift, while the exact raw bytes remain recorded.
+not create false drift, while the exact raw bytes remain recorded. For
+`xsht-test`, `raw_sha256` in `reference-set.json` is informational: raw stdout
+includes the per-run elapsed token (observed `3ms` committed and `1ms` on
+replay), while stdout comparison uses the normalized hash (`db2e4066…`) and
+drift is gated on `stable_sha256` (`499632c3…`).
 
 ### `transfusion.oracle.reference-build/v1`
 
@@ -485,6 +506,16 @@ Self-test writes `receipts/oracle/self-test/self-test-summary.json`; its
 `all_expected` field is true only when positive passed and every negative
 control produced its required red label, including PATH selection and nested
 sentinel evidence.
+
+`sh scripts/oracle-relative-scratch-check.sh` is the regression check for
+delivery finding F1: it runs `verify` and `self-test` with relative `--scratch`
+paths, asserts `pass: true` / `{"match": 7}` and `all_expected: true`, checks
+`runtime.run_dir == "<run>"` and that the observed `fs` snapshot is unpolluted,
+and scans the staged receipts (`verify.json`, case/path receipts and
+`self-test` outputs, not generated scratch wrappers) for absolute host paths.
+It takes an optional reference and candidate directory (defaults probe
+`.work/oracle/reference/...` then `.work/xsh-ref/...`; candidate defaults to
+`.work/chain/out` and falls back to the reference directory for self-match).
 
 ## Donor bridge and policy
 
