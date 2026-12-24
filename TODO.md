@@ -1,16 +1,7 @@
 Prefix: TRF
-Next: 37
+Next: 39
 
 Transfusion campaign backlog (macOS arm64 pass, 2026-12-22). Tickets mirror docs/roadmap.md; the roadmap owns gate definitions. Every gate claim is scoped to macOS arm64; Linux qualification is deferred.
-
-### TRF-9 · P1 · T06 native toolchain and app relocation, external sentinel, standalone consumer, independent B1/S1 review
-
-- **Area:** Campaign T06
-- **Where:** scripts/, docs/, receipts/T06/
-- **Problem:** The T06 milestone gate has not been evidenced: stable native compiler, real S1 witness, failure controls and isolated build must all be shown before increasing lanes. The successful B1 compiler chain lives only in disposable .work/b1 scratch, the reproducible bootstrap task is not wired into Buildlib, and the 77 failed / 299 host-blocked / 11 timed-out reference dispositions have not been classified (sandbox-induced failures must not become required BXSH behavior).
-- **Recommendation:** Make the successful compiler chain reproducible from a clean checkout through the canonical Buildlib task entrypoint (a real build.xsh task replacing scratch-only execution; no new build system) and prove it there. Classify the 77 failed, 299 host-blocked and 11 timed-out pinned-reference dispositions (sweep and native), preserving the original receipts; improve the qualification environment where the reference failure is environmental and independently review the affected dispositions before promoting the first compatibility ratchet, so sandbox/process-list/setid/xcrun-cache denials are never enshrined as language contracts BXSH must reproduce. Relocate the native toolchain and apps, prove the external compiler sentinel and a standalone consumer build/run, then commission an independent fresh-context review of B1 and S1 evidence (including failure controls and isolated build). Record exact evidence and reconcile blocked or parked tickets before opening the next gate.
-- **Fix with:** review
-- **Effort:** L
 
 ### TRF-30 · P1 · D10/S2 first unchanged Buildlib CI-filter operation on macOS arm64
 
@@ -22,6 +13,15 @@ Transfusion campaign backlog (macOS arm64 pass, 2026-12-22). Tickets mirror docs
 - **Effort:** L
 - **Blocked by:** TRF-23, TRF-27
 
+### TRF-38 · P1 · Dev-build fast path: reuse verified immutable compiler and std-store keyed by input digests
+
+- **Area:** Campaign build
+- **Where:** build.xsh, scripts/bootstrap-chain.sh, docs/, receipts/
+- **Problem:** Every apps/build replays the full seed→stage4 compiler chain (~11 min, ~14 GiB scratch) even when Blood inputs and the locked toolchain are unchanged, so each implementation iteration and each parallel lane pays qualification cost. Principal review (2026-12-24, P1) requires separating ordinary development builds from compiler qualification.
+- **Recommendation:** Make ordinary app builds reuse a verified, immutable stage4 compiler and sealed std-store from a content-addressed store whose identity hashes the pinned Blood source snapshot, seed/toolchain locks, chain scripts and expected compiler/std-store digests. Verify stored artifact digests before every use; on missing or mismatched store, or when identity inputs change, fall back to the full chain and seal the verified artifacts. Keep bootstrap/build as the explicit full-chain qualification path that never reads the dev store. Prove: first apps build populates the store, a second apps build runs in seconds and produces identical xsh/xsht digests, identity changes when a Blood input/lock/script changes, tampered or missing store entries are rejected and rebuilt, and the full-chain qualification task remains green. Document the store location and environment overrides; macOS arm64 only.
+- **Fix with:** architect
+- **Effort:** L
+
 ### TRF-10 · P2 · L10 collections, bytes, numeric, Unicode, time and hashes (macOS arm64)
 
 - **Area:** Campaign L10
@@ -30,7 +30,6 @@ Transfusion campaign backlog (macOS arm64 pass, 2026-12-22). Tickets mirror docs
 - **Recommendation:** Port the smallest tested vertical contracts needed by BXSH and early consumers, using Blood donors where they meet the contract and known-answer tests; do not qualify unrelated packages.
 - **Fix with:** reference-parity
 - **Effort:** L
-- **Blocked by:** TRF-9
 
 ### TRF-11 · P2 · L11 rooted fs, transfer, metadata, walking and atomic publication (macOS arm64)
 
@@ -40,7 +39,6 @@ Transfusion campaign backlog (macOS arm64 pass, 2026-12-22). Tickets mirror docs
 - **Recommendation:** Implement and test the rooted fs contracts, metadata and transfer semantics, walking, atomic publication and confinement with deterministic fixtures and negative controls.
 - **Fix with:** reference-parity
 - **Effort:** L
-- **Blocked by:** TRF-9
 
 ### TRF-12 · P2 · L12 process argv/status, supervision, pipes, timeouts and cancellation (macOS arm64)
 
@@ -50,7 +48,6 @@ Transfusion campaign backlog (macOS arm64 pass, 2026-12-22). Tickets mirror docs
 - **Recommendation:** Implement process argv/status, supervision, pipes, timeouts and cancellation contracts with native macOS tests, including cleanup and negative controls.
 - **Fix with:** reference-parity
 - **Effort:** L
-- **Blocked by:** TRF-9
 
 ### TRF-13 · P2 · L13a JSON/INI/regex subset required for the early fleet consumer
 
@@ -130,7 +127,7 @@ Transfusion campaign backlog (macOS arm64 pass, 2026-12-22). Tickets mirror docs
 - **Recommendation:** Implement the tree-to-IR path from the first vertical slice; add semantic families against pinned Rust XSH behavior with paired cases and controls; do not maintain a second interpreter.
 - **Fix with:** reference-parity
 - **Effort:** L
-- **Blocked by:** TRF-9, TRF-10
+- **Blocked by:** TRF-10
 
 ### TRF-22 · P2 · X11 remaining pure language/runtime: closures, matches, streams, defer, tests, lifecycle
 
@@ -190,7 +187,6 @@ Transfusion campaign backlog (macOS arm64 pass, 2026-12-22). Tickets mirror docs
 - **Recommendation:** Implement xsht check/test/api discovery basics pinned to the frozen target, matching Rust xsht observable streams and status.
 - **Fix with:** reference-parity
 - **Effort:** L
-- **Blocked by:** TRF-9
 
 ### TRF-28 · P2 · X15b all remaining target-pinned tool/embedding contracts
 
@@ -210,7 +206,7 @@ Transfusion campaign backlog (macOS arm64 pass, 2026-12-22). Tickets mirror docs
 - **Recommendation:** Complete required parity and unchanged Buildlib/Repomod operations, with no unexplained discrepancies or unsupported required cases, nonzero suite, no missing/extra IDs, all required capabilities measured or explicitly scoped, native artifact checks, isolated unpacked runs and exact green CI. Qualify the tested exact revision on macOS arm64 only.
 - **Fix with:** reference-parity
 - **Effort:** L
-- **Blocked by:** TRF-9, TRF-22, TRF-24, TRF-25, TRF-26, TRF-28, TRF-29, TRF-30
+- **Blocked by:** TRF-22, TRF-24, TRF-25, TRF-26, TRF-28, TRF-29, TRF-30
 
 ### TRF-32 · P2 · P10 startup/preparation/runtime attribution and matched benchmarks
 
@@ -220,6 +216,15 @@ Transfusion campaign backlog (macOS arm64 pass, 2026-12-22). Tickets mirror docs
 - **Recommendation:** Establish cold/warm wall/CPU, peak RSS, allocations, artifact size and p50/p95 from raw alternating samples on an isolated native host against Rust XSH at compatible pins; attribute preparation stages before optimizing stable kernels; compare cache-disabled results and record no-regression evidence.
 - **Fix with:** make-it-fast
 - **Effort:** L
+
+### TRF-37 · P2 · T06 review follow-ups: oracle relative scratch, canonical replay receipt, RUSTC_WRAPPER and receipt hygiene
+
+- **Area:** Campaign T06
+- **Where:** scripts/oracle.py, scripts/reference-recheck.py, receipts/, docs/
+- **Problem:** Independent T06 review (PASS WITH FINDINGS) found non-blocking tooling and receipt-hygiene defects: F1 oracle.py accepts a relative --scratch and pollutes the observed filesystem (false invalid-reference/self-test failure); F2 committed S1/T06 receipts lack the canonical stage4-binary differential replay (now in receipts/T06-review/evidence); F3 S1 README timing note is stale and raw hash is informational; F4 ambient RUSTC_WRAPPER changes the xsh-test-helper rebuild digest; F5 classification heuristic notes/timeout delta; F6 committed receipts retain absolute home paths and T06 README sanitization wording overstates.
+- **Recommendation:** Fix F1 with an absolute-path normalization at the single scratch entry point plus a relative-scratch regression test; commit a sanitized canonical stage4 replay receipt referenced from S1/T06 READMEs (F2); correct S1 README timing note and mark raw_sha256 informational for xsht-test cases (F3); document RUSTC_WRAPPER="" and add an optional helper-digest preflight (F4); record fixture reasons, fix the atime wording, make the failed-rerun host-limit branch strict with a negative control, and note the 60s→120s timeout delta (F5); sanitize new receipts and state exactly what was sanitized in T06 README without rewriting historical evidence unless explicitly verified (F6). Keep frozen compatibility receipts and pins unchanged.
+- **Fix with:** root-cause
+- **Effort:** M
 
 ### TRF-19 · P3 · L17a terminal/PTY and identity contracts (Linux/ELF parts deferred)
 
