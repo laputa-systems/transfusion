@@ -1,0 +1,6 @@
+print "héllo"
+print "a\té"
+print "\\é"
+print f"xé{1 + 1}"
+print f"\\é{1 + 1}"
+print "\\"
