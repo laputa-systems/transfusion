@@ -24,6 +24,7 @@ Subcommands:
 """
 
 import argparse
+import gzip
 import hashlib
 import json
 import os
@@ -530,7 +531,12 @@ def load_baseline(path):
 
 
 def read_rows(path):
-    lines = Path(path).read_text(encoding="utf-8").splitlines()
+    path = Path(path)
+    if path.suffix == ".gz":
+        text = gzip.decompress(path.read_bytes()).decode("utf-8")
+    else:
+        text = path.read_text(encoding="utf-8")
+    lines = text.splitlines()
     if not lines or tuple(lines[0].split("\t")) != TSV_COLUMNS:
         raise SystemExit("bad frontier.tsv header in %s" % path)
     rows = []
@@ -621,8 +627,13 @@ def cmd_ratchet(args):
     protection = Counter(item["outcome"] for item in protected)
     passing = "".join(item["test_id"] + "\n" for item in protected)
     (out_dir / "passing.txt").write_text(passing, encoding="utf-8")
-    shutil.copyfile(run_paths[0].parent / runs[0]["rows"]["frontier_tsv"], out_dir / "frontier.tsv")
-    frontier_sha = sha256_file(out_dir / "frontier.tsv")
+    rows_bytes = (run_paths[0].parent / runs[0]["rows"]["frontier_tsv"]).read_bytes()
+    plain_rows = out_dir / "frontier.tsv"
+    if plain_rows.exists():
+        plain_rows.unlink()
+    gz_rows = out_dir / "frontier.tsv.gz"
+    gz_rows.write_bytes(gzip.compress(rows_bytes, 9, mtime=0))
+    frontier_sha = sha256_bytes(rows_bytes)
     baseline = {
         "schema": BASELINE_SCHEMA,
         "scope": "native-test-body:all",
@@ -645,7 +656,10 @@ def cmd_ratchet(args):
         "added_this_confirm": added,
         "passing_txt_sha256": sha256_file(out_dir / "passing.txt"),
         "frontier_tsv_sha256": frontier_sha,
-        "frontier_tsv_bytes": (out_dir / "frontier.tsv").stat().st_size,
+        "frontier_tsv_bytes": len(rows_bytes),
+        "frontier_tsv_gz": gz_rows.name,
+        "frontier_tsv_gz_sha256": sha256_file(gz_rows),
+        "frontier_tsv_gz_bytes": gz_rows.stat().st_size,
     }
     (out_dir / "baseline.json").write_text(json.dumps(baseline, indent=2, sort_keys=True) + "\n", encoding="utf-8")
     summary = {
@@ -673,6 +687,9 @@ def cmd_ratchet(args):
             "passing_txt_sha256": baseline["passing_txt_sha256"],
             "frontier_tsv_sha256": frontier_sha,
             "frontier_tsv_bytes": baseline["frontier_tsv_bytes"],
+            "frontier_tsv_gz": baseline["frontier_tsv_gz"],
+            "frontier_tsv_gz_sha256": baseline["frontier_tsv_gz_sha256"],
+            "frontier_tsv_gz_bytes": baseline["frontier_tsv_gz_bytes"],
         },
         "confirmed_by": baseline["confirmed_by"],
     }
@@ -717,12 +734,17 @@ def cmd_verify(args):
         passing_ids = passing_path.read_text(encoding="utf-8").splitlines()
         if passing_ids != sorted(protected):
             problems.append("passing.txt ids differ from protected baseline ids")
-    frontier_path = out_dir / "frontier.tsv"
+    frontier_path = out_dir / "frontier.tsv.gz"
     if not frontier_path.is_file():
-        problems.append("missing frontier.tsv")
+        problems.append("missing frontier.tsv.gz")
     else:
-        if sha256_file(frontier_path) != baseline.get("frontier_tsv_sha256"):
+        rows_bytes = gzip.decompress(frontier_path.read_bytes())
+        if sha256_file(frontier_path) != baseline.get("frontier_tsv_gz_sha256"):
+            problems.append("frontier.tsv.gz digest differs from baseline")
+        if sha256_bytes(rows_bytes) != baseline.get("frontier_tsv_sha256"):
             problems.append("frontier.tsv digest differs from baseline")
+        if len(rows_bytes) != baseline.get("frontier_tsv_bytes"):
+            problems.append("frontier.tsv size differs from baseline")
         rows = read_rows(frontier_path)
         match_map = {}
         for row in rows:
@@ -762,6 +784,8 @@ def cmd_verify(args):
             problems.append("summary baseline digest differs")
         if summary.get("files", {}).get("frontier_tsv_sha256") != baseline.get("frontier_tsv_sha256"):
             problems.append("summary frontier digest differs")
+        if summary.get("files", {}).get("frontier_tsv_gz_sha256") != baseline.get("frontier_tsv_gz_sha256"):
+            problems.append("summary frontier gz digest differs")
     result = {
         "schema": "transfusion.compat.frontier-verify/v1",
         "verify": "ok" if not problems else "failed",
