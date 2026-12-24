@@ -12,6 +12,19 @@ pub const TK_FSTR: u8 = 4u8;
 pub const TK_PATH: u8 = 5u8;
 pub const TK_SYM: u8 = 6u8;
 pub const TK_NEWLINE: u8 = 7u8;
+pub const TK_BYTES: u8 = 8u8;
+pub const TK_REGEX: u8 = 9u8;
+pub const TK_GLOB: u8 = 10u8;
+pub const TK_PATHFMT: u8 = 11u8;
+pub const TK_ENV: u8 = 12u8;
+
+// Quoted-literal kinds for the scanner.
+priv const QK_STR: u8 = 1u8;
+priv const QK_PATH: u8 = 2u8;
+priv const QK_REGEX: u8 = 3u8;
+priv const QK_BYTES: u8 = 4u8;
+priv const QK_GLOB: u8 = 5u8;
+priv const QK_ENV: u8 = 6u8;
 
 pub const SYM_LPAREN: i64 = 1;
 pub const SYM_RPAREN: i64 = 2;
@@ -249,7 +262,9 @@ pub fn Program.lex_span(mut p: Program, file: u32, from: u64, to: u64) -> Frag {
                 if ls.byte_at(p, ls.pos) == 10u8 { break }
                 ls.pos = ls.pos + 1u64
             }
-        } else if is_ident_start(b) || b == 102u8 || b == 112u8 {
+        } else if try_lex_quoted(mut p, mut ls) {
+            // A quoted literal (with or without a prefix) was consumed.
+        } else if is_ident_start(b) {
             lex_word(mut p, mut ls)
         } else if is_digit(b) {
             lex_number(mut p, mut ls)
@@ -271,16 +286,6 @@ pub fn Program.lex_file(mut p: Program, file: u32) {
 }
 
 priv fn lex_word(mut p: Program, mut ls: LexState) {
-    let b: u8 = ls.byte_at(p, ls.pos)
-    // Literal prefixes: f"..." p"..."
-    if (b == 102u8 || b == 112u8) && ls.pos + 1u64 < ls.len {
-        let q: u8 = ls.byte_at(p, ls.pos + 1u64)
-        if q == 34u8 {
-            if b == 102u8 { lex_fstring(mut p, mut ls) }
-            else { lex_path(mut p, mut ls) }
-            return
-        }
-    }
     let start: u64 = ls.pos
     ls.pos = ls.pos + 1u64
     while ls.pos < ls.len {
@@ -360,6 +365,114 @@ priv fn lex_number(mut p: Program, mut ls: LexState) {
     p.emit_tok(ls.file, TK_INT, if ovf != 0u8 { 1u32 } else { 0u32 }, start, ls.pos, v)
 }
 
+fn qbyte(p: Program, ls: LexState, off: u64) -> u8 {
+    if ls.pos + off >= ls.len { return 0u8 }
+    ls.byte_at(p, ls.pos + off)
+}
+
+// Scan a quoted literal beginning at ls.pos (prefix + opening quote) and emit
+// its token. Handles single and triple delimiters, raw and escaped content.
+priv fn lex_quoted_content(mut p: Program, mut ls: LexState, kind: u8, raw: bool, plen: u64) {
+    let start = ls.pos
+    let q = start + plen
+    let triple: bool = q + 3u64 <= ls.len
+        && ls.byte_at(p, q) == 34u8
+        && ls.byte_at(p, q + 1u64) == 34u8
+        && ls.byte_at(p, q + 2u64) == 34u8
+    let delim: u64 = if triple { 3u64 } else { 1u64 }
+    let content_start = q + delim
+    let i: u64 = content_start
+    while i < ls.len {
+        let c: u8 = ls.byte_at(p, i)
+        if triple {
+            if i + 3u64 <= ls.len && c == 34u8
+                && ls.byte_at(p, i + 1u64) == 34u8 && ls.byte_at(p, i + 2u64) == 34u8 {
+                break
+            }
+            if !raw && c == 92u8 && i + 1u64 < ls.len {
+                i = i + 2u64
+                continue
+            }
+            i = i + 1u64
+        } else {
+            if c == 34u8 { break }
+            if !raw && c == 92u8 && i + 1u64 < ls.len {
+                i = i + 2u64
+                continue
+            }
+            if c == 10u8 { break }
+            i = i + 1u64
+        }
+    }
+    let content_end = i
+    let token_end: u64 = if triple {
+        if i + 3u64 <= ls.len { i + 3u64 } else { i }
+    } else if i < ls.len && ls.byte_at(p, i) == 34u8 {
+        i + 1u64
+    } else {
+        i
+    }
+    ls.pos = token_end
+    let id = if raw || kind == QK_BYTES {
+        p.add_str(text_slice(p, ls.file, content_start, content_end))
+    } else {
+        let decoded = decode_escapes(mut p, ls.file, content_start, content_end, start, token_end)
+        p.add_str(decoded)
+    }
+    let tk: u8 = if kind == QK_PATH { TK_PATH }
+        else if kind == QK_REGEX { TK_REGEX }
+        else if kind == QK_BYTES { TK_BYTES }
+        else if kind == QK_GLOB { TK_GLOB }
+        else if kind == QK_ENV { TK_ENV }
+        else { TK_STR }
+    p.emit_tok(ls.file, tk, id, start, token_end, 0)
+}
+
+// Try to lex a quoted literal at ls.pos. Returns true when one was consumed.
+priv fn try_lex_quoted(mut p: Program, mut ls: LexState) -> bool {
+    let b: u8 = ls.byte_at(p, ls.pos)
+    let n1 = qbyte(p, ls, 1u64)
+    let n2 = qbyte(p, ls, 2u64)
+    if b == 114u8 && n1 == 120u8 && n2 == 34u8 {
+        // rx"...": raw regex literal
+        lex_quoted_content(mut p, mut ls, QK_REGEX, true, 2u64)
+        return true
+    }
+    if b == 102u8 && n1 == 112u8 && n2 == 34u8 {
+        lex_fmt_literal(mut p, mut ls, 2u64, true)
+        return true
+    }
+    if b == 98u8 && n1 == 34u8 {
+        lex_quoted_content(mut p, mut ls, QK_BYTES, false, 1u64)
+        return true
+    }
+    if b == 112u8 && n1 == 34u8 {
+        lex_quoted_content(mut p, mut ls, QK_PATH, false, 1u64)
+        return true
+    }
+    if b == 103u8 && n1 == 34u8 {
+        lex_quoted_content(mut p, mut ls, QK_GLOB, false, 1u64)
+        return true
+    }
+    if b == 101u8 && n1 == 34u8 {
+        lex_quoted_content(mut p, mut ls, QK_ENV, true, 1u64)
+        return true
+    }
+    if b == 102u8 && n1 == 34u8 {
+        lex_fmt_literal(mut p, mut ls, 1u64, false)
+        return true
+    }
+    if b == 114u8 && n1 == 34u8 {
+        lex_quoted_content(mut p, mut ls, QK_STR, true, 1u64)
+        return true
+    }
+    if b == 34u8 {
+        lex_quoted_content(mut p, mut ls, QK_STR, false, 0u64)
+        return true
+    }
+    false
+}
+
 priv fn lex_path(mut p: Program, mut ls: LexState) {
     let start: u64 = ls.pos
     ls.pos = ls.pos + 2u64
@@ -398,6 +511,77 @@ priv fn lex_string(mut p: Program, mut ls: LexState) {
     let decoded = decode_escapes(mut p, ls.file, inner, inner_end, start, ls.pos)
     let id = p.add_str(decoded)
     p.emit_tok(ls.file, TK_STR, id, start, ls.pos, 0)
+}
+
+// Scan an interpolating literal (`f"..."` or `fp"..."`) and emit its token.
+priv fn lex_fmt_literal(mut p: Program, mut ls: LexState, plen: u64, is_path: bool) {
+    let start = ls.pos
+    let q = start + plen
+    let triple: bool = q + 3u64 <= ls.len
+        && ls.byte_at(p, q) == 34u8
+        && ls.byte_at(p, q + 1u64) == 34u8
+        && ls.byte_at(p, q + 2u64) == 34u8
+    let delim: u64 = if triple { 3u64 } else { 1u64 }
+    let content_start = q + delim
+    let i: u64 = content_start
+    let depth: u32 = 0u32
+    let in_str: bool = false
+    while i < ls.len {
+        let c: u8 = ls.byte_at(p, i)
+        if in_str {
+            if c == 92u8 && i + 1u64 < ls.len { i = i + 2u64; continue }
+            if c == 34u8 { in_str = false }
+            i = i + 1u64
+            continue
+        }
+        if depth == 0u32 {
+            if triple {
+                if i + 3u64 <= ls.len && c == 34u8
+                    && ls.byte_at(p, i + 1u64) == 34u8 && ls.byte_at(p, i + 2u64) == 34u8 {
+                    break
+                }
+            } else {
+                if c == 34u8 { break }
+                if c == 10u8 { break }
+            }
+            if c == 92u8 && i + 1u64 < ls.len {
+                i = i + 2u64
+                continue
+            }
+            if c == 123u8 {
+                if i + 1u64 < ls.len && ls.byte_at(p, i + 1u64) == 123u8 {
+                    i = i + 2u64
+                    continue
+                }
+                depth = depth + 1u32
+                i = i + 1u64
+                continue
+            }
+            if c == 125u8 && i + 1u64 < ls.len && ls.byte_at(p, i + 1u64) == 125u8 {
+                i = i + 2u64
+                continue
+            }
+            i = i + 1u64
+            continue
+        }
+        // Inside an interpolation expression: track nested braces and strings.
+        if c == 34u8 { in_str = true; i = i + 1u64; continue }
+        if c == 123u8 { depth = depth + 1u32; i = i + 1u64; continue }
+        if c == 125u8 { depth = depth - 1u32; i = i + 1u64; continue }
+        i = i + 1u64
+    }
+    let content_end: u64 = i
+    let token_end: u64 = if triple {
+        if i + 3u64 <= ls.len { i + 3u64 } else { i }
+    } else if i < ls.len && ls.byte_at(p, i) == 34u8 {
+        i + 1u64
+    } else {
+        i
+    }
+    ls.pos = token_end
+    let raw = text_slice(p, ls.file, content_start, content_end)
+    let id = p.add_str(raw)
+    p.emit_tok(ls.file, if is_path { TK_PATHFMT } else { TK_FSTR }, id, start, token_end, 0)
 }
 
 priv fn lex_fstring(mut p: Program, mut ls: LexState) {
