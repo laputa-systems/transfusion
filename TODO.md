@@ -1,5 +1,5 @@
 Prefix: TRF
-Next: 42
+Next: 43
 
 Transfusion campaign backlog (macOS arm64 pass, 2026-12-22). Tickets mirror docs/roadmap.md; the roadmap owns gate definitions. Every gate claim is scoped to macOS arm64; Linux qualification is deferred.
 
@@ -13,13 +13,13 @@ Transfusion campaign backlog (macOS arm64 pass, 2026-12-22). Tickets mirror docs
 - **Effort:** L
 - **Blocked by:** TRF-23, TRF-27
 
-### TRF-41 · P1 · Dev-store isolation: never pass sealed std-store directly to the compiler
+### TRF-42 · P1 · D10/S2 continuously measured native-XSH compatibility frontier
 
-- **Area:** Campaign build
-- **Where:** scripts/bootstrap-chain.sh, docs/toolchain.md, .work/briefs/common.md, receipts/TRF-38/
-- **Problem:** The TRF-38 fast path passed the sealed dev-store entry's std-store directly as BLOOD_STD_STORE (dev-apps-build and the lane recipe). The Blood compiler hardlinks std-store packs into the per-worktree k2-cache and chmods the linked pack inodes writable, which mutated the sealed entry (intern.pack/memo.pack/backing.pack became 0644) and made dev_verify_entry reject it after the very first HIT build; the next build in any worktree then saw MISS-OR-INVALID and would run the full chain (or fail in a worktree without cached seed). Cross-worktree compiler caches also shared those pack inodes.
-- **Recommendation:** Keep the sealed entry strictly read-only: in dev-apps-build, stage a fresh per-worktree copy of the entry std-store under .work/chain/dev-std-store copied from the verified entry, pass only that copy to apps_build_with/BLOOD_STD_STORE, and re-verify the sealed entry after every build so mutation fails loudly. Document that lanes must use the staged copy (never the sealed entry) as BLOOD_STD_STORE for check/test. Add receipts proving: warm build HIT preserves the entry (dev-store-check OK, no writable files, repeated HIT builds); a mode-tampered store copy is rejected; record the pre-fix rejection evidence. Note this changes scripts/bootstrap-chain.sh so the dev-store identity changes and a fresh entry must be sealed once.
-- **Fix with:** architect
+- **Area:** Campaign compat frontier
+- **Where:** scripts/frontier.py, apps/bxsh/compat/frontier/, receipts/frontier/
+- **Problem:** The campaign had only S1's seven witnesses and no continuously measured native-XSH compatibility frontier: no progressive count of matched native XSH test outcomes with protected outcomes and first-cause failure attribution.
+- **Recommendation:** Add scripts/frontier.py that runs the candidate xsht over the frozen native reference receipts in apps/bxsh/compat/reference/native under the shared macOS sandbox, reports matched native outcomes against the frozen reference with first-cause attribution (load/parse/check refusals, runtime traps, timeouts, wrong outcomes), protects confirmed matched outcomes in apps/bxsh/compat/frontier/baseline.json and passing.txt only after two agreeing complete runs of the same candidate artifacts (ratchet refuses regressions), and ships verify plus negative-control self-test receipts. Establish the first baseline on macOS arm64 and report counts, protected outcomes and top first causes.
+- **Fix with:** reference-parity
 - **Effort:** M
 
 ### TRF-11 · P2 · L11 rooted fs, transfer, metadata, walking and atomic publication (macOS arm64)
