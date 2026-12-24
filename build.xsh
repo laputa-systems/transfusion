@@ -49,6 +49,14 @@ let catalog = task_runner.Catalog(
                      action: .Argv(["sh", "scripts/bootstrap-chain.sh", "reproduce"])),
     task_runner.Step(name: "chain-apps-build", needs: ["chain-reproduce"], resources: ["chain"], effects: [.Write],
                      action: .Argv(["sh", "scripts/bootstrap-chain.sh", "apps-build"])),
+    # TRF-38 dev fast path: verify the content-addressed shared compiler/std-store entry and
+    # build the S1 apps from it; on a miss, changed identity or failed verification the action
+    # falls back to the full chain (in the per-worktree .work/chain) and seals the verified
+    # artifacts. `bootstrap/build` above never reads the dev store.
+    task_runner.Step(name: "dev-apps-build", needs: [], resources: ["chain"], effects: [.Write],
+                     action: .Argv(["sh", "scripts/bootstrap-chain.sh", "dev-apps-build"])),
+    task_runner.Step(name: "dev-store-verify", needs: [], resources: [], effects: [],
+                     action: .Argv(["sh", "scripts/bootstrap-chain.sh", "dev-store-check"])),
     task_runner.Step(name: "lint", needs: [], resources: [], effects: [],
                      action: .Argv(["sh", "scripts/bootstrap-unimplemented.sh", "lint"])),
     task_runner.Step(name: "test-unit", needs: [], resources: [], effects: [],
@@ -76,8 +84,9 @@ let catalog = task_runner.Catalog(
   ],
   tasks: [
     task_runner.Task(name: "bootstrap/acquire", summary: "verify or explicitly acquire the pinned macOS arm64 Blood seed into the isolated cache", targets: ["seed-acquire"]),
-    task_runner.Task(name: "bootstrap/build", summary: "build the macOS arm64 B1 compiler chain from the pinned seed and locked toolchain (stage1 -> Stage-2 gate -> stage2 -> stage3 -> stage4) with isolated stores", targets: ["chain-reproduce"]),
-    task_runner.Task(name: "apps/build", summary: "build the compiler chain, then build the S1 apps bxsh.main -> xsh and bxsht.main -> xsht with the native stage4 compiler", targets: ["chain-apps-build"]),
+    task_runner.Task(name: "bootstrap/build", summary: "full-chain qualification (never reads the dev store): build the macOS arm64 B1 compiler chain from the pinned seed and locked toolchain (stage1 -> Stage-2 gate -> stage2 -> stage3 -> stage4) with isolated stores", targets: ["chain-reproduce"]),
+    task_runner.Task(name: "apps/build", summary: "build the S1 apps bxsh.main -> xsh and bxsht.main -> xsht from the verified shared dev compiler/std-store, falling back to the full chain and sealing verified artifacts on a miss or changed identity", targets: ["dev-apps-build"]),
+    task_runner.Task(name: "apps/dev-store", summary: "verify the shared verified dev compiler/std-store entry for the current input identity without building (exits nonzero when missing, mismatched or tampered)", targets: ["dev-store-verify"]),
     task_runner.Task(name: "check", summary: "verify vendored Buildlib bootstrap pins, locks, source snapshot manifest and isolated cache", targets: ["layout-check"]),
     task_runner.Task(name: "lint", summary: "not implemented in this campaign pass; exits nonzero", targets: ["lint"]),
     task_runner.Task(name: "test-unit", summary: "not implemented in this campaign pass; exits nonzero", targets: ["test-unit"]),
