@@ -13,15 +13,6 @@ Transfusion campaign backlog (macOS arm64 pass, 2026-12-22). Tickets mirror docs
 - **Effort:** L
 - **Blocked by:** TRF-23, TRF-27
 
-### TRF-10 · P2 · L10 collections, bytes, numeric, Unicode, time and hashes (macOS arm64)
-
-- **Area:** Campaign L10
-- **Where:** libs/, apps/bxsh/, tests/
-- **Problem:** No macOS arm64 library substrate exists for collections, bytes, numeric, Unicode, time and hashes.
-- **Recommendation:** Port the smallest tested vertical contracts needed by BXSH and early consumers, using Blood donors where they meet the contract and known-answer tests; do not qualify unrelated packages.
-- **Fix with:** reference-parity
-- **Effort:** L
-
 ### TRF-11 · P2 · L11 rooted fs, transfer, metadata, walking and atomic publication (macOS arm64)
 
 - **Area:** Campaign L11
@@ -48,7 +39,6 @@ Transfusion campaign backlog (macOS arm64 pass, 2026-12-22). Tickets mirror docs
 - **Recommendation:** Implement only the contract surface the early fleet consumer (Buildlib CI-filter operation) requires, with exact parsing/default/error rules and paired tests.
 - **Fix with:** reference-parity
 - **Effort:** M
-- **Blocked by:** TRF-10
 
 ### TRF-14 · P2 · L13b remaining JSON/YAML/TOML/INI/CSV, regex/diff/patch
 
@@ -68,7 +58,7 @@ Transfusion campaign backlog (macOS arm64 pass, 2026-12-22). Tickets mirror docs
 - **Recommendation:** Verify availability of gzip/zstd/bzip2/CPIO and archive formats, fill missing contracts, and route extraction through confined fs with negative controls.
 - **Fix with:** reference-parity
 - **Effort:** L
-- **Blocked by:** TRF-10, TRF-11
+- **Blocked by:** TRF-11
 
 ### TRF-16 · P2 · L15 SQLite storage and semantic contracts
 
@@ -78,7 +68,6 @@ Transfusion campaign backlog (macOS arm64 pass, 2026-12-22). Tickets mirror docs
 - **Recommendation:** Implement the SQLite storage and semantic contracts admitted by the roadmap, with narrow audited linkage if required, and known-answer tests.
 - **Fix with:** reference-parity
 - **Effort:** L
-- **Blocked by:** TRF-10
 
 ### TRF-17 · P2 · L16a local sockets/DNS/HTTP contracts with deterministic fixtures
 
@@ -88,7 +77,7 @@ Transfusion campaign backlog (macOS arm64 pass, 2026-12-22). Tickets mirror docs
 - **Recommendation:** Implement the local socket, DNS and HTTP contracts with deterministic fixtures and bounded timeouts/cancellation.
 - **Fix with:** reference-parity
 - **Effort:** L
-- **Blocked by:** TRF-10, TRF-12
+- **Blocked by:** TRF-12
 
 ### TRF-18 · P2 · L16b trust and TLS experimental qualification
 
@@ -118,7 +107,6 @@ Transfusion campaign backlog (macOS arm64 pass, 2026-12-22). Tickets mirror docs
 - **Recommendation:** Implement the tree-to-IR path from the first vertical slice; add semantic families against pinned Rust XSH behavior with paired cases and controls; do not maintain a second interpreter.
 - **Fix with:** reference-parity
 - **Effort:** L
-- **Blocked by:** TRF-10
 
 ### TRF-22 · P2 · X11 remaining pure language/runtime: closures, matches, streams, defer, tests, lifecycle
 
