@@ -8,7 +8,7 @@ Transfusion campaign backlog (macOS arm64 pass, 2026-12-22). Tickets mirror docs
 - **Area:** Blood ecosystem corpus (independent lane)
 - **Where:** corpus/blood/, scripts/, build.xsh, receipts/corpus/, docs/blood-corpus.md
 - **Problem:** No verified external Blood consumer corpus; compiler and std/package testing currently relies predominantly on first-party code and BXSH.
-- **Recommendation:** Use seeded sources.json, audit licenses/notices and source closure, verify immutable manifests and intake the smallest useful portable slices of bloodtop, batatui, diskpulse BloodCore plus a benchmark subset. Buildlib corpus/acquire/check/test/progress; actual offline compiler and test receipts, controlled fixtures, clear host-deferred classifications. No unreviewed project scripts or live installs/actions. Do not count Blood tests as XSH parity.
+- **Recommendation:** Use seeded sources.json (30 pinned repositories, 4,376 Blood files in P0/P1/P2 tiers; P0 BXSH donors uq, bjsonpath, jsonschema-blood, bson.blood, bproc), audit licenses/notices and source closure, verify immutable manifests and intake the smallest useful portable slices or P0/P1 regression workloads (btorrent 0.0.19-only, bgpu, marrow). Buildlib corpus/acquire/check/test/progress; actual offline compiler and test receipts, controlled fixtures, clear host-deferred classifications. Component-level license audit before any vendoring; GPL projects study-only unless cleared; review-needed (libwayland-blood) and unconfirmed (normadb) entries are ineligible for acquisition. No unreviewed project scripts or live installs/actions. Do not count Blood tests as XSH parity.
 - **Fix with:** architect
 - **Effort:** L
 
@@ -17,7 +17,7 @@ Transfusion campaign backlog (macOS arm64 pass, 2026-12-22). Tickets mirror docs
 - **Area:** Blood ecosystem corpus
 - **Where:** corpus/blood/, scripts/, build.xsh, receipts/corpus/
 - **Problem:** Public Blood ecosystem expands rapidly; no durable acquisition queue or compiler-versus-corpus regression matrix.
-- **Recommendation:** Implement explicit network corpus/discover, daily metadata scans and weekly admission review, deduplicated canonical sources and pins, structured per-project results and old/new compiler comparison on unchanged fixtures. Feed useful verified language examples and actual donor opportunities into BXSH work without expanding D10 scope. Keep external source refresh independent of compiler updates.
+- **Recommendation:** Implement explicit network corpus/discover, daily metadata scans and weekly admission review, deduplicated canonical sources and pins, structured per-project results and old/new compiler comparison on unchanged fixtures. Permanent discovery methodology: combine README references, .blood extensions verified from the Git tree, package.blood/workspace.blood manifests, ecosystem topics, recent activity and the awesome-blood catalogue; never rely on GitHub's language:Blood classifier alone. Registry tracks tier (P0 BXSH donors, P1 compiler regression and fleet research, P2 broader), license_status/review flags, package manifests, compiler constraints and reuse policy. Feed useful verified language examples and actual donor opportunities into BXSH work without expanding D10 scope. Keep external source refresh independent of compiler updates.
 - **Fix with:** architect
 - **Effort:** M
 - **Blocked by:** TRF-43
