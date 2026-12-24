@@ -85,6 +85,29 @@ fn Program.emit_tok(mut p: Program, file: u32, kind: u8, text: u32, start: u64, 
     p.file_tok_len[fi] = p.file_tok_len[fi] + 1u32
 }
 
+// One byte as a string (ASCII source bytes only).
+fn str_one(b: u8) -> str {
+    let out = ""
+    std.text.push_byte(mut out, b)
+    out
+}
+
+// Byte length of the UTF-8 scalar starting at `i`, clamped to `end`.
+pub fn source_char_len(text: view str, i: u64, end: u64) -> u64 {
+    let b: u8 = std.text.byte(text, i)
+    let n: u64 = if b < 128u8 { 1u64 } else if b < 224u8 { 2u64 } else if b < 240u8 { 3u64 } else { 4u64 }
+    let avail: u64 = end - i
+    if n > avail { avail } else { n }
+}
+
+// The whole UTF-8 scalar at `i` as an owned string; non-ASCII source text is
+// copied from the source slice because std.text.push_byte refuses bytes >= 128.
+pub fn source_piece(text: view str, i: u64, end: u64) -> str {
+    let n = source_char_len(text, i, end)
+    let v: view str = text[i..i + n]
+    v.to_owned()
+}
+
 // Decode backslash escapes from source text [start, end).
 fn decode_escapes(p: Program, file: u32, start: u64, end: u64) -> str {
     let text = p.file_texts[file.to_u64()]
@@ -106,21 +129,24 @@ fn decode_escapes(p: Program, file: u32, start: u64, end: u64) -> str {
             else if e == 48u8 { out.push("\0") }
             else {
                 out.push("\\")
-                out.push(str_one(e))
+                if e < 128u8 {
+                    out.push(str_one(e))
+                } else {
+                    let n = source_char_len(text, i + 1u64, end)
+                    out.push(source_piece(text, i + 1u64, end))
+                    i = n - 2u64
+                }
             }
             i = i + 2u64
-        } else {
+        } else if b < 128u8 {
             out.push(str_one(b))
             i = i + 1u64
+        } else {
+            let n = source_char_len(text, i, end)
+            out.push(source_piece(text, i, end))
+            i = i + n
         }
     }
-    out
-}
-
-// One byte as a string (ASCII source bytes only).
-fn str_one(b: u8) -> str {
-    let out = ""
-    std.text.push_byte(mut out, b)
     out
 }
 
@@ -209,39 +235,63 @@ fn text_slice(p: Program, file: u32, start: u64, end: u64) -> str {
 priv fn lex_number(mut p: Program, mut ls: LexState) {
     let start: u64 = ls.pos
     let b: u8 = ls.byte_at(p, ls.pos)
-    if b == 48u8 && ls.pos + 1u64 < ls.len {
-        let n: u8 = ls.byte_at(p, ls.pos + 1u64)
-        if n == 111u8 || n == 120u8 {
-            let base: i64 = if n == 111u8 { 8 } else { 16 }
-            ls.pos = ls.pos + 2u64
-            let v: i64 = 0
-            let digits: u64 = 0u64
-            while ls.pos < ls.len {
-                let c: u8 = ls.byte_at(p, ls.pos)
-                if n == 120u8 {
-                    if !is_hex_digit(c) { break }
-                } else {
-                    if c < 48u8 || c > 55u8 { break }
-                }
-                v = v * base + hex_value(c)
-                digits = digits + 1u64
-                ls.pos = ls.pos + 1u64
-            }
-            if digits == 0u64 {
-                p.diag("lex.invalid-number", "invalid number literal", p.add_span(ls.file, start.to_u32(), ls.pos.to_u32()), "")
-            }
-            p.emit_tok(ls.file, TK_INT, 0u32, start, ls.pos, v)
+    // XSH has `0o` octal literals and decimal digits; a leading zero followed by
+    // `x` is the number 0 and then an identifier (`0x10` is not an integer).
+    if b == 48u8 && ls.pos + 1u64 < ls.len && ls.byte_at(p, ls.pos + 1u64) == 111u8 {
+        ls.pos = ls.pos + 2u64
+        let digits_start = ls.pos
+        while ls.pos < ls.len && is_ident_char(ls.byte_at(p, ls.pos)) {
+            ls.pos = ls.pos + 1u64
+        }
+        let digits_len = ls.pos - digits_start
+        let bad_digit: bool = false
+        let k: u64 = digits_start
+        while k < ls.pos {
+            let c: u8 = ls.byte_at(p, k)
+            if c < 48u8 || c > 55u8 { bad_digit = true }
+            k = k + 1u64
+        }
+        let bad = digits_len == 0u64 || bad_digit
+        if bad {
+            let label = if digits_len == 0u64 { "expected octal digits after 0o" } else { "octal literals use digits 0 through 7" }
+            p.diag("lex.invalid-octal", "invalid octal integer literal", p.add_span(ls.file, start.to_u32(), ls.pos.to_u32()), label)
+            p.emit_tok(ls.file, TK_INT, 0u32, start, ls.pos, 0)
             return
         }
+        let v: i64 = 0
+        let ovf: u8 = 0u8
+        let k2: u64 = digits_start
+        while k2 < ls.pos {
+            let c: u8 = ls.byte_at(p, k2)
+            let d: i64 = (c - 48u8).to_i64()
+            if ovf == 0u8 {
+                if v > 1152921504606846975i64 || (v == 1152921504606846975i64 && d > 7i64) {
+                    ovf = 1u8
+                } else {
+                    v = v * 8i64 + d
+                }
+            }
+            k2 = k2 + 1u64
+        }
+        p.emit_tok(ls.file, TK_INT, if ovf != 0u8 { 1u32 } else { 0u32 }, start, ls.pos, v)
+        return
     }
     let v: i64 = 0
+    let ovf: u8 = 0u8
     while ls.pos < ls.len {
         let c: u8 = ls.byte_at(p, ls.pos)
         if !is_digit(c) { break }
-        v = v * 10 + (c - 48u8).to_i64()
+        let d: i64 = (c - 48u8).to_i64()
+        if ovf == 0u8 {
+            if v > 922337203685477580i64 || (v == 922337203685477580i64 && d > 7i64) {
+                ovf = 1u8
+            } else {
+                v = v * 10i64 + d
+            }
+        }
         ls.pos = ls.pos + 1u64
     }
-    p.emit_tok(ls.file, TK_INT, 0u32, start, ls.pos, v)
+    p.emit_tok(ls.file, TK_INT, if ovf != 0u8 { 1u32 } else { 0u32 }, start, ls.pos, v)
 }
 
 priv fn lex_path(mut p: Program, mut ls: LexState) {
