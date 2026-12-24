@@ -13,15 +13,6 @@ Transfusion campaign backlog (macOS arm64 pass, 2026-12-22). Tickets mirror docs
 - **Effort:** L
 - **Blocked by:** TRF-23, TRF-27
 
-### TRF-42 · P1 · D10/S2 continuously measured native-XSH compatibility frontier
-
-- **Area:** Campaign compat frontier
-- **Where:** scripts/frontier.py, apps/bxsh/compat/frontier/, receipts/frontier/
-- **Problem:** The campaign had only S1's seven witnesses and no continuously measured native-XSH compatibility frontier: no progressive count of matched native XSH test outcomes with protected outcomes and first-cause failure attribution.
-- **Recommendation:** Add scripts/frontier.py that runs the candidate xsht over the frozen native reference receipts in apps/bxsh/compat/reference/native under the shared macOS sandbox, reports matched native outcomes against the frozen reference with first-cause attribution (load/parse/check refusals, runtime traps, timeouts, wrong outcomes), protects confirmed matched outcomes in apps/bxsh/compat/frontier/baseline.json and passing.txt only after two agreeing complete runs of the same candidate artifacts (ratchet refuses regressions), and ships verify plus negative-control self-test receipts. Establish the first baseline on macOS arm64 and report counts, protected outcomes and top first causes.
-- **Fix with:** reference-parity
-- **Effort:** M
-
 ### TRF-11 · P2 · L11 rooted fs, transfer, metadata, walking and atomic publication (macOS arm64)
 
 - **Area:** Campaign L11
