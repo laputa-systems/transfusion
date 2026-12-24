@@ -1,7 +1,26 @@
 Prefix: TRF
-Next: 43
+Next: 45
 
 Transfusion campaign backlog (macOS arm64 pass, 2026-12-22). Tickets mirror docs/roadmap.md; the roadmap owns gate definitions. Every gate claim is scoped to macOS arm64; Linux qualification is deferred.
+
+### TRF-43 · P1 · C10 pinned external Blood corpus intake and initial consumer receipts
+
+- **Area:** Blood ecosystem corpus (independent lane)
+- **Where:** corpus/blood/, scripts/, build.xsh, receipts/corpus/, docs/blood-corpus.md
+- **Problem:** No verified external Blood consumer corpus; compiler and std/package testing currently relies predominantly on first-party code and BXSH.
+- **Recommendation:** Use seeded sources.json, audit licenses/notices and source closure, verify immutable manifests and intake the smallest useful portable slices of bloodtop, batatui, diskpulse BloodCore plus a benchmark subset. Buildlib corpus/acquire/check/test/progress; actual offline compiler and test receipts, controlled fixtures, clear host-deferred classifications. No unreviewed project scripts or live installs/actions. Do not count Blood tests as XSH parity.
+- **Fix with:** architect
+- **Effort:** L
+
+### TRF-44 · P2 · C10 recurring ecosystem discovery and corpus differential tracking
+
+- **Area:** Blood ecosystem corpus
+- **Where:** corpus/blood/, scripts/, build.xsh, receipts/corpus/
+- **Problem:** Public Blood ecosystem expands rapidly; no durable acquisition queue or compiler-versus-corpus regression matrix.
+- **Recommendation:** Implement explicit network corpus/discover, daily metadata scans and weekly admission review, deduplicated canonical sources and pins, structured per-project results and old/new compiler comparison on unchanged fixtures. Feed useful verified language examples and actual donor opportunities into BXSH work without expanding D10 scope. Keep external source refresh independent of compiler updates.
+- **Fix with:** architect
+- **Effort:** M
+- **Blocked by:** TRF-43
 
 ### TRF-30 · P1 · D10/S2 first unchanged Buildlib CI-filter operation on macOS arm64
 
@@ -206,14 +225,15 @@ Transfusion campaign backlog (macOS arm64 pass, 2026-12-22). Tickets mirror docs
 - **Effort:** L
 - **Blocked by:** TRF-24, TRF-19
 
-### TRF-33 · P3 · R10 Blood refresh planner, isolated upgrade branch and rollback proof
+### TRF-33 · P1 · R10 rolling Blood refresh: planner, isolated upgrade and rollback
 
-- **Area:** Campaign R10
-- **Where:** scripts/, docs/provenance.md
-- **Problem:** There is no Blood refresh planner or upgrade evidence; the Blood tip changes rapidly.
-- **Recommendation:** Implement the R10 refresh planner: inventory commits and changed files since the frozen pin, generate candidate source SHA, seed/tool lock changes, dependency/API/syntax/ownership/target drift, notices, patch applicability and test changes; stage an isolated upgrade branch and rollback proof without auto-advancing main. Refresh promotion only after B1.
+- **Area:** Campaign R10 (active independent lane)
+- **Where:** scripts/, build.xsh, locks/, provenance/, docs/blood-corpus.md
+- **Problem:** Qualified Blood source 06a10fe / v0.0.19 is 1,573 commits behind observed dev 8b39d92 with seed v0.0.22; no rolling refresh qualification exists.
+- **Recommendation:** Implement refresh-plan/refresh-verify per docs/blood-corpus.md, daily metadata scan and 48–72h candidate cadence. Start exact 8b39d92952b9cbf980d6fa9e0684d8e3df0d76fe with its verified release metadata/seed digest; acquire bytes and validate before use. Separate pristine snapshot, integration patches, locks and evidence. Replay full native B1, own/donor tests, relocated artifacts, S1 and current paired/native ratchet, qualified consumer and admitted corpus gates; preserve old pin until reviewed upgrade and rollback. No full XSH parity prerequisite and no Linux scope change.
 - **Fix with:** architect
 - **Effort:** L
+
 
 ### TRF-34 · P3 · R11 XSH drift review and separately qualified target update
 
