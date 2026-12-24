@@ -13,15 +13,6 @@ Transfusion campaign backlog (macOS arm64 pass, 2026-12-22). Tickets mirror docs
 - **Effort:** L
 - **Blocked by:** TRF-23, TRF-27
 
-### TRF-11 · P2 · L11 rooted fs, transfer, metadata, walking and atomic publication (macOS arm64)
-
-- **Area:** Campaign L11
-- **Where:** libs/, apps/bxsh/, tests/
-- **Problem:** No macOS arm64 rooted filesystem, metadata, walking or atomic publication substrate exists.
-- **Recommendation:** Implement and test the rooted fs contracts, metadata and transfer semantics, walking, atomic publication and confinement with deterministic fixtures and negative controls.
-- **Fix with:** reference-parity
-- **Effort:** L
-
 ### TRF-12 · P2 · L12 process argv/status, supervision, pipes, timeouts and cancellation (macOS arm64)
 
 - **Area:** Campaign L12
@@ -58,7 +49,6 @@ Transfusion campaign backlog (macOS arm64 pass, 2026-12-22). Tickets mirror docs
 - **Recommendation:** Verify availability of gzip/zstd/bzip2/CPIO and archive formats, fill missing contracts, and route extraction through confined fs with negative controls.
 - **Fix with:** reference-parity
 - **Effort:** L
-- **Blocked by:** TRF-11
 
 ### TRF-16 · P2 · L15 SQLite storage and semantic contracts
 
@@ -126,7 +116,7 @@ Transfusion campaign backlog (macOS arm64 pass, 2026-12-22). Tickets mirror docs
 - **Recommendation:** Implement the minimal surface needed for the unchanged Buildlib CI-filter operation, with exact behavior against pinned Rust XSH and no special-cased script implementation.
 - **Fix with:** reference-parity
 - **Effort:** L
-- **Blocked by:** TRF-21, TRF-11, TRF-12, TRF-13
+- **Blocked by:** TRF-21, TRF-12, TRF-13
 
 ### TRF-24 · P2 · X12b complete fs/process/effects and core shell forms
 
