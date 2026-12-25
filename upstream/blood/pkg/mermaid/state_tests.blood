@@ -1,0 +1,519 @@
+/// Tests for Mermaid `stateDiagram` and `stateDiagram-v2` parsing, layout, SVG, and limits.
+namespace mermaid
+
+test "state parses transitions, start/end pseudo-states, descriptions, and aliases" {
+    let src = """
+        ---
+        title: Connection
+        ---
+        stateDiagram-v2
+            [*] --> Idle
+            Idle : Waiting for input
+            state "Opening socket" as Connecting
+            Idle --> Connecting : connect
+            Connecting --> Active : open
+            Connecting --> Idle : fail
+            Active --> Active : ping
+            Active --> [*] : close
+    """
+    assert may_draw(src)
+    let sd = parse_state(src, Limits {})?
+    assert sd.graph.title is .Some(t) && t == "Connection"
+    assert sd.graph.nodes.len() == 5
+    assert sd.graph.edges.len() == 6
+
+    let diag = parse(src)?
+    assert diag.kind() == .State
+    let scene = layout(diag, Style.light())?
+    assert scene.kind == .State
+    assert scene.width > 0.0 && scene.height > 0.0
+    // Start and end pseudo-states use compact UML circles, not 48 pt boxes.
+    let saw_start = false
+    let saw_end = false
+    for ln in scene.nodes {
+        if ln.key.starts_with("__st_start_") {
+            assert ln.rect.w == 14.0 && ln.rect.h == 14.0
+            saw_start = true
+        }
+        if ln.key.starts_with("__st_end_") {
+            assert ln.rect.w == 18.0 && ln.rect.h == 18.0
+            saw_end = true
+        }
+    }
+    assert saw_start && saw_end
+
+    let svg = to_svg(scene, Style.dark())
+    assert svg.starts_with("<svg ") && !svg.contains("NaN")
+    assert svg.contains("Waiting for input") && svg.contains("Opening socket")
+}
+
+test "state parses v1 header, composite states, concurrency, stereotypes, notes, and classes" {
+    let src = """
+        stateDiagram
+            direction LR
+            [*] --> Active
+            state Active {
+                direction TB
+                [*] --> Reading
+                Reading --> [*]
+                --
+                [*] --> Writing
+                Writing --> [*]
+            }
+            state check <<choice>>
+            state split <<fork>>
+            state merge [[join]]
+            Active --> check : done
+            check --> split : ok
+            split --> A
+            split --> B
+            A --> merge
+            B --> merge
+            merge --> [*]
+            note right of A : fast &amp; #35;1
+            note left of B
+                line one
+                line two
+            end note
+            classDef hot fill:#ff00aa,stroke:#222222
+            class A hot
+            A:::hot --> B
+            accTitle: ignored
+            accDescr {
+                multi line
+            }
+            hide empty description
+    """
+    let sd = parse_state(src, Limits {})?
+    assert sd.graph.dir == .Right
+    assert sd.graph.subgraphs.len() == 1
+    // `[*] --> Active` and `Active --> check` resolve onto the composite subgraph.
+    let saw_to_sub = false
+    let saw_from_sub = false
+    for i in 0..sd.graph.edges.len() {
+        let e = sd.graph.edges.at(EdgeId.of(i))
+        if e.to_subgraph is .Some(_) { saw_to_sub = true }
+        if e.from_subgraph is .Some(_) { saw_from_sub = true }
+    }
+    assert saw_to_sub && saw_from_sub
+
+    let scene = layout_state(sd, Style.dark(), HeadlessMeasure {})?
+    assert scene.kind == .State
+    let svg = to_svg(scene, Style.dark())
+    assert !svg.contains("NaN") && svg.contains("fast &amp; #1") && svg.contains("line two")
+}
+
+test "state rejects malformed input and enforces limits" {
+    assert (try parse_state("stateDiagram-v2\n  state A {\n    [*] --> B\n", Limits {})) is .Err(Error.Syntax { .. })
+    assert (try parse_state("stateDiagram-v2\n  }\n", Limits {})) is .Err(Error.Syntax { .. })
+    assert (try parse_state("stateDiagram-v2\n  note right of A\n    open\n", Limits {})) is .Err(Error.Syntax { .. })
+    assert (try parse_state("stateDiagram-v2\n  state \"unclosed as A\n", Limits {})) is .Err(Error.Syntax { .. })
+    assert (try parse_state("stateDiagram-v2\n  state x <<bogus>>\n", Limits {})) is .Err(Error.Syntax { .. })
+    assert (try parse_state("stateDiagram-v2\n  %% empty\n", Limits {})) is .Err(Error.Syntax { .. })
+    assert (try parse_state("flowchart TD\n  A --> B\n", Limits {})) is .Err(Error.UnsupportedDiagram { .. })
+    assert (try parse_flowchart("stateDiagram-v2\n  [*] --> A\n", Limits {})) is .Err(Error.UnsupportedDiagram { .. })
+
+    let tight_nodes = Limits { max_nodes: 2 }
+    assert (try parse_state("stateDiagram-v2\n  A --> B\n  B --> C\n", tight_nodes)) is .Err(Error.LimitExceeded { kind: .Nodes, .. })
+    let tight_edges = Limits { max_edges: 1 }
+    assert (try parse_state("stateDiagram-v2\n  A --> B\n  B --> A\n", tight_edges)) is .Err(Error.LimitExceeded { kind: .Edges, .. })
+    let tight_depth = Limits { max_depth: 1 }
+    assert (try parse_state("stateDiagram-v2\n  state A {\n    state B {\n      X\n    }\n  }\n", tight_depth)) is .Err(Error.LimitExceeded { kind: .Depth, .. })
+}
+
+test "state survives every streaming prefix and inline composite block" {
+    let sample = "stateDiagram-v2\n  state Box { [*] --> On; On --> Off : stop }\n  [*] --> Box\n  Box --> [*]\n"
+    for cut in 0..=sample.len() {
+        if !std.text.is_char_boundary(sample, cut) { continue }
+        let prefix = sample[0..cut].clone()
+        let _ = may_draw(prefix)
+        if (try render_svg(prefix, Style.light())) is .Ok(svg) {
+            assert svg.starts_with("<svg ") && !svg.contains("NaN")
+        }
+    }
+    let full = parse_state(sample, Limits {})?
+    assert full.graph.subgraphs.len() == 1
+}
+
+test "state handles multibyte UTF-8 statement prefixes without slicing mid-codepoint" {
+    // Multibyte prefixes straddle keyword lengths (2..9 bytes) in shared seq_take_kw and seq_take_colon_kw calls.
+    let src = "stateDiagram-v2\n  title: 状態図\n  [*] --> 待機中\n  待機中 --> 実行中 : 開始\n  café --> 🚀完了\n  日本語状態 : 説明\n  state \"ラベル\" as 待機中\n  note right of 待機中 : メモ\n"
+    let parsed = parse_state(src, Limits {})?
+    assert parsed.graph.title == .Some("状態図")
+    assert parsed.graph.edges.len() >= 3
+
+    // Malformed multibyte keyword continuations return Syntax instead of trapping.
+    assert (try parse_state("stateDiagram-v2\n  state \"x\" 日本 A\n", Limits {})) is .Err(.Syntax)
+    assert (try parse_state("stateDiagram-v2\n  note 日本語 of A : hi\n", Limits {})) is .Err(.Syntax)
+    assert (try parse_state("stateDiagram-v2\n  note left 日本 A : hi\n", Limits {})) is .Err(.Syntax)
+
+    // Non-matching multibyte prefix with ':' parses as a state description, not accTitle metadata.
+    let described = parse_state("stateDiagram-v2\n  accTitlé: x\n", Limits {})?
+    assert described.graph.nodes.len() == 1
+    let first = described.graph.nodes[NodeId { raw: 0 }]
+    assert first.key == "accTitlé"
+    assert first.label == "x"
+}
+
+test "state enforces MAX_LABEL_BYTES on state and aliased composite keys" {
+    let exact_key = std.text.repeat("s", MAX_LABEL_BYTES)
+    let exact_source = "stateDiagram-v2\n  state \"Short\" as $exact_key {\n    [*] --> inner\n  }\n  $exact_key --> done\n"
+    let parsed = parse_state(exact_source, Limits {})?
+    assert parsed.graph.subgraphs.len() == 1
+    assert parsed.graph.subgraphs[SubgraphId.of(0)].key.len() == MAX_LABEL_BYTES
+
+    let oversized_key = std.text.repeat("s", MAX_LABEL_BYTES + 1)
+    let oversized_composite = "stateDiagram-v2\n  state \"Short\" as $oversized_key {\n    [*] --> inner\n  }\n"
+    assert (try parse_state(oversized_composite, Limits {})) is .Err(.LimitExceeded { kind: .Labels, .. })
+
+    let oversized_state = "stateDiagram-v2\n  [*] --> $oversized_key\n"
+    assert (try parse_state(oversized_state, Limits {})) is .Err(.LimitExceeded { kind: .Labels, .. })
+}
+
+test "state allows keyword-named states in transitions and descriptions without breaking directives" {
+    let transitions_source = """
+        stateDiagram-v2
+            state --> next
+            note --> done
+            direction --> other
+            hide --> shown
+            scale --> big
+            style --> next
+            class --> next
+            title:::cls --> next
+            end --> start
+    """
+    let transitions = parse_state(transitions_source, Limits {})?
+    assert transitions.graph.title is .None
+    assert transitions.graph.edges.len() == 9
+    let saw_title_class = false
+    for index in 0..transitions.graph.nodes.len() {
+        let node = transitions.graph.nodes[NodeId.of(index)]
+        if node.key == "title" {
+            assert node.classes.len() == 1
+            assert node.classes[0] == "cls"
+            saw_title_class = true
+        }
+    }
+    assert saw_title_class
+
+    let descriptions_source = """
+        stateDiagram-v2
+            hide empty description
+            scale 350 width
+            hide : hidden
+            scale : scaled
+            title:::cls : labeled
+    """
+    let descriptions = parse_state(descriptions_source, Limits {})?
+    assert descriptions.graph.title is .None
+    assert descriptions.graph.nodes.len() == 3
+    let hide_node = descriptions.graph.nodes[NodeId.of(0)]
+    let scale_node = descriptions.graph.nodes[NodeId.of(1)]
+    let title_node = descriptions.graph.nodes[NodeId.of(2)]
+    assert hide_node.key == "hide" && hide_node.label == "hidden"
+    assert scale_node.key == "scale" && scale_node.label == "scaled"
+    assert title_node.key == "title" && title_node.label == "labeled"
+    assert title_node.classes.len() == 1 && title_node.classes[0] == "cls"
+
+    let directive_only = parse_state("stateDiagram-v2\n  hide empty description\n  Idle\n", Limits {})?
+    assert directive_only.graph.nodes.len() == 1
+    assert directive_only.graph.nodes[NodeId.of(0)].key == "Idle"
+
+    assert (try parse_state("stateDiagram-v2\n  hide foo\n  Idle\n", Limits {})) is .Err(.Syntax)
+    assert (try parse_state("stateDiagram-v2\n  scale foo\n  Idle\n", Limits {})) is .Err(.Syntax)
+}
+
+test "state keeps arrows inside notes and quoted state declarations out of transition parsing" {
+    let source = """
+        stateDiagram-v2
+            state "a --> b" as s
+            note right of A : x --> y
+    """
+    let parsed = parse_state(source, Limits {})?
+    assert parsed.graph.nodes.len() == 3
+    assert parsed.graph.edges.len() == 1
+    let declared = parsed.graph.nodes[NodeId.of(0)]
+    assert declared.key == "s" && declared.label == "a --> b"
+    let note_node = parsed.graph.nodes[NodeId.of(2)]
+    assert note_node.key.starts_with("__st_note_") && note_node.label == "x --> y"
+    let note_edge = parsed.graph.edges[EdgeId.of(0)]
+    assert note_edge.line == .Dotted
+
+    let acc_inline = parse_state("stateDiagram-v2\n  accDescr { a --> b }\n  A --> B\n", Limits {})?
+    assert acc_inline.graph.edges.len() == 1
+    let acc_multiline = parse_state("stateDiagram-v2\n  accDescr { A -> B\n  more }\n  A --> B\n", Limits {})?
+    assert acc_multiline.graph.edges.len() == 1
+    let acc_edge = parse_state("stateDiagram-v2\n  accDescr --> next\n", Limits {})?
+    assert acc_edge.graph.edges.len() == 1
+    assert acc_edge.graph.nodes[NodeId.of(0)].key == "accDescr"
+
+    let bare_title = parse_state("stateDiagram-v2\n  title a --> b\n  Idle\n", Limits {})?
+    assert bare_title.graph.title == .Some("a --> b")
+    assert bare_title.graph.edges.len() == 0
+    let colon_title = parse_state("stateDiagram-v2\n  title: a --> b\n  Idle\n", Limits {})?
+    assert colon_title.graph.title == .Some("a --> b")
+    assert colon_title.graph.edges.len() == 0
+    let title_edge = parse_state("stateDiagram-v2\n  title --> next\n", Limits {})?
+    assert title_edge.graph.title is .None
+    assert title_edge.graph.edges.len() == 1
+    assert title_edge.graph.nodes[NodeId.of(0)].key == "title"
+    let title_short_edge = parse_state("stateDiagram-v2\n  title -> next\n", Limits {})?
+    assert title_short_edge.graph.title is .None
+    assert title_short_edge.graph.edges.len() == 1
+    let title_spaced_class = parse_state("stateDiagram-v2\n  title :::cls --> next\n", Limits {})?
+    assert title_spaced_class.graph.title is .None
+    assert title_spaced_class.graph.edges.len() == 1
+    let title_source = title_spaced_class.graph.nodes[NodeId.of(0)]
+    assert title_source.key == "title"
+    assert title_source.classes.len() == 1 && title_source.classes[0] == "cls"
+}
+
+test "state rejects invalid identifiers in style and class statements" {
+    assert (try parse_state("stateDiagram-v2\n  style\n  A\n", Limits {})) is .Err(.Syntax)
+    assert (try parse_state("stateDiagram-v2\n  style a:b fill:#f00\n", Limits {})) is .Err(.Syntax)
+    assert (try parse_state("stateDiagram-v2\n  style a>b fill:#f00\n", Limits {})) is .Err(.Syntax)
+    assert (try parse_state("stateDiagram-v2\n  style \"bad\" fill:#f00\n", Limits {})) is .Err(.Syntax)
+    assert (try parse_state("stateDiagram-v2\n  style [*] fill:#f00\n", Limits {})) is .Err(.Syntax)
+
+    assert (try parse_state("stateDiagram-v2\n  class , hot\n", Limits {})) is .Err(.Syntax)
+    assert (try parse_state("stateDiagram-v2\n  class A, hot\n", Limits {})) is .Err(.Syntax)
+    assert (try parse_state("stateDiagram-v2\n  class A,,B hot\n", Limits {})) is .Err(.Syntax)
+    assert (try parse_state("stateDiagram-v2\n  class a:b hot\n", Limits {})) is .Err(.Syntax)
+    assert (try parse_state("stateDiagram-v2\n  class [*] hot\n", Limits {})) is .Err(.Syntax)
+    assert (try parse_state("stateDiagram-v2\n  class A hot cold\n", Limits {})) is .Err(.Syntax)
+    assert (try parse_state("stateDiagram-v2\n  class A bad:cls\n", Limits {})) is .Err(.Syntax)
+}
+
+test "state splits statements after hex colors in classDef and style while preserving entities" {
+    let source = "stateDiagram-v2\n  classDef hot fill:#f00; classDef dim fill:#111; style A fill:#222; A --> B : a &amp; #35; &#33;; B --> C : #abc; style --> next : #35;\n"
+    let parsed = parse_state(source, Limits {})?
+    assert parsed.graph.classes.len() == 2
+    assert parsed.graph.classes[ClassId.of(0)].style.fill is .Some
+    assert parsed.graph.classes[ClassId.of(1)].style.fill is .Some
+    assert parsed.graph.nodes[NodeId.of(0)].style.fill is .Some
+    assert parsed.graph.edges.len() == 3
+    assert parsed.graph.edges[EdgeId.of(0)].label == .Some("a & # !")
+    assert parsed.graph.edges[EdgeId.of(1)].label == .Some("#abc")
+    assert parsed.graph.edges[EdgeId.of(2)].label == .Some("#")
+
+    let trailing = parse_state("stateDiagram-v2\n  classDef hot fill:#f00;\n  style A fill:#111;\n  A --> B : I &hearts; you\n", Limits {})?
+    assert trailing.graph.classes.len() == 1
+    assert trailing.graph.classes[ClassId.of(0)].style.fill is .Some
+    assert trailing.graph.nodes.len() == 2
+    assert trailing.graph.nodes[NodeId.of(0)].style.fill is .Some
+    assert trailing.graph.edges.len() == 1
+    assert trailing.graph.edges[EdgeId.of(0)].label == .Some("I &hearts; you")
+}
+
+test "state deduplicates repeated stereotypes, rejects conflicts, and preserves kinds across composite remap" {
+    let source = """
+        stateDiagram-v2
+            [*] --> Box
+            state check <<choice>>
+            state check [[choice]]
+            state split <<fork>>
+            state split <<fork>>
+            state sync <<fork>>
+            state sync <<join>>
+            state Box {
+                Inner
+            }
+            Box --> check
+            check --> split
+            split --> sync
+            sync --> [*]
+            note right of Inner : kept
+    """
+    let parsed = parse_state(source, Limits {})?
+    assert parsed.choice_nodes.len() == 1
+    assert parsed.graph.nodes[parsed.choice_nodes[0]].key == "check"
+    assert parsed.graph.nodes[parsed.choice_nodes[0]].shape == .Diamond
+    assert parsed.bar_nodes.len() == 2
+    assert parsed.graph.nodes[parsed.bar_nodes[0]].key == "split"
+    assert parsed.graph.nodes[parsed.bar_nodes[1]].key == "sync"
+    assert parsed.start_nodes.len() == 1
+    assert parsed.graph.nodes[parsed.start_nodes[0]].key.starts_with("__st_start_")
+    assert parsed.end_nodes.len() == 1
+    assert parsed.graph.nodes[parsed.end_nodes[0]].key.starts_with("__st_end_")
+    assert parsed.note_nodes.len() == 1
+    assert parsed.graph.nodes[parsed.note_nodes[0]].key.starts_with("__st_note_")
+
+    assert (try parse_state("stateDiagram-v2\n  state x <<choice>>\n  state x <<fork>>\n", Limits {})) is .Err(.Syntax)
+    assert (try parse_state("stateDiagram-v2\n  state x <<fork>>\n  state x <<choice>>\n", Limits {})) is .Err(.Syntax)
+    assert (try parse_state("stateDiagram-v2\n  state x <<join>>\n  state x <<choice>>\n", Limits {})) is .Err(.Syntax)
+    assert (try parse_state("stateDiagram-v2\n  [*] --> A\n  state __st_start_0_0 <<choice>>\n", Limits {})) is .Err(.Syntax)
+}
+
+test "state preserves class shorthand on composite and reopened composite declarations" {
+    let source = """
+        stateDiagram-v2
+            state Foo:::hot {
+                [*] --> A
+            }
+            state "Labeled" as Bar:::hot {
+                [*] --> B
+            }
+            state Foo:::extra {
+                A --> C
+            }
+            state Foo:::hot {
+                C --> [*]
+            }
+    """
+    let parsed = parse_state(source, Limits {})?
+    assert parsed.graph.subgraphs.len() == 2
+    let foo = parsed.graph.subgraphs[SubgraphId.of(0)]
+    let bar = parsed.graph.subgraphs[SubgraphId.of(1)]
+    assert foo.key == "Foo"
+    assert foo.classes.len() == 2
+    assert foo.classes[0] == "hot"
+    assert foo.classes[1] == "extra"
+    assert bar.key == "Bar"
+    assert bar.title == "Labeled"
+    assert bar.classes.len() == 1
+    assert bar.classes[0] == "hot"
+}
+
+test "state stops accDescr blocks at closing brace and rejects unclosed blocks at EOF" {
+    let inline_next = parse_state("stateDiagram-v2\n  accDescr { info } A --> B\n", Limits {})?
+    assert inline_next.graph.edges.len() == 1
+    assert inline_next.graph.nodes[NodeId.of(0)].key == "A"
+    assert inline_next.graph.nodes[NodeId.of(1)].key == "B"
+
+    let inline_semi = parse_state("stateDiagram-v2\n  accDescr { info }; A --> B\n", Limits {})?
+    assert inline_semi.graph.edges.len() == 1
+
+    let multiline_next = parse_state("stateDiagram-v2\n  accDescr {\n  info } A --> B\n", Limits {})?
+    assert multiline_next.graph.edges.len() == 1
+
+    let empty_next = parse_state("stateDiagram-v2\n  accDescr {} A --> B\n", Limits {})?
+    assert empty_next.graph.edges.len() == 1
+
+    let trailing_comment = parse_state("stateDiagram-v2\n  accDescr { info } %% comment\n  A --> B\n", Limits {})?
+    assert trailing_comment.graph.edges.len() == 1
+
+    let unclosed = try parse_state("stateDiagram-v2\n  accDescr {\n  info\n", Limits {})
+    assert unclosed is .Err(.Syntax { line: 2, col: 3, .. })
+
+    let unclosed_nested = try parse_state("stateDiagram-v2\n  state Box {\n    accDescr {\n      info\n", Limits {})
+    assert unclosed_nested is .Err(.Syntax { line: 3, col: 5, .. })
+
+    let percent_inline = parse_state("stateDiagram-v2\n  state Box {\n    accDescr {\n      x %% }\n    A --> B\n  }\n", Limits {})?
+    assert percent_inline.graph.subgraphs.len() == 1
+    assert percent_inline.graph.edges.len() == 1
+    let percent_leading = parse_state("stateDiagram-v2\n  accDescr {\n    %% }\n  A --> B\n", Limits {})?
+    assert percent_leading.graph.edges.len() == 1
+}
+
+test "state charges multi-line descriptions incrementally while enforcing per-label caps" {
+    // 5 states * 60 lines = 300 lines (well below MAX_TOTAL_LABELS = 8_000;
+    // quadratic re-charging would charge 5 * 60 * 61 / 2 = 9_150 and fail).
+    let source = "stateDiagram-v2\n"
+    for state_index in 0..5 {
+        for line_index in 0..60 {
+            source.push("  S$state_index : line $line_index\n")
+        }
+    }
+    let parsed = parse_state(source, Limits {})?
+    assert parsed.graph.nodes.len() == 5
+    for state_index in 0..5 {
+        assert flw_count_lines(parsed.graph.nodes[NodeId.of(state_index)].label) == 60
+    }
+
+    let empty_first = parse_state("stateDiagram-v2\n  A :\n  A : second\n  A :\n", Limits {})?
+    assert empty_first.graph.nodes[NodeId.of(0)].label == "\nsecond\n"
+
+    let too_many_lines = "stateDiagram-v2\n"
+    for _ in 0..=MAX_LABEL_LINES {
+        too_many_lines.push("  A : x\n")
+    }
+    let line_error = try parse_state(too_many_lines, Limits {})
+    assert line_error is .Err(.LimitExceeded { kind: .Labels, limit, .. }) && limit == MAX_LABEL_LINES
+
+    let first_half = std.text.repeat("a", 2048)
+    let exact_second = std.text.repeat("b", MAX_LABEL_BYTES - 2048 - 1)
+    let exact_bytes = parse_state("stateDiagram-v2\n  A : $first_half\n  A : $exact_second\n", Limits {})?
+    assert exact_bytes.graph.nodes[NodeId.of(0)].label.len() == MAX_LABEL_BYTES
+
+    let over_second = std.text.repeat("b", MAX_LABEL_BYTES - 2048)
+    let byte_error = try parse_state("stateDiagram-v2\n  A : $first_half\n  A : $over_second\n", Limits {})
+    assert byte_error is .Err(.LimitExceeded { kind: .Labels, limit, .. }) && limit == MAX_LABEL_BYTES
+}
+
+test "state layout preserves explicit pseudo-state styles without applying classDef default" {
+    let theme = Style.light()
+    let default_fill = ent_parse_color("#112233")
+    let red = ent_parse_color("#ff0000")
+    let green = ent_parse_color("#00ff00")
+    let blue = ent_parse_color("#0000ff")
+    assert default_fill is .Some && red is .Some && green is .Some && blue is .Some
+
+    let unstyled_source = """
+        stateDiagram-v2
+            classDef default fill:#112233
+            state c <<choice>>
+            state f <<fork>>
+            state j <<join>>
+            [*] --> A
+            A --> c
+            c --> f
+            f --> j
+            j --> [*]
+    """
+    let unstyled = layout_state(parse_state(unstyled_source, Limits {})?, theme, HeadlessMeasure {})?
+    for node in unstyled.nodes {
+        if node.key == "A" {
+            assert node.style.fill == default_fill
+        } else if node.key.starts_with("__st_start_") || node.key == "f" || node.key == "j" {
+            assert node.style.fill == .Some(theme.text)
+            assert node.style.stroke == .Some(theme.text)
+            assert node.style.stroke_width == .Some(1.0)
+        } else if node.key.starts_with("__st_end_") {
+            assert node.style.fill == .Some(theme.node_fill)
+            assert node.style.stroke == .Some(theme.text)
+            assert node.style.stroke_width == .Some(1.5)
+        } else if node.key == "c" {
+            assert node.style.fill is .None
+        }
+    }
+
+    let styled_source = """
+        stateDiagram-v2
+            classDef default fill:#112233
+            classDef hot fill:#ff0000
+            classDef cool fill:#0000ff
+            state c <<choice>>
+            state f <<fork>>
+            class f hot
+            style c fill:#00ff00
+            [*]:::hot --> c
+            c --> f
+            f --> [*]:::cool
+    """
+    let styled = layout_state(parse_state(styled_source, Limits {})?, theme, HeadlessMeasure {})?
+    let checked: u64 = 0
+    for node in styled.nodes {
+        if node.key.starts_with("__st_start_") {
+            assert node.style.fill == red
+            assert node.style.stroke == .Some(theme.text)
+            assert node.style.stroke_width == .Some(1.0)
+            checked += 1
+        } else if node.key.starts_with("__st_end_") {
+            assert node.style.fill == blue
+            assert node.style.stroke == .Some(theme.text)
+            assert node.style.stroke_width == .Some(1.5)
+            checked += 1
+        } else if node.key == "f" {
+            assert node.style.fill == red
+            assert node.style.stroke == .Some(theme.text)
+            assert node.style.stroke_width == .Some(1.0)
+            checked += 1
+        } else if node.key == "c" {
+            assert node.style.fill == green
+            assert node.style.stroke is .None
+            checked += 1
+        }
+    }
+    assert checked == 4
+}

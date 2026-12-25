@@ -38,6 +38,7 @@ pub enum KeyIn {
     Escape
     Backspace
     Space
+    Insert
     Delete
     Home
     End
@@ -158,6 +159,11 @@ pub struct Scene<Msg> {
     shown_ns: u64
     frames: u64
     quit: bool
+    /// True iff the latest `Input.Key` ran a binding, was taken by an `on_input` handler or did
+    /// something built in, so a host can leave a key nobody wanted (such as Android's Back) to the system.
+    pub key_handled: bool = false
+    /// Hosts that map system Back to Escape can dismiss without switching to keyboard focus.
+    pub escape_keeps_pointer_focus: bool = false
     /// Set when an effect asked to enter or leave full screen; the next step hands it to the shell.
     fullscreen: bool
     /// Field clipboard last written by Cmd+C/Cmd+X and read by Cmd+V.
@@ -213,6 +219,8 @@ pub struct Scene<Msg> {
     priv last_commit_trim_gen: u64 = 0u64
     /// Count of quiescent hover-only `.Paint` frames served via `sync_hover_state` (skipping `commit`/`project`/`a11y.sync`).
     hover_fast_hits: u64 = 0u64
+    /// Number of nodes declared during the most recently completed scratch event probe draw.
+    last_probe_nodes: u64 = 0u64
     input_stashed: Option<ui.Input> = .None
     input_pending_msg: Vec<Msg> = []
     input_pending_grip: Option<ui.engine.InputGrip> = .None
@@ -273,7 +281,20 @@ pub fn Scene.prefer<Msg>(mut w: ui.Scene<Msg>, pref: ui.MotionPref) {
         }
         w.pending = w.pending.join(.Paint)
     }
+    if !(pref is .Full) && w.eph.stretch_finish_all(w.now_ns) {
+        w.scroll_moved = true
+        w.pending = w.pending.join(.Paint)
+    }
     w.motion.restrict(pref)
+}
+
+/// Sets the backing display pixel scale (physical pixels per logical point/dp) used by
+/// `Overscroll.Stretch` thresholds and its release spring. Non-positive or non-finite values are ignored.
+@budget(max_heap_allocs: 0)
+pub fn Scene.set_pixel_scale<Msg>(mut w: ui.Scene<Msg>, scale: f32) {
+    if std.f32.is_finite(scale) && scale > 0.0 {
+        w.eph.pixel_scale = scale
+    }
 }
 
 /// Returns a copy of the scene's motion clock, driven by `Input.Tick` and anchored by
@@ -702,7 +723,7 @@ priv fn restore_staged_probe<Msg>(mut w: Scene<Msg>, restage: bool) {
     w.slab.v.take_springs(mut w.draft)
     if !w.has_staged_backup { return }
     w.has_staged_backup = false
-    w.draft.is_probe = false
+    w.draft.end_probe()
     w.draft.msgs.clear()
     let old = move w.draft
     match move w.probe_view {
@@ -737,7 +758,7 @@ fn Scene.clear_probe_backup<Msg>(mut w: Scene<Msg>) {
         w.slab.v.take_simple_fields(mut w.draft)
         w.draft.clear_pending_measure()
         w.slab.v.take_measure(mut w.draft)
-        w.draft.is_probe = false
+        w.draft.end_probe()
         w.draft.request = .None
         w.draft.drag_request = .None
         w.draft.input_request = .None
@@ -753,7 +774,7 @@ fn Scene.clear_probe_backup<Msg>(mut w: Scene<Msg>) {
     w.probe_view = .None
 }
 
-priv fn begin_probe_draw<Msg>(mut w: Scene<Msg>) {
+priv fn begin_probe_draw<Msg>(mut w: Scene<Msg>, target: ui.Id, include_self: bool) {
     let was_staged = w.staged
     w.hover_only_paint = false
     w.staged = false
@@ -777,6 +798,32 @@ priv fn begin_probe_draw<Msg>(mut w: Scene<Msg>) {
     w.draft.begin()
     w.draft.is_probe = true
     w.draft.seed_hover(w.slab.v.decl, w.eph.hover)
+    let can_prune = !target.is_none()
+    if w.has_staged_backup {
+        let backed = move w.probe_view
+        w.probe_view = .None
+        match move backed {
+            .Some(pv) => {
+                if can_prune {
+                    let stale = (w.pending is ui.engine.FrameKind.Rebuild { cause: ui.engine.Cause.Open })
+                        || (w.pending is ui.engine.FrameKind.Rebuild { cause: ui.engine.Cause.Viewport })
+                        || (pv.reads_hover && pv.hovered != w.eph.hover)
+                        || (pv.reads_viewport && (pv.vw != w.slab.v.vw || pv.vh != w.slab.v.vh))
+                    if !stale {
+                        w.draft.seed_probe(pv.decl, target, include_self)
+                    }
+                }
+                w.probe_view = .Some(move pv)
+            }
+            .None => ()
+        }
+    } else if can_prune {
+        let stale = (w.pending is ui.engine.FrameKind.Rebuild { cause: _ })
+            || (w.slab.v.reads_hover && w.slab.v.hovered != w.eph.hover)
+        if !stale {
+            w.draft.seed_probe(w.slab.v.decl, target, include_self)
+        }
+    }
     w.draft.take_simple_fields(mut w.slab.v)
     w.draft.take_measure_for_probe(mut w.slab.v)
     w.draft.purge_retired_simple_fields(w.authority, w.routing.window)
@@ -789,19 +836,21 @@ priv fn begin_probe_draw<Msg>(mut w: Scene<Msg>) {
 
 /// Starts a scratch field request draw without advancing or disturbing the live memo book.
 fn begin_request<Msg>(mut w: Scene<Msg>, move req: ui.engine.FieldRequest) {
-    begin_probe_draw(mut w)
+    let target = ui.Id { bits: req.route.target.owner.key }
+    begin_probe_draw(mut w, target, false)
     w.draft.request = .Some(move req)
 }
 
 /// Starts a scratch drag request draw without advancing or disturbing the live memo book.
 fn begin_drag_request<Msg>(mut w: Scene<Msg>, req: ui.engine.DragRequest) {
-    begin_probe_draw(mut w)
+    begin_probe_draw(mut w, ui.Id { bits: req.key }, true)
     w.draft.drag_request = .Some(req)
 }
 
 /// Finishes a scratch drag probe draw and returns `(reply, consumed, unconsumed_key)`.
 fn finish_drag_draft<Msg>(mut w: Scene<Msg>) -> (Option<Msg>, bool, u64) {
     w.draft.finish_build()
+    w.last_probe_nodes = w.draft.decl.len()
     let consumed = w.draft.request_consumed
     let req_key: u64 = match w.draft.drag_request {
         .Some(r) => r.key
@@ -810,7 +859,7 @@ fn finish_drag_draft<Msg>(mut w: Scene<Msg>) -> (Option<Msg>, bool, u64) {
     w.draft.request_consumed = false
     w.draft.request = .None
     w.draft.drag_request = .None
-    w.draft.is_probe = false
+    w.draft.end_probe()
     let reply = move w.draft.reply
     w.draft.reply = .None
     w.draft.disarm_simple_fields()
@@ -824,18 +873,19 @@ fn finish_drag_draft<Msg>(mut w: Scene<Msg>) -> (Option<Msg>, bool, u64) {
 
 /// Starts a scratch `View.on_input` probe draw without advancing or disturbing the live memo book.
 fn begin_input_request<Msg>(mut w: Scene<Msg>, key: u64, move event: ui.InputEvent) {
-    begin_probe_draw(mut w)
+    begin_probe_draw(mut w, ui.Id { bits: key }, false)
     w.draft.input_request = .Some(ui.engine.InputRequest { key, event: move event })
 }
 
 /// Finishes a scratch `View.on_input` probe draw and returns `(reply_msg, reply_kind)`.
 fn finish_input_draft<Msg>(mut w: Scene<Msg>) -> (Option<Msg>, u8) {
     w.draft.finish_build()
+    w.last_probe_nodes = w.draft.decl.len()
     let consumed = w.draft.request_consumed
     let reply_kind: u8 = if consumed { w.draft.input_reply } else { ui.engine.INPUT_REPLY_NONE }
     w.draft.input_request = .None
     w.draft.input_reply = ui.engine.INPUT_REPLY_NONE
-    w.draft.is_probe = false
+    w.draft.end_probe()
     w.draft.request_consumed = false
     w.draft.request = .None
     w.draft.drag_request = .None
@@ -848,6 +898,39 @@ fn finish_input_draft<Msg>(mut w: Scene<Msg>) -> (Option<Msg>, u8) {
     w.slab.v.take_measure(mut w.draft)
     restore_staged_probe(mut w, true)
     (move reply, reply_kind)
+}
+
+/// Internal to `pkg/ui`: restarts an unanswered pruned scratch probe once unpruned so handlers
+/// missed by skipped container bodies (such as `v.node_count()` gates) can still be registered.
+fn retry_unpruned_probe<Msg>(mut w: Scene<Msg>) -> bool {
+    if !(w.draft.is_probe
+        && w.draft.probe_prune is ui.engine.ProbePrune.Active
+        && !w.draft.request_consumed
+        && !w.draft.probe_target_seen
+        && w.draft.reply is .None) {
+        return false
+    }
+    if w.draft.request is .None && w.draft.drag_request is .None && w.draft.input_request is .None {
+        return false
+    }
+    let saved_req = std.mem.replace(mut w.draft.request, .None)
+    let saved_drag = w.draft.drag_request
+    w.draft.drag_request = .None
+    let saved_input = std.mem.replace(mut w.draft.input_request, .None)
+    w.draft.finish_build()
+    w.draft.end_probe()
+    w.draft.input_reply = ui.engine.INPUT_REPLY_NONE
+    w.draft.request_consumed = false
+    w.draft.rollback_simple_fields()
+    w.slab.v.take_simple_fields(mut w.draft)
+    w.draft.clear_pending_measure()
+    w.slab.v.take_measure(mut w.draft)
+    restore_staged_probe(mut w, true)
+    begin_probe_draw(mut w, ui.Id.none(), false)
+    w.draft.request = move saved_req
+    w.draft.drag_request = saved_drag
+    w.draft.input_request = move saved_input
+    true
 }
 
 /// True while a `View.on_drag` pointer gesture is active on this scene.
@@ -1263,6 +1346,7 @@ priv fn Scene.step_finish_ops<Msg, S: ui.engine.Backend, T: ui.engine.TextSystem
     }
     w.surfaces_dirty = false
     if paint {
+        if w.eph.advance_stretches(w.now_ns) { w.scroll_moved = true }
         let projects_paint = S.projects_paint()
         let quiescent_same_pose = hover_only
             && can_reuse_shown_pose(w, kind, build, layout, flushed_deferred_selection, did_fullscreen)
@@ -1585,7 +1669,7 @@ priv fn abort_dispatch_state<Msg>(mut w: ui.Scene<Msg>, floor: u64, clear_clip: 
     w.draft.drag_request = .None
     w.draft.input_request = .None
     w.draft.input_reply = ui.engine.INPUT_REPLY_NONE
-    w.draft.is_probe = false
+    w.draft.end_probe()
     w.draft.request_consumed = false
     w.draft.reply = .None
     w.input_stashed = .None
@@ -1821,6 +1905,10 @@ fn InputDriver.abort<Msg>(mut d: InputDriver, mut w: ui.Scene<Msg>) {
     let was_drag_start = phase is .AfterDragDraw && (d.flags & DRV_DRAG_START) != 0u8
     let pending_drag = if was_drag_start { w.eph.drag } else { d.next_drag }
     let had_cancel_stashed = (d.input_flags & INP_RESUME_STASHED) != 0u8 && w.input_stashed is .Some(ui.Input.Cancel)
+    let had_wheel_end_stashed = match w.input_stashed {
+        .Some(ui.Input.Wheel { phase: wp, momentum_phase: mp, .. }) => wheel_ends_stretch(wp, mp)
+        _ => false
+    }
     if (d.input_flags & INP_PROV_FOCUS_SET) != 0u8 {
         w.eph.input_focused = d.prev_input_focused
         w.eph.input_focused_rect = d.prev_input_focused_rect
@@ -1881,14 +1969,17 @@ fn InputDriver.abort<Msg>(mut d: InputDriver, mut w: ui.Scene<Msg>) {
         let released = w.eph.press_to(ui.Id.none())
         let left = w.eph.hover_to(ui.Id.none())
         let flushed = flush_deferred_selection(mut w)
+        let unstretched = w.eph.stretch_release_all(w.now_ns)
         w.eph.input_hover = .None
         w.eph.input_ancestors.clear()
         w.eph.input_clicks.reset()
         if left && ui.scene_reads_hover(w) {
             ui.engine.FrameKind.Rebuild { cause: ui.engine.Cause.Msg }
         } else {
-            ui.paint_if(released || left || flushed)
+            ui.paint_if(released || left || flushed || unstretched)
         }
+    } else if had_wheel_end_stashed {
+        ui.paint_if(w.eph.stretch_release_all(w.now_ns))
     } else {
         ui.engine.FrameKind.Idle
     }
@@ -1908,6 +1999,11 @@ fn InputDriver.abort<Msg>(mut d: InputDriver, mut w: ui.Scene<Msg>) {
     }
     if was_drag_start { w.eph.drag = .None }
     ui.abort_dispatch_state(mut w, d.floor, (d.flags & DRV_SKIP) == 0u8, need.join(cancel_need))
+}
+
+@budget(max_heap_allocs: 0)
+priv fn wheel_ends_stretch(phase: ui.ScrollPhase, momentum_phase: ui.ScrollPhase) -> bool {
+    (phase is .Ended | .Cancelled) || (phase is .None && momentum_phase is .Ended | .Cancelled)
 }
 
 priv fn clone_input(ev: ui.Input) -> ui.Input {
@@ -2586,6 +2682,7 @@ fn InputDriver.begin_input_with_meta<Msg: std.Clone>(mut w: ui.Scene<Msg>, ev: u
     w.input_stashed = .None
     w.input_pending_msg.clear()
     w.input_pending_grip = .None
+    if ev is ui.Input.Key { .. } { w.key_handled = false }
     let pointer_lifted = w.eph.follow_pointer(ev, serial)
     if pointer_lifted && w.eph.hover_to(ui.Id.none()) {
         ui.clear_hover_only_paint(mut w)
@@ -2955,6 +3052,7 @@ fn InputDriver.after_draw<Msg: std.Clone>(mut d: InputDriver, mut w: ui.Scene<Ms
     match d.phase {
         .Done => .Done
         .AfterFieldEditDraw => {
+            if ui.retry_unpruned_probe(mut w) { return .Draw }
             match ui.finish_edit_field_draft(mut w) {
                 .Reply { msg } => {
                     d.flags = d.flags | DRV_EDITED | DRV_SKIP
@@ -2972,6 +3070,7 @@ fn InputDriver.after_draw<Msg: std.Clone>(mut d: InputDriver, mut w: ui.Scene<Ms
             }
         }
         .AfterEditDraw => {
+            if ui.retry_unpruned_probe(mut w) { return .Draw }
             match ui.finish_edit_field_draft(mut w) {
                 .Reply { msg } => {
                     d.flags = d.flags | DRV_EDITED
@@ -2992,6 +3091,7 @@ fn InputDriver.after_draw<Msg: std.Clone>(mut d: InputDriver, mut w: ui.Scene<Ms
             }
         }
         .AfterDragDraw => {
+            if ui.retry_unpruned_probe(mut w) { return .Draw }
             let (reply, consumed, req_key) = ui.finish_drag_draft(mut w)
             let was_start = (d.flags & DRV_DRAG_START) != 0u8
             d.flags = d.flags & (255u8 ^ DRV_DRAG_START)
@@ -3020,6 +3120,7 @@ fn InputDriver.after_draw<Msg: std.Clone>(mut d: InputDriver, mut w: ui.Scene<Ms
             }
         }
         .AfterInputProbe => {
+            if ui.retry_unpruned_probe(mut w) { return .Draw }
             let role = d.probe_role
             d.probe_role = .None
             let (reply, reply_kind) = ui.finish_input_draft(mut w)
@@ -3158,7 +3259,12 @@ fn InputDriver.after_draw<Msg: std.Clone>(mut d: InputDriver, mut w: ui.Scene<Ms
                 }
                 .Wheel { x, y } => {
                     if handled {
-                        w.input_stashed = .None
+                        let st = std.mem.replace(mut w.input_stashed, .None)
+                        if st is .Some(ui.Input.Wheel { phase: wp, momentum_phase: mp, .. }) && wheel_ends_stretch(wp, mp) {
+                            if w.eph.stretch_release_all(w.now_ns) {
+                                d.need = d.need.join(ui.engine.FrameKind.Paint)
+                            }
+                        }
                         w.eph.pointer_x = x
                         w.eph.pointer_y = y
                         if reply is .Some(msg) {
@@ -3175,9 +3281,11 @@ fn InputDriver.after_draw<Msg: std.Clone>(mut d: InputDriver, mut w: ui.Scene<Ms
                 }
                 .Key => {
                     if handled {
-                        w.input_stashed = .None
-                        let reveal = w.eph.pointer_focus
-                        w.eph.pointer_focus = false
+                        w.key_handled = true
+                        let st = std.mem.replace(mut w.input_stashed, .None)
+                        let is_escape = w.escape_keeps_pointer_focus && st is .Some(ui.Input.Key { key: ui.KeyIn.Escape, .. })
+                        let reveal = !is_escape && w.eph.pointer_focus
+                        if !is_escape { w.eph.pointer_focus = false }
                         if reveal { d.need = d.need.join(ui.engine.FrameKind.Paint) }
                         if reply is .Some(msg) {
                             d.phase = .AfterDraw
@@ -3238,6 +3346,7 @@ fn InputDriver.after_draw<Msg: std.Clone>(mut d: InputDriver, mut w: ui.Scene<Ms
             .Done
         }
         .AfterCommitDraw => {
+            if ui.retry_unpruned_probe(mut w) { return .Draw }
             match ui.finish_edit_field_draft(mut w) {
                 .Reply { msg } => {
                     d.flags = d.flags | DRV_EDITED
@@ -3515,10 +3624,11 @@ fn begin_edit_refresh<Msg>(mut w: Scene<Msg>) {
 /// ignored, consumed without emitting a message, or answered with a message.
 fn finish_edit_field_draft<Msg>(mut w: Scene<Msg>) -> ui.engine.EditDraft<Msg> {
     w.draft.finish_build()
+    w.last_probe_nodes = w.draft.decl.len()
     let consumed = w.draft.request_consumed
     w.draft.request_consumed = false
     w.draft.request = .None
-    w.draft.is_probe = false
+    w.draft.end_probe()
     let reply = move w.draft.reply
     w.draft.reply = .None
     w.draft.disarm_simple_fields()
@@ -3612,6 +3722,7 @@ priv fn shown_prop_pose(shown: ui.engine.Shown, id: ui.Id, prop: ui.Prop) -> ui.
         .Some(row) => match prop {
             .Width => shown.presented[row].w
             .Height => shown.presented[row].h
+            .Rotation => shown.style[row].rotation
             .Alpha => ui.clamp01(shown.style[row].opacity)
             .Radius => ui.nonneg_f32(shown.style[row].radius)
             .Border => ui.nonneg_f32(shown.style[row].border_w)
@@ -3779,6 +3890,10 @@ priv fn own_key<Msg: std.Clone>(mut w: ui.Scene<Msg>, key: ui.KeyIn, mods: ui.Mo
             (ui.engine.FrameKind.Idle, .Done)
         }
         ui.KeyIn.Char { ch } => {
+            // AppKit function-key private-use scalars (e.g. unmapped F13+) are never typed text.
+            if ch >= 0xF700 && ch <= 0xF8FF {
+                return (ui.engine.FrameKind.Idle, .Done)
+            }
             if ui.engine.focused_single_field(w) is .Some {
                 let field = w.eph.focus
                 let text = std.text.from_scalar(ch)
@@ -3847,6 +3962,12 @@ pub fn Scene.rebase_clock<Msg>(mut w: ui.Scene<Msg>, now_ns: u64) {
             sc.y.start_ns = now_ns
             sc.y.end_ns = sat_add_u64(sc.y.end_ns, now_ns)
         }
+        if sc.stretch.top.is_active() && sc.stretch.top.last_ns == 0u64 {
+            sc.stretch.top.last_ns = now_ns
+        }
+        if sc.stretch.bottom.is_active() && sc.stretch.bottom.last_ns == 0u64 {
+            sc.stretch.bottom.last_ns = now_ns
+        }
     }
     w.now_ns = now_ns
     let was_paused = w.clock.is_paused()
@@ -3877,20 +3998,73 @@ priv fn sync_hover_state(mut shown: ui.engine.Shown, mut out: ui.engine.Projecte
 }
 
 @budget(max_heap_allocs: 0)
-fn on_wheel<Msg>(mut w: Scene<Msg>, x: f32, y: f32, dy: f32) -> ui.engine.FrameKind {
+priv fn on_wheel<Msg>(
+    mut w: Scene<Msg>,
+    x: f32,
+    y: f32,
+    dy: f32,
+    phase: ui.ScrollPhase,
+    momentum_phase: ui.ScrollPhase,
+    precise: bool,
+) -> ui.engine.FrameKind {
     w.hover_only_paint = false
     w.eph.pointer_x = x
     w.eph.pointer_y = y
-    if !std.f32.is_finite(dy) || dy == 0.0 { return .Idle }
-    let cursor = w.pointer_routes_len()
+    let is_end = (phase is .Ended | .Cancelled) || (phase is .None && momentum_phase is .Ended | .Cancelled)
+    let is_direct = precise && (phase is .Began | .Changed | .Stationary) && (momentum_phase is .None)
+    let is_fling = !(momentum_phase is .None)
+    let allow_stretch = w.motion.pref is .Full
+    let has_dy = std.f32.is_finite(dy) && dy != 0.0
     let moved = false
-    loop {
-        let .Some((s, idx)) = w.scroll_range_below(x, y, cursor) else { break () }
-        if s.most > 0.0 && w.eph.scroll_by(ui.Id { bits: s.key }, dy, s.most, w.now_ns) {
-            moved = true
-            break ()
+    if has_dy || (is_direct && phase is .Began) {
+        let rem = if has_dy { dy } else { 0.0 }
+        let cursor = w.pointer_routes_len()
+        let stretch_target: Option<ui.engine.ScrollRange> = .None
+        loop {
+            let .Some((s, idx)) = w.scroll_range_below(x, y, cursor) else { break () }
+            let id = ui.Id { bits: s.key }
+            let can_stretch = s.overscroll is ui.Overscroll.Stretch && s.height > 0.0
+            if can_stretch && allow_stretch && is_direct && phase is .Began {
+                if w.eph.stretch_catch(id, s.height, w.now_ns) { moved = true }
+            }
+            if can_stretch && rem != 0.0 {
+                let (used_relax, relaxed) = w.eph.stretch_relax(id, rem, s.height, is_fling, w.now_ns, is_direct)
+                if relaxed { moved = true }
+                rem = rem - used_relax
+            }
+            if rem != 0.0 && s.most > 0.0 {
+                let before = w.eph.scroll_at(id, w.now_ns).x
+                if w.eph.scroll_by(id, rem, s.most, w.now_ns) {
+                    moved = true
+                    let after = w.eph.scroll_at(id, w.now_ns).x
+                    let used = after - before
+                    if can_stretch && w.eph.stretch_active(id) {
+                        // Content moved while an edge was stretched (e.g. new rows arrived); release it.
+                        let _ = w.eph.stretch_release(id, w.now_ns)
+                    }
+                    if !(s.overscroll is ui.Overscroll.Stretch) {
+                        rem = 0.0
+                        break ()
+                    }
+                    rem = rem - used
+                }
+            }
+            if can_stretch && s.most > 0.0 && stretch_target is .None {
+                stretch_target = .Some(s)
+            }
+            if rem == 0.0 && !(is_direct && phase is .Began) { break () }
+            cursor = idx
         }
-        cursor = idx
+        if is_direct && allow_stretch && rem.abs() * w.eph.pixel_scale > ui.engine.STRETCH_MIN_PULL_PX {
+            if stretch_target is .Some(st) {
+                if w.eph.stretch_pull(ui.Id { bits: st.key }, rem, st.height, w.now_ns) {
+                    moved = true
+                }
+            }
+        }
+    }
+    if is_end && w.eph.stretch_release_all(w.now_ns) {
+        moved = true
     }
     if moved { w.scroll_moved = true }
     paint_if(moved)
@@ -4062,11 +4236,13 @@ fn input_begin<Msg: std.Clone>(mut w: Scene<Msg>, ev: Input, serial: u64) -> Inp
             w.eph.drag = .None
             let released = w.eph.press_to(ui.Id.none())
             let left = w.eph.hover_to(ui.Id.none())
+            let unstretched = w.eph.stretch_release_all(w.now_ns)
+            if unstretched { w.scroll_moved = true }
             let flushed = ui.engine.flush_deferred_selection(mut w)
             let need = if left && scene_reads_hover(w) {
                 ui.engine.FrameKind.Rebuild { cause: ui.engine.Cause.Msg }
             } else {
-                paint_if(released || left || flushed)
+                paint_if(released || left || flushed || unstretched)
             }
             if active_drag is .Some(dg) && ui.engine.drag_grip_live(w.authority, w.members, dg) {
                 let (px, py) = finite_drag_pt(w.eph.pointer_x, w.eph.pointer_y, dg.start_x, dg.start_y, dg)
@@ -4080,16 +4256,18 @@ fn input_begin<Msg: std.Clone>(mut w: Scene<Msg>, ev: Input, serial: u64) -> Inp
             }
             (need, .Done)
         }
-        ui.Input.Wheel { x, y, dy } => (on_wheel(mut w, x, y, dy), .Done)
+        ui.Input.Wheel { x, y, dy, phase, momentum_phase, precise, .. } => (on_wheel(mut w, x, y, dy, phase, momentum_phase, precise), .Done)
         ui.Input.Pan { x, y, dy } => (on_pan(mut w, x, y, dy), .Done)
         ui.Input.Key { key, mods } => {
-            let reveal = w.eph.pointer_focus
-            w.eph.pointer_focus = false
+            let is_escape = w.escape_keeps_pointer_focus && key is ui.KeyIn.Escape
+            let reveal = !is_escape && w.eph.pointer_focus
+            if !is_escape { w.eph.pointer_focus = false }
             let (kn, act): (ui.engine.FrameKind, InputAction<Msg>) = if bound_key_slot(w, key, mods) is .Some((b, i)) {
                 (.Idle, .Send { msg: w.bindings[b].msgs[i.to_u64()].clone() })
             } else {
                 own_key(mut w, key, mods)
             }
+            w.key_handled = !(kn is .Idle && act is .Done)
             (kn.join(paint_if(reveal)), move act)
         }
         ui.Input.Preedit { text, cursor_start, cursor_end } => {
@@ -4155,7 +4333,7 @@ fn input_finish<Msg>(mut w: Scene<Msg>, need: ui.engine.FrameKind) {
     w.host_clip = .Local
     w.draft.input_request = .None
     w.draft.input_reply = ui.engine.INPUT_REPLY_NONE
-    w.draft.is_probe = false
+    w.draft.end_probe()
     w.input_stashed = .None
     w.input_pending_msg.clear()
     w.input_pending_grip = .None

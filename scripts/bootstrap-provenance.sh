@@ -181,8 +181,8 @@ exec_count=$4
     printf '  "exclusions": [\n'
     printf '    {"path": ".git", "kind": "vcs metadata", "reason": "not part of the tracked tree; the pinned commit/tree SHA-1 is recorded instead"},\n'
     printf '    {"path": ".work", "kind": "generated stores", "reason": "disposable per-worktree compiler/tool store, caches and scratch; never committed"},\n'
-    printf '    {"path": "blood-0.0.19-macos-arm64.tar.gz", "kind": "release seed archive", "reason": "acquired into the isolated .work/cache/seed store and verified by size and SHA-256; never committed"},\n'
-    printf '    {"path": "blood-0.0.20-*.tar.gz, seed XSH runtime/tool binaries", "kind": "tool binaries", "reason": "packaged executables and seed payloads are release artifacts; only source and notices are committed"}\n'
+    printf '    {"path": "blood-0.0.22-macos-arm64.tar.gz", "kind": "release seed archive", "reason": "acquired into the isolated .work/cache/seed store and verified by size and SHA-256; never committed"},\n'
+    printf '    {"path": "blood-0.0.22-*.tar.gz, seed XSH runtime/tool binaries", "kind": "tool binaries", "reason": "packaged executables and seed payloads are release artifacts; only source and notices are committed"}\n'
     printf '  ],\n'
     printf '  "generated_by": "scripts/bootstrap-provenance.sh",\n'
     printf '  "generator_sha256": "%s",\n' "$(sha256_file "$root/scripts/bootstrap-provenance.sh")"
