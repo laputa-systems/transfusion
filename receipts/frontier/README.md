@@ -472,10 +472,13 @@ set. Candidate pair rebuilt from `daf342f6` under the promoted compiler:
 | 13 | 1659.4 | 1,235 files / 17,829 tests (complete, full scope) | 610 | 11,394 | 5,825 | 486/486 matched, regressed [] | none | [`run-13/run.json`](run-13/run.json) |
 | 14 | 1632.9 | 1,235 files / 17,829 tests (complete, full scope) | 610 | 11,394 | 5,825 | 486/486 matched, regressed [] | none | [`run-14/run.json`](run-14/run.json) |
 
-Both runs agree on `counts`, `first_cause`, and `matched_sha256`
+Both runs agree on `counts` and `matched_sha256`
 (`cac505b8006cf92dff8460d43471378b7484891e24ba425be9ead70fc32ae877`); their
-`frontier.tsv` files differ only in free-text `detail` wording
-(`rows` sha256 `87c0b7d3…` vs `8dc717fd…`). `python3 scripts/frontier.py
+`frontier.tsv` files differ in free-text `detail` wording (`rows` sha256
+`87c0b7d3…` vs `8dc717fd…`) and by one non-protected row: under host load in
+run 14 one `outcome/passed-to-failed` test hit the 512 MB memory cap
+(`error/memory-limit` 11 vs 12, `passed-to-failed` 5,688 vs 5,687; `matched`,
+`refused` and `differ` counts are identical and no protected id is affected). `python3 scripts/frontier.py
 ratchet --run .work/frontier/main-daf-run-a/run.json --run
 .work/frontier/main-daf-run-b/run.json` updated
 `apps/bxsh/compat/frontier/{baseline.json,passing.txt,frontier.tsv.gz,summary.json}`:
@@ -516,7 +519,7 @@ First-cause distribution (non-matching rows):
 | `refused/check.unresolved-name` | 13 | 0.1% |
 | `refused/check.assign-type` | 12 | 0.1% |
 | `refused/check.require-target` | 12 | 0.1% |
-| `error/memory-limit` | 11 | 0.1% |
+| `error/memory-limit` | 11–12 | 0.1% |
 | `match` | 610 | 3.4% |
 
 By reference root:
