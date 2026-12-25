@@ -3,15 +3,6 @@ Next: 45
 
 Transfusion campaign backlog (macOS arm64 pass, 2026-12-22). Tickets mirror docs/roadmap.md; the roadmap owns gate definitions. Every gate claim is scoped to macOS arm64; Linux qualification is deferred.
 
-### TRF-30 · P1 · D10/S2 first unchanged Buildlib CI-filter operation on macOS arm64
-
-- **Area:** Campaign D10 S2
-- **Where:** apps/bxsh/, scripts/, receipts/D10/
-- **Problem:** No unchanged real fleet operation has run end to end on BXSH with native macOS arm64 artifacts.
-- **Recommendation:** Run the unchanged Buildlib CI-filter operation from BPOZ's pinned zxsh-fleet.py contract with the same consumer revision and input fixture, locked consumer commit and tool digests, exact args/expected streams/status, no production writes, no modified XSH source and no interpreter fallback. Compare output/effects and record a scoped qualification receipt for macOS arm64 only. Then inventory the next unchanged Repomod workflow operations.
-- **Fix with:** reference-parity
-- **Effort:** L
-
 ### TRF-14 · P2 · L13b remaining JSON/YAML/TOML/INI/CSV, regex/diff/patch
 
 - **Area:** Campaign L13b
@@ -136,7 +127,7 @@ Transfusion campaign backlog (macOS arm64 pass, 2026-12-22). Tickets mirror docs
 - **Recommendation:** Complete required parity and unchanged Buildlib/Repomod operations, with no unexplained discrepancies or unsupported required cases, nonzero suite, no missing/extra IDs, all required capabilities measured or explicitly scoped, native artifact checks, isolated unpacked runs and exact green CI. Qualify the tested exact revision on macOS arm64 only.
 - **Fix with:** reference-parity
 - **Effort:** L
-- **Blocked by:** TRF-22, TRF-24, TRF-25, TRF-26, TRF-28, TRF-29, TRF-30
+- **Blocked by:** TRF-22, TRF-24, TRF-25, TRF-26, TRF-28, TRF-29
 
 ### TRF-19 · P3 · L17a terminal/PTY and identity contracts (Linux/ELF parts deferred)
 
