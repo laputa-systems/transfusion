@@ -1,0 +1,798 @@
+/// Process execution facade over donor `std.sys` process, environment and stdio services.
+/// macOS arm64 only in campaign lane L12. Provides typed command construction and
+/// validation, exit/signal status, captured output, raw-byte capture, stdin/stdout/stderr
+/// pipes, timeout mapping, cooperative cancellation and bounded SIGTERM/SIGKILL supervision.
+///
+/// Donor provenance (read-only `upstream/blood/std/`):
+/// - `std.sys.Process.run_status` and `std.sys.run_bytes` provide spawn, capture, timeout
+///   SIGKILL and reap of a process group; `std.sys.spawn_io`/`IoChild` provide the full
+///   duplex pipes, concurrent drain and abort/reap for supervision.
+/// - `std.tasks.CancelSource` provides a standalone cancellation cell readable without a
+///   scheduler capability.
+/// - Command validation, typed errors, status mapping, supervision escalation and tests
+///   are new Transfusion code.
+namespace proc
+
+/// Typed failure classification for every `proc` operation.
+@derive(Copy, Eq)
+pub enum ErrorKind {
+    /// Input refused before crossing into spawn: empty program, embedded NUL, malformed env.
+    Invalid,
+    /// Program was absent on PATH (or cwd did not exist).
+    NotFound,
+    /// Spawn or pipe setup was denied by the host or active process layer.
+    Denied,
+    /// The child exceeded its run budget and was killed; distinct from success and signal exit.
+    Timeout,
+    /// Cancellation was requested before spawn or observed while waiting; no child survives.
+    Cancelled,
+    /// Supervise/wait/kill bookkeeping failed.
+    Wait,
+    /// Any other host I/O failure.
+    Io,
+    /// Internal impossible state (used only as a test sentinel).
+    Internal,
+}
+
+/// Typed error carrying the classification, path or program and a short static message.
+pub struct Error {
+    pub kind: ErrorKind
+    pub message: str
+    pub path: str
+}
+
+impl std.Show for ErrorKind {
+    fn show(k: Self, mut s: str) {
+        match k {
+            ErrorKind.Invalid => s.push("invalid input"),
+            ErrorKind.NotFound => s.push("not found"),
+            ErrorKind.Denied => s.push("permission denied"),
+            ErrorKind.Timeout => s.push("timeout"),
+            ErrorKind.Cancelled => s.push("cancelled"),
+            ErrorKind.Wait => s.push("wait failed"),
+            ErrorKind.Io => s.push("io error"),
+            ErrorKind.Internal => s.push("internal error"),
+        }
+    }
+}
+
+impl std.Show for Error {
+    fn show(e: Self, mut s: str) {
+        std.Show.show(e.kind, mut s)
+        if e.message.len > 0u64 {
+            s.push(": ")
+            s.push(e.message)
+        }
+        if e.path.len > 0u64 {
+            s.push(" (")
+            s.push(e.path)
+            s.push(")")
+        }
+    }
+}
+
+/// Child termination status: a normal exit code, a terminating signal, or unknown.
+@derive(Copy, Eq, Show)
+pub enum Exit {
+    Code { code: u8 },
+    Signal { number: u8 },
+    Unknown,
+}
+
+/// A completed child run with captured text streams.
+pub struct Output {
+    pub status: Exit
+    pub stdout: str
+    pub stderr: str
+    pub elapsed_ms: u64
+    pub timed_out: bool
+}
+
+pub fn Output.ok(o: Output) -> bool {
+    o.status is Exit.Code { code: 0u8 }
+}
+
+pub fn Output.failure(o: Output) -> bool {
+    !(o.status is Exit.Code { code: 0u8 })
+}
+
+pub fn Output.code(o: Output) -> Option<u8> {
+    match o.status {
+        Exit.Code { code } => Option.Some { value: code },
+        _ => Option.None {} ,
+    }
+}
+
+pub fn Output.signal(o: Output) -> Option<u8> {
+    match o.status {
+        Exit.Signal { number } => Option.Some { value: number },
+        _ => Option.None {} ,
+    }
+}
+
+/// A completed child run with exact raw stdout/stderr bytes and capture flags.
+pub struct BytesOutput {
+    pub status: Exit
+    pub stdout: Vec<u8>
+    pub stderr: Vec<u8>
+    pub truncated: bool
+    pub timed_out: bool
+    pub elapsed_ms: u64
+}
+
+/// Typed command specification: program plus argv, cwd, explicit environment override and
+/// optional nanosecond timeout (`0` = none).
+pub struct Options {
+    program: str
+    args: Vec<str>
+    cwd: str
+    env: Option<Vec<str>>
+    timeout_ns: u64
+}
+
+pub fn Options.new(program: str) -> Options {
+    Options {
+        program: program.clone(),
+        args: Vec.new(),
+        cwd: "",
+        env: Option.None,
+        timeout_ns: 0u64,
+    }
+}
+
+pub fn Options.arg(mut o: Options, arg: str) {
+    o.args.push(arg.clone())
+}
+
+pub fn Options.in_dir(mut o: Options, cwd: str) {
+    o.cwd = cwd.clone()
+}
+
+/// Replaces the inherited environment with `entries` (`KEY=VALUE` strings).
+pub fn Options.with_env(mut o: Options, entries: Vec<str>) {
+    o.env = Option.Some { value: entries.clone() }
+}
+
+pub fn Options.timeout_ns(mut o: Options, timeout_ns: u64) {
+    o.timeout_ns = timeout_ns
+}
+
+/// A supervised live child started with piped stdin/stdout/stderr in its own process group.
+pub struct Spawned {
+    pid: u64
+    child: std.sys.IoChild
+}
+
+/// Result of [[Spawned.terminate]]: the reaped output plus whether SIGKILL escalation ran.
+pub struct Terminated {
+    pub output: Output
+    pub escalated: bool
+}
+
+priv fn has_nul(s: str) -> bool {
+    let i: u64 = 0u64
+    while i < s.len {
+        if s.byte(i) == 0u8 { return true }
+        i += 1u64
+    }
+    false
+}
+
+priv fn valid_env_entry(e: str) -> bool {
+    let eq: u64 = std.text.find_byte_in(e, 0u64, e.len, 61u8)
+    !has_nul(e) && eq > 0u64 && eq < e.len
+}
+
+priv fn mk_err(kind: ErrorKind, message: str, path: str) -> Error {
+    Error { kind, message: message.clone(), path: path.clone() }
+}
+
+priv fn map_exit(e: std.sys.Exit) -> Exit {
+    match e {
+        std.sys.Exit.Code { code } => Exit.Code { code },
+        std.sys.Exit.Signal { number } => Exit.Signal { number },
+        std.sys.Exit.Unknown => Exit.Unknown,
+    }
+}
+
+priv fn map_io(e: std.sys.IoError) -> Error {
+    let kind: ErrorKind = match e.kind {
+        std.sys.IoKind.NotFound => ErrorKind.NotFound,
+        std.sys.IoKind.Denied => ErrorKind.Denied,
+        std.sys.IoKind.Invalid => ErrorKind.Invalid,
+        std.sys.IoKind.TimedOut => ErrorKind.Timeout,
+        _ => ErrorKind.Io,
+    };
+    Error { kind, message: "host process operation failed", path: e.path.clone() }
+}
+
+priv fn wrap_output(o: std.sys.Output) -> Output {
+    Output {
+        status: map_exit(o.status),
+        stdout: o.stdout.clone(),
+        stderr: o.stderr.clone(),
+        elapsed_ms: o.elapsed_ms,
+        timed_out: o.timed_out,
+    }
+}
+
+/// Validates `o` and converts it into a donor command, refusing empty programs, embedded
+/// NUL bytes in program/args/cwd/env and malformed env entries before any spawn.
+priv fn to_command(o: Options) -> Result<std.sys.Command, Error> {
+    if o.program.len == 0u64 {
+        return .Err(mk_err(ErrorKind.Invalid, "empty program", ""))
+    }
+    if has_nul(o.program) {
+        return .Err(mk_err(ErrorKind.Invalid, "embedded NUL in program", o.program.clone()))
+    }
+    if has_nul(o.cwd) {
+        return .Err(mk_err(ErrorKind.Invalid, "embedded NUL in cwd", o.cwd.clone()))
+    }
+    for i in 0..o.args.len() {
+        let a: str = o.args[i]
+        if has_nul(a) {
+            return .Err(mk_err(ErrorKind.Invalid, "embedded NUL in argument", o.program.clone()))
+        }
+    }
+    if o.env is Option.Some(entries) {
+        for i in 0..entries.len() {
+            let e: str = entries[i]
+            if !valid_env_entry(e) {
+                return .Err(mk_err(ErrorKind.Invalid, "malformed environment entry", e.clone()))
+            }
+        }
+    }
+    let cmd: std.sys.Command = std.sys.command(o.program.clone())
+    for i in 0..o.args.len() {
+        std.sys.arg(mut cmd, o.args[i].clone())
+    }
+    if o.cwd.len > 0u64 {
+        std.sys.in_dir(mut cmd, o.cwd.clone())
+    }
+    if o.timeout_ns > 0u64 {
+        std.sys.timeout(mut cmd, o.timeout_ns)
+    }
+    match o.env {
+        Option.Some { value: entries } => {
+            cmd.env = Option.Some { value: entries.clone() }
+        },
+        Option.None {} => {},
+    }
+    .Ok(cmd)
+}
+
+/// Runs `options`, capturing decoded stdout/stderr and returning the exit or signal status.
+/// A spawn/wait failure or timeout is a typed `Err`; nonzero and signal exits are `Ok` with
+/// a distinct [[Exit]] and never an error, so callers choose their own failure policy.
+pub fn run(options: Options) -> Result<Output, Error> needs { std.sys.Process } {
+    let cmd: std.sys.Command = match to_command(options) {
+        .Ok(c) => c,
+        .Err(e) => return .Err(e),
+    }
+    let made: Result<std.sys.Output, std.sys.IoError> = try {
+        Result.Ok { value: std.sys.Process.run_status(cmd)? }
+    } catch {
+        e => Result.Err { error: e },
+    }
+    match made {
+        .Ok { value: out } => {
+            if out.timed_out {
+                return .Err(mk_err(ErrorKind.Timeout, "child expired its timeout", ""))
+            }
+            .Ok(wrap_output(out))
+        },
+        .Err { error } => .Err(map_io(error)),
+    }
+}
+
+/// Runs `options` and captures raw stdout/stderr bytes, keeping at most `limit` bytes per
+/// stream (`0` uses the donor default of 128 MiB). Exceeding `limit` kills the child and
+/// returns `truncated = true`; the donor drains both pipes concurrently so large output
+/// cannot deadlock on pipe buffers.
+pub fn run_bytes(options: Options, limit: u64) -> Result<BytesOutput, Error> needs { std.sys.Process } {
+    let cmd: std.sys.Command = match to_command(options) {
+        .Ok(c) => c,
+        .Err(e) => return .Err(e),
+    }
+    let made: Result<std.sys.BytesOutput, std.sys.IoError> = try {
+        Result.Ok { value: std.sys.run_bytes(cmd, limit)? }
+    } catch {
+        e => Result.Err { error: e },
+    }
+    match made {
+        .Ok { value: out } => {
+            if out.timed_out {
+                return .Err(mk_err(ErrorKind.Timeout, "child expired its timeout", ""))
+            }
+            .Ok(BytesOutput {
+                status: map_exit(out.status),
+                stdout: out.stdout,
+                stderr: out.stderr,
+                truncated: out.truncated,
+                timed_out: out.timed_out,
+                elapsed_ms: out.elapsed_ms,
+            })
+        },
+        .Err { error } => .Err(map_io(error)),
+    }
+}
+
+/// Spawns a monitored child with piped stdin/stdout/stderr in its own process group.
+pub fn spawn(options: Options) -> Result<Spawned, Error> needs { std.sys.Process } {
+    let cmd: std.sys.Command = match to_command(options) {
+        .Ok(c) => c,
+        .Err(e) => return .Err(e),
+    }
+    let made: Result<std.sys.IoChild, std.sys.IoError> = try {
+        Result.Ok { value: std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())? }
+    } catch {
+        e => Result.Err { error: e },
+    }
+    match made {
+        .Ok { value: child } => {
+            let pid: u64 = child.pid().to_u64()
+            .Ok(Spawned { pid, child })
+        },
+        .Err { error } => .Err(map_io(error)),
+    }
+}
+
+/// Runs `options` with `input` written to the child's stdin pipe, then closes stdin and
+/// drains both captured streams to EOF before reaping. The donor's `write_all` interleaves
+/// pipe drains with writes, so large bidirectional traffic cannot deadlock.
+pub fn run_with_input(options: Options, input: [u8]) -> Result<Output, Error> needs { std.sys.Process } {
+    let cmd: std.sys.Command = match to_command(options) {
+        .Ok(c) => c,
+        .Err(e) => return .Err(e),
+    }
+    let made: Result<std.sys.IoChild, std.sys.IoError> = try {
+        Result.Ok { value: std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())? }
+    } catch {
+        e => Result.Err { error: e },
+    }
+    let child: std.sys.IoChild = match made {
+        .Ok { value: c } => c,
+        .Err { error } => return .Err(map_io(error)),
+    }
+    let write_err: Option<std.sys.IoError> = try {
+        child.write_all(input)?;
+        Option.None
+    } catch {
+        e => Option.Some { value: e },
+    }
+    if write_err is Option.Some { value: e } {
+        child.abort()
+        return .Err(map_io(e))
+    }
+    child.close_stdin()
+    let closed: Result<std.sys.Output, std.sys.IoError> = try {
+        Result.Ok { value: child.close()? }
+    } catch {
+        e => Result.Err { error: e },
+    }
+    match closed {
+        .Ok { value: out } => .Ok(wrap_output(out)),
+        .Err { error } => .Err(map_io(error)),
+    }
+}
+
+/// Runs `options` cooperatively with a cancellation source: already cancelled returns
+/// `Cancelled` before validation or spawn; while waiting, cancellation is observed at least
+/// every 10 ms, aborts the child group and reaps it before returning `Cancelled`.
+pub fn run_cancellable(options: Options, cancel: std.tasks.CancelSource) -> Result<Output, Error> needs { std.sys.Process } {
+    if std.tasks.CancelSource.is_cancelled(cancel) {
+        return .Err(mk_err(ErrorKind.Cancelled, "cancelled before spawn", ""))
+    }
+    let cmd: std.sys.Command = match to_command(options) {
+        .Ok(c) => c,
+        .Err(e) => return .Err(e),
+    }
+    let made: Result<std.sys.IoChild, std.sys.IoError> = try {
+        Result.Ok { value: std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())? }
+    } catch {
+        e => Result.Err { error: e },
+    }
+    let child: std.sys.IoChild = match made {
+        .Ok { value: c } => c,
+        .Err { error } => return .Err(map_io(error)),
+    }
+    child.close_stdin()
+    loop {
+        if std.tasks.CancelSource.is_cancelled(cancel) {
+            child.abort()
+            return .Err(mk_err(ErrorKind.Cancelled, "cancelled while waiting", ""))
+        }
+        let step: Result<Option<std.sys.Exit>, std.sys.IoError> = try {
+            Result.Ok { value: child.wait_within(10_000_000u64)? }
+        } catch {
+            e => Result.Err { error: e },
+        }
+        match step {
+            .Err { error } => {
+                child.abort()
+                return .Err(map_io(error))
+            },
+            .Ok { value: Option.Some { value: _exit } } => {
+                let closed: Result<std.sys.Output, std.sys.IoError> = try {
+                    Result.Ok { value: child.close()? }
+                } catch {
+                    e => Result.Err { error: e },
+                }
+                return match closed {
+                    .Ok { value: out } => .Ok(wrap_output(out)),
+                    .Err { error } => .Err(map_io(error)),
+                }
+            },
+            .Ok { value: Option.None {} } => continue,
+        }
+    }
+}
+
+pub fn Spawned.pid(s: Spawned) -> u64 {
+    s.pid
+}
+
+pub fn Spawned.write_stdin(mut s: Spawned, bytes: [u8]) -> Result<(), Error> {
+    let wrote: Result<(), std.sys.IoError> = try {
+        s.child.write_all(bytes)?;
+        Result.Ok { value: () }
+    } catch {
+        e => Result.Err { error: e },
+    }
+    match wrote {
+        .Ok { value: () } => .Ok(()),
+        .Err { error } => .Err(map_io(error)),
+    }
+}
+
+pub fn Spawned.close_stdin(mut s: Spawned) needs { std.sys.Process } {
+    s.child.close_stdin()
+}
+
+/// Closes stdin, drains remaining output, reaps the child and returns its captured result.
+pub fn Spawned.close(move s: Spawned) -> Result<Output, Error> needs { std.sys.Process } {
+    let Spawned { pid: _, child } = move s
+    let closed: Result<std.sys.Output, std.sys.IoError> = try {
+        Result.Ok { value: child.close()? }
+    } catch {
+        e => Result.Err { error: e },
+    }
+    match closed {
+        .Ok { value: out } => .Ok(wrap_output(out)),
+        .Err { error } => .Err(map_io(error)),
+    }
+}
+
+/// Immediately kills the child group and reaps it (discarding output).
+pub fn Spawned.abort(move s: Spawned) needs { std.sys.Process } {
+    let Spawned { pid: _, child } = move s
+    child.abort()
+}
+
+/// Supervision: sends SIGTERM, waits up to `grace_ns` draining captured streams, and if the
+/// child is still alive escalates to SIGKILL and reaps it. Returns the reaped output with
+/// `escalated = true` only when SIGKILL was sent.
+pub fn Spawned.terminate(move s: Spawned, grace_ns: u64) -> Result<Terminated, Error> needs { std.sys.Process } {
+    let Spawned { pid, child } = move s
+    let term: Result<(), std.os.Errno> = try {
+        Result.Ok { value: std.sys.Process.kill(pid, std.os.SIGTERM)? }
+    } catch {
+        e => Result.Err { error: e },
+    }
+    match term {
+        .Ok { value: () } => {},
+        .Err { error } => if error.code != std.os.ESRCH {
+            child.abort()
+            return .Err(mk_err(ErrorKind.Wait, "SIGTERM failed", ""))
+        },
+    }
+    let waited: Result<Option<std.sys.Exit>, std.sys.IoError> = try {
+        Result.Ok { value: child.wait_within(grace_ns)? }
+    } catch {
+        e => Result.Err { error: e },
+    }
+    match waited {
+        .Err { error } => {
+            child.abort()
+            .Err(map_io(error))
+        },
+        .Ok { value: Option.Some { value: _exit } } => {
+            let closed: Result<std.sys.Output, std.sys.IoError> = try {
+                Result.Ok { value: child.close()? }
+            } catch {
+                e => Result.Err { error: e },
+            }
+            match closed {
+                .Ok { value: out } => .Ok(Terminated { output: wrap_output(out), escalated: false }),
+                .Err { error } => .Err(map_io(error)),
+            }
+        },
+        .Ok { value: Option.None {} } => {
+            let force: Result<(), std.os.Errno> = try {
+                Result.Ok { value: std.sys.Process.kill(pid, std.sys.SIGKILL)? }
+            } catch {
+                e => Result.Err { error: e },
+            }
+            match force {
+                .Ok { value: () } => {},
+                .Err { error } => if error.code != std.os.ESRCH {
+                    child.abort()
+                    return .Err(mk_err(ErrorKind.Wait, "SIGKILL failed", ""))
+                },
+            }
+            let closed: Result<std.sys.Output, std.sys.IoError> = try {
+                Result.Ok { value: child.close()? }
+            } catch {
+                e => Result.Err { error: e },
+            }
+            match closed {
+                .Ok { value: out } => .Ok(Terminated { output: wrap_output(out), escalated: true }),
+                .Err { error } => .Err(map_io(error)),
+            }
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Executable contract tests (macOS arm64 only; fixtures use only /bin/sh and /usr/bin/env).
+
+priv fn expect_err(r: Result<Output, Error>) -> Error {
+    match r {
+        .Ok { value: _ } => {
+            assert false
+            Error { kind: ErrorKind.Internal, message: "expected error", path: "" }
+        },
+        .Err { error: e } => Error { kind: e.kind, message: e.message.clone(), path: e.path.clone() },
+    }
+}
+
+priv fn expect_err_bytes(r: Result<BytesOutput, Error>) -> Error {
+    match r {
+        .Ok { value: _ } => {
+            assert false
+            Error { kind: ErrorKind.Internal, message: "expected error", path: "" }
+        },
+        .Err { error: e } => Error { kind: e.kind, message: e.message.clone(), path: e.path.clone() },
+    }
+}
+
+priv fn process_gone(pid: u64) -> bool needs { std.sys.Process } {
+    let alive: bool = try {
+        let _ = std.sys.Process.kill(pid, 0)?;
+        true
+    } catch {
+        std.os.Errno { code } => code != std.os.ESRCH,
+    }
+    !alive
+}
+
+test "proc validates malformed inputs before any spawn" {
+    provide { std.sys.SystemProcess, std.sys.Clock.Live } {
+        let e1: Error = expect_err(run(Options.new("")))
+        assert e1.kind == ErrorKind.Invalid
+
+        let e2: Error = expect_err(run(Options.new("bad\0program")))
+        assert e2.kind == ErrorKind.Invalid
+
+        let o_arg: Options = Options.new("/bin/true")
+        Options.arg(mut o_arg, "ok")
+        Options.arg(mut o_arg, "bad\0arg")
+        let e3: Error = expect_err(run(o_arg))
+        assert e3.kind == ErrorKind.Invalid
+
+        let o_cwd: Options = Options.new("/bin/true")
+        Options.in_dir(mut o_cwd, "bad\0cwd")
+        let e4: Error = expect_err(run(o_cwd))
+        assert e4.kind == ErrorKind.Invalid
+
+        let o_env: Options = Options.new("/usr/bin/env")
+        Options.with_env(mut o_env, ["NO_EQUALS"])
+        let e5: Error = expect_err(run(o_env))
+        assert e5.kind == ErrorKind.Invalid
+    }
+}
+
+test "proc reports missing program and bad cwd as spawn errors" {
+    provide { std.sys.SystemProcess, std.sys.Clock.Live } {
+        let e1: Error = expect_err(run(Options.new("/no/such/trf12-program")))
+        assert e1.kind == ErrorKind.NotFound
+
+        let o: Options = Options.new("/bin/true")
+        Options.in_dir(mut o, "/no/such/trf12-dir")
+        let e2: Error = expect_err(run(o))
+        assert e2.kind == ErrorKind.NotFound
+
+        let e3: Error = expect_err_bytes(run_bytes(Options.new("/no/such/trf12-program"), 0u64))
+        assert e3.kind == ErrorKind.NotFound
+    }
+}
+
+test "proc round trips wide argv and separates stdout stderr and exit code" {
+    provide { std.sys.SystemProcess, std.sys.Clock.Live } {
+        let o: Options = Options.new("/bin/sh")
+        Options.arg(mut o, "-c")
+        Options.arg(mut o, "printf '%s|' \"$@\"; printf err >&2; exit 7")
+        Options.arg(mut o, "sh")
+        Options.arg(mut o, "héllo")
+        Options.arg(mut o, "wörld")
+        let out: Output = match run(o) {
+            .Ok { value: v } => v,
+            .Err { error: e } => { assert false; Output { status: Exit.Unknown, stdout: e.message, stderr: "", elapsed_ms: 0u64, timed_out: false } },
+        }
+        assert out.status == Exit.Code { code: 7u8 }
+        assert !Output.ok(out)
+        assert Output.failure(out)
+        assert Output.code(out) == .Some(7u8)
+        assert Output.signal(out) == .None {}
+        assert out.stdout == "héllo|wörld|"
+        assert out.stderr == "err"
+    }
+}
+
+test "proc applies cwd and explicit environment overrides" {
+    provide { std.sys.SystemProcess, std.sys.Clock.Live } {
+        let pwd_o: Options = Options.new("/bin/pwd")
+        Options.in_dir(mut pwd_o, "/")
+        let pwd_out: Output = match run(pwd_o) {
+            .Ok { value: v } => v,
+            .Err { error: _ } => { assert false; Output { status: Exit.Unknown, stdout: "", stderr: "", elapsed_ms: 0u64, timed_out: false } },
+        }
+        assert pwd_out.status == Exit.Code { code: 0u8 }
+        assert pwd_out.stdout == "/\n"
+
+        let env_o: Options = Options.new("/usr/bin/env")
+        Options.with_env(mut env_o, ["TRF_PROC=blue", "TZ=UTC"])
+        let env_out: Output = match run(env_o) {
+            .Ok { value: v } => v,
+            .Err { error: _ } => { assert false; Output { status: Exit.Unknown, stdout: "", stderr: "", elapsed_ms: 0u64, timed_out: false } },
+        }
+        assert Output.ok(env_out)
+        assert env_out.stdout.contains("TRF_PROC=blue")
+        assert env_out.stdout.contains("TZ=UTC")
+        assert !env_out.stdout.contains("PATH=")
+    }
+}
+
+test "proc distinguishes signal exit from nonzero code" {
+    provide { std.sys.SystemProcess, std.sys.Clock.Live } {
+        let o: Options = Options.new("/bin/sh")
+        Options.arg(mut o, "-c")
+        Options.arg(mut o, "kill -TERM $$$$")
+        let out: Output = match run(o) {
+            .Ok { value: v } => v,
+            .Err { error: _ } => { assert false; Output { status: Exit.Unknown, stdout: "", stderr: "", elapsed_ms: 0u64, timed_out: false } },
+        }
+        assert out.status == Exit.Signal { number: 15u8 }
+        assert Output.signal(out) == .Some(15u8)
+        assert Output.code(out) == .None {}
+        assert Output.failure(out)
+        assert out.status != Exit.Code { code: 15u8 }
+    }
+}
+
+test "proc timeout is a distinct typed outcome and kills the child" {
+    provide { std.sys.SystemProcess, std.sys.Clock.Live } {
+        let o: Options = Options.new("/bin/sh")
+        Options.arg(mut o, "-c")
+        Options.arg(mut o, "exec /bin/sleep 5")
+        Options.timeout_ns(mut o, 150_000_000u64)
+        let t0: u64 = std.sys.Clock.now()
+        let e: Error = expect_err(run(o))
+        let elapsed_ns: u64 = std.sys.Clock.now() - t0
+        assert e.kind == ErrorKind.Timeout
+        assert elapsed_ns < 3_000_000_000u64
+
+        let ok_o: Options = Options.new("/bin/sh")
+        Options.arg(mut ok_o, "-c")
+        Options.arg(mut ok_o, "printf done")
+        match run(ok_o) {
+            .Ok { value: v } => {
+                assert Output.ok(v)
+                assert v.stdout == "done"
+            },
+            .Err { error: _ } => assert false,
+        }
+    }
+}
+
+test "proc raw-byte capture drains large output without deadlock or truncation" {
+    provide { std.sys.SystemProcess, std.sys.Clock.Live } {
+        let o: Options = Options.new("/bin/sh")
+        Options.arg(mut o, "-c")
+        Options.arg(mut o, "i=0; while [ $$i -lt 2000 ]; do printf '%s' '0123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789'; i=$$((i+1)); done")
+        let out: BytesOutput = match run_bytes(o, 0u64) {
+            .Ok { value: v } => v,
+            .Err { error: e } => { assert false; BytesOutput { status: Exit.Unknown, stdout: Vec.new(), stderr: Vec.new(), truncated: false, timed_out: false, elapsed_ms: e.message.len } },
+        }
+        assert out.status == Exit.Code { code: 0u8 }
+        assert !out.truncated
+        assert out.stdout.len() == 200_000u64
+        assert out.stderr.len() == 0u64
+        assert out.stdout[0u64] == 48u8
+        assert out.stdout[199_999u64] == 57u8
+
+        // Cap overflow is explicit: truncated = true and the child is killed, not buffered.
+        let cap_o: Options = Options.new("/bin/sh")
+        Options.arg(mut cap_o, "-c")
+        Options.arg(mut cap_o, "i=0; while [ $$i -lt 2000 ]; do printf '%s' '0123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789'; i=$$((i+1)); done")
+        let capped: BytesOutput = match run_bytes(cap_o, 1024u64) {
+            .Ok { value: v } => v,
+            .Err { error: e } => { assert false; BytesOutput { status: Exit.Unknown, stdout: Vec.new(), stderr: Vec.new(), truncated: false, timed_out: false, elapsed_ms: e.message.len } },
+        }
+        assert capped.truncated
+        assert capped.stdout.len() <= 1024u64
+    }
+}
+
+test "proc pipes stdin and echoes large bidirectional payload without deadlock" {
+    provide { std.sys.SystemProcess, std.sys.Clock.Live } {
+        let small_o: Options = Options.new("/bin/cat")
+        let small: Output = match run_with_input(small_o, "hello-pipe\n") {
+            .Ok { value: v } => v,
+            .Err { error: _ } => { assert false; Output { status: Exit.Unknown, stdout: "", stderr: "", elapsed_ms: 0u64, timed_out: false } },
+        }
+        assert Output.ok(small)
+        assert small.stdout == "hello-pipe\n"
+        assert small.stderr == ""
+
+        let payload: std.bytes.Bytes = std.bytes.Bytes.new()
+        payload.resize(200_000u64, 'y')
+        let big_o: Options = Options.new("/bin/cat")
+        let big: Output = match run_with_input(big_o, payload.view_of()) {
+            .Ok { value: v } => v,
+            .Err { error: _ } => { assert false; Output { status: Exit.Unknown, stdout: "", stderr: "", elapsed_ms: 0u64, timed_out: false } },
+        }
+        assert Output.ok(big)
+        assert big.stdout.len == 200_000u64
+        assert big.stderr == ""
+    }
+}
+
+test "proc cancellation prevents spawn" {
+    provide { std.sys.SystemProcess, std.sys.Clock.Live } {
+        let src: std.tasks.CancelSource = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move src)
+        std.tasks.CancelSource.cancel(src)
+        let o: Options = Options.new("/bin/sh")
+        Options.arg(mut o, "-c")
+        Options.arg(mut o, "printf ran")
+        let e: Error = expect_err(run_cancellable(o, src))
+        assert e.kind == ErrorKind.Cancelled
+    }
+}
+
+test "proc supervision sends SIGTERM and escalates to SIGKILL leaving no zombie" {
+    provide { std.sys.SystemProcess, std.sys.Clock.Live } {
+        let o: Options = Options.new("/bin/sh")
+        Options.arg(mut o, "-c")
+        Options.arg(mut o, "exec /bin/sleep 5")
+        let s: Spawned = match spawn(o) {
+            .Ok { value: v } => v,
+            .Err { error: _ } => { assert false; return },
+        }
+        let pid: u64 = Spawned.pid(s)
+        let t: Terminated = match Spawned.terminate(move s, 150_000_000u64) {
+            .Ok { value: v } => v,
+            .Err { error: _ } => { assert false; return },
+        }
+        assert !t.escalated
+        assert t.output.status == Exit.Signal { number: 15u8 }
+        assert process_gone(pid)
+
+        let stubborn: Options = Options.new("/bin/sh")
+        Options.arg(mut stubborn, "-c")
+        Options.arg(mut stubborn, "trap '' TERM; exec /bin/sleep 5")
+        let s2: Spawned = match spawn(stubborn) {
+            .Ok { value: v } => v,
+            .Err { error: _ } => { assert false; return },
+        }
+        let pid2: u64 = Spawned.pid(s2)
+        let t2: Terminated = match Spawned.terminate(move s2, 100_000_000u64) {
+            .Ok { value: v } => v,
+            .Err { error: _ } => { assert false; return },
+        }
+        assert t2.escalated
+        assert t2.output.status == Exit.Signal { number: 9u8 }
+        assert process_gone(pid2)
+    }
+}
