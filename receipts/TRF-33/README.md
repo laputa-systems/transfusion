@@ -1,5 +1,17 @@
 # TRF-33: R10 rolling Blood refresh qualification — candidate 8b39d92 / seed v0.0.22
 
+## Promotion to v0.0.22 (branch `lane/blood-promote-final`, base `origin/main` `083608b`)
+
+This branch promotes the Blood compiler pin from v0.0.19 (`06a10fe`) to v0.0.22 `8b39d92952b9cbf980d6fa9e0684d8e3df0d76fe` (tree `e433279a5724ed89b2e9dec4590b3aa63919412c`, 7441 files; seed `v0.0.22` archive sha256 `c25990ef...`), after the re-anchor PR #37 (`bddb9ea`, protected 486 baseline) and re-verification on latest main apps (`083608b`, PR #38): two complete agreeing frontier runs with matched 486 (469 passed + 17 failed), refused 14266, differ 3077, `problems: []`, protected 486/486, `regressed: []`, `matched_sha256` `9d10d125...` equal to the baseline; oracle S1 7/7, X10 14/14, CPU 4/4; candidate chain stage1 `61171b71...`, stage2 `f53a3c60...`, stage3 `0436d962...`, stage4 `c3ee21e9...`, std-store `76653b87...`; dev identity `6b2ddd24...`.
+
+Evidence: `promotion/README.md` on this branch (promoted-tree gates: bootstrap-check 23 PASS, dev-store HIT `6b2ddd24...`, binaries `1116cc31...`/`d4dd0727...`, S1 7/7, x12a 2/2, check 0 diagnostics, bxsh tests 61/61, protected-subset frontier 8/8, macho-content). Phase 1/2 re-verification receipts are on branch `lane/blood-promote` (`receipts/TRF-33/{logs/chain2,apps-refreshed2,oracle2,apps-refreshed3,oracle-final,frontier-final,apps-refreshed4,oracle-final2,frontier-final2}`).
+
+Rollback: revert the promotion commit restores v0.0.19 `locks/`, `provenance/`, `scripts/` and the v0.0.19 6994-file `upstream/blood` snapshot from git history; the v0.0.19 shared dev-store entry `c580e06d...` (and seed archive) stays preserved in `<MAIN>/.work/cache/devbuild` and re-HITs via `sh bootstrap/buildlib-tasks build.xsh run apps/build`. The candidate entry `6b2ddd24...` remains sealed for roll-forward.
+
+The sections below are the PR #34 qualification receipt retained for history.
+
+---
+
 Scope: macOS arm64 (`aarch64-apple-darwin`) only. No Linux/musl/ELF claim. All candidate acquisition, builds, stores, tests and relocation checks ran offline in isolated scratch (`<WT>/.work/candidate/`); no shared pin, lock, provenance, upstream snapshot, bootstrap, script or build file was modified in this lane. Qualified pin remains `locks/blood.json` commit `06a10fe07f89afd88bc2e7619cfab16b74f80ce7` / seed `v0.0.19`.
 
 Base: `origin/main` `349420c2f9d8b316fbf1fa1d72f1c4215cd472ab`, merged into `lane/blood-toolchain` at `d3e62ae` (with checkpoint `75c963f`). BXSH replay uses current main apps/libs refreshed from `ce669e9d85e79ebfc2dc0033254d86598f4873a7` (see `apps-refreshed/`); the earlier `edd3238` replay is retained under `oracle-edd3238/`, `frontier-edd3238/`, `apps-refreshed-edd3238/` (superseded), and the pre-TRF-27 replay under `oracle-stale-apps/` and `frontier-stale-apps/` (superseded). Host: macOS 27.3 arm64, Apple clang 21.0.0 (`clang-2100.4.1.1`), `Darwin/arm64`.
