@@ -47,7 +47,7 @@ Changes in `apps/bxsh/src/bxsht_runner.blood` (`xsht_test`, plus
 
 | Input | Value |
 | --- | --- |
-| Base main SHA | `5593ee5a18f6edf4b70b02c4dafe8506a8e49efa` |
+| Base main SHA | `bcf031e1caf41554a90acff1f1d33c56e5f4f7f2` |
 | Branch | `lane/xsht-options` (from `origin/main`) |
 | Host | Darwin arm64 |
 | Dev store entry | `<CACHE>/devbuild/entries/c580e06dc39b6550c04071477f3f0db493c24fd50b55a7bf7194e15fa868c770` |
@@ -73,12 +73,12 @@ sh bootstrap/buildlib-tasks build.xsh run apps/build
 
 Result: `rc=0`, `dev-store HIT`
 `c580e06dc39b6550c04071477f3f0db493c24fd50b55a7bf7194e15fa868c770`,
-both builds `"ok":true`, total elapsed 69 s on the shared host. Outputs:
+both builds `"ok":true`, total elapsed 92 s on the shared host. Outputs:
 
 | Binary | Bytes | SHA-256 |
 | --- | ---: | --- |
-| `.work/chain/out/xsh` | 533,424 | `9f2895b45e0eb6ef14652b8536ea55d492584ac663b6d39d8a35a2ee5e0d215e` |
-| `.work/chain/out/xsht` | 847,713 | `149eb8d04bbcd657cd40ae423efdc697d1ed527feff29ac969a888a6a698e733` |
+| `.work/chain/out/xsh` | 632,592 | `f0f1ddbd51dab30533e6bae7ccc5663348c038e11d678dc834ae03b3b6838092` |
+| `.work/chain/out/xsht` | 897,393 | `291717a9d01513b3abadfaae0c8fbeedfc6ba5eb74ddbbb9a4c9e106b2552984` |
 
 ## Tests
 
@@ -112,10 +112,10 @@ DB="$PWD/.work/chain/db-libs-check"
     BLOOD_OBJ_CACHE=0 "$ENTRY/stage4" --db "$DB" --json test bxsh)
 ```
 
-Result: `rc=0`, `ok: true`, `picked: 39`, `executed: 39`, `passed: 39`,
+Result: `rc=0`, `ok: true`, `picked: 45`, `executed: 45`, `passed: 45`,
 `failed: 0`, `skipped: 0`, `refused: 0`, `omitted: 0`, `exit_code: 0`
-(12 `ownership_*`, 9 `x10cli_*`, 13 `xsht_*` selection/config, 5
-`xsht_test_*` option tests; fresh uncached run).
+(12 `ownership_*`, 6 `frontier_check_*`, 9 `x10cli_*`, 13 `xsht_*`
+selection/config, 5 `xsht_test_*` option tests; fresh uncached run).
 
 ## S1 and regression verification
 
