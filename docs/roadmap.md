@@ -16,14 +16,16 @@ Owner directive (2026-12-22, via the Chief of Staff): complete the Transfusion c
 - **Deferred.** Linux x86-64 musl and Linux arm64 musl targets, their ratchets and musl ELF checks, and Alpine/guest qualification. Each stays unrun until a later scope decision.
 - **Unchanged.** Immutable source and semantic pins; donor policy; pristine Blood snapshot separate from integration patches; approved Buildlib bootstrap pins (copy `fleet/policy/buildlib-bootstrap/{buildlib-tasks,buildlib-tasks.lock}` verbatim from Stuff at the pinned revision; the lock carries the `aarch64-apple-darwin` XSH runtime); Rust XSH at `6aa5a740` as primary executable oracle and ZXSH as additional differential comparator only; no BPOZ source or harness copy before redistribution authorization; executable contracts first; no unsupported-as-pass; no silent fallback; no implicit network fetch after acquisition; receipts outside disposable `.work/`; one fix round per review; never modify production XSH or unrelated repositories without authorization. Record any needed Stuff enrollment change instead of editing Stuff.
 
-## Immutable starting inputs
+## Pinned inputs
+
+The campaign started on Blood v0.0.19 (`06a10fe07f89afd88bc2e7619cfab16b74f80ce7`, seed SHA-256 `7cbb55da…`) and promoted the pin to v0.0.22 on 2026-12-25 after the R10 gates passed on the re-anchored native frontier; the old pin, seed and dev-store entry remain the rollback path. Evidence: `receipts/TRF-33/promotion/`.
 
 | Input | Revision |
 | --- | --- |
-| Blood source | anomalyco/blood@06a10fe07f89afd88bc2e7619cfab16b74f80ce7 |
-| Blood seed | v0.0.19, as pinned in Blood .github/release/seed.json |
-| Seed Linux x86_64 SHA-256 | 1ed9c1a22f26a5de04901a0cd2ac4e5dc86fc74dc1151231d30cc01f88a1b9c8 |
-| Seed macOS arm64 SHA-256 | 7cbb55dae59d7224e2d1fb1c6a204a4d360105c258f7a8a0e463637ced922128 |
+| Blood source | anomalyco/blood@8b39d92952b9cbf980d6fa9e0684d8e3df0d76fe |
+| Blood seed | v0.0.22, as pinned in Blood .github/release/seed.json |
+| Seed Linux x86_64 SHA-256 | f2189452575967f00d754e8a9c67dc6a915f9d8e8110b65514dcf52547e20b7b |
+| Seed macOS arm64 SHA-256 | c25990eff1787df0a1be04a66173f5f46c32d0c9c90766ec3b28a70d6f17d5c4 |
 | BPOZ strategy and ZXSH donor/reference harness | joshuarli/big-pile-of-zig@3e795e6a627c17e33281a61492c70d92f6bedb00 |
 | XSH foundation (historical BPOZ inventory) | laputa-systems/xsh@88c37ad65c5261e6b0ca11ace62347496119a425 |
 | XSH first compatibility target (same as ZXSH) | laputa-systems/xsh@6aa5a740ab1fb218bad6ec161c96edbfda9d99c8 |

@@ -107,10 +107,10 @@ stage and std-store digests remain those recorded in `receipts/T06/README.md`.
 
 | Input | Identity |
 | --- | --- |
-| Blood source | `anomalyco/blood@06a10fe07f89afd88bc2e7619cfab16b74f80ce7`, Git tree `daf01859ab6254bdf7c78f3d1af015a462da1a2e` |
-| Blood seed | tag `v0.0.19`, pinned in upstream `.github/release/seed.json` |
-| macOS arm64 seed archive | `blood-0.0.19-macos-arm64.tar.gz`, 121604720 bytes, SHA-256 `7cbb55dae59d7224e2d1fb1c6a204a4d360105c258f7a8a0e463637ced922128` |
-| Deferred Linux x86-64 seed | `blood-0.0.19-linux-x86_64.tar.gz`, 125343511 bytes, SHA-256 `1ed9c1a22f26a5de04901a0cd2ac4e5dc86fc74dc1151231d30cc01f88a1b9c8` — deferred, unacquired, unqualified |
+| Blood source | `anomalyco/blood@8b39d92952b9cbf980d6fa9e0684d8e3df0d76fe`, Git tree `e433279a5724ed89b2e9dec4590b3aa63919412c` |
+| Blood seed | tag `v0.0.22`, pinned in upstream `.github/release/seed.json` |
+| macOS arm64 seed archive | `blood-0.0.22-macos-arm64.tar.gz`, 128252662 bytes, SHA-256 `c25990eff1787df0a1be04a66173f5f46c32d0c9c90766ec3b28a70d6f17d5c4` |
+| Deferred Linux x86-64 seed | `blood-0.0.22-linux-x86_64.tar.gz`, SHA-256 `f2189452575967f00d754e8a9c67dc6a915f9d8e8110b65514dcf52547e20b7b` — deferred, unacquired, unqualified |
 
 The seed archives are release artifacts, never committed. Acquisition is explicit
 (`bootstrap/acquire` or `scripts/acquire-seed.sh --fetch`); after acquisition there is no implicit

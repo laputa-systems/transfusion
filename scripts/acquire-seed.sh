@@ -56,10 +56,10 @@ tag=$(field tag)
 case "$archive_size" in ''|0*|*[!0-9]*) die "invalid archive size: $archive_size" ;; esac
 [ "${#archive_sha256}" -eq 64 ] || die "invalid archive SHA-256"
 case "$archive_sha256" in *[!0-9a-f]*) die "invalid archive SHA-256" ;; esac
-[ "$archive_size" = "121604720" ] || die "unexpected archive size $archive_size"
-[ "$archive_sha256" = "7cbb55dae59d7224e2d1fb1c6a204a4d360105c258f7a8a0e463637ced922128" ] ||
+[ "$archive_size" = "128252662" ] || die "unexpected archive size $archive_size"
+[ "$archive_sha256" = "c25990eff1787df0a1be04a66173f5f46c32d0c9c90766ec3b28a70d6f17d5c4" ] ||
     die "unexpected archive SHA-256 $archive_sha256"
-[ "$tag" = "v0.0.19" ] || die "unexpected seed tag $tag"
+[ "$tag" = "v0.0.22" ] || die "unexpected seed tag $tag"
 
 sha256_file() {
     if command -v shasum >/dev/null 2>&1; then

@@ -3,16 +3,6 @@ Next: 45
 
 Transfusion campaign backlog (macOS arm64 pass, 2026-12-22). Tickets mirror docs/roadmap.md; the roadmap owns gate definitions. Every gate claim is scoped to macOS arm64; Linux qualification is deferred.
 
-### TRF-30 · P1 · D10/S2 first unchanged Buildlib CI-filter operation on macOS arm64
-
-- **Area:** Campaign D10 S2
-- **Where:** apps/bxsh/, scripts/, receipts/D10/
-- **Problem:** No unchanged real fleet operation has run end to end on BXSH with native macOS arm64 artifacts.
-- **Recommendation:** Run the unchanged Buildlib CI-filter operation from BPOZ's pinned zxsh-fleet.py contract with the same consumer revision and input fixture, locked consumer commit and tool digests, exact args/expected streams/status, no production writes, no modified XSH source and no interpreter fallback. Compare output/effects and record a scoped qualification receipt for macOS arm64 only. Then inventory the next unchanged Repomod workflow operations.
-- **Fix with:** reference-parity
-- **Effort:** L
-- **Blocked by:** TRF-23
-
 ### TRF-14 · P2 · L13b remaining JSON/YAML/TOML/INI/CSV, regex/diff/patch
 
 - **Area:** Campaign L13b
@@ -89,16 +79,6 @@ Transfusion campaign backlog (macOS arm64 pass, 2026-12-22). Tickets mirror docs
 - **Effort:** L
 - **Blocked by:** TRF-21
 
-### TRF-23 · P2 · X12a minimal shell/fs/process/stdlib surface for the early consumer
-
-- **Area:** Campaign X12a
-- **Where:** apps/bxsh/src/, apps/bxsh/parity/
-- **Problem:** The early fleet consumer's minimal shell, filesystem, process and stdlib surface is unimplemented.
-- **Recommendation:** Implement the minimal surface needed for the unchanged Buildlib CI-filter operation, with exact behavior against pinned Rust XSH and no special-cased script implementation.
-- **Fix with:** reference-parity
-- **Effort:** L
-- **Blocked by:** TRF-21
-
 ### TRF-24 · P2 · X12b complete fs/process/effects and core shell forms
 
 - **Area:** Campaign X12b
@@ -107,7 +87,7 @@ Transfusion campaign backlog (macOS arm64 pass, 2026-12-22). Tickets mirror docs
 - **Recommendation:** Implement the remaining fs/process/effects and shell forms on top of the shared contracts, with paired tests and liveness/cleanup checks.
 - **Fix with:** reference-parity
 - **Effort:** L
-- **Blocked by:** TRF-22, TRF-23
+- **Blocked by:** TRF-22
 
 ### TRF-25 · P2 · X13 codecs/regex/archive/SQLite registration and unchanged native suites
 
@@ -147,16 +127,7 @@ Transfusion campaign backlog (macOS arm64 pass, 2026-12-22). Tickets mirror docs
 - **Recommendation:** Complete required parity and unchanged Buildlib/Repomod operations, with no unexplained discrepancies or unsupported required cases, nonzero suite, no missing/extra IDs, all required capabilities measured or explicitly scoped, native artifact checks, isolated unpacked runs and exact green CI. Qualify the tested exact revision on macOS arm64 only.
 - **Fix with:** reference-parity
 - **Effort:** L
-- **Blocked by:** TRF-22, TRF-24, TRF-25, TRF-26, TRF-28, TRF-29, TRF-30
-
-### TRF-39 · P2 · X10 CLI: xsh top-level option and script-argument surface parity
-
-- **Area:** Campaign X10
-- **Where:** apps/bxsh/src/main.blood, apps/bxsh/tests/, apps/bxsh/parity/
-- **Problem:** The candidate xsh CLI treats its first argument as a script path with a main.xsh default and has no option parsing, so reference top-level behavior is missing: `xsh --help` is misread as a filename and fails with err[load.file-not-found] exit 2 where the pinned Rust xsh prints the help text exit 0; no-argument help, `-h`, `-V/--version`, `--startup`, `-- SCRIPT`, `SCRIPT -- ARGS...`, unknown-option diagnostics and missing-script refusal are all unimplemented. P10 recorded the `xsh --help` cell as a gap.
-- **Recommendation:** Match the pinned Rust xsh top-level argument contract exactly on stdout, stderr and status: no arguments and `-h/--help` print the reference help text and exit 0; `-V/--version` prints the reference version text and exits 0, rejecting extra arguments; `--startup` boots and exits 0 without running a program; `--` may precede an ambiguous script path or first script argument and `SCRIPT -- ARGS...` passes trailing arguments; unknown options print the reference diagnostic and exit 2; a script argument is required (no default). Add paired parity cases and negative controls against the pinned reference binary; leave evaluator semantics untouched.
-- **Fix with:** reference-parity
-- **Effort:** M
+- **Blocked by:** TRF-22, TRF-24, TRF-25, TRF-26, TRF-28, TRF-29
 
 ### TRF-19 · P3 · L17a terminal/PTY and identity contracts (Linux/ELF parts deferred)
 
@@ -177,14 +148,14 @@ Transfusion campaign backlog (macOS arm64 pass, 2026-12-22). Tickets mirror docs
 - **Effort:** L
 - **Blocked by:** TRF-24, TRF-19
 
-### TRF-33 · P1 · R10 rolling Blood refresh: planner, isolated upgrade and rollback
+### TRF-41 · P2 · R10 refresh planner automation: refresh-plan/refresh-verify scripts and candidate cadence
 
-- **Area:** Campaign R10 (active independent lane)
-- **Where:** scripts/, build.xsh, locks/, provenance/, docs/blood-corpus.md
-- **Problem:** Qualified Blood source 06a10fe / v0.0.19 is 1,573 commits behind observed dev 8b39d92 with seed v0.0.22; no rolling refresh qualification exists.
-- **Recommendation:** Implement refresh-plan/refresh-verify per docs/blood-corpus.md, daily metadata scan and 48–72h candidate cadence. Start exact 8b39d92952b9cbf980d6fa9e0684d8e3df0d76fe with its verified release metadata/seed digest; acquire bytes and validate before use. Separate pristine snapshot, integration patches, locks and evidence. Replay full native B1, own/donor tests, relocated artifacts, S1 and current paired/native ratchet, qualified consumer and admitted corpus gates; preserve old pin until reviewed upgrade and rollback. No full XSH parity prerequisite and no Linux scope change.
+- **Area:** Campaign R10
+- **Where:** scripts/, build.xsh, docs/blood-corpus.md
+- **Problem:** The v0.0.22 refresh and promotion (receipts/TRF-33/promotion/) ran through manual, receipted steps; there are no refresh-plan/refresh-verify scripts that record the full Git diff inventory, drift classes, locks and changed-test inventory, or a durable candidate cadence beyond corpus discovery.
+- **Recommendation:** Implement the refresh-plan/refresh-verify procedure described in docs/blood-corpus.md on top of the proven TRF-33 manual steps, keeping the promotion gates and rollback proof unchanged.
 - **Fix with:** architect
-- **Effort:** L
+- **Effort:** M
 
 
 ### TRF-34 · P3 · R11 XSH drift review and separately qualified target update

@@ -1698,7 +1698,7 @@ test "fast DML direct slab diff-size swap, freeblock coalescing and delete-to-em
             .Ok(st) => st, .Err(e) => { let _ = try checked_finish(move ins, mut a); checked_finish(move upd, mut a)?; fail e }
         }
         let run = try {
-            // Seed identically first (fast ascending append intentionally uses bl_grow_right while single-row exec splits 50/50).
+            // Seed both files identically so the comparison isolates the edits below.
             for i in 1..121i64 {
                 let w = fd_word(12 + (i % 5).to_u64())
                 let s = std.text.from_utf8_slice(w.view_of()) ?? ""
@@ -7513,5 +7513,155 @@ test "fast_append_ints and fast_insert_inside INSERT OR IGNORE parity and raw tu
         assert done_d && parity_d && val_d && same_d
         assert fd_ok(mut fast)?
         assert fd_ok(mut slow)?
+    }
+}
+
+test "fast_append_ints shape edge cases, fa_put_int_buf tail, slab_append_leaf_sized bounds, and WAL restamp" {
+    // 1. fa_put_int_buf: at <= 88 trailing-zero contract, at > 88 byte loop, and invalid widths.
+    let buf = [0xaau8; 96]
+    assert fa_put_int_buf(mut buf, 0, 0x1234, 2) == 2
+    assert page_int_inline(buf[0..96], 0, 2, 2) == 0x1234
+    for k in 2..8 { assert buf[k] == 0 }
+    assert buf[8] == 0xaa
+    assert fa_put_int_buf(mut buf, 88, std.i64.MIN, 8) == 96
+    assert page_int_inline(buf[0..96], 88, 6, 8) == std.i64.MIN
+    let tail = [0x55u8; 96]
+    assert fa_put_int_buf(mut tail, 89, 0x0102_0304_0506, 6) == 95
+    assert page_int_inline(tail[0..96], 89, 5, 6) == 0x0102_0304_0506
+    assert tail[95] == 0x55
+    assert fa_put_int_buf(mut tail, 90, -0x0102_0304_0506, 6) == 96
+    assert page_int_inline(tail[0..96], 90, 5, 6) == -0x0102_0304_0506
+    assert fa_put_int_buf(mut tail, 92, std.i32.MIN.to_i64(), 4) == 96
+    assert page_int_inline(tail[0..96], 92, 4, 4) == std.i32.MIN.to_i64()
+    assert fa_put_int_buf(mut tail, 93, -500_000, 3) == 96
+    assert page_int_inline(tail[0..96], 93, 3, 3) == -500_000
+    assert fa_put_int_buf(mut tail, 94, -1234, 2) == 96
+    assert page_int_inline(tail[0..96], 94, 2, 2) == -1234
+    assert fa_put_int_buf(mut tail, 95, -7, 1) == 96
+    assert page_int_inline(tail[0..96], 95, 1, 1) == -7
+    assert fa_put_int_buf(mut tail, 0, 1, 0) == 0
+    assert fa_put_int_buf(mut tail, 0, 1, 9) == 0
+    assert fa_put_int_buf(mut tail, 91, 1, 6) == 91
+    assert fa_put_int_buf(mut tail, 89, 1, 8) == 89
+
+    // 2. slab_append_leaf_sized rejects nbyte < 4 and cell_len > nbyte without mutating the slab.
+    let zeros = [0u8; 512]
+    let slab = std.bytes.Bytes.new()
+    slab.push_bytes(zeros[0..512])
+    let payload = b"\x02\x08"
+    assert (try slab_append_leaf_sized(mut slab, 0, 0, 512, 508, 8, 1, 1, payload, 3, 3)) is .Err(.Corrupt)
+    assert slab.view_of() == zeros[0..512]
+    assert (try slab_append_leaf_sized(mut slab, 0, 0, 512, 508, 8, 1, 1, payload, 5, 4)) is .Err(.Corrupt)
+    assert slab.view_of() == zeros[0..512]
+    slab_append_leaf_sized(mut slab, 0, 0, 512, 508, 8, 1, 1, payload, 4, 4)?
+    assert std.bytes.load_u16_be(slab.view_of(), 3) == 1
+    assert std.bytes.load_u16_be(slab.view_of(), 5) == 508
+    assert std.bytes.load_u16_be(slab.view_of(), 8) == 508
+
+    // 3. fast_int_slot_masks and FastInsert.IntShape builder edge cases.
+    assert fast_int_slot_masks([], 2) == .Some((0, 0))
+    let mixed: [Field; 3] = [.NullAlias, .Column(ColumnId { raw: 1 }), .Rowid]
+    assert fast_int_slot_masks(mixed[0..3], 3) == .Some((1, 4))
+    assert fast_int_slot_masks(mixed[0..3], 2) is .None
+    let swapped: [Field; 2] = [.Column(ColumnId { raw: 1 }), .Column(ColumnId { raw: 0 })]
+    assert fast_int_slot_masks(swapped[0..2], 2) is .None
+
+    provide { std.sys.MemFs } {
+        let db = Database.open_writer("/fi_shape", "")?
+        defer Database.close(move db)
+        let _ = db.exec("PRAGMA journal_mode=WAL; CREATE TABLE ta(id INTEGER PRIMARY KEY, v INT); CREATE TABLE tp(a INT, b INT); CREATE TABLE tt(a INT, b TEXT); CREATE TABLE tr(a INT, b REAL); CREATE TABLE ts(a INT, b INT) STRICT; CREATE TABLE t9(c1 INT, c2 INT, c3 INT, c4 INT, c5 INT, c6 INT, c7 INT, c8 INT, c9 INT);")?
+        fresh_catalog(mut db.session)?
+        let .Some(cat) = db.session.catalog else { fail Error.Corrupt }
+        let .Some(ta_i) = cat.schema.table_index("ta") else { fail Error.NotFound }
+        let .Some(tp_i) = cat.schema.table_index("tp") else { fail Error.NotFound }
+        let ta_id = TableId { raw: ta_i.to_u32() }
+        let tp_id = TableId { raw: tp_i.to_u32() }
+        // Alias table: valid [.Rowid, .Column(1)], rejected duplicate targets and alias without .Rowid.
+        let ok_ins = InsertProgram {
+            target: .Table(ta_id), policy: .None,
+            targets: [.Rowid, .Column(ColumnId { raw: 1 })],
+            input: .Values, returning: .None,
+            tuples: ValueList { fields: [.Slot(ParamId { raw: 0 }), .Slot(ParamId { raw: 1 })], expressions: [] },
+        }
+        let .Some(ok_shape) = fast_insert_int_shape(cat, ta_id, ok_ins) else { fail Error.Corrupt }
+        assert ok_shape.ncols == 2 && ok_shape.alias_col == .Some(0) && ok_shape.null_alias_mask == 1 && ok_shape.rowid_mask == 0
+        assert ok_shape.primary == cat.tables[ta_i].primary
+        let no_rowid_ins = InsertProgram {
+            target: .Table(ta_id), policy: .None,
+            targets: [.Column(ColumnId { raw: 0 }), .Column(ColumnId { raw: 1 })],
+            input: .Values, returning: .None,
+            tuples: ValueList { fields: [.Slot(ParamId { raw: 0 }), .Slot(ParamId { raw: 1 })], expressions: [] },
+        }
+        assert fast_insert_int_shape(cat, ta_id, no_rowid_ins) is .None
+        let dup_ins = InsertProgram {
+            target: .Table(tp_id), policy: .None,
+            targets: [.Column(ColumnId { raw: 0 }), .Column(ColumnId { raw: 0 })],
+            input: .Values, returning: .None,
+            tuples: ValueList { fields: [.Slot(ParamId { raw: 0 }), .Slot(ParamId { raw: 1 })], expressions: [] },
+        }
+        assert fast_insert_int_shape(cat, tp_id, dup_ins) is .None
+        let bad_rowid_ins = InsertProgram {
+            target: .Table(tp_id), policy: .None,
+            targets: [.Rowid, .Column(ColumnId { raw: 1 })],
+            input: .Values, returning: .None,
+            tuples: ValueList { fields: [.Slot(ParamId { raw: 0 }), .Slot(ParamId { raw: 1 })], expressions: [] },
+        }
+        assert fast_insert_int_shape(cat, tp_id, bad_rowid_ins) is .None
+        // Slot >= 256, literal, TEXT, REAL, STRICT, and 9-column plans leave int_shape as .None.
+        let st_hi = db.prepare("INSERT INTO tp VALUES(?1, ?257)")?
+        let hi_run = try {
+            let .Some(.Insert(fi)) = st_hi.plan.fast else { fail Error.Corrupt }
+            assert fi.int_shape is .None
+            st_hi.bind(1, .Int(11))?
+            st_hi.bind(257, .Int(22))?
+            assert st_hi.step(mut db)? == .Done
+        }
+        checked_finish(move st_hi, mut db)?
+        if hi_run is .Err(e) { fail e }
+        assert connection_int(mut db, "SELECT b FROM tp WHERE a = 11")? == 22
+        let no_shape_sql = [
+            "INSERT INTO tp VALUES(?1, 7)",
+            "INSERT INTO tt VALUES(?1, ?2)",
+            "INSERT INTO tr VALUES(?1, ?2)",
+            "INSERT INTO ts VALUES(?1, ?2)",
+            "INSERT INTO t9 VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+        ]
+        for sql in no_shape_sql {
+            let st = db.prepare(sql)?
+            let is_none = st.plan.fast is .Some(.Insert(fi)) && fi.int_shape is .None
+            checked_finish(move st, mut db)?
+            assert is_none
+        }
+
+        // 4. WAL publication advances schema_epoch and ss_restamp updates the catalog
+        // to match while keeping Statement.plan.stamp valid; subsequent DDL bumps the
+        // stamp, rebinds the statement, and populates the new index.
+        let st_wal = db.prepare("INSERT INTO ta VALUES(?1, ?2)")?
+        let wal_run = try {
+            let .Some(.Insert(fi)) = st_wal.plan.fast else { fail Error.Corrupt }
+            assert fi.int_shape is .Some
+            let stamp0 = st_wal.plan.stamp
+            let epoch0 = db.session.pager.schema_epoch
+            for id in 1..6i64 {
+                st_wal.bind(1, .Int(id))?
+                st_wal.bind(2, .Int(id * 10))?
+                assert st_wal.step(mut db)? == .Done
+                assert catalog_current(db.session)
+                st_wal.reset(mut db)?
+            }
+            assert db.session.pager.schema_epoch.raw != epoch0.raw
+            assert st_wal.plan.stamp == stamp0
+            assert db.session.insert.mark is .Some
+            let _ = db.exec("CREATE INDEX ta_v ON ta(v)")?
+            st_wal.bind(1, .Int(6))?
+            st_wal.bind(2, .Int(60))?
+            assert st_wal.step(mut db)? == .Done
+            assert st_wal.plan.stamp != stamp0
+        }
+        checked_finish(move st_wal, mut db)?
+        if wal_run is .Err(e) { fail e }
+        assert connection_int(mut db, "SELECT count(*) FROM ta")? == 6
+        assert connection_int(mut db, "SELECT id FROM ta INDEXED BY ta_v WHERE v = 60")? == 6
+        assert fd_ok(mut db)?
     }
 }

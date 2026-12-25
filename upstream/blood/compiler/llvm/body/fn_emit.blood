@@ -10,6 +10,8 @@ pub enum SlotStorage {
     /// `RefVia.ThinView`), so a leading `Deref` is no load. `cell` is an entry `alloca ptr` holding
     /// it, read only where the view's own place is named (`view (view T)`); mem2reg deletes it otherwise.
     SsaView { ptr: str, cell: str }
+    /// Dead slot (`SlotHome.Dead`): no entry `alloca` and no storage pointer.
+    Dead
 }
 
 pub struct ValueFrame {
@@ -133,6 +135,11 @@ pub struct FnEmitter {
     frame: ValueFrame
     divisions: Vec<DivisionSite> = []
     cycles: BlockCycles = BlockCycles { ids: BlockIdMap.Identity { len: 0 }, on_cycle: std.buf.new() }
+    /// Block IDs owned exclusively by arms of a large `Switch` (`>= SWITCH_COLD_ARMS_MIN` cases)
+    /// and small eligible callee defs whose direct calls in those blocks receive call-site
+    /// `alwaysinline` in optimized builds (issue #1308). Empty outside large switches.
+    switch_inline_blocks: Set<u32> = Set.new()
+    switch_inline_callees: Set<u32> = Set.new()
     at: Option<InstPosition>
     key: SymbolHash
     bounds: BoundsPolicy = BoundsPolicy.Checked
@@ -170,6 +177,7 @@ pub struct FnEmitter {
     union_fn_slot_caps: Vec<UnionCapRef> = Vec.new()
     ptr_width: PtrWidth = PtrWidth.B64
     target: LlvmTarget = LlvmTarget.X86_64Linux
+    pub rt_mode: RtMode = .Program
     simd_isa: SimdIsa = SimdIsa.Generic
     target_attrs: TargetCpuAttrs = TargetCpuAttrs {}
     source: Option<UnitSource> = Option<UnitSource>.None
@@ -190,6 +198,10 @@ pub struct FnEmitter {
     /// Scoped `!alias.scope` / `!noalias` metadata suffix active for the current validated
     /// triangular-loop element load or store; empty for all other instructions.
     pub active_alias_md: str = ""
+    /// Active stackless suspend call descriptor during continuation-split lowering (`None` otherwise).
+    pub cont_call: Option<ContActiveCall> = Option<ContActiveCall>.None
+    priv clmul_override: ClmulOverride = .Auto
+    priv clmul_twin_callees: Vec<u32> = []
 }
 
 @derive(Copy)
@@ -235,7 +247,7 @@ pub fn tls_local(mut out: str, mut fe: FnEmitter, name: str) -> str {
     add_rt_sym(mut fe.tls_refs, gsym)
     fe.tls = fe.tls + 1
     let local = "%__tls.$name.${fe.tls}"
-    inst_ir2(mut out, fe, "  ~0 = call ptr @llvm.threadlocal.address.p0(ptr ~1)", local, gsym)
+    inst_ir2(mut out, fe, "  ~0 = ~1", local, rt_tls_addr_call(fe.rt_mode, fe.target, gsym))
     local
 }
 
@@ -591,10 +603,17 @@ pub fn fn_allocas(mut out: str, fe: FnEmitter, m: BirModule, mut memo: EmitMemo,
                 slots[idu] = SlotStorage.IndirectPtr { cell }
             } else if homes.slots[idu] is SlotHome.Staged {
                 slots[idu] = SlotStorage.Ptr { name: "" }
+            } else if homes.slots[idu] is .Dead {
+                if own { fail BodyGap { reason: "parameter slot $id cannot be dead" } }
+                slots[idu] = .Dead
             } else {
                 // A join slot is its root's storage; the slot an sret return reads (H3) is `%__sret`.
                 let name: str = match homes.slots[idu] {
-                    SlotHome.Join { root } => if homes.slots[root.to_u64()] is SlotHome.SretOut { "%__sret" } else { static_slot_name(root.to_u64()) }
+                    .Join { root } => match homes.slots[root.to_u64()] {
+                        .SretOut => "%__sret"
+                        .Dead => fail BodyGap { reason: "dead slot $root has no storage" }
+                        _ => static_slot_name(root.to_u64())
+                    }
                     _ => "%__sret"
                 }
                 slots[idu] = SlotStorage.Ptr { name }
@@ -632,12 +651,14 @@ pub fn fn_allocas(mut out: str, fe: FnEmitter, m: BirModule, mut memo: EmitMemo,
                         out.push("  %areg_"); out.push_u64(i); out.push(" = getelementptr inbounds i8, ptr "); out.push(name); out.push(", i64 0"); push_inst_end(mut out, fe)
                     }
                     SlotStorage.IndirectPtr { .. } => ()
+                    .Dead => fail BodyGap { reason: "register $i is homed at dead slot $slot, which has no storage" }
                     _ => fail BodyGap { reason: "register $i is homed at slot $slot, which has no storage pointer" }
                 }
                 RegHome.DestPlace { slot, .. } => match slots[slot.to_u64()] {
                     SlotStorage.Ptr { name } => {
                         out.push("  %areg_"); out.push_u64(i); out.push(" = getelementptr inbounds i8, ptr "); out.push(name); out.push(", i64 0"); push_inst_end(mut out, fe)
                     }
+                    .Dead => fail BodyGap { reason: "register $i is homed at dead slot $slot, which has no storage" }
                     _ => fail BodyGap { reason: "register $i is homed at slot $slot, which has no storage pointer" }
                 }
                 RegHome.DestField { .. } => {
@@ -674,6 +695,27 @@ pub fn fn_allocas(mut out: str, fe: FnEmitter, m: BirModule, mut memo: EmitMemo,
                 let RegHome.DestField { parent, gep_slot, byte_offset, .. } = homes.regs[i] else { continue }
                 push_dest_field_gep(mut out, fe, m, mut memo, i.to_u32(), parent, gep_slot, byte_offset, f.reg_types[parent.to_u64()])
                 reg_state.set(i, 2u8)
+            }
+        }
+    }
+    // read_call_place widens a projected handle or array into an entry alloca.
+    // Charge every such cell, including repeated calls, against the same frame
+    // as the registers. The wasm linker reserves 1 MiB for the entire stack.
+    if memo.abi.ptr is PtrWidth.B32 {
+        for op in ops {
+            match op {
+                BirOp.Call { args, .. } | BirOp.CallFn { args, .. } | BirOp.CCall { args, .. } => {
+                    for arg in args {
+                        if arg is BirCallArg.ByPlace { place, .. } && compact_place(m, memo.abi, f, place) {
+                            let sa = layout_or_gap(m, mut memo.abi, place_type(f, place), "C pointer argument")?
+                            fn_frame_charge(mut frame_bytes, mut frame_align, sa.size, sa.align, "C pointer argument")?
+                            if frame_bytes >= 1048576u64 {
+                                fail BodyGap { reason: "widening a C pointer argument exceeds the wasm32 stack; copy a smaller range" }
+                            }
+                        }
+                    }
+                }
+                _ => ()
             }
         }
     }
@@ -761,7 +803,7 @@ pub fn fn_bind_params(mut out: str, fe: FnEmitter, m: BirModule, mut memo: AbiMe
                 out.push("  "); out.push(len); out.push(" = extractvalue { ptr, i64 } "); out.push(an); out.push(", 1"); push_inst_end(mut out, fe)
                 push_moved_slice_len_assume(mut out, fe, m, mut memo, p.ty, i, len)
             }
-            SlotStorage.SsaView { .. } | SlotStorage.IndirectPtr { .. } => ()
+            .SsaView | .IndirectPtr | .Dead => ()
             SlotStorage.Ptr { name } => match abi.params[i] {
                 ParamAbi.Scalar { value: av } => {
                     let an = static_arg_name(i)
@@ -782,7 +824,6 @@ pub fn fn_bind_params(mut out: str, fe: FnEmitter, m: BirModule, mut memo: AbiMe
             }
         }
     }
-    inst_push(mut out, fe, "  br label %bb_0")
 }
 
 /// The row an emitted name needs. A key the index cannot resolve is a refusal, never function 0's

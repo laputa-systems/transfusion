@@ -35,8 +35,8 @@ root=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)
 chain=${TRANSFUSION_CHAIN:-$root/.work/chain}
 cache=${TRANSFUSION_CACHE:-$root/.work/cache}
 tmp=${TRANSFUSION_TMP:-$root/.work/tmp}
-seed_archive_expected_size=121604720
-seed_archive_expected_sha256=7cbb55dae59d7224e2d1fb1c6a204a4d360105c258f7a8a0e463637ced922128
+seed_archive_expected_size=128252662
+seed_archive_expected_sha256=c25990eff1787df0a1be04a66173f5f46c32d0c9c90766ec3b28a70d6f17d5c4
 
 step=${1:-}
 [ -n "$step" ] || die 'usage: scripts/bootstrap-chain.sh STEP'
@@ -126,13 +126,13 @@ artifacts() {
 # every stored entry are verified against these constants; a store entry is never
 # trusted on its own manifest alone.
 dev_schema=1
-dev_expected_stage3_bytes=41742035
-dev_expected_stage3_sha256=dc15d7b97f9bcb880e17801fffe954809796992ae91091d446ae8307f6413ce4
-dev_expected_stage4_bytes=41742035
-dev_expected_stage4_sha256=fc7812caebd233a66e066c2f31e897b6e431e97f6e432f02fb8704d0f7a75435
-dev_expected_std_manifest_sha256=f644ab0b46cd11626f363c01de581f6512504cd9b3078c02d183e18acd6c28bb
-dev_expected_std_sysroot_bytes=9049
-dev_expected_std_sysroot_sha256=406c1d601230325576353580fb6dfc27002513f1512ac60c38565b01275b1d2a
+dev_expected_stage3_bytes=45679059
+dev_expected_stage3_sha256=0436d9625a4d1892e2b7555a3d0708945e3a73ae3e566bdea2596e8be79ac5a9
+dev_expected_stage4_bytes=45679059
+dev_expected_stage4_sha256=c3ee21e946aedfb12469d5bb210bc942593ff98e915c6a04df65faba6e66e348
+dev_expected_std_manifest_sha256=345972e6124c3c35dcfa9df5095890a7af920673349419a5362148a933efc83d
+dev_expected_std_sysroot_bytes=9295
+dev_expected_std_sysroot_sha256=76653b87d6afc0ea716b385377d17257d6b012ccf1c10673d25b5f5ae229786a
 dev_lock_dir=
 dev_stage_dir=
 dev_identity_file=
@@ -631,7 +631,10 @@ case "$step" in
         seed_binary
         run_logged "$log" "$root" "$seed" --version
         rm -rf -- "$chain/db-seed"
-        run_logged "$log" "$chain/ws" "$seed" --db "$chain/db-seed" load .
+        # Match upstream CI's seed-load-check/release-tarball-lib: the pinned seed
+        # cannot full-check newer test files that use post-seed checker rules, so
+        # warm the store stage-only; stage1-check/stage2-check run the full checks.
+        run_logged "$log" "$chain/ws" "$seed" --db "$chain/db-seed" load --stage-only .
         ;;
     stage1-build)
         ws_dir
