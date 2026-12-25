@@ -56,6 +56,13 @@ struct Checker {
     collect_elem: u32,
     loc_base: u64,
     loc_high: u32,
+    cur_fn_decl: u32,
+    scratch: bool,
+    cur_is_script: bool,
+    stage_blocks: u32,
+    loop_depth: u32,
+    without_depth: u32,
+    type_params: Vec<u32>,
 }
 
 fn checker_new() -> Checker {
@@ -74,6 +81,13 @@ fn checker_new() -> Checker {
         collect_elem: NONE,
         loc_base: 0u64,
         loc_high: 0u32,
+        cur_fn_decl: 0u32,
+        scratch: false,
+        cur_is_script: false,
+        stage_blocks: 0u32,
+        loop_depth: 0u32,
+        without_depth: 0u32,
+        type_params: Vec.new(),
     }
 }
 
@@ -135,6 +149,270 @@ pub fn ty_kind_is(p: Program, ty: u32, kind: u8) -> bool {
     let i = ty.to_u64()
     if i >= p.ty_kind.len() { return false }
     p.ty_kind[i] == kind
+}
+
+fn stream_stage_name(p: Program, stage: u32) -> u32 {
+    if stage == NONE { return 0u32 }
+    let sk = p.ast_kind[stage.to_u64()]
+    if sk == NK_IDENT { return p.ast_a[stage.to_u64()] }
+    if sk == NK_QUESTION && p.child_count(stage) > 0u32 { return stream_stage_name(p, p.child(stage, 0u32)) }
+    if sk == NK_CALL {
+        let callee = p.child(stage, 0u32)
+        if callee != NONE && p.ast_kind[callee.to_u64()] == NK_IDENT { return p.ast_a[callee.to_u64()] }
+    }
+    0u32
+}
+
+fn is_stream_stage(p: Program, name_id: u32) -> bool {
+    let n = p.text(name_id)
+    if n == "map" || n == "par-map" || n == "where" || n == "each" || n == "batch" { return true }
+    if n == "sort" || n == "sort-by" || n == "unique-by" || n == "take" || n == "drop" { return true }
+    if n == "first" || n == "last" || n == "enumerate" || n == "zip" || n == "range" { return true }
+    if n == "repeat" || n == "tee" || n == "sum" || n == "min" || n == "max" { return true }
+    if n == "group-by" || n == "fold" || n == "reduce" || n == "reduce-by" { return true }
+    if n == "flat-map" || n == "any" || n == "all" || n == "shuffle" { return true }
+    if n == "count" || n == "collect" { return true }
+    if n == "table.print" || n == "text.lines" || n == "bytes.chunks" { return true }
+    if n == "json.lines" || n == "json.stream" { return true }
+    false
+}
+
+fn Checker.stage_diag(mut c: Checker, mut p: Program, node: u32, code: view str, message: view str) {
+    p.diag(code, message, p.ast_span[node.to_u64()], message)
+    c.errs = c.errs + 1u64
+}
+
+fn Checker.stage_callable(mut c: Checker, mut p: Program, node: u32, arg: u32, lhs_ty: u32, want_params: u32, want_bool: bool, allow_named_fn: bool) {
+    let val = p.child(arg, 0u32)
+    let vk = p.ast_kind[val.to_u64()]
+    if vk == NK_BLOCK {
+        let saved_loops = c.loop_depth
+        c.stage_blocks = c.stage_blocks + 1u32
+        c.loop_depth = 0u32
+        let _ = c.expr(mut p, val, NONE)
+        c.loop_depth = saved_loops
+        c.stage_blocks = c.stage_blocks - 1u32
+        return
+    }
+    let at = c.expr(mut p, val, NONE)
+    if vk == NK_IDENT && p.ast_aux2[val.to_u64()] == 3u32 {
+        let ff = p.ast_aux[val.to_u64()]
+        if !allow_named_fn {
+            c.stage_diag(mut p, node, "check.type-mismatch", "stream stage requires a block callable")
+            return
+        }
+        if (p.fn_flags[ff.to_u64()] & FN_PURE) == 0u8 {
+            c.stage_diag(mut p, node, "check.type-mismatch", "stream stage callable must be pure")
+        }
+        let plen = p.fn_param_len[ff.to_u64()]
+        if plen != want_params {
+            c.stage_diag(mut p, node, "check.type-mismatch", "stream stage callable has the wrong arity")
+        } else if want_params >= 1u32 && ty_kind_is(p, lhs_ty, TY_LIST) {
+            let pty = p.fn_param_type[p.fn_param_start[ff.to_u64()].to_u64()]
+            let elem = p.ty_a[lhs_ty.to_u64()]
+            let known = !ty_kind_is(p, elem, TY_ANY) && !ty_kind_is(p, elem, TY_ERROR) && !ty_kind_is(p, pty, TY_ANY) && !ty_kind_is(p, pty, TY_ERROR)
+            if known && !ty_ctx_ok(p, elem, pty) {
+                c.stage_diag(mut p, node, "check.type-mismatch", "stream stage callable parameter does not match the item type")
+            }
+        }
+        if want_bool {
+            let rty = p.fn_ret[ff.to_u64()]
+            if !ty_kind_is(p, rty, TY_BOOL) && !ty_kind_is(p, rty, TY_ANY) && !ty_kind_is(p, rty, TY_ERROR) {
+                c.stage_diag(mut p, node, "check.type-mismatch", "stream stage predicate must return Bool")
+            }
+        }
+        return
+    }
+    if ty_kind_is(p, at, TY_FN) { return }
+    if vk == NK_IDENT || vk == NK_RECORD || vk == NK_LIST || vk == NK_STR || vk == NK_INT || vk == NK_FLOAT || vk == NK_BYTES || vk == NK_PATH || vk == NK_BOOL || vk == NK_NULL {
+        c.stage_diag(mut p, node, "check.type-mismatch", "stream stage requires a statically known callable")
+        return
+    }
+    if ty_kind_is(p, at, TY_RECORD) {
+        let rec = p.ty_a[at.to_u64()]
+        let rname = p.text(p.rec_name[rec.to_u64()])
+        if rname == "Pure" || rname == "Proc" {
+            c.stage_diag(mut p, node, "check.type-mismatch", "stream stage requires a statically known callable")
+        }
+    }
+}
+
+fn Checker.stage_args_plain(mut c: Checker, mut p: Program, stage: u32) {
+    if p.ast_kind[stage.to_u64()] != NK_CALL { return }
+    let argc = p.child_count(stage) - 1u32
+    let ai: u32 = 0u32
+    while ai < argc {
+        let arg = p.child(stage, 1u32 + ai)
+        let _ = c.expr(mut p, p.child(arg, 0u32), NONE)
+        ai = ai + 1u32
+    }
+}
+
+fn Checker.stage_elem_ok(c: Checker, p: Program, ty: u32) -> bool {
+    let _ = c
+    ty_kind_is(p, ty, TY_INT) || ty_kind_is(p, ty, TY_STR) || ty_kind_is(p, ty, TY_PATH) || ty_kind_is(p, ty, TY_ANY) || ty_kind_is(p, ty, TY_ERROR)
+}
+
+fn trap_stage_call(mut p: Program, stage: u32) {
+    let calln: u32 = if p.ast_kind[stage.to_u64()] == NK_CALL { stage }
+        else if p.ast_kind[stage.to_u64()] == NK_QUESTION && p.child_count(stage) > 0u32 && p.ast_kind[p.child(stage, 0u32).to_u64()] == NK_CALL { p.child(stage, 0u32) }
+        else { NONE }
+    if calln != NONE {
+        p.ast_aux[calln.to_u64()] = CK_CALL_STD
+        p.ast_aux2[calln.to_u64()] = 999u32
+    }
+}
+
+fn Checker.check_stage(mut c: Checker, mut p: Program, stage: u32, sname: u32, lhs_ty: u32) -> u32 {
+    let name = p.text(sname).to_owned()
+    let argc = if p.ast_kind[stage.to_u64()] == NK_CALL { p.child_count(stage) - 1u32 } else { 0u32 }
+    if name == "text.lines" || name == "bytes.chunks" || name == "json.lines" || name == "json.stream" {
+        if p.ast_kind[stage.to_u64()] == NK_CALL { c.stage_args_plain(mut p, stage) }
+        let want_lhs: u8 = if name == "text.lines" || name == "json.lines" || name == "json.stream" { TY_STR } else { TY_BYTES }
+        if !ty_kind_is(p, lhs_ty, want_lhs) && !ty_kind_is(p, lhs_ty, TY_ERROR) {
+            c.stage_diag(mut p, stage, "check.type-mismatch", "stream adapter source has the wrong type")
+        }
+        if name == "bytes.chunks" {
+            if argc != 1u32 {
+                c.stage_diag(mut p, stage, "check.arity-mismatch", "bytes.chunks expects one size argument")
+            } else {
+                let arg = p.child(stage, 1u32)
+                let val = p.child(arg, 0u32)
+                let it = p.ty_int()
+                let gt = c.expr(mut p, val, it)
+                if !ty_ctx_ok(p, gt, it) { c.type_mismatch(mut p, val, it, gt) }
+                if p.ast_kind[val.to_u64()] == NK_INT && p.ast_i[val.to_u64()] <= 0 { c.stage_diag(mut p, stage, "check.type-mismatch", "bytes.chunks size must be positive") }
+            }
+        } else if argc != 0u32 {
+            c.stage_diag(mut p, stage, "check.arity-mismatch", "stream adapter takes no arguments")
+        }
+        trap_stage_call(mut p, stage)
+        if name == "text.lines" { return p.ty_list(p.ty_str()) }
+        if name == "bytes.chunks" { return p.ty_list(p.ty_bytes()) }
+        return p.ty_list(p.ty_any())
+    }
+    if name == "table.print" {
+        let elem_ok = ty_kind_is(p, lhs_ty, TY_LIST) && ty_kind_is(p, p.ty_a[lhs_ty.to_u64()], TY_RECORD)
+        if !elem_ok && !ty_kind_is(p, lhs_ty, TY_ERROR) {
+            c.stage_diag(mut p, stage, "check.type-mismatch", "table.print requires a list of records")
+        }
+        if p.ast_kind[stage.to_u64()] == NK_CALL {
+            let ai: u32 = 0u32
+            while ai < argc {
+                let arg = p.child(stage, 1u32 + ai)
+                let aname = p.ast_a[arg.to_u64()]
+                let val = p.child(arg, 0u32)
+                if aname != 0u32 && p.str_is(aname, "columns") {
+                    let want = p.ty_list(p.ty_str())
+                    let got = c.expr(mut p, val, want)
+                    if !ty_ctx_ok(p, got, want) { c.type_mismatch(mut p, val, want, got) }
+                } else if aname != 0u32 {
+                    c.stage_diag(mut p, arg, "check.named-arg", "unknown named parameter for table.print")
+                    let _ = c.expr(mut p, val, NONE)
+                } else {
+                    c.stage_diag(mut p, arg, "check.named-arg", "table.print takes named options")
+                    let _ = c.expr(mut p, val, NONE)
+                }
+                ai = ai + 1u32
+            }
+        }
+        trap_stage_call(mut p, stage)
+        return p.ty_unit()
+    }
+    if name == "collect" {
+        if p.ast_kind[stage.to_u64()] == NK_CALL { c.stage_args_plain(mut p, stage) }
+        if !ty_kind_is(p, lhs_ty, TY_LIST) && !ty_kind_is(p, lhs_ty, TY_ERROR) {
+            c.stage_diag(mut p, stage, "check.type-mismatch", "collect requires a list or stream input")
+        }
+        if argc != 0u32 { c.stage_diag(mut p, stage, "check.arity-mismatch", "collect takes no arguments") }
+        trap_stage_call(mut p, stage)
+        if ty_kind_is(p, lhs_ty, TY_LIST) { return lhs_ty }
+        return p.ty_list(p.ty_any())
+    }
+    if name == "min" || name == "max" {
+        if p.ast_kind[stage.to_u64()] == NK_CALL { c.stage_args_plain(mut p, stage) }
+        if !ty_kind_is(p, lhs_ty, TY_LIST) && !ty_kind_is(p, lhs_ty, TY_ERROR) {
+            c.stage_diag(mut p, stage, "check.type-mismatch", "aggregate requires a list or stream input")
+        } else if ty_kind_is(p, lhs_ty, TY_LIST) {
+            let elem = p.ty_a[lhs_ty.to_u64()]
+            if !c.stage_elem_ok(p, elem) {
+                c.stage_diag(mut p, stage, "check.type-mismatch", "aggregate items are not ordered")
+            }
+        }
+        trap_stage_call(mut p, stage)
+        if ty_kind_is(p, lhs_ty, TY_LIST) { return p.ty_a[lhs_ty.to_u64()] }
+        return p.ty_any()
+    }
+    let callable_bool = name == "any" || name == "all"
+    let callable_stage = name == "map" || name == "par-map" || name == "each" || name == "where" || name == "sort-by" || name == "unique-by" || name == "group-by" || name == "flat-map" || name == "any" || name == "all"
+    if callable_stage {
+        let mut_has_callable = false
+        let mut_count = 0u32
+        if p.ast_kind[stage.to_u64()] == NK_CALL {
+            let ai: u32 = 0u32
+            while ai < argc {
+                let arg = p.child(stage, 1u32 + ai)
+                let aname = p.ast_a[arg.to_u64()]
+                let val = p.child(arg, 0u32)
+                if aname == 0u32 {
+                    mut_count = mut_count + 1u32
+                    c.stage_callable(mut p, stage, arg, lhs_ty, 1u32, callable_bool, name != "par-map")
+                } else if p.str_is(aname, "block") {
+                    mut_count = mut_count + 1u32
+                    c.stage_callable(mut p, stage, arg, lhs_ty, 1u32, callable_bool, name != "par-map")
+                } else {
+                    let _ = c.expr(mut p, val, NONE)
+                }
+                ai = ai + 1u32
+            }
+        }
+        if mut_count > 1u32 {
+            c.stage_diag(mut p, stage, "check.named-arg", "stream stage callable supplied more than once")
+        } else if mut_count == 0u32 {
+            c.stage_diag(mut p, stage, "check.named-arg", "stream stage requires a callable")
+        }
+        let _ = mut_has_callable
+        trap_stage_call(mut p, stage)
+        if callable_bool { return p.ty_bool() }
+        if ty_kind_is(p, lhs_ty, TY_LIST) { return p.ty_list(p.ty_any()) }
+        return p.ty_list(p.ty_any())
+    }
+    if name == "reduce-by" {
+        let mut_has_extreme = false
+        if p.ast_kind[stage.to_u64()] == NK_CALL {
+            let ai: u32 = 0u32
+            while ai < argc {
+                let arg = p.child(stage, 1u32 + ai)
+                let aname = p.ast_a[arg.to_u64()]
+                if aname != 0u32 && (p.str_is(aname, "min") || p.str_is(aname, "max")) { mut_has_extreme = true }
+                if aname == 0u32 || p.str_is(aname, "block") {
+                    c.stage_callable(mut p, stage, arg, lhs_ty, 1u32, false, true)
+                } else {
+                    let _ = c.expr(mut p, p.child(arg, 0u32), NONE)
+                }
+                ai = ai + 1u32
+            }
+        }
+        if mut_has_extreme && ty_kind_is(p, lhs_ty, TY_LIST) && !c.stage_elem_ok(p, p.ty_a[lhs_ty.to_u64()]) {
+            c.stage_diag(mut p, stage, "check.type-mismatch", "aggregate items are not ordered")
+        }
+        trap_stage_call(mut p, stage)
+        return p.ty_any()
+    }
+    if p.ast_kind[stage.to_u64()] == NK_CALL { c.stage_args_plain(mut p, stage) }
+    trap_stage_call(mut p, stage)
+    if name == "count" { return p.ty_int() }
+    if name == "sum" {
+        if ty_kind_is(p, lhs_ty, TY_LIST) { return p.ty_a[lhs_ty.to_u64()] }
+        return p.ty_any()
+    }
+    if name == "first" || name == "last" {
+        if ty_kind_is(p, lhs_ty, TY_LIST) { return p.ty_a[lhs_ty.to_u64()] }
+        return p.ty_any()
+    }
+    if name == "fold" || name == "reduce" { return p.ty_any() }
+    if ty_kind_is(p, lhs_ty, TY_LIST) { return p.ty_list(p.ty_any()) }
+    return p.ty_list(p.ty_any())
 }
 
 pub fn is_displayable_type(p: Program, ty: u32) -> bool {
@@ -342,11 +620,13 @@ fn find_field_in_variant(p: Program, variant: u32, name_id: u32) -> u32 {
 
 fn Checker.push_local(mut c: Checker, mut p: Program, name: u32, ty: u32) -> u32 {
     let slot = c.loc_count
-    let idx = c.loc_base + slot.to_u64()
-    if idx < p.loc_ty.len() {
-        p.loc_ty[idx] = ty
-    } else {
-        p.loc_ty.push(ty)
+    if !c.scratch {
+        let idx = c.loc_base + slot.to_u64()
+        if idx < p.loc_ty.len() {
+            p.loc_ty[idx] = ty
+        } else {
+            p.loc_ty.push(ty)
+        }
     }
     c.loc_name.push(name)
     c.loc_ty.push(ty)
@@ -465,7 +745,7 @@ fn builtin_named_type(mut p: Program, name_id: u32) -> u32 {
     }
     if name == "Bytes" { return p.ty_bytes() }
     if name == "Regex" { return p.ty_regex() }
-    let explicit = name == "Record" || name == "Status" || name == "TestContext" || name == "Command" || name == "FsRoot" || name == "RelPath" || name == "Set" || name == "MimeInfo" || name == "Stream" || name == "Digest" || name == "ProcessError" || name == "EnvPathList" || name == "ProcessHandle" || name == "NetJob" || name == "FsLock" || name == "SshSession" || name == "SqliteDb" || name == "TcpListener" || name == "TcpConnection" || name == "UdpSocket" || name == "Pure" || name == "Proc" || name == "AssertionError" || name == "IoError" || name == "Signal"
+    let explicit = name == "Record" || name == "Status" || name == "TestContext" || name == "Command" || name == "FsRoot" || name == "RelPath" || name == "Set" || name == "MimeInfo" || name == "Stream" || name == "Digest" || name == "ProcessError" || name == "NetError" || name == "CodecError" || name == "ArchiveError" || name == "SshError" || name == "SqliteError" || name == "EnvPathList" || name == "ProcessHandle" || name == "NetJob" || name == "FsLock" || name == "SshSession" || name == "SqliteDb" || name == "TcpListener" || name == "TcpConnection" || name == "UdpSocket" || name == "Pure" || name == "Proc" || name == "AssertionError" || name == "IoError" || name == "Signal"
     if !explicit && !p.has_std_record(name) {
         return NONE
     }
@@ -489,6 +769,123 @@ fn is_builtin_facet_name(p: Program, name_id: u32) -> bool {
     if p.str_is(name_id, "UnexpectedExport") { return true }
     if p.str_is(name_id, "WouldBlock") { return true }
     false
+}
+
+fn type_name_last_dot(name: view str) -> u64 {
+    let n = name.len()
+    let i = n
+    while i > 0u64 {
+        i = i - 1u64
+        if std.text.byte(name, i) == 46u8 { return i }
+    }
+    n
+}
+
+fn Checker.type_param_is(c: Checker, p: Program, name_id: u32) -> bool {
+    let target = p.text(name_id)
+    let i: u64 = 0u64
+    while i < c.type_params.len() {
+        if p.text(c.type_params[i]) == target { return true }
+        i = i + 1u64
+    }
+    false
+}
+
+fn Checker.bind_decl_params(mut c: Checker, p: Program, decl: u32) {
+    c.type_params.clear()
+    if decl == NONE { return }
+    let n = p.child_count(decl)
+    let i: u32 = 1u32
+    while i < n {
+        let ch = p.child(decl, i)
+        if p.ast_kind[ch.to_u64()] == NK_TYPEPARAM {
+            c.type_params.push(p.ast_a[ch.to_u64()])
+        }
+        i = i + 1u32
+    }
+}
+
+fn resolve_alias_ty(mut c: Checker, mut p: Program, al: u32) -> u32 {
+    if al == NONE { return NONE }
+    let existing = p.alias_ty[al.to_u64()]
+    if existing != NONE { return existing }
+    let rhs = p.alias_rhs[al.to_u64()]
+    if rhs == NONE { return NONE }
+    let saved: Vec<u32> = Vec.new()
+    let si: u64 = 0u64
+    while si < c.type_params.len() {
+        saved.push(c.type_params[si])
+        si = si + 1u64
+    }
+    let decl = p.alias_decl[al.to_u64()]
+    c.bind_decl_params(p, decl)
+    p.alias_ty[al.to_u64()] = p.ty_error()
+    let t = c.resolve_type_ref(mut p, rhs)
+    p.alias_ty[al.to_u64()] = t
+    c.type_params.clear()
+    let ri: u64 = 0u64
+    while ri < saved.len() {
+        c.type_params.push(saved[ri])
+        ri = ri + 1u64
+    }
+    t
+}
+
+fn find_module_type(mut c: Checker, mut p: Program, mod_id: u32, name_id: u32) -> u32 {
+    let fam = find_family_in(p, mod_id, name_id)
+    if fam != NONE { return p.ty_family(fam) }
+    let rec = find_record_in(p, mod_id, name_id)
+    if rec != NONE { return p.ty_record(rec) }
+    let al = find_alias_in(p, mod_id, name_id)
+    if al != NONE { return resolve_alias_ty(mut c, mut p, al) }
+    NONE
+}
+
+fn std_qualified_type(mut p: Program, modname: view str, member: view str) -> u32 {
+    let archive_enum = member == "Format" || member == "Compression" || member == "Collision" || member == "Links" || member == "Special" || member == "Modes" || member == "Ownership" || member == "EntryKind"
+    let is_std_enum = (modname == "archive" && archive_enum) || (modname == "ssh" && member == "Certainty") || (modname == "sqlite" && (member == "OpenMode" || member == "TransactionMode")) || (modname == "fs" && member == "Durability") || (modname == "net" && member == "Shutdown")
+    if is_std_enum { return p.ty_any() }
+    if p.has_std_module(modname) && p.has_std_record(member) {
+        let rec = ensure_builtin_record(mut p, member)
+        return p.ty_record(rec)
+    }
+    NONE
+}
+
+fn find_qualified_type(mut c: Checker, mut p: Program, name_id: u32) -> u32 {
+    let name = p.text(name_id)
+    let n = name.len()
+    let dot = type_name_last_dot(name)
+    if dot >= n { return NONE }
+    let pv: view str = name[0u64..dot]
+    let mv: view str = name[dot + 1u64..n]
+    let prefix = pv.to_owned()
+    let member = mv.to_owned()
+    let prefix_id = p.add_str(prefix)
+    let member_id = p.add_str(member)
+    let m = find_used_module(p, c.cur_mod, prefix_id)
+    if m != NONE {
+        let t = find_module_type(mut c, mut p, m, member_id)
+        if t != NONE { return t }
+    }
+    let pfxs = p.text(prefix_id).to_owned()
+    let mems = p.text(member_id).to_owned()
+    std_qualified_type(mut p, pfxs, mems)
+}
+
+fn Checker.expr_type_name_id(mut c: Checker, mut p: Program, node: u32) -> u32 {
+    let k = p.ast_kind[node.to_u64()]
+    if k == NK_IDENT { return p.ast_a[node.to_u64()] }
+    if k == NK_DOT {
+        let recv = p.child(node, 0u32)
+        let lid = c.expr_type_name_id(mut p, recv)
+        if lid == NONE { return NONE }
+        let s = p.text(lid).to_owned()
+        s.push(".")
+        s.push(p.text(p.ast_a[node.to_u64()]))
+        return p.add_str(s)
+    }
+    NONE
 }
 
 fn Checker.resolve_type_ref(mut c: Checker, mut p: Program, node: u32) -> u32 {
@@ -548,22 +945,47 @@ fn Checker.resolve_type_ref(mut c: Checker, mut p: Program, node: u32) -> u32 {
     // Named declaration reference: error family/enum, record type, alias.
     let name_id = p.ast_b[node.to_u64()]
     if name_id != 0u32 {
-        let fam = find_family_in(p, c.cur_mod, name_id)
-        if fam != NONE {
-            return p.ty_family(fam)
+        let resolved: u32 = NONE
+        if c.type_param_is(p, name_id) {
+            resolved = p.ty_any()
+        } else {
+            let qlen = p.text(name_id).len()
+            if type_name_last_dot(p.text(name_id)) < qlen {
+                resolved = find_qualified_type(mut c, mut p, name_id)
+            } else if p.str_is(name_id, "NonEmpty") {
+                let n = p.child_count(node)
+                let inner = if n > 0u32 { c.resolve_type_ref(mut p, p.child(node, 0u32)) } else { p.ty_error() }
+                return p.ty_list(inner)
+            } else {
+                let fam = find_family_in(p, c.cur_mod, name_id)
+                if fam != NONE {
+                    resolved = p.ty_family(fam)
+                }
+                if resolved == NONE {
+                    let rec = find_record_in(p, c.cur_mod, name_id)
+                    if rec != NONE { resolved = p.ty_record(rec) }
+                }
+                if resolved == NONE {
+                    let al = find_alias_in(p, c.cur_mod, name_id)
+                    if al != NONE { resolved = resolve_alias_ty(mut c, mut p, al) }
+                }
+                if resolved == NONE && p.str_is(name_id, "Bytes") { resolved = p.ty_bytes() }
+                if resolved == NONE && p.str_is(name_id, "Regex") { resolved = p.ty_regex() }
+                if resolved == NONE {
+                    let bt = builtin_named_type(mut p, name_id)
+                    if bt != NONE { resolved = bt }
+                }
+            }
         }
-        let rec = find_record_in(p, c.cur_mod, name_id)
-        if rec != NONE {
-            return p.ty_record(rec)
+        if resolved != NONE {
+            let argn = p.child_count(node)
+            let ai: u32 = 0u32
+            while ai < argn {
+                let _ = c.resolve_type_ref(mut p, p.child(node, ai))
+                ai = ai + 1u32
+            }
+            return resolved
         }
-        let al = find_alias_in(p, c.cur_mod, name_id)
-        if al != NONE {
-            return p.alias_ty[al.to_u64()]
-        }
-        if p.str_is(name_id, "Bytes") { return p.ty_bytes() }
-        if p.str_is(name_id, "Regex") { return p.ty_regex() }
-        let bt = builtin_named_type(mut p, name_id)
-        if bt != NONE { return bt }
         let msg = "unknown type "
         msg.push(p.text(name_id))
         p.diag("check.unknown-type", msg, p.ast_span[node.to_u64()], "")
@@ -572,12 +994,132 @@ fn Checker.resolve_type_ref(mut c: Checker, mut p: Program, node: u32) -> u32 {
     p.ty_error()
 }
 
+fn Checker.arg_named_error(mut c: Checker, mut p: Program, arg: u32, message: view str) {
+    p.diag("check.named-arg", message, p.ast_span[arg.to_u64()], message)
+    c.errs = c.errs + 1u64
+}
+
+fn Checker.check_arg_type(mut c: Checker, mut p: Program, val: u32, pty: u32) {
+    let at: u32 = if ty_kind_is(p, pty, TY_ANY) { c.expr(mut p, val, NONE) } else { c.expr(mut p, val, pty) }
+    if !ty_ctx_ok(p, at, pty) {
+        c.type_mismatch(mut p, val, pty, at)
+    }
+}
+
 fn Checker.check_call_fn(mut c: Checker, mut p: Program, call: u32, f: u32) -> u32 {
     let want = p.fn_param_len[f.to_u64()]
     let min_want = p.fn_min_arity[f.to_u64()]
     let variadic = p.fn_variadic[f.to_u64()] != 0u8
     let got = p.child_count(call) - 1u32
-    if got < min_want || (!variadic && got > want) {
+    let pbase = p.fn_param_start[f.to_u64()]
+    let bound: Vec<u8> = Vec.new()
+    let bi: u32 = 0u32
+    while bi < want {
+        bound.push(0u8)
+        bi = bi + 1u32
+    }
+    let pos_idx: u32 = 0u32
+    let extra_pos: u32 = 0u32
+    let i: u32 = 0u32
+    while i < got {
+        let arg = p.child(call, 1u32 + i)
+        let aname = p.ast_a[arg.to_u64()]
+        let val = p.child(arg, 0u32)
+        if p.ast_kind[val.to_u64()] == NK_SPREAD {
+            let inner = p.child(val, 0u32)
+            let _ = c.expr(mut p, inner, NONE)
+            if p.ast_kind[inner.to_u64()] == NK_RECORD {
+                let fcount = p.child_count(inner)
+                let fi: u32 = 0u32
+                while fi < fcount {
+                    let fnode = p.child(inner, fi)
+                    if p.ast_kind[fnode.to_u64()] == NK_FIELDINIT && p.ast_b[fnode.to_u64()] != 1u32 {
+                        let fc = p.child_count(fnode)
+                        let fname = if p.ast_a[fnode.to_u64()] != 0u32 { p.ast_a[fnode.to_u64()] } else if fc > 1u32 { static_label_name(p, p.child(fnode, 0u32)) } else { 0u32 }
+                        if fname != 0u32 {
+                            let pindex: u32 = want
+                            let k: u32 = 0u32
+                            while k < want {
+                                if pindex == want && p.text(p.fn_param_name[(pbase + k).to_u64()]) == p.text(fname) { pindex = k }
+                                k = k + 1u32
+                            }
+                            if pindex == want {
+                                let msg = "unknown named parameter `"
+                                msg.push(p.text(fname))
+                                msg.push("`")
+                                c.arg_named_error(mut p, arg, msg)
+                            } else {
+                                bound[pindex.to_u64()] = 1u8
+                            }
+                        }
+                    }
+                    fi = fi + 1u32
+                }
+            } else {
+                let pi2: u32 = 0u32
+                while pi2 < want {
+                    bound[pi2.to_u64()] = 1u8
+                    pi2 = pi2 + 1u32
+                }
+            }
+        } else if aname == 0u32 {
+            if variadic && pos_idx + 1u32 >= want {
+                let pty0 = p.fn_param_type[(pbase + want - 1u32).to_u64()]
+                let ety: u32 = if ty_kind_is(p, pty0, TY_LIST) { p.ty_a[pty0.to_u64()] } else { pty0 }
+                c.check_arg_type(mut p, val, ety)
+            } else if pos_idx >= want {
+                extra_pos = extra_pos + 1u32
+                let _ = c.expr(mut p, val, NONE)
+            } else if bound[pos_idx.to_u64()] != 0u8 {
+                c.arg_named_error(mut p, arg, "parameter supplied more than once")
+                let _ = c.expr(mut p, val, NONE)
+            } else {
+                bound[pos_idx.to_u64()] = 1u8
+                let pty = p.fn_param_type[(pbase + pos_idx).to_u64()]
+                c.check_arg_type(mut p, val, pty)
+            }
+            if !(variadic && pos_idx + 1u32 >= want) { pos_idx = pos_idx + 1u32 }
+        } else {
+            let pname = p.text(aname).to_owned()
+            let pindex: u32 = want
+            let k: u32 = 0u32
+            while k < want {
+                if pindex == want && p.text(p.fn_param_name[(pbase + k).to_u64()]) == pname { pindex = k }
+                k = k + 1u32
+            }
+            if pindex == want {
+                let msg = "unknown named parameter `"
+                msg.push(pname)
+                msg.push("`")
+                c.arg_named_error(mut p, arg, msg)
+                let _ = c.expr(mut p, val, NONE)
+            } else if bound[pindex.to_u64()] != 0u8 {
+                let msg = "parameter `"
+                msg.push(pname)
+                msg.push("` supplied more than once")
+                c.arg_named_error(mut p, arg, msg)
+                let _ = c.expr(mut p, val, NONE)
+            } else {
+                bound[pindex.to_u64()] = 1u8
+                let pty = p.fn_param_type[(pbase + pindex).to_u64()]
+                let ety: u32 = if variadic && pindex + 1u32 == want {
+                    if ty_kind_is(p, pty, TY_LIST) { p.ty_a[pty.to_u64()] } else { pty }
+                } else { pty }
+                c.check_arg_type(mut p, val, ety)
+            }
+        }
+        i = i + 1u32
+    }
+    let missing: u32 = 0u32
+    let pi: u32 = 0u32
+    while pi < want {
+        let is_rest = variadic && pi + 1u32 == want
+        if !is_rest && p.fn_param_default[(pbase + pi).to_u64()] == NONE && bound[pi.to_u64()] == 0u8 {
+            missing = missing + 1u32
+        }
+        pi = pi + 1u32
+    }
+    if missing > 0u32 || extra_pos > 0u32 {
         let sp = p.ast_span[call.to_u64()]
         let msg = "function expects "
         if variadic {
@@ -591,37 +1133,9 @@ fn Checker.check_call_fn(mut c: Checker, mut p: Program, call: u32, f: u32) -> u
             msg.push_u64(want.to_u64())
         }
         msg.push(" arguments, found ")
-        msg.push_u64(got.to_u64())
+        msg.push_u64((got - extra_pos).to_u64())
         p.diag("check.arity-mismatch", msg, sp, "")
         c.errs = c.errs + 1u64
-    }
-    let pbase = p.fn_param_start[f.to_u64()]
-    let n = if variadic { got } else { if got < want { got } else { want } }
-    let i: u32 = 0u32
-    while i < n {
-        let arg = p.child(call, 1u32 + i)
-        let aname = p.ast_a[arg.to_u64()]
-        let val = p.child(arg, 0u32)
-        let pty: u32 = if variadic && i + 1u32 >= want {
-            let pty0 = p.fn_param_type[(pbase + want - 1u32).to_u64()]
-            if ty_kind_is(p, pty0, TY_LIST) { p.ty_a[pty0.to_u64()] } else { pty0 }
-        } else {
-            p.fn_param_type[(pbase + i).to_u64()]
-        }
-        if aname != 0u32 && i < want {
-            let pname = p.text(p.fn_param_name[(pbase + i).to_u64()])
-            if p.text(aname) != pname {
-                let msg = "expected named argument "
-                msg.push(pname)
-                p.diag("check.argument-name", msg, p.ast_span[arg.to_u64()], "")
-                c.errs = c.errs + 1u64
-            }
-        }
-        let at: u32 = if ty_kind_is(p, pty, TY_ANY) { c.expr(mut p, val, NONE) } else { c.expr(mut p, val, pty) }
-        if !ty_ctx_ok(p, at, pty) {
-            c.type_mismatch(mut p, val, pty, at)
-        }
-        i = i + 1u32
     }
     p.fn_ret[f.to_u64()]
 }
@@ -695,7 +1209,8 @@ fn Checker.pattern(mut c: Checker, mut p: Program, pat: u32, ty: u32) {
         let sid = p.ast_b[pat.to_u64()]
         if sid != 0u32 {
             let st = p.ty_str()
-            if ty != NONE && !ty_eq(p, ty, st) { c.type_mismatch(mut p, pat, st, ty) }
+            let bt = p.ty_bytes()
+            if ty != NONE && !ty_eq(p, ty, st) && !ty_eq(p, ty, bt) { c.type_mismatch(mut p, pat, st, ty) }
         } else {
             let it = p.ty_int()
             if ty != NONE && !ty_eq(p, ty, it) { c.type_mismatch(mut p, pat, it, ty) }
@@ -708,16 +1223,22 @@ fn Checker.pattern(mut c: Checker, mut p: Program, pat: u32, ty: u32) {
         return
     }
     if pk == PK_RECORD {
-        let anyt = p.ty_error()
+        let rec: u32 = if ty_kind_is(p, ty, TY_RECORD) { p.ty_a[ty.to_u64()] } else { NONE }
+        let anyt = p.ty_any()
         let n = p.child_count(pat)
         let i: u32 = 0u32
         while i < n {
             let pf = p.child(pat, i)
+            let fty: u32 = if rec != NONE {
+                let fname = p.ast_a[pf.to_u64()]
+                let fidx = find_record_field(p, rec, fname)
+                if fidx != NONE { p.rec_field_type[(p.rec_field_start[rec.to_u64()] + fidx).to_u64()] } else { anyt }
+            } else { anyt }
             if p.ast_kind[pf.to_u64()] == NK_PAT {
-                c.pattern(mut p, pf, anyt)
+                c.pattern(mut p, pf, fty)
             } else if p.child_count(pf) > 0u32 {
                 let sub = p.child(pf, 0u32)
-                c.pattern(mut p, sub, anyt)
+                c.pattern(mut p, sub, fty)
             }
             i = i + 1u32
         }
@@ -754,7 +1275,7 @@ fn Checker.pattern(mut c: Checker, mut p: Program, pat: u32, ty: u32) {
         if p.child_count(pat) > 0u32 {
             c.pattern(mut p, p.child(pat, 0u32), ty)
         }
-        let name_id = p.ast_a[pat.to_u64()]
+        let name_id = p.ast_b[pat.to_u64()]
         let slot = c.push_local(mut p, name_id, ty)
         p.ast_aux[pat.to_u64()] = slot
         return
@@ -994,6 +1515,17 @@ fn Checker.resolve_type_expr_node(mut c: Checker, mut p: Program, node: u32) -> 
     let k = p.ast_kind[node.to_u64()]
     if k == NK_IDENT {
         let name = p.ast_a[node.to_u64()]
+        if c.type_param_is(p, name) { return p.ty_any() }
+        let nlen = p.text(name).len()
+        if type_name_last_dot(p.text(name)) < nlen {
+            let qt = find_qualified_type(mut c, mut p, name)
+            if qt != NONE { return qt }
+            let qmsg = "unknown type "
+            qmsg.push(p.text(name))
+            p.diag("check.unknown-type", qmsg, p.ast_span[node.to_u64()], "")
+            c.errs = c.errs + 1u64
+            return p.ty_error()
+        }
         if p.str_is(name, "Any") { return p.ty_any() }
         if p.str_is(name, "Unit") { return p.ty_unit() }
         if p.str_is(name, "Int") { return p.ty_int() }
@@ -1008,7 +1540,7 @@ fn Checker.resolve_type_expr_node(mut c: Checker, mut p: Program, node: u32) -> 
         let rec = find_record_in(p, c.cur_mod, name)
         if rec != NONE { return p.ty_record(rec) }
         let al = find_alias_in(p, c.cur_mod, name)
-        if al != NONE { return p.alias_ty[al.to_u64()] }
+        if al != NONE { return resolve_alias_ty(mut c, mut p, al) }
         let bt = builtin_named_type(mut p, name)
         if bt != NONE { return bt }
         let msg = "unknown type "
@@ -1016,6 +1548,23 @@ fn Checker.resolve_type_expr_node(mut c: Checker, mut p: Program, node: u32) -> 
         p.diag("check.unknown-type", msg, p.ast_span[node.to_u64()], "")
         c.errs = c.errs + 1u64
         return p.ty_error()
+    }
+    if k == NK_DOT {
+        let name_id = c.expr_type_name_id(mut p, node)
+        if name_id != NONE {
+            let qt = find_qualified_type(mut c, mut p, name_id)
+            if qt != NONE { return qt }
+            let msg = "unknown type "
+            msg.push(p.text(name_id))
+            p.diag("check.unknown-type", msg, p.ast_span[node.to_u64()], "")
+            c.errs = c.errs + 1u64
+            return p.ty_error()
+        }
+    }
+    if k == NK_QUESTION {
+        let inner = p.child(node, 0u32)
+        let t = c.resolve_type_expr_node(mut p, inner)
+        return p.ty_option(t)
     }
     if k == NK_INDEX {
         let base = p.child(node, 0u32)
@@ -1038,6 +1587,22 @@ fn Checker.resolve_type_expr_node(mut c: Checker, mut p: Program, node: u32) -> 
                 let t = c.resolve_type_expr_node(mut p, arg)
                 return p.ty_result(t, p.ty_error())
             }
+            if p.str_is(bn, "NonEmpty") {
+                let t = c.resolve_type_expr_node(mut p, arg)
+                return p.ty_list(t)
+            }
+        }
+        let bk = p.ast_kind[base.to_u64()]
+        if bk == NK_IDENT || bk == NK_DOT {
+            let base_ty = c.resolve_type_expr_node(mut p, base)
+            if ty_kind_is(p, base_ty, TY_ERROR) { return base_ty }
+            let n = p.child_count(node)
+            let i: u32 = 1u32
+            while i < n {
+                let _ = c.resolve_type_expr_node(mut p, p.child(node, i))
+                i = i + 1u32
+            }
+            return base_ty
         }
     }
     let msg = "cannot resolve type expression"
@@ -1066,6 +1631,71 @@ fn Checker.assign_stmt(mut c: Checker, mut p: Program, node: u32) -> u32 {
     let op = p.ast_a[node.to_u64()]
     let lhs = p.child(node, 0u32)
     let rhs = p.child(node, 1u32)
+    let lk = p.ast_kind[lhs.to_u64()]
+    if lk == NK_INDEX {
+        let base = p.child(lhs, 0u32)
+        let bt = c.expr(mut p, base, NONE)
+        let n = p.child_count(lhs)
+        let k: u32 = 1u32
+        while k < n {
+            let _ = c.expr(mut p, p.child(lhs, k), NONE)
+            k = k + 1u32
+        }
+        let rty = c.expr(mut p, rhs, NONE)
+        if ty_kind_is(p, bt, TY_LIST) || ty_kind_is(p, bt, TY_MAP) {
+            let _ = bt
+        }
+        let _ = rty
+        p.ast_aux[lhs.to_u64()] = 0u32
+        p.set_ty(lhs, p.ty_any())
+        p.set_ty(node, p.ty_unit())
+        return p.ty_unit()
+    }
+    if lk == NK_DOT {
+        let recv = p.child(lhs, 0u32)
+        let member = p.ast_a[lhs.to_u64()]
+        let rt = c.expr(mut p, recv, NONE)
+        let fty: u32 = NONE
+        if ty_kind_is(p, rt, TY_RECORD) {
+            let rec = p.ty_a[rt.to_u64()]
+            let fidx = find_record_field(p, rec, member)
+            if fidx != NONE {
+                fty = p.rec_field_type[(p.rec_field_start[rec.to_u64()] + fidx).to_u64()]
+            } else if p.rec_module[rec.to_u64()] != NONE {
+                let msg = "unknown field `"
+                msg.push(p.text(member))
+                msg.push("` on ")
+                msg.push(p.text(p.rec_name[rec.to_u64()]))
+                p.diag("check.unknown-field", msg, p.ast_span[lhs.to_u64()], "unknown field")
+                c.errs = c.errs + 1u64
+            }
+        } else if ty_kind_is(p, rt, TY_ANY) {
+            let msg = "cannot assign a field through an unconstrained value"
+            p.diag("check.type-mismatch", msg, p.ast_span[lhs.to_u64()], msg)
+            c.errs = c.errs + 1u64
+        }
+        if fty != NONE {
+            if op == SYM_EQ.to_u32() {
+                let got = c.expr(mut p, rhs, fty)
+                if !ty_ctx_ok(p, got, fty) { c.type_mismatch(mut p, rhs, fty, got) }
+            } else {
+                let got = c.expr(mut p, rhs, NONE)
+                let compound_ok = ty_kind_is(p, fty, TY_INT) || ty_kind_is(p, fty, TY_LIST) || ty_kind_is(p, fty, TY_STR) || ty_kind_is(p, fty, TY_ANY) || ty_kind_is(p, fty, TY_ERROR)
+                if compound_ok && !ty_kind_is(p, fty, TY_ANY) && !ty_kind_is(p, fty, TY_ERROR) && !ty_ctx_ok(p, got, fty) {
+                    c.type_mismatch(mut p, rhs, fty, got)
+                } else if !compound_ok {
+                    let msg = "compound assignment requires List, Int or Str"
+                    p.diag("check.assign-type", msg, p.ast_span[node.to_u64()], msg)
+                    c.errs = c.errs + 1u64
+                }
+            }
+        } else {
+            let _ = c.expr(mut p, rhs, NONE)
+        }
+        p.set_ty(lhs, p.ty_any())
+        p.set_ty(node, p.ty_unit())
+        return p.ty_unit()
+    }
     let name = p.ast_a[lhs.to_u64()]
     let slot = c.lookup(p, name)
     if slot == NONE {
@@ -1160,7 +1790,9 @@ fn Checker.for_stmt(mut c: Checker, mut p: Program, node: u32) -> u32 {
     let src_slot = c.push_local(mut p, 0u32, it)
     p.ast_c[node.to_u64()] = idx_slot
     p.ast_d[node.to_u64()] = src_slot
+    c.loop_depth = c.loop_depth + 1u32
     let _ = c.block(mut p, body, NONE)
+    c.loop_depth = c.loop_depth - 1u32
     c.depth = c.depth - 1u32
     c.restore_locals(saved)
     p.set_ty(node, p.ty_unit())
@@ -1201,6 +1833,11 @@ fn Checker.guard_stmt(mut c: Checker, mut p: Program, node: u32) -> u32 {
 }
 
 fn Checker.yield_stmt(mut c: Checker, mut p: Program, node: u32) -> u32 {
+    if c.stage_blocks > 0u32 {
+        let msg = "yield inside a stream stage does not append to an enclosing collect"
+        p.diag("check.yield", msg, p.ast_span[node.to_u64()], msg)
+        c.errs = c.errs + 1u64
+    }
     if p.child_count(node) > 0u32 {
         let e = p.child(node, 0u32)
         let want = c.collect_elem
@@ -1235,7 +1872,7 @@ fn Checker.stmt(mut c: Checker, mut p: Program, node: u32) {
     if k == NK_LET || k == NK_CONST {
         let name_id = p.ast_a[node.to_u64()]
         let ann_node = p.ast_b[node.to_u64()]
-        let pattern = p.ast_c[node.to_u64()]
+        let pattern: u32 = if k == NK_CONST { NONE } else { p.ast_c[node.to_u64()] }
         let want: u32 = if ann_node != NONE { c.resolve_type_ref(mut p, ann_node) } else { NONE }
         let init = p.child(node, 0u32)
         let got: u32 = if init == NONE {
@@ -1358,6 +1995,11 @@ fn Checker.stmt(mut c: Checker, mut p: Program, node: u32) {
         return
     }
     if k == NK_CONTINUE || k == NK_BREAK {
+        if c.stage_blocks > 0u32 && c.loop_depth == 0u32 {
+            let msg = "stage block loop control cannot target an enclosing loop"
+            p.diag("check.loop-control", msg, p.ast_span[node.to_u64()], msg)
+            c.errs = c.errs + 1u64
+        }
         p.set_ty(node, p.ty_unit())
         return
     }
@@ -1401,7 +2043,9 @@ fn Checker.stmt(mut c: Checker, mut p: Program, node: u32) {
             let pat = p.ast_b[node.to_u64()]
             c.depth = c.depth + 1u32
             c.pattern(mut p, pat, st)
+            c.loop_depth = c.loop_depth + 1u32
             let _ = c.block(mut p, body, NONE)
+            c.loop_depth = c.loop_depth - 1u32
             c.depth = c.depth - 1u32
             p.set_ty(node, p.ty_unit())
             return
@@ -1415,7 +2059,9 @@ fn Checker.stmt(mut c: Checker, mut p: Program, node: u32) {
         } else {
             p.child(node, 0u32)
         };
+        c.loop_depth = c.loop_depth + 1u32
         let _ = c.block(mut p, body, NONE)
+        c.loop_depth = c.loop_depth - 1u32
         p.set_ty(node, p.ty_unit())
         return
     }
@@ -1491,6 +2137,45 @@ fn Checker.dot_expr(mut c: Checker, mut p: Program, node: u32, expected: u32) ->
     let member_id = p.ast_a[node.to_u64()]
     if p.ast_kind[recv.to_u64()] == NK_IDENT {
         let rname = p.ast_a[recv.to_u64()]
+        if c.lookup(p, rname) == NONE && p.str_is(rname, "Path") {
+            let pty = p.ty_any()
+            p.set_ty(node, pty)
+            return pty
+        }
+        if c.lookup(p, rname) == NONE {
+            let mod_id = find_used_module(p, c.cur_mod, rname)
+            if mod_id != NONE {
+                let cf = find_const_fn(p, mod_id, member_id)
+                if cf != NONE {
+                    let cty = p.fn_ret[cf.to_u64()]
+                    p.set_ty(node, cty)
+                    return cty
+                }
+                let f = find_fn_in(p, mod_id, member_id)
+                if f != NONE {
+                    let rty = p.fn_ret[f.to_u64()]
+                    let fty = p.ty_fn(rty)
+                    p.set_ty(node, fty)
+                    return fty
+                }
+                let tl = p.find_top_let(mod_id, member_id, NONE)
+                if tl != NONE {
+                    let lty = p.top_let_ty[tl.to_u64()]
+                    p.set_ty(node, lty)
+                    return lty
+                }
+                let msg = "unknown module API `"
+                msg.push(p.text(rname))
+                msg.push(".")
+                msg.push(p.text(member_id))
+                msg.push("`")
+                p.diag("check.unknown-module-api", msg, p.ast_span[node.to_u64()], "unknown module API")
+                c.errs = c.errs + 1u64
+                let et = p.ty_error()
+                p.set_ty(node, et)
+                return et
+            }
+        }
         if c.lookup(p, rname) == NONE && p.str_is(rname, "cpu") {
             if p.str_is(member_id, "count") {
                 p.diag("check.module-member", "standard module function `cpu.count` must be called", p.ast_span[node.to_u64()], "standard module members are functions, not values")
@@ -1739,8 +2424,89 @@ fn ty_ctx_ok(p: Program, got: u32, want: u32) -> bool {
     false
 }
 
+fn static_label_name(p: Program, key: u32) -> u32 {
+    if key == NONE { return 0u32 }
+    let k = p.ast_kind[key.to_u64()]
+    if k == NK_IDENT { return p.ast_a[key.to_u64()] }
+    if k == NK_STR { return p.ast_a[key.to_u64()] }
+    if k == NK_DOT { return p.ast_a[key.to_u64()] }
+    0u32
+}
+
+fn static_label_type(p: Program, rec: u32, key: u32) -> u32 {
+    if key == NONE || rec == NONE { return NONE }
+    let k = p.ast_kind[key.to_u64()]
+    let name_id: u32 = if k == NK_IDENT || k == NK_STR { p.ast_a[key.to_u64()] } else { 0u32 }
+    if k == NK_DOT {
+        let base = p.child(key, 0u32)
+        let base_ty = static_label_type(p, rec, base)
+        if ty_kind_is(p, base_ty, TY_RECORD) {
+            let sub = p.ty_a[base_ty.to_u64()]
+            let fidx = find_record_field(p, sub, p.ast_a[key.to_u64()])
+            if fidx != NONE { return p.rec_field_type[(p.rec_field_start[sub.to_u64()] + fidx).to_u64()] }
+        }
+        return NONE
+    }
+    if name_id == 0u32 { return NONE }
+    let fidx = find_record_field(p, rec, name_id)
+    if fidx != NONE { return p.rec_field_type[(p.rec_field_start[rec.to_u64()] + fidx).to_u64()] }
+    NONE
+}
+
+fn Checker.record_lit_clauses(mut c: Checker, mut p: Program, node: u32, n: u32) {
+    let mt = p.ty_map(p.ty_any(), p.ty_any())
+    let acc_slot = c.push_local(mut p, 0u32, mt)
+    p.ast_aux[node.to_u64()] = acc_slot
+    let i: u32 = 0u32
+    while i < n {
+        let ch = p.child(node, i)
+        if p.ast_kind[ch.to_u64()] == NK_CLAUSE {
+            let var_pat = p.ast_a[ch.to_u64()]
+            let iter_node = p.child(ch, 0u32)
+            let it = c.expr(mut p, iter_node, NONE)
+            let vty: u32 = p.ty_any()
+            if ty_kind_is(p, it, TY_LIST) {
+                vty = p.ty_a[it.to_u64()]
+            } else if ty_kind_is(p, it, TY_MAP) {
+                let rec = p.add_record("Entry", c.cur_mod)
+                p.add_record_field(rec, "key", p.ty_a[it.to_u64()])
+                p.add_record_field(rec, "value", p.ty_b[it.to_u64()])
+                vty = p.ty_record(rec)
+            } else if ty_kind_is(p, it, TY_STR) {
+                vty = p.ty_str()
+            } else if ty_kind_is(p, it, TY_ERROR) || ty_kind_is(p, it, TY_ANY) {
+                vty = p.ty_any()
+            } else {
+                let msg = "cannot iterate over "
+                msg.push(p.ty_name(it))
+                p.diag("check.for-source", msg, p.ast_span[iter_node.to_u64()], msg)
+                c.errs = c.errs + 1u64
+            }
+            c.pattern(mut p, var_pat, vty)
+            let it_ty = p.ty_int()
+            let idx_slot = c.push_local(mut p, 0u32, it_ty)
+            let src_slot = c.push_local(mut p, 0u32, it)
+            p.ast_b[ch.to_u64()] = idx_slot
+            p.ast_c[ch.to_u64()] = src_slot
+            if p.child_count(ch) > 1u32 {
+                let cond = p.child(ch, 1u32)
+                let bt = p.ty_bool()
+                let ct = c.expr(mut p, cond, bt)
+                if !ty_ctx_ok(p, ct, bt) { c.type_mismatch(mut p, cond, bt, ct) }
+            }
+        }
+        i = i + 1u32
+    }
+}
+
 fn Checker.record_lit_expr(mut c: Checker, mut p: Program, node: u32, expected: u32) -> u32 {
     let n = p.child_count(node)
+    let is_comp = p.ast_flags[node.to_u64()] == 2u8
+    let comp_saved = c.save_locals()
+    if is_comp {
+        c.depth = c.depth + 1u32
+        c.record_lit_clauses(mut p, node, n)
+    }
     if ty_kind_is(p, expected, TY_MAP) {
         let kt = p.ty_a[expected.to_u64()]
         let vt = p.ty_b[expected.to_u64()]
@@ -1748,24 +2514,36 @@ fn Checker.record_lit_expr(mut c: Checker, mut p: Program, node: u32, expected: 
         while i < n {
             let f = p.child(node, i)
             if p.ast_kind[f.to_u64()] == NK_FIELDINIT {
+                let fc = p.child_count(f)
                 if p.ast_b[f.to_u64()] == 1u32 {
-                    if p.child_count(f) > 0u32 {
+                    if fc > 0u32 {
                         let _ = c.expr(mut p, p.child(f, 0u32), NONE)
                     }
                 } else if p.ast_a[f.to_u64()] != 0u32 {
-                    let val = p.child(f, 0u32)
+                    let val = p.child(f, if fc > 1u32 { 1u32 } else { 0u32 })
                     let got = c.expr(mut p, val, vt)
                     if !ty_ctx_ok(p, got, vt) { c.type_mismatch(mut p, val, vt, got) }
-                } else if p.child_count(f) >= 2u32 {
+                } else if fc >= 2u32 {
                     let keyn = p.child(f, 0u32)
                     let val = p.child(f, 1u32)
                     let kt0 = c.expr(mut p, keyn, kt)
                     if !ty_ctx_ok(p, kt0, kt) { c.type_mismatch(mut p, keyn, kt, kt0) }
                     let got = c.expr(mut p, val, vt)
                     if !ty_ctx_ok(p, got, vt) { c.type_mismatch(mut p, val, vt, got) }
+                } else {
+                    let val = p.child(f, 0u32)
+                    let got = c.expr(mut p, val, vt)
+                    if !ty_ctx_ok(p, got, vt) { c.type_mismatch(mut p, val, vt, got) }
                 }
             }
             i = i + 1u32
+        }
+        if is_comp {
+            c.depth = c.depth - 1u32
+            c.restore_locals(comp_saved)
+            let aty = p.ty_any()
+            p.set_ty(node, aty)
+            return aty
         }
         p.set_ty(node, expected)
         return expected
@@ -1780,10 +2558,10 @@ fn Checker.record_lit_expr(mut c: Checker, mut p: Program, node: u32, expected: 
     let i: u32 = 0u32
     while i < n {
         let f = p.child(node, i)
-        let fname = p.ast_a[f.to_u64()]
         if p.ast_kind[f.to_u64()] == NK_FIELDINIT {
+            let fc = p.child_count(f)
             if p.ast_b[f.to_u64()] == 1u32 {
-                if p.child_count(f) > 0u32 {
+                if fc > 0u32 {
                     let src = p.child(f, 0u32)
                     let got = c.expr(mut p, src, NONE)
                     if !has_rec && ty_kind_is(p, got, TY_RECORD) {
@@ -1801,21 +2579,26 @@ fn Checker.record_lit_expr(mut c: Checker, mut p: Program, node: u32, expected: 
                     }
                 }
             } else {
-                let val = p.child(f, 0u32)
+                let fname = if p.ast_a[f.to_u64()] != 0u32 { p.ast_a[f.to_u64()] } else if fc > 1u32 { static_label_name(p, p.child(f, 0u32)) } else { 0u32 }
+                let val = p.child(f, if fc > 1u32 { 1u32 } else { 0u32 })
                 let fty: u32 = NONE
                 if has_rec {
-                    let fidx = find_record_field(p, rec, fname)
-                    if fidx != NONE {
-                        fty = p.rec_field_type[(p.rec_field_start[rec.to_u64()] + fidx).to_u64()]
-                        p.ast_aux[f.to_u64()] = fidx
-                    } else if p.rec_module[rec.to_u64()] == NONE {
-                        fty = NONE
+                    if fc > 1u32 {
+                        fty = static_label_type(p, rec, p.child(f, 0u32))
                     } else {
-                        let msg = "unknown field `"
-                        msg.push(p.text(fname))
-                        msg.push("` in record literal")
-                        p.diag("check.unknown-field", msg, p.ast_span[f.to_u64()], "unknown field")
-                        c.errs = c.errs + 1u64
+                        let fidx = find_record_field(p, rec, fname)
+                        if fidx != NONE {
+                            fty = p.rec_field_type[(p.rec_field_start[rec.to_u64()] + fidx).to_u64()]
+                            p.ast_aux[f.to_u64()] = fidx
+                        } else if p.rec_module[rec.to_u64()] == NONE {
+                            fty = NONE
+                        } else {
+                            let msg = "unknown field `"
+                            msg.push(p.text(fname))
+                            msg.push("` in record literal")
+                            p.diag("check.unknown-field", msg, p.ast_span[f.to_u64()], "unknown field")
+                            c.errs = c.errs + 1u64
+                        }
                     }
                 }
                 let got = c.expr(mut p, val, fty)
@@ -1829,6 +2612,13 @@ fn Checker.record_lit_expr(mut c: Checker, mut p: Program, node: u32, expected: 
             }
         }
         i = i + 1u32
+    }
+    if is_comp {
+        c.depth = c.depth - 1u32
+        c.restore_locals(comp_saved)
+        let aty = p.ty_any()
+        p.set_ty(node, aty)
+        return aty
     }
     let ty = p.ty_record(rec)
     p.set_ty(node, ty)
@@ -1980,6 +2770,11 @@ fn Checker.collect_expr(mut c: Checker, mut p: Program, node: u32, expected: u32
 fn Checker.run_expr(mut c: Checker, mut p: Program, node: u32) -> u32 {
     let code = p.ast_a[node.to_u64()]
     let n = p.child_count(node)
+    if c.without_depth > 0u32 {
+        let msg = "command effect is not permitted in this without scope"
+        p.diag("check.effect-violation", msg, p.ast_span[node.to_u64()], msg)
+        c.errs = c.errs + 1u64
+    }
     let i: u32 = 0u32
     while i < n {
         let arg = p.child(node, i)
@@ -2057,7 +2852,14 @@ fn Checker.expr(mut c: Checker, mut p: Program, node: u32, expected: u32) -> u32
     if k == NK_PIPE {
         let lhs = p.child(node, 0u32)
         let stage = p.child(node, 1u32)
-        let _ = c.expr(mut p, lhs, NONE)
+        let lt = c.expr(mut p, lhs, NONE)
+        let sname = stream_stage_name(p, stage)
+        if sname != 0u32 && is_stream_stage(p, sname) {
+            let sty = c.check_stage(mut p, stage, sname, lt)
+            p.set_ty(stage, sty)
+            p.set_ty(node, sty)
+            return sty
+        }
         let _ = c.expr(mut p, stage, NONE)
         let ty = p.ty_any()
         p.set_ty(node, ty)
@@ -2091,8 +2893,11 @@ fn Checker.expr(mut c: Checker, mut p: Program, node: u32, expected: u32) -> u32
             let input = p.child(node, 0u32)
             let _ = c.expr(mut p, input, NONE)
         }
+        let without_scope = p.ast_a[node.to_u64()] == 3u32
+        if without_scope { c.without_depth = c.without_depth + 1u32 }
         let blk = p.child(node, n - 1u32)
         let ty = c.block(mut p, blk, NONE)
+        if without_scope { c.without_depth = c.without_depth - 1u32 }
         p.set_ty(node, ty)
         return ty
     }
@@ -2184,6 +2989,19 @@ fn Checker.expr(mut c: Checker, mut p: Program, node: u32, expected: u32) -> u32
             p.set_ty(node, ty)
             return ty
         }
+        let tl = p.find_top_let(c.cur_mod, name_id, c.cur_fn_decl)
+        if tl != NONE {
+            if p.top_let_mutable[tl.to_u64()] != 0u8 && !c.cur_is_script {
+                let msg = "mutable top-level binding is not visible from a callable"
+                p.diag("check.type-mismatch", msg, p.ast_span[node.to_u64()], msg)
+                c.errs = c.errs + 1u64
+            }
+            let ty = p.top_let_ty[tl.to_u64()]
+            p.ast_aux[node.to_u64()] = tl
+            p.ast_aux2[node.to_u64()] = 6u32
+            p.set_ty(node, ty)
+            return ty
+        }
         let ff = find_fn_in(p, c.cur_mod, name_id)
         if ff != NONE {
             let rty = p.fn_ret[ff.to_u64()]
@@ -2237,6 +3055,12 @@ fn Checker.expr(mut c: Checker, mut p: Program, node: u32, expected: u32) -> u32
             let ty = p.ty_any()
             p.set_ty(node, ty)
             return ty
+        }
+        let word = p.text(name_id).to_owned()
+        if word == "when" || word == "unless" || word == "within" || word == "every" || word == "backoff" || word == "until" || word == "on" || word == "_" || word == "Path" {
+            let wt = p.ty_any()
+            p.set_ty(node, wt)
+            return wt
         }
         let msg = "unresolved name `"
         msg.push(p.text(name_id))
@@ -2766,6 +3590,20 @@ fn std_method_receiver(p: Program, rt: u32) -> str {
     ""
 }
 
+fn std_module_has_runtime(name: view str) -> bool {
+    if name == "time" { return true }
+    if name == "bytes" { return true }
+    if name == "text" { return true }
+    if name == "fs" { return true }
+    if name == "io" { return true }
+    if name == "error" { return true }
+    if name == "regex" { return true }
+    if name == "test" { return true }
+    if name == "env" { return true }
+    if name == "process" { return true }
+    false
+}
+
 fn Checker.std_call(mut c: Checker, mut p: Program, node: u32, modname: view str, member: view str) -> u32 {
     let argc = p.child_count(node) - 1u32
     let i: u32 = 0u32
@@ -2776,7 +3614,12 @@ fn Checker.std_call(mut c: Checker, mut p: Program, node: u32, modname: view str
         i = i + 1u32
     }
     let ty = std_module_result(mut p, modname, member)
-    p.ast_aux[node.to_u64()] = CK_CALL_MODULE
+    if std_module_has_runtime(modname) {
+        p.ast_aux[node.to_u64()] = CK_CALL_MODULE
+    } else {
+        p.ast_aux[node.to_u64()] = CK_CALL_STD
+        p.ast_aux2[node.to_u64()] = 0u32
+    }
     p.set_ty(node, ty)
     ty
 }
@@ -3167,6 +4010,24 @@ fn Checker.method_call(mut c: Checker, mut p: Program, call: u32, recv: u32, mem
         p.set_ty(call, ty)
         return ty
     }
+    if ty_kind_is(p, rt, TY_RECORD) {
+        let rec = p.ty_a[rt.to_u64()]
+        let fidx = find_record_field(p, rec, member_id)
+        if fidx != NONE {
+            let fty = p.rec_field_type[(p.rec_field_start[rec.to_u64()] + fidx).to_u64()]
+            if ty_kind_is(p, fty, TY_FN) || ty_kind_is(p, fty, TY_ANY) || ty_kind_is(p, fty, TY_ERROR) {
+                let ai: u32 = 0u32
+                while ai < argc {
+                    let arg = p.child(call, 1u32 + ai)
+                    let _ = c.expr(mut p, p.child(arg, 0u32), NONE)
+                    ai = ai + 1u32
+                }
+                let cty: u32 = if ty_kind_is(p, fty, TY_FN) { p.ty_a[fty.to_u64()] } else { p.ty_any() }
+                p.set_ty(call, cty)
+                return cty
+            }
+        }
+    }
     let recv_name = std_method_receiver(p, rt)
     let mut_ok = recv_name.len() > 0u64 && p.has_std_method(recv_name, m)
     if !mut_ok && ty_kind_is(p, rt, TY_PATH) && p.has_std_method("Str", m) {
@@ -3270,6 +4131,31 @@ fn Checker.call_expr(mut c: Checker, mut p: Program, node: u32, expected: u32) -
     let argc = p.child_count(node) - 1u32
     if ck == NK_IDENT {
         let name_id = p.ast_a[callee.to_u64()]
+        if p.str_is(name_id, "Path") && c.lookup(p, name_id) == NONE {
+            let ai: u32 = 0u32
+            while ai < argc {
+                let arg = p.child(node, 1u32 + ai)
+                let aname = p.ast_a[arg.to_u64()]
+                let val = p.child(arg, 0u32)
+                if aname != 0u32 && !p.str_is(aname, "text") {
+                    let msg = "unknown named parameter `"
+                    msg.push(p.text(aname))
+                    msg.push("`")
+                    c.arg_named_error(mut p, arg, msg)
+                }
+                let st = p.ty_str()
+                let got = c.expr(mut p, val, st)
+                if !ty_ctx_ok(p, got, st) { c.type_mismatch(mut p, val, st, got) }
+                ai = ai + 1u32
+            }
+            let pty = p.ty_path()
+            if argc > 0u32 {
+                p.ast_aux[node.to_u64()] = CK_CALL_CAST
+                p.ast_aux2[node.to_u64()] = pty
+            }
+            p.set_ty(node, pty)
+            return pty
+        }
         if p.str_is(name_id, "Ok") {
             let ok_want: u32 = if ty_kind_is(p, expected, TY_RESULT) { p.ty_a[expected.to_u64()] } else { NONE }
             let at: u32 = if argc > 0u32 {
@@ -3399,6 +4285,41 @@ fn Checker.call_expr(mut c: Checker, mut p: Program, node: u32, expected: u32) -
         let rk = p.ast_kind[recv.to_u64()]
         if rk == NK_IDENT {
             let rname = p.ast_a[recv.to_u64()]
+            if p.str_is(rname, "Path") && c.lookup(p, rname) == NONE {
+                if p.str_is(member_id, "parse_bytes") {
+                    let ai: u32 = 0u32
+                    while ai < argc {
+                        let arg = p.child(node, 1u32 + ai)
+                        let aname = p.ast_a[arg.to_u64()]
+                        let val = p.child(arg, 0u32)
+                        if aname != 0u32 && !p.str_is(aname, "bytes") {
+                            let msg = "unknown named parameter `"
+                            msg.push(p.text(aname))
+                            msg.push("`")
+                            c.arg_named_error(mut p, arg, msg)
+                        }
+                        let bt = p.ty_bytes()
+                        let got = c.expr(mut p, val, bt)
+                        if !ty_ctx_ok(p, got, bt) { c.type_mismatch(mut p, val, bt, got) }
+                        ai = ai + 1u32
+                    }
+                    p.ast_aux[node.to_u64()] = CK_CALL_STD
+                    p.ast_aux2[node.to_u64()] = 0u32
+                    let ok = p.ty_path()
+                    let er = p.ty_error()
+                    let ty = p.ty_result(ok, er)
+                    p.set_ty(node, ty)
+                    return ty
+                }
+                let msg = "unknown module API `Path."
+                msg.push(p.text(member_id))
+                msg.push("`")
+                p.diag("check.unknown-module-api", msg, p.ast_span[node.to_u64()], "unknown module API")
+                c.errs = c.errs + 1u64
+                let et = p.ty_error()
+                p.set_ty(node, et)
+                return et
+            }
             if p.str_is(rname, "map") && c.lookup(p, rname) == NONE {
                 if p.str_is(member_id, "empty") {
                     p.ast_aux[node.to_u64()] = CK_CALL_MAP_EMPTY
@@ -3730,6 +4651,8 @@ fn Checker.register_names(mut c: Checker, mut p: Program, mod_id: u32) {
             } else {
                 let al = p.add_alias(tname, mod_id)
                 p.ast_aux[it.to_u64()] = al
+                p.alias_rhs[al.to_u64()] = rhs
+                p.alias_decl[al.to_u64()] = it
             }
         }
         i = i + 1u32
@@ -3758,6 +4681,7 @@ fn Checker.register_fields(mut c: Checker, mut p: Program, mod_id: u32) {
             if !is_rec {
                 let al = p.ast_aux[it.to_u64()]
                 if al != NONE && p.alias_ty[al.to_u64()] == NONE {
+                    c.bind_decl_params(p, it)
                     let t = c.resolve_type_ref(mut p, rhs)
                     p.alias_ty[al.to_u64()] = t
                 }
@@ -3769,6 +4693,7 @@ fn Checker.register_fields(mut c: Checker, mut p: Program, mod_id: u32) {
     while i < n {
         let it = p.child(root, i)
         let k = p.ast_kind[it.to_u64()]
+        c.type_params.clear()
         if k == NK_ERRORFAM || k == NK_ENUMDECL {
             let vn = p.child_count(it)
             let j: u32 = 0u32
@@ -3796,6 +4721,7 @@ fn Checker.register_fields(mut c: Checker, mut p: Program, mod_id: u32) {
         } else if k == NK_TYPEDECL {
             let rhs = p.child(it, 0u32)
             if rhs != NONE && p.ast_kind[rhs.to_u64()] == NK_TYPE && p.ast_a[rhs.to_u64()] == TYK_RECORD {
+                c.bind_decl_params(p, it)
                 let rec = p.ast_aux[rhs.to_u64()]
                 let fn_n = p.child_count(rhs)
                 let f: u32 = 0u32
@@ -3812,6 +4738,7 @@ fn Checker.register_fields(mut c: Checker, mut p: Program, mod_id: u32) {
         }
         i = i + 1u32
     }
+    c.type_params.clear()
 }
 
 fn expr_unit_like(p: Program, e: u32) -> bool {
@@ -3996,7 +4923,8 @@ fn Checker.register_module(mut c: Checker, mut p: Program, mod_id: u32) {
         let it = p.child(root, i)
         let k = p.ast_kind[it.to_u64()]
         if k == NK_FN {
-            let _ = c.register_function_node(mut p, mod_id, it)
+            let ff = c.register_function_node(mut p, mod_id, it)
+            p.fn_top_decl[ff.to_u64()] = i
         } else if k == NK_TEST {
             let tname_id = p.ast_a[it.to_u64()]
             let header_id = p.ast_aux[it.to_u64()]
@@ -4007,6 +4935,7 @@ fn Checker.register_module(mut c: Checker, mut p: Program, mod_id: u32) {
                 let ctx_rec = ensure_builtin_record(mut p, "TestContext")
                 p.fn_param(f, header_id, p.ty_record(ctx_rec))
             }
+            p.fn_top_decl[f.to_u64()] = i
             p.ast_aux2[it.to_u64()] = f
         }
         i = i + 1u32
@@ -4017,6 +4946,12 @@ fn Checker.register_module(mut c: Checker, mut p: Program, mod_id: u32) {
 fn Checker.check_one_fn(mut c: Checker, mut p: Program, f: u32) {
     c.cur_fn = f
     c.cur_mod = p.fn_module[f.to_u64()]
+    c.cur_fn_decl = p.fn_top_decl[f.to_u64()]
+    let body0 = p.fn_body[f.to_u64()]
+    c.cur_is_script = body0 != NONE && p.ast_kind[body0.to_u64()] != NK_BLOCK
+    c.stage_blocks = 0u32
+    c.loop_depth = 0u32
+    c.without_depth = 0u32
     c.loc_count = 0u32
     c.loc_name.clear()
     c.loc_ty.clear()
@@ -4073,6 +5008,128 @@ fn Checker.check_one_fn(mut c: Checker, mut p: Program, f: u32) {
     p.fn_loc_len[f.to_u64()] = c.loc_high
 }
 
+fn collect_top_let_pattern(mut p: Program, pat: u32, ty: u32, module: u32, decl: u32, mutable: bool) {
+    if pat == NONE || pat == 0u32 { return }
+    let kind = p.ast_kind[pat.to_u64()]
+    if kind == NK_PATFIELD {
+        let fname = p.ast_a[pat.to_u64()]
+        let sub_ty: u32 = if ty_kind_is(p, ty, TY_RECORD) {
+            let rec = p.ty_a[ty.to_u64()]
+            let fidx = find_record_field(p, rec, fname)
+            if fidx != NONE { p.rec_field_type[(p.rec_field_start[rec.to_u64()] + fidx).to_u64()] } else { p.ty_any() }
+        } else { ty }
+        if p.child_count(pat) > 0u32 {
+            collect_top_let_pattern(mut p, p.child(pat, 0u32), sub_ty, module, decl, mutable)
+        }
+        return
+    }
+    if kind != NK_PAT { return }
+    let pk = p.ast_a[pat.to_u64()]
+    if pk == PK_BIND {
+        let name = p.ast_b[pat.to_u64()]
+        if name != 0u32 { p.upsert_top_let(name, module, ty, decl, mutable) }
+        return
+    }
+    if pk == PK_ALIAS {
+        let name = p.ast_b[pat.to_u64()]
+        if name != 0u32 { p.upsert_top_let(name, module, ty, decl, mutable) }
+        if p.child_count(pat) > 0u32 { collect_top_let_pattern(mut p, p.child(pat, 0u32), ty, module, decl, mutable) }
+        return
+    }
+    if pk == PK_IS {
+        let name = p.ast_b[pat.to_u64()]
+        if name != 0u32 { p.upsert_top_let(name, module, p.ty_any(), decl, mutable) }
+        return
+    }
+    if pk == PK_LIST {
+        let elem: u32 = if ty_kind_is(p, ty, TY_LIST) { p.ty_a[ty.to_u64()] } else { p.ty_any() }
+        let n = p.child_count(pat)
+        let i: u32 = 0u32
+        while i < n { collect_top_let_pattern(mut p, p.child(pat, i), elem, module, decl, mutable); i = i + 1u32 }
+        return
+    }
+    if pk == PK_OK {
+        let inner: u32 = if ty_kind_is(p, ty, TY_RESULT) { p.ty_a[ty.to_u64()] } else { p.ty_any() }
+        if p.child_count(pat) > 0u32 { collect_top_let_pattern(mut p, p.child(pat, 0u32), inner, module, decl, mutable) }
+        return
+    }
+    if pk == PK_ERR {
+        let inner: u32 = if ty_kind_is(p, ty, TY_RESULT) { p.ty_b[ty.to_u64()] } else { p.ty_any() }
+        if p.child_count(pat) > 0u32 { collect_top_let_pattern(mut p, p.child(pat, 0u32), inner, module, decl, mutable) }
+        return
+    }
+    if pk == PK_SOME {
+        let inner: u32 = if ty_kind_is(p, ty, TY_OPTION) { p.ty_a[ty.to_u64()] } else { p.ty_any() }
+        if p.child_count(pat) > 0u32 { collect_top_let_pattern(mut p, p.child(pat, 0u32), inner, module, decl, mutable) }
+        return
+    }
+    let n = p.child_count(pat)
+    let i: u32 = 0u32
+    while i < n {
+        collect_top_let_pattern(mut p, p.child(pat, i), ty, module, decl, mutable)
+        i = i + 1u32
+    }
+}
+
+fn Checker.prepass_top_bindings(mut c: Checker, mut p: Program) {
+    let mark = p.diag_mark()
+    c.scratch = true
+    c.cur_fn_decl = NONE
+    let mods = p.mod_name.len()
+    let pass: u32 = 0u32
+    while pass < 2u32 {
+        let m: u64 = mods
+        while m > 0u64 {
+            m = m - 1u64
+            let mid = m.to_u32()
+            c.cur_mod = mid
+            c.loc_count = 0u32
+            c.loc_name.clear()
+            c.loc_ty.clear()
+            c.loc_depth.clear()
+            c.active_scope = 0u32
+            c.next_scope = 0u32
+            c.depth = 0u32
+            let root = p.mod_root[m]
+            let n = p.child_count(root)
+            let i: u32 = 0u32
+            while i < n {
+                let it = p.child(root, i)
+                let k = p.ast_kind[it.to_u64()]
+                if k == NK_CONST {
+                    let cname = p.ast_a[it.to_u64()]
+                    let ann = p.ast_b[it.to_u64()]
+                    let want: u32 = if ann != NONE { c.resolve_type_ref(mut p, ann) } else { NONE }
+                    let init = p.child(it, 0u32)
+                    let got: u32 = if init != NONE { c.expr(mut p, init, want) } else if want != NONE { want } else { p.ty_any() }
+                    let ty: u32 = if want != NONE { want } else { got }
+                    let cf = find_const_fn(p, mid, cname)
+                    if cf != NONE && ann == NONE { p.fn_ret[cf.to_u64()] = ty }
+                } else if k == NK_LET {
+                    let name = p.ast_a[it.to_u64()]
+                    let ann = p.ast_b[it.to_u64()]
+                    let pat: u32 = p.ast_c[it.to_u64()]
+                    let want: u32 = if ann != NONE { c.resolve_type_ref(mut p, ann) } else { NONE }
+                    let init = p.child(it, 0u32)
+                    let got: u32 = if init != NONE { c.expr(mut p, init, want) } else if want != NONE { want } else { p.ty_any() }
+                    let ty: u32 = if want != NONE { want } else { got }
+                    let mutable0: bool = (p.ast_flags[it.to_u64()] & 1u8) != 0u8
+                    if pat != NONE && pat != 0u32 {
+                        collect_top_let_pattern(mut p, pat, ty, mid, i, mutable0)
+                    } else if name != 0u32 {
+                        p.upsert_top_let(name, mid, ty, i, mutable0)
+                        let _ = c.push_local(mut p, name, ty)
+                    }
+                }
+                i = i + 1u32
+            }
+        }
+        pass = pass + 1u32
+    }
+    c.scratch = false
+    p.truncate_diags(mark)
+}
+
 pub fn check_program(mut p: Program) {
     let c = checker_new()
     let mods = p.mod_name.len()
@@ -4091,6 +5148,7 @@ pub fn check_program(mut p: Program) {
         c.register_module(mut p, m.to_u32())
         m = m + 1u64
     }
+    c.prepass_top_bindings(mut p)
     let dcf: u64 = 0u64
     while dcf < p.fn_name.len() {
         let dbase = p.fn_param_start[dcf]
