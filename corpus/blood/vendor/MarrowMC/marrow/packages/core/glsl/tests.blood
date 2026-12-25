@@ -1,0 +1,1171 @@
+namespace glsl
+
+// Tests for the shaderpack loader, include resolver, stage tables, and end-to-end pack compilation.
+
+/// Wraps `inner` inside a C-style GLSL block comment using byte values so no
+/// forbidden comment sequence appears literally in Blood source.
+priv fn t_block_comment(inner: str) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(inner.len() + 6u64)
+    b.push_byte(47u8)
+    b.push_byte(42u8)
+    b.push_byte(32u8)
+    b.push_str(inner)
+    b.push_byte(32u8)
+    b.push_byte(42u8)
+    b.push_byte(47u8)
+    bytes_buf_to_str(b)
+}
+
+/// Adds a UTF-8 file entry to a `zip.ZipWriter` using raw DEFLATE when `compress` is true.
+priv fn t_add_text(mut w: zip.ZipWriter, path: str, body: str, compress: bool) {
+    let raw: [u8] = body
+    try {
+        w.add_file(path, raw, compress)?
+    } catch {
+        _e => assert false,
+    }
+}
+
+/// Returns a deterministic pseudo-random byte using SplitMix-style mixing.
+@overflow(wrap)
+priv fn t_lcg_next(state: u64) -> u64 {
+    state * 6364136223846793005u64 + 1442695040888963407u64
+}
+
+/// Builds a synthetic ASCII payload mixing GLSL and `.properties` tokens for fuzzing.
+@overflow(wrap)
+priv fn t_fuzz_text(seed: u64, len: u64) -> str {
+    let alphabet: [u8; 64] = b"abcdefghijklmnopqrstuvwxyz0123456789_.:=/!#[](),;\\\"\n\r\t -+A/B*C\nD"
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(len + 16u64)
+    let x: u64 = seed * 0x9E37_79B9_7F4A_7C15u64 + 0xBF58_476D_1CE4_E5B9u64
+    let i: u64 = 0u64
+    while i < len {
+        x = t_lcg_next(x)
+        let pick: u64 = (x >> 32u64) & 63u64
+        // Note: avoid storing literal slash-star in source; inject via bytes below.
+        let ch: u8 = alphabet[pick]
+        if ch == 42u8 && (i & 3u64) == 0u64 {
+            b.push_byte(47u8)
+            b.push_byte(42u8)
+        } else {
+            b.push_byte(ch)
+        }
+        i += 1u64
+    }
+    bytes_buf_to_str(b)
+}
+
+/// Checks whether two `f32` values are within `eps`.
+priv fn t_near(a: f32, b: f32, eps: f32) -> bool {
+    std.f32.abs(a - b) <= eps
+}
+
+/// Private `@budget` wrapper verifying `parse_draw_buffers` performs zero heap allocations.
+@budget(max_heap_allocs: 0)
+priv fn t_budget_parse_draw_buffers(src: str) -> DrawBufferDirective {
+    parse_draw_buffers(src)
+}
+
+/// Private `@budget` wrapper verifying `parse_colortex_format` performs zero heap allocations.
+@budget(max_heap_allocs: 0)
+priv fn t_budget_parse_format(name: str) -> Option<u16> {
+    parse_colortex_format(name)
+}
+
+/// Builds a synthetic multi-pass shaderpack `.zip` covering all `glsl` features.
+priv fn t_build_full_pack_zip() -> Vec<u8> {
+    let w: zip.ZipWriter = zip.ZipWriter.new()
+
+    let props: str =
+        "# Synthetic test properties\n"
+    let pb: std.bytes.Bytes = std.bytes.Bytes.new()
+    pb.push_str(props)
+    pb.push_str("! Ignored bang comment\n")
+    pb.push_str("profile.LOW = !BLOOM SHADOW_SAMPLES=4 shadowMapResolution=1024\n")
+    pb.push_str("profile.HIGH = profile.LOW BLOOM \\\n")
+    pb.push_str("    SHADOW_SAMPLES=16\n")
+    pb.push_str("screen = BLOOM [LIGHTING] <empty> *\n")
+    pb.push_str("screen.LIGHTING = SHADOW_SAMPLES EXPOSURE\n")
+    pb.push_str("sliders = SHADOW_SAMPLES EXPOSURE\n")
+    pb.push_str("texture.gbuffers.noisetex = textures/noise.png\n")
+    pb.push_str("texture.composite.uLut = textures/lut.dat TEXTURE_2D RGBA16F 32 32 RGBA FLOAT\n")
+    pb.push_str("alphaTest.gbuffers_terrain = GREATER 0.1\n")
+    pb.push_str("alphaTest.gbuffers_basic = off\n")
+    pb.push_str("blend.gbuffers_water = SRC_ALPHA ONE_MINUS_SRC_ALPHA ONE ZERO\n")
+    pb.push_str("blend.gbuffers_skybasic = off\n")
+    pb.push_str("blend.composite1.colortex2 = ONE ONE\n")
+    pb.push_str("flip.composite.colortex1 = false\n")
+    pb.push_str("flip.composite1.colortex2 = true\n")
+    pb.push_str("size.buffer.colortex3 = 0.5 0.5\n")
+    pb.push_str("size.buffer.colortex4 = 512 256\n")
+    pb.push_str("clouds = fancy\n")
+    pb.push_str("oldLighting = false\n")
+    pb.push_str("oldHandLight = true\n")
+    pb.push_str("shadowTerrain = true\n")
+    pb.push_str("shadowEntities = false\n")
+    pb.push_str("shadowBlockEntities = true\n")
+    pb.push_str("separateAo = true\n")
+    pb.push_str("underwaterOverlay = false\n")
+    pb.push_str("sun = false\n")
+    pb.push_str("moon = true\n")
+    pb.push_str("stars = false\n")
+    pb.push_str("vignette = false\n")
+    pb.push_str("custom.extraKey = hello\\ world\n")
+    t_add_text(mut w, "shaders/shaders.properties", bytes_buf_to_str(pb), true)
+
+    let bb: std.bytes.Bytes = std.bytes.Bytes.new()
+    bb.push_str("# Synthetic block mappings\n")
+    bb.push_str("block.10008 = minecraft:water minecraft:kelp \\\n")
+    bb.push_str("    minecraft:oak_stairs[waterlogged=true]\n")
+    bb.push_str("block.10009 = minecraft:oak_stairs[waterlogged=true, half=bottom]\n")
+    bb.push_str("block.10010 = lava\n")
+    t_add_text(mut w, "shaders/block.properties", bytes_buf_to_str(bb), true)
+
+    let sb: std.bytes.Bytes = std.bytes.Bytes.new()
+    sb.push_str("// Settings header\n")
+    sb.push_str("#define BLOOM\n")
+    sb.push_str("//#define ENABLE_FOG\n")
+    sb.push_str("#define SHADOW_SAMPLES 8 // [4 8 16]\n")
+    sb.push_str("#define EXPOSURE 1.25 // [0.5 1.0 1.25 2.0]\n")
+    sb.push_str("#define ADD_ONE(x) ((x) + 1.0)\n")
+    sb.push_str("const int shadowMapResolution = 2048; // [512 1024 2048 4096]\n")
+    sb.push_str("const float shadowDistance = 128.0f;\n")
+    sb.push_str("const float shadowIntervalSize = 4.0;\n")
+    sb.push_str("const float sunPathRotation = -35.5f;\n")
+    sb.push_str("const float ambientOcclusionLevel = 0.75;\n")
+    sb.push_str("const int noiseTextureResolution = 512;\n")
+    sb.push_str("const float wetnessHalflife = 450.0;\n")
+    sb.push_str("const float drynessHalflife = 150.0;\n")
+    sb.push_str("const float eyeBrightnessHalflife = 12.0;\n")
+    sb.push_str("const float centerDepthHalflife = 0.5;\n")
+    sb.push_str("const bool shadowHardwareFiltering = true;\n")
+    sb.push_str("const bool generateShadowMipmap = true;\n")
+    sb.push_str(t_block_comment("const int colortex0Format = RGBA16F;"))
+    sb.push_byte(10u8)
+    sb.push_str(t_block_comment("const int colortex1Format = R11F_G11F_B10F;"))
+    sb.push_byte(10u8)
+    sb.push_str(t_block_comment("const int colortex2Format = RGB10_A2;"))
+    sb.push_byte(10u8)
+    sb.push_str(t_block_comment("const int gaux1Format = RG16F;"))
+    sb.push_byte(10u8)
+    sb.push_str("#include \"sub/helper.glsl\"\n")
+    t_add_text(mut w, "shaders/lib/settings.glsl", bytes_buf_to_str(sb), true)
+
+    t_add_text(mut w, "shaders/lib/sub/helper.glsl", "float helper_fn(float x) { return x * 0.5; }\n", false)
+
+    let min_vsh: str = "#version 330 core\nvoid main() { gl_Position = vec4(0.0); }\n"
+    let min_gsh: str = "#version 330 core\nlayout(triangles) in;\nvoid main() {}\n"
+
+    // shadow stage with RENDERTARGETS 0 (shadowcolor0)
+    t_add_text(mut w, "shaders/shadow.vsh", min_vsh, false)
+    let sh_f: std.bytes.Bytes = std.bytes.Bytes.new()
+    sh_f.push_str("#version 330 core\n")
+    sh_f.push_str(t_block_comment("RENDERTARGETS: 0"))
+    sh_f.push_str("\nvoid main() {}\n")
+    t_add_text(mut w, "shaders/shadow.fsh", bytes_buf_to_str(sh_f), false)
+
+    // shadowcomp3
+    t_add_text(mut w, "shaders/shadowcomp3.vsh", min_vsh, false)
+    t_add_text(mut w, "shaders/shadowcomp3.fsh", "#version 330 core\nvoid main() {}\n", false)
+
+    // prepare2
+    t_add_text(mut w, "shaders/prepare2.vsh", min_vsh, false)
+    let pr_f: std.bytes.Bytes = std.bytes.Bytes.new()
+    pr_f.push_str("#version 330 core\n")
+    pr_f.push_str(t_block_comment("RENDERTARGETS: 3"))
+    pr_f.push_str("\nvoid main() {}\n")
+    t_add_text(mut w, "shaders/prepare2.fsh", bytes_buf_to_str(pr_f), false)
+
+    // gbuffers_basic (root fallback)
+    t_add_text(mut w, "shaders/gbuffers_basic.vsh", min_vsh, false)
+    t_add_text(mut w, "shaders/gbuffers_basic.fsh", "#version 330 core\nvoid main() {}\n", false)
+
+    // gbuffers_skybasic (root + world-1 override)
+    t_add_text(mut w, "shaders/gbuffers_skybasic.vsh", min_vsh, false)
+    t_add_text(mut w, "shaders/gbuffers_skybasic.fsh", "#version 330 core\n// OVERWORLD_SKY\nvoid main() {}\n", false)
+    t_add_text(mut w, "shaders/world-1/gbuffers_skybasic.fsh", "#version 330 core\n#include \"../lib/sub/helper.glsl\"\n// NETHER_SKY\nvoid main() {}\n", false)
+
+    // gbuffers_terrain (with optional .gsh and RENDERTARGETS: 0,1,2)
+    t_add_text(mut w, "shaders/gbuffers_terrain.vsh", min_vsh, false)
+    t_add_text(mut w, "shaders/gbuffers_terrain.gsh", min_gsh, false)
+    let gt_f: std.bytes.Bytes = std.bytes.Bytes.new()
+    gt_f.push_str("#version 330 core\n")
+    gt_f.push_str("#include \"/lib/settings.glsl\"\n")
+    gt_f.push_str(t_block_comment("#include \"/lib/does_not_exist.glsl\""))
+    gt_f.push_byte(10u8)
+    gt_f.push_str(t_block_comment("RENDERTARGETS: 0,1,2"))
+    gt_f.push_str("\nvoid main() {}\n")
+    t_add_text(mut w, "shaders/gbuffers_terrain.fsh", bytes_buf_to_str(gt_f), true)
+
+    // deferred
+    t_add_text(mut w, "shaders/deferred.vsh", min_vsh, false)
+    let df_f: std.bytes.Bytes = std.bytes.Bytes.new()
+    df_f.push_str("#version 330 core\nuniform sampler2D colortex0;\nuniform sampler2D depthtex0;\nuniform sampler2D shadowtex0;\nuniform sampler2D shadowtex1;\n")
+    df_f.push_str(t_block_comment("DRAWBUFFERS:012N"))
+    df_f.push_str("\nvoid main() {}\n")
+    t_add_text(mut w, "shaders/deferred.fsh", bytes_buf_to_str(df_f), false)
+
+    // gbuffers_water (after deferred, before composite)
+    t_add_text(mut w, "shaders/gbuffers_water.vsh", min_vsh, false)
+    t_add_text(mut w, "shaders/gbuffers_water.fsh", "#version 330 core\nuniform sampler2D depthtex1;\nvoid main() {}\n", false)
+
+    // composite (writes 0 and 1, flip.composite.colortex1 = false -> only 0 flips!)
+    t_add_text(mut w, "shaders/composite.vsh", min_vsh, false)
+    let c0_f: std.bytes.Bytes = std.bytes.Bytes.new()
+    c0_f.push_str("#version 330 core\nuniform sampler2D colortex0;\n")
+    c0_f.push_str(t_block_comment("RENDERTARGETS: 0, 1"))
+    c0_f.push_str("\nvoid main() {}\n")
+    t_add_text(mut w, "shaders/composite.fsh", bytes_buf_to_str(c0_f), false)
+
+    // composite1 (writes 0, flip.composite1.colortex2 = true -> flips 0 and 2!)
+    t_add_text(mut w, "shaders/composite1.vsh", min_vsh, false)
+    let c1_f: std.bytes.Bytes = std.bytes.Bytes.new()
+    c1_f.push_str("#version 330 core\nuniform sampler2D colortex0;\n")
+    c1_f.push_str(t_block_comment("DRAWBUFFERS:0"))
+    c1_f.push_str("\nvoid main() {}\n")
+    t_add_text(mut w, "shaders/composite1.fsh", bytes_buf_to_str(c1_f), false)
+
+    // composite12 (tests multi-digit ordering after composite1)
+    t_add_text(mut w, "shaders/composite12.vsh", min_vsh, false)
+    t_add_text(mut w, "shaders/composite12.fsh", "#version 330 core\nvoid main() {}\n", false)
+
+    // final
+    t_add_text(mut w, "shaders/final.vsh", min_vsh, false)
+    t_add_text(mut w, "shaders/final.fsh", "#version 330 core\nuniform sampler2D colortex0;\nvoid main() {}\n", false)
+
+    // Binary noise PNG (must be skipped cleanly without UTF-8 error)
+    let fake_png: [u8; 8] = [0x89u8, 0x50u8, 0x4Eu8, 0x47u8, 0x0Du8, 0x0Au8, 0x1Au8, 0xFFu8]
+    try {
+        w.add_file("shaders/textures/noise.png", fake_png, false)?
+    } catch {
+        _e => assert false,
+    }
+
+    w.finish()
+}
+
+test "glsl full synthetic zip compile overworld and nether" {
+    let raw_zip: Vec<u8> = t_build_full_pack_zip()
+    let ovs: Vec<OptionOverride> = Vec.new<OptionOverride>()
+    ovs.push(OptionOverride.enable("ENABLE_FOG"))
+    ovs.push(OptionOverride.set("EXPOSURE", "2.0\n#define EVIL"))
+
+    let res: Result<CompiledPassGraph, GlslErr> = compile_shaderpack_zip(
+        raw_zip.view_of(),
+        0i32,
+        "HIGH",
+        ovs.view_of(),
+    )
+    let g: CompiledPassGraph = match move res {
+        .Ok(graph) => move graph,
+        .Err(_e) => {
+            assert false
+            return
+        },
+    }
+
+    // Verify canonical topological order of all 12 concrete passes.
+    assert g.dim_id == 0i32
+    assert g.pass_count() == 12u64
+    assert g.passes[0u64].stage == "shadow"
+    assert g.passes[1u64].stage == "shadowcomp3"
+    assert g.passes[2u64].stage == "prepare2"
+    assert g.passes[3u64].stage == "gbuffers_basic"
+    assert g.passes[4u64].stage == "gbuffers_skybasic"
+    assert g.passes[5u64].stage == "gbuffers_terrain"
+    assert g.passes[6u64].stage == "deferred"
+    assert g.passes[7u64].stage == "gbuffers_water"
+    assert g.passes[8u64].stage == "composite"
+    assert g.passes[9u64].stage == "composite1"
+    assert g.passes[10u64].stage == "composite12"
+    assert g.passes[11u64].stage == "final"
+
+    // Overworld uses root sky shader; optional .gsh attached to gbuffers_terrain.
+    assert !g.passes[4u64].is_dim_override
+    assert g.passes[4u64].fragment_src.contains("OVERWORLD_SKY")
+    assert g.passes[5u64].geometry_src is .Some(_)
+    assert g.passes[5u64].geometry_path == .Some("shaders/gbuffers_terrain.gsh")
+
+    // Verify `#version` stays on line 1, `#line` markers emitted, and overrides applied.
+    let tf: str = g.passes[5u64].fragment_src.clone()
+    assert tf.starts_with("#version 330 core\n")
+    assert tf.contains("#line 1 1 // shaders/lib/settings.glsl\n")
+    assert tf.contains("#line 1 2 // shaders/lib/sub/helper.glsl\n")
+    assert tf.contains("helper_fn")
+    assert tf.contains("#define BLOOM")
+    assert tf.contains("\n#define ENABLE_FOG\n")
+    assert tf.contains("#define SHADOW_SAMPLES 16 // [4 8 16]")
+    assert tf.contains("#define EXPOSURE 2.0 // [0.5 1.0 1.25 2.0]")
+    assert !tf.contains("#define EVIL")
+    assert g.passes[5u64].fragment_files.len() == 3u64
+
+    // Verify const directives (including profile LOW's shadowMapResolution=1024 inherited by HIGH).
+    assert g.consts.shadow_map_resolution == 1024i32
+    assert t_near(g.consts.shadow_distance, 128.0f32, 0.001f32)
+    assert t_near(g.consts.shadow_interval_size, 4.0f32, 0.001f32)
+    assert t_near(g.consts.sun_path_rotation, -35.5f32, 0.001f32)
+    assert t_near(g.consts.ambient_occlusion_level, 0.75f32, 0.001f32)
+    assert g.consts.noise_texture_resolution == 512i32
+    assert t_near(g.consts.wetness_halflife, 450.0f32, 0.001f32)
+    assert t_near(g.consts.dryness_halflife, 150.0f32, 0.001f32)
+    assert t_near(g.consts.eye_brightness_halflife, 12.0f32, 0.001f32)
+    assert t_near(g.consts.center_depth_halflife, 0.5f32, 0.001f32)
+    assert g.consts.shadow_hardware_filtering
+    assert g.consts.generate_shadow_mipmap
+    assert g.colortex_formats[0u64] == FMT_RGBA16F
+    assert g.colortex_formats[1u64] == FMT_R11F_G11F_B10F
+    assert g.colortex_formats[2u64] == FMT_RGB10_A2
+    assert g.colortex_formats[3u64] == FMT_RGBA8
+    assert g.colortex_formats[4u64] == FMT_RG16F
+
+    // Verify draw buffers and ping-pong flip masks.
+    assert g.passes[5u64].draw_buffer_count == 3u8
+    assert g.passes[5u64].draw_buffers[0u64] == 0i8
+    assert g.passes[5u64].draw_buffers[1u64] == 1i8
+    assert g.passes[5u64].draw_buffers[2u64] == 2i8
+    assert g.passes[5u64].draw_buffers[3u64] == -1i8
+    assert g.passes[5u64].flip_mask == 0u16
+
+    // deferred has DRAWBUFFERS:012N -> flips 0,1,2 (mask 0b111 = 7)
+    assert g.passes[6u64].draw_buffer_count == 4u8
+    assert g.passes[6u64].draw_buffers[3u64] == -1i8
+    assert g.passes[6u64].flip_mask == 7u16
+
+    // prepare2 flipped bit 3 (8), so deferred starts at 8 and ends at 15.
+    assert g.passes[2u64].flip_mask == 8u16
+    assert g.passes[6u64].flip_state_before == 8u16
+    assert g.passes[6u64].flip_state_after == 15u16
+
+    // composite writes 0,1 with flip.composite.colortex1 = false -> flip_mask = 1.
+    assert g.passes[8u64].flip_mask == 1u16
+    assert g.passes[8u64].flip_state_before == 15u16
+    assert g.passes[8u64].flip_state_after == 14u16
+
+    // composite1 writes 0 with flip.composite1.colortex2 = true -> flip_mask = 5 (bits 0 and 2).
+    assert g.passes[9u64].flip_mask == 5u16
+    assert g.passes[9u64].flip_state_before == 14u16
+    assert g.passes[9u64].flip_state_after == 11u16
+
+    // final writes to backbuffer, flip_mask = 0.
+    assert g.passes[11u64].draw_buffer_count == 0u8
+    assert g.passes[11u64].flip_mask == 0u16
+
+    // Lazy colortex/shadow/depth masks: only colortex 0,1,2,3 used (bit 4 format declared only!).
+    assert g.used_colortex_mask == 0x000Fu16
+    assert g.any_flipped_mask == 0x000Fu16
+    assert g.used_shadow_mask == (SHADOW_TEX0_BIT | SHADOW_TEX1_BIT | SHADOW_COLOR0_BIT)
+    assert g.used_depth_mask == (DEPTH_TEX0_BIT | DEPTH_TEX1_BIT)
+    assert g.has_shadow_pass()
+
+    // Verify shaders.properties fields.
+    assert g.props.clouds == .Fancy
+    assert g.props.old_lighting == .False
+    assert g.props.old_hand_light == .True
+    assert g.props.shadow_terrain == .True
+    assert g.props.shadow_entities == .False
+    assert g.props.shadow_block_entities == .True
+    assert g.props.separate_ao == .True
+    assert g.props.underwater_overlay == .False
+    assert g.props.sun == .False
+    assert g.props.moon == .True
+    assert g.props.stars == .False
+    assert g.props.vignette == .False
+    assert g.props.screen.len() == 4u64
+    assert g.props.subscreens.len() == 1u64
+    assert g.props.sliders.len() == 2u64
+    assert g.props.textures.len() == 2u64
+    assert g.props.textures[0u64].stage == "gbuffers"
+    assert g.props.textures[0u64].sampler == "noisetex"
+    assert g.props.textures[0u64].path == "textures/noise.png"
+    assert g.props.buffer_sizes.len() == 2u64
+    assert g.props.buffer_sizes[0u64].is_relative
+    assert t_near(g.props.buffer_sizes[0u64].scale_x, 0.5f32, 0.001f32)
+    assert !g.props.buffer_sizes[1u64].is_relative
+    assert g.props.buffer_sizes[1u64].width == 512u32
+    assert g.props.buffer_sizes[1u64].height == 256u32
+
+    // Pass-level alphaTest and blend.
+    if g.passes[5u64].alpha_test is .Some(at) {
+        assert at.func == .Greater
+        assert t_near(at.reference, 0.1f32, 0.001f32)
+    } else {
+        assert false
+    }
+    if g.passes[7u64].blend is .Some(bl) {
+        assert bl.enabled
+        assert bl.src_rgb == BLEND_SRC_ALPHA
+        assert bl.dst_rgb == BLEND_ONE_MINUS_SRC_ALPHA
+        assert bl.src_alpha == BLEND_ONE
+        assert bl.dst_alpha == BLEND_ZERO
+    } else {
+        assert false
+    }
+
+    // Verify block.properties lookups (including specificity of property filters).
+    let no_props: Vec<BlockPropFilter> = Vec.new<BlockPropFilter>()
+    assert g.blocks.lookup("minecraft:water", no_props.view_of()) == .Some(10008i32)
+    assert g.blocks.lookup("kelp", no_props.view_of()) == .Some(10008i32)
+    assert g.blocks.lookup("minecraft:lava", no_props.view_of()) == .Some(10010i32)
+    assert g.blocks.lookup("minecraft:oak_stairs", no_props.view_of()) is .None
+    let wl: Vec<BlockPropFilter> = Vec.new<BlockPropFilter>()
+    wl.push(BlockPropFilter { key: "waterlogged", value: "true" })
+    assert g.blocks.lookup("minecraft:oak_stairs", wl.view_of()) == .Some(10008i32)
+    wl.push(BlockPropFilter { key: "half", value: "bottom" })
+    assert g.blocks.lookup("minecraft:oak_stairs", wl.view_of()) == .Some(10009i32)
+
+    // Verify fallback stage resolution.
+    assert g.find_exact_pass("gbuffers_terrain_solid") is .None
+    if g.resolve_stage_binding("gbuffers_terrain_solid") is .Some(sb) {
+        assert sb.is_fallback
+        assert sb.resolved_stage == "gbuffers_terrain"
+        assert sb.pass_index == 5u32
+    } else {
+        assert false
+    }
+    if g.resolve_stage_binding("gbuffers_hand_water") is .Some(sb) {
+        assert sb.is_fallback
+        assert sb.resolved_stage == "gbuffers_water"
+    } else {
+        assert false
+    }
+    if g.resolve_stage_binding("gbuffers_entities") is .Some(sb) {
+        assert sb.is_fallback
+        assert sb.resolved_stage == "gbuffers_basic"
+    } else {
+        assert false
+    }
+    if g.resolve_stage_binding("shadow_cutout") is .Some(sb) {
+        assert sb.is_fallback
+        assert sb.resolved_stage == "shadow"
+    } else {
+        assert false
+    }
+
+    // Verify discovered options (BLOOM toggle on, ENABLE_FOG toggle off, SHADOW_SAMPLES/EXPOSURE sliders, shadowMapResolution const slider).
+    assert g.options.len() == 5u64
+
+    // Compile the exact same archive for Nether (`dim_id = -1`) with empty profile (keeps 2048).
+    let no_ov: Vec<OptionOverride> = Vec.new<OptionOverride>()
+    let n_res: Result<CompiledPassGraph, GlslErr> = compile_shaderpack_zip(
+        raw_zip.view_of(),
+        -1i32,
+        "",
+        no_ov.view_of(),
+    )
+    let ng: CompiledPassGraph = match move n_res {
+        .Ok(graph) => move graph,
+        .Err(_e) => {
+            assert false
+            return
+        },
+    }
+    assert ng.dim_id == -1i32
+    assert ng.consts.shadow_map_resolution == 2048i32
+    assert ng.passes[4u64].is_dim_override
+    assert ng.passes[4u64].fragment_path == "shaders/world-1/gbuffers_skybasic.fsh"
+    assert ng.passes[4u64].fragment_src.contains("NETHER_SKY")
+    assert ng.passes[4u64].fragment_src.contains("helper_fn")
+}
+
+test "glsl include path normalization and traversal rejection" {
+    assert normalize_include_path("shaders/final.fsh", "/lib/util.glsl", 1u32) == .Ok("shaders/lib/util.glsl")
+    assert normalize_include_path("shaders/lib/a.glsl", "./b.glsl", 2u32) == .Ok("shaders/lib/b.glsl")
+    assert normalize_include_path("shaders/lib/sub/a.glsl", "../b.glsl", 3u32) == .Ok("shaders/lib/b.glsl")
+    assert normalize_include_path("shaders/world-1/final.fsh", "../common.glsl", 4u32) == .Ok("shaders/common.glsl")
+    assert normalize_include_path("shaders/final.fsh", "/lib//sub///x.glsl", 5u32) == .Ok("shaders/lib/sub/x.glsl")
+
+    assert normalize_include_path("shaders/final.fsh", "../secret.glsl", 1u32) is .Err(.PathTraversal { .. })
+    assert normalize_include_path("shaders/lib/a.glsl", "../../secret.glsl", 2u32) is .Err(.PathTraversal { .. })
+    assert normalize_include_path("shaders/final.fsh", "/../secret.glsl", 3u32) is .Err(.PathTraversal { .. })
+    assert normalize_include_path("shaders/final.fsh", "lib\\win.glsl", 4u32) is .Err(.PathTraversal { .. })
+    assert normalize_include_path("shaders/final.fsh", "C:/win.glsl", 5u32) is .Err(.PathTraversal { .. })
+    assert normalize_include_path("shaders/final.fsh", "a\x00.glsl", 6u32) is .Err(.PathTraversal { .. })
+    assert normalize_include_path("shaders/final.fsh", "a\x1F.glsl", 6u32) is .Err(.PathTraversal { .. })
+    assert normalize_include_path("shaders/final.fsh", "a\x7F.glsl", 6u32) is .Err(.PathTraversal { .. })
+    assert normalize_include_path("shaders/final.fsh", "", 6u32) is .Err(.BadInclude { .. })
+    assert normalize_include_path("shaders/final.fsh", "///", 7u32) is .Err(.BadInclude { .. })
+}
+
+/// Expands `entry` and returns the preprocessor error, or `.None` when it expands.
+priv fn t_include_err(files: SourceMap, entry: str) -> Option<GlslErr> {
+    match resolve_includes(files, entry) {
+        .Ok(_) => .None,
+        .Err(err) => .Some(move err),
+    }
+}
+
+test "include errors name the file and line that caused them" {
+    let m: SourceMap = SourceMap.new()
+    m.insert("shaders/main.fsh", "#version 330 core\n#include \"lib/mid.glsl\"\n")
+    m.insert("shaders/lib/mid.glsl", "\n// two\n#include \"nope.glsl\"\n")
+    assert t_include_err(m, "shaders/main.fsh") == .Some(.MissingInclude {
+        file: "shaders/lib/mid.glsl",
+        line: 3u32,
+        target: "shaders/lib/nope.glsl",
+    })
+
+    let malformed: [str; 5] = ["<angle.glsl>", "", "\"\"", "\"open.glsl", "open.glsl\""]
+    let i: u64 = 0u64
+    while i < malformed.len() {
+        let operand: str = malformed[i].clone()
+        m.insert("shaders/bad.fsh", "\n#include ${operand}\n")
+        assert t_include_err(m, "shaders/bad.fsh") == .Some(.BadInclude { file: "shaders/bad.fsh", line: 2u32 })
+        i += 1u64
+    }
+
+    m.insert("shaders/a.glsl", "#include \"b.glsl\"\n")
+    m.insert("shaders/b.glsl", "#include \"/a.glsl\"\n")
+    assert t_include_err(m, "shaders/a.glsl") == .Some(.IncludeCycle { file: "shaders/a.glsl" })
+    m.insert("shaders/self.glsl", "#include \"self.glsl\"\n")
+    assert t_include_err(m, "shaders/self.glsl") == .Some(.IncludeCycle { file: "shaders/self.glsl" })
+}
+
+test "one file may be included from several places" {
+    let m: SourceMap = SourceMap.new()
+    m.insert("shaders/main.fsh", "#include \"a.glsl\"\n#include \"b.glsl\"\n#include \"common.glsl\"\n#includes \"not a directive\"\n")
+    m.insert("shaders/a.glsl", "#include \"common.glsl\"\n")
+    m.insert("shaders/b.glsl", "#include \"common.glsl\"\n")
+    m.insert("shaders/common.glsl", "float common;\n")
+    match resolve_includes(m, "shaders/main.fsh") {
+        .Ok(out) => {
+            assert std.text.count(out.source, "\nfloat common;\n") == 3u64
+            assert out.source.ends_with("#includes \"not a directive\"\n")
+            assert std.text.join(out.file_table, " ") == "shaders/main.fsh shaders/a.glsl shaders/common.glsl shaders/b.glsl"
+        },
+        .Err(_) => assert false,
+    }
+}
+
+test "include chains expand up to 32 files deep" {
+    let m: SourceMap = SourceMap.new()
+    let i: u64 = 0u64
+    while i < 40u64 {
+        let next: u64 = i + 1u64
+        m.insert("shaders/f${i}.glsl", "#include \"f${next}.glsl\"\n")
+        i += 1u64
+    }
+    m.insert("shaders/f40.glsl", "int leaf;\n")
+    // f9..f40 is 32 files, f8..f40 is 33.
+    assert t_include_err(m, "shaders/f9.glsl") is .None
+    assert t_include_err(m, "shaders/f8.glsl") == .Some(.IncludeDepthExceeded { file: "shaders/f40.glsl" })
+}
+
+test "expanded source stops at 16 MiB" {
+    let too_large: Option<GlslErr> = .Some(.OutputTooLarge { file: "shaders/main.fsh" })
+    // A line comment, so the scanner skips it quickly. The newline the preprocessor adds counts too.
+    let m: SourceMap = SourceMap.new()
+    m.insert("shaders/main.fsh", std.text.repeat("/", 16_777_215u64))
+    assert t_include_err(m, "shaders/main.fsh") is .None
+    m.insert("shaders/main.fsh", std.text.repeat("/", 16_777_216u64))
+    assert t_include_err(m, "shaders/main.fsh") == too_large
+
+    // The `#line` marker in front of an included file is counted as well.
+    let almost: str = std.text.repeat("/", 16_777_210u64)
+    m.insert("shaders/main.fsh", "${almost}\n#include \"x\"\n")
+    m.insert("shaders/x", "")
+    assert t_include_err(m, "shaders/main.fsh") == too_large
+}
+
+test "glsl rendertargets precedence and zero-alloc budget" {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    b.push_str("// ")
+    b.push_str(t_block_comment("RENDERTARGETS: 9"))
+    b.push_str("\n")
+    b.push_str(t_block_comment("DRAWBUFFERS:012N"))
+    b.push_str("\n")
+    b.push_str(t_block_comment("RENDERTARGETS: 0, 12, N, 5"))
+    b.push_str("\n")
+    b.push_str(t_block_comment("DRAWBUFFERS:34"))
+    let src: str = bytes_buf_to_str(b)
+
+    let d: DrawBufferDirective = t_budget_parse_draw_buffers(src)
+    assert d.present
+    assert d.is_rendertargets
+    assert d.count == 4u8
+    assert d.buffers[0u64] == 0i8
+    assert d.buffers[1u64] == 12i8
+    assert d.buffers[2u64] == -1i8
+    assert d.buffers[3u64] == 5i8
+    assert d.buffers[4u64] == -1i8
+
+    let only_db: str = t_block_comment("DRAWBUFFERS:012N")
+    let d2: DrawBufferDirective = t_budget_parse_draw_buffers(only_db)
+    assert d2.present
+    assert !d2.is_rendertargets
+    assert d2.count == 4u8
+    assert d2.buffers[0u64] == 0i8
+    assert d2.buffers[1u64] == 1i8
+    assert d2.buffers[2u64] == 2i8
+    assert d2.buffers[3u64] == -1i8
+
+    assert t_budget_parse_format("RGBA16F") == .Some(FMT_RGBA16F)
+    assert t_budget_parse_format("r11f_g11f_b10f") == .Some(FMT_R11F_G11F_B10F)
+    assert t_budget_parse_format("NO_SUCH_FMT") is .None
+}
+
+test "glsl rendertargets maps out-of-range indices to disabled slots" {
+    // Trailing valid slots stay aligned after Voxy-style indices > 15.
+    let src: str = t_block_comment("RENDERTARGETS: 0, 18, 5, 19, 12")
+    let d: DrawBufferDirective = t_budget_parse_draw_buffers(src)
+    assert d.present
+    assert d.is_rendertargets
+    assert d.count == 5u8
+    assert d.buffers[0u64] == 0i8
+    assert d.buffers[1u64] == -1i8
+    assert d.buffers[2u64] == 5i8
+    assert d.buffers[3u64] == -1i8
+    assert d.buffers[4u64] == 12i8
+    assert d.buffers[5u64] == -1i8
+
+    // Boundary: 15 stays valid, 16 maps to -1, leading and trailing out-of-range preserve count.
+    let bnd: str = t_block_comment("RENDERTARGETS: 16, 15, N, 31")
+    let d2: DrawBufferDirective = t_budget_parse_draw_buffers(bnd)
+    assert d2.present
+    assert d2.is_rendertargets
+    assert d2.count == 4u8
+    assert d2.buffers[0u64] == -1i8
+    assert d2.buffers[1u64] == 15i8
+    assert d2.buffers[2u64] == -1i8
+    assert d2.buffers[3u64] == -1i8
+    assert d2.buffers[4u64] == -1i8
+}
+
+test "glsl local shadow variable does not falsely enable shadow map" {
+    let m: SourceMap = SourceMap.new()
+    m.insert("shaders/final.vsh", "#version 330 core\nvoid main() {}\n")
+    m.insert("shaders/final.fsh", "#version 330 core\nvoid main() { float shadow = 1.0; float composite = 2.0; }\n")
+    let no_ov: Vec<OptionOverride> = Vec.new<OptionOverride>()
+    let g: CompiledPassGraph = match compile_shaderpack_map(m, 0i32, "", no_ov.view_of()) {
+        .Ok(graph) => move graph,
+        .Err(_e) => {
+            assert false
+            return
+        },
+    }
+    assert g.used_shadow_mask == 0u8
+    assert g.used_colortex_mask == 0u16
+    assert !g.has_shadow_pass()
+}
+
+/// Loads `zip_bytes` and returns the loader error, or `.None` when the pack is accepted.
+priv fn t_load_err(zip_bytes: [u8]) -> Option<GlslErr> {
+    match SourceMap.from_zip(zip_bytes) {
+        .Ok(_) => .None,
+        .Err(err) => .Some(move err),
+    }
+}
+
+/// Builds a loadable pack holding `shaders/final.fsh` plus one stored entry `name`.
+priv fn t_pack_with(name: str, body: str) -> Vec<u8> {
+    let w: zip.ZipWriter = zip.ZipWriter.new()
+    t_add_text(mut w, "shaders/final.fsh", "void main() {}\n", false)
+    t_add_text(mut w, name, body, false)
+    w.finish()
+}
+
+/// Finds the directory entry `name`, which `zip.ZipWriter` stored.
+priv fn t_zip_entry(raw: [u8], name: str) -> zip.ZipEntry fails { zip.ZipError } {
+    let arc: zip.ZipArchive = zip.open_zip(raw, 65534u32, std.u64.MAX)?
+    let want: [u8] = name
+    let i: u64 = 0u64
+    while !std.bytes.eq(zip.entry_name(raw, arc.entries[i]), want) {
+        i += 1u64
+    }
+    arc.entries[i]
+}
+
+/// Overwrites the little-endian `u32` header field at `at`.
+priv fn t_zip_put_u32(mut raw: Vec<u8>, at: u64, v: u32) {
+    let i: u64 = 0u64
+    while i < 4u64 {
+        raw[at + i] = ((v >> (i * 8u64).to_u32()) & 0xFFu32).to_u8()
+        i += 1u64
+    }
+}
+
+/// Size of a central directory header, which sits right before the entry name.
+priv const T_ZIP_DIR_HEADER: u64 = 46u64
+/// Size of a local file header, which sits right before the second copy of the entry name.
+priv const T_ZIP_LOCAL_HEADER: u64 = 30u64
+
+/// Overwrites both copies of the entry name `from` with the equally long `to`, which the writer would refuse.
+priv fn t_zip_rename(mut raw: Vec<u8>, from: str, to: str) fails { zip.ZipError } {
+    let e: zip.ZipEntry = t_zip_entry(raw.view_of(), from)?
+    let tb: [u8] = to
+    assert tb.len() == from.len()
+    let i: u64 = 0u64
+    while i < tb.len() {
+        raw[e.name_off + i] = tb[i]
+        raw[e.local_hdr_off + T_ZIP_LOCAL_HEADER + i] = tb[i]
+        i += 1u64
+    }
+}
+
+/// Makes both headers of `name` declare `size` uncompressed bytes without touching the payload.
+priv fn t_zip_declare_size(mut raw: Vec<u8>, name: str, size: u64) fails { zip.ZipError } {
+    let e: zip.ZipEntry = t_zip_entry(raw.view_of(), name)?
+    t_zip_put_u32(mut raw, e.name_off - T_ZIP_DIR_HEADER + 24u64, size.to_u32())
+    t_zip_put_u32(mut raw, e.local_hdr_off + 22u64, size.to_u32())
+}
+
+test "shaderpack loader refuses unsafe names and symlinks anywhere in the archive" {
+    // Every entry sits outside `shaders/`, so no later step would ever look at it.
+    let placeholder: str = "docs/a/evil.sh"
+    let hostile_names: [str; 5] = ["../../../ev.sh", "/etc/profile.d", "docs/../../a.h", "docs\\a\\evil.sh", "C:/docs/evil.x"]
+    let i: u64 = 0u64
+    while i < hostile_names.len() {
+        let raw: Vec<u8> = t_pack_with(placeholder, "x")
+        assert t_load_err(raw.view_of()) is .None
+        t_zip_rename(mut raw, placeholder, hostile_names[i])?
+        assert t_load_err(raw.view_of()) == .Some(.UnsafeArchivePath { path: hostile_names[i].clone() })
+        i += 1u64
+    }
+
+    let linked: Vec<u8> = t_pack_with(placeholder, "/etc/passwd")
+    let e: zip.ZipEntry = t_zip_entry(linked.view_of(), placeholder)?
+    let unix_symlink_mode: u32 = 0xA1FF_0000u32
+    t_zip_put_u32(mut linked, e.name_off - T_ZIP_DIR_HEADER + 38u64, unix_symlink_mode)
+    assert t_load_err(linked.view_of()) == .Some(.UnsafeArchivePath { path: placeholder.clone() })
+}
+
+test "shaderpack loader limits entry count, archive size, file size, and compression ratio" {
+    let bomb: Option<GlslErr> = .Some(.InvalidZip { code: .ZipBomb })
+    // A stored entry whose declared size is wrong but within limits fails later with this code instead.
+    let past_the_guard: Option<GlslErr> = .Some(.InvalidZip { code: .BadLocalHeader })
+
+    // 16,384 entries at most: the count lives at offsets 8 and 10 of the 22 byte end record.
+    let counted: Vec<u8> = t_pack_with("README.txt", "x")
+    let eocd: u64 = counted.len() - 22u64
+    t_zip_put_u32(mut counted, eocd + 8u64, 0x4001_4001u32)
+    assert t_load_err(counted.view_of()) == .Some(.InvalidZip { code: .TooManyEntries })
+    t_zip_put_u32(mut counted, eocd + 8u64, 0x4000_4000u32)
+    assert t_load_err(counted.view_of()) == .Some(.InvalidZip { code: .BadCentralDir })
+
+    // 128 MiB declared in total. The README is never read, so only the archive total can refuse it.
+    let final_len: u64 = "void main() {}\n".len()
+    let total: Vec<u8> = t_pack_with("README.txt", "x")
+    t_zip_declare_size(mut total, "README.txt", 134_217_728u64 - final_len)?
+    assert t_load_err(total.view_of()) is .None
+    t_zip_declare_size(mut total, "README.txt", 134_217_728u64 - final_len + 1u64)?
+    assert t_load_err(total.view_of()) == bomb
+
+    // 4 MiB per file, with a payload large enough to stay under the ratio limit.
+    let big: Vec<u8> = t_pack_with("shaders/big.glsl", std.text.repeat("x", 50_000u64))
+    t_zip_declare_size(mut big, "shaders/big.glsl", 4_194_304u64)?
+    assert t_load_err(big.view_of()) == past_the_guard
+    t_zip_declare_size(mut big, "shaders/big.glsl", 4_194_305u64)?
+    assert t_load_err(big.view_of()) == bomb
+
+    // 100 uncompressed bytes per compressed byte.
+    let dense: Vec<u8> = t_pack_with("shaders/dense.glsl", std.text.repeat("x", 10u64))
+    t_zip_declare_size(mut dense, "shaders/dense.glsl", 1000u64)?
+    assert t_load_err(dense.view_of()) == past_the_guard
+    t_zip_declare_size(mut dense, "shaders/dense.glsl", 1001u64)?
+    assert t_load_err(dense.view_of()) == bomb
+}
+
+test "shaderpack loader refuses more than 64 MiB of text in total" {
+    let w: zip.ZipWriter = zip.ZipWriter.new()
+    let four_mib: str = std.text.repeat("/", 4_194_304u64)
+    let i: u64 = 0u64
+    while i < 16u64 {
+        t_add_text(mut w, concat_str_u64("shaders/f", 10u64 + i), four_mib, false)
+        i += 1u64
+    }
+    t_add_text(mut w, "shaders/last", "x", false)
+    let raw: Vec<u8> = w.finish()
+    assert t_load_err(raw.view_of()) == .Some(.SourceMapTooLarge)
+}
+
+test "shaderpack loader keeps only text files under shaders, without a BOM and as valid UTF-8" {
+    let w: zip.ZipWriter = zip.ZipWriter.new()
+    t_add_text(mut w, "README.txt", "outside", false)
+    t_add_text(mut w, "shaders/final.fsh", "\u{FEFF}#version 330 core\n", true)
+    t_add_text(mut w, "shaders/textures/noise.PNG", "not text", false)
+    let latin1_e_acute: [u8; 3] = [97u8, 0xE9u8, 98u8]
+    w.add_file("shaders/lang/fr.lang", latin1_e_acute, false)?
+    let raw: Vec<u8> = w.finish()
+
+    let files: SourceMap = match SourceMap.from_zip(raw.view_of()) {
+        .Ok(m) => move m,
+        .Err(_) => { assert false; return },
+    }
+    assert files.len() == 2u64
+    assert files.get("shaders/final.fsh") == .Some("#version 330 core\n")
+    assert files.get("shaders/lang/fr.lang") == .Some("a\u{FFFD}b")
+}
+
+test "shaderpack loader strips one wrapper folder but never lets it shadow a root shaders folder" {
+    let nested: zip.ZipWriter = zip.ZipWriter.new()
+    t_add_text(mut nested, "DemoPack/shaders/final.fsh", "nested", false)
+    t_add_text(mut nested, "DemoPack/LICENSE", "text", false)
+    t_add_text(mut nested, "__MACOSX/DemoPack/._shaders", "finder metadata", false)
+    let nested_zip: Vec<u8> = nested.finish()
+    match SourceMap.from_zip(nested_zip.view_of()) {
+        .Ok(files) => assert files.len() == 1u64 && files.get("shaders/final.fsh") == .Some("nested"),
+        .Err(_) => assert false,
+    }
+
+    // The writer sorts entries, so `zz/` would overwrite the root file if it were taken for a wrapper.
+    let both: Vec<u8> = t_pack_with("zz/shaders/final.fsh", "nested")
+    match SourceMap.from_zip(both.view_of()) {
+        .Ok(files) => assert files.len() == 1u64 && files.get("shaders/final.fsh") == .Some("void main() {}\n"),
+        .Err(_) => assert false,
+    }
+
+    let two_packs: zip.ZipWriter = zip.ZipWriter.new()
+    t_add_text(mut two_packs, "A/shaders/final.fsh", "a", false)
+    t_add_text(mut two_packs, "B/shaders/final.fsh", "b", false)
+    let two_zip: Vec<u8> = two_packs.finish()
+    assert t_load_err(two_zip.view_of()) == .Some(.NoShadersFound)
+}
+
+test "compiling an archive or source map without shaders reports what is missing" {
+    let no_ov: Vec<OptionOverride> = Vec.new<OptionOverride>()
+    let junk: [u8; 4] = [0x01u8, 0x02u8, 0x03u8, 0x04u8]
+    match compile_shaderpack_zip(junk, 0i32, "", no_ov.view_of()) {
+        .Ok(_) => assert false,
+        .Err(err) => assert err == .InvalidZip { code: .Truncated },
+    }
+    let empty: SourceMap = SourceMap.new()
+    assert compile_shaderpack_map(empty, 0i32, "", no_ov.view_of()) is .Err(.NoShadersFound)
+}
+
+test "shaderpack options come from shader files in path order and user overrides beat the profile" {
+    let m: SourceMap = SourceMap.new()
+    // Inserted out of order: the options screen must not depend on archive order.
+    let shuffled: [str; 9] = ["G", "B", "I", "E", "A", "H", "D", "C", "F"]
+    let k: u64 = 0u64
+    while k < shuffled.len() {
+        let name: str = shuffled[k].clone()
+        m.insert("shaders/lib/${name}.glsl", "#define ${name}\n")
+        k += 1u64
+    }
+    m.insert("shaders/lib/A.glsl", "#define A 1 // [1 2 3]\n")
+    m.insert("shaders/shaders.properties", "profile.HIGH = A=2 !B\n#define FROM_PROPERTIES\n")
+    m.insert("shaders/lang/en_us.lang", "#define FROM_LANG\n")
+    m.insert("shaders/notes.txt", "#define FROM_TXT\n")
+    m.insert("shaders/final.vsh", "void main() {}\n")
+    m.insert("shaders/final.fsh", "#include \"/lib/A.glsl\"\n#include \"/lib/B.glsl\"\nvoid main() {}\n")
+
+    let user: [OptionOverride; 1] = [OptionOverride.set("A", "3")]
+    let g: CompiledPassGraph = match compile_shaderpack_map(m, 0i32, "HIGH", user) {
+        .Ok(graph) => move graph,
+        .Err(_) => { assert false; return },
+    }
+    let names: Vec<str> = Vec.new<str>()
+    let i: u64 = 0u64
+    while i < g.options.len() {
+        names.push(g.options[i].name.clone())
+        i += 1u64
+    }
+    assert std.text.join(names, " ") == "A B C D E F G H I"
+    assert g.passes[0u64].fragment_src.contains("#define A 3 // [1 2 3]\n")
+    assert g.passes[0u64].fragment_src.contains("\n//#define B\n")
+}
+
+test "strict integers and GLSL floats accept their full range and nothing beyond it" {
+    assert parse_i32_strict("2147483647") == .Some(std.i32.MAX)
+    assert parse_i32_strict("-2147483648") == .Some(std.i32.MIN)
+    assert parse_i32_strict("+7") == .Some(7i32)
+    let bad_i32: [str; 6] = ["2147483648", "-2147483649", "", "-", "1x", " 1"]
+    let i: u64 = 0u64
+    while i < bad_i32.len() {
+        assert parse_i32_strict(bad_i32[i]) is .None
+        i += 1u64
+    }
+    assert parse_u64_strict("18446744073709551615") == .Some(std.u64.MAX)
+    assert parse_u64_strict("18446744073709551616") is .None
+
+    assert parse_glsl_f32(" -.5f ") == .Some(-0.5f32)
+    assert parse_glsl_f32("2.") == .Some(2.0f32)
+    let bad_f32: [str; 6] = ["", "f", "-", "1e39", "-1e39", "1.0x"]
+    i = 0u64
+    while i < bad_f32.len() {
+        assert parse_glsl_f32(bad_f32[i]) is .None
+        i += 1u64
+    }
+}
+
+test "128 garbled sources never trap a parser and overrides keep their line count" {
+    let ovs: Vec<OptionOverride> = Vec.new<OptionOverride>()
+    ovs.push(OptionOverride.enable("BLOOM"))
+    ovs.push(OptionOverride.disable("FOG"))
+    ovs.push(OptionOverride.set("OPT", "42"))
+
+    let seed: u64 = 1u64
+    while seed <= 128u64 {
+        let len: u64 = (seed * 19u64) % 512u64 + 1u64
+        let sample: str = t_fuzz_text(seed, len)
+
+        let sp: ShaderProps = parse_shader_properties(sample)
+        let _po: Vec<OptionOverride> = resolve_profile_overrides(sp, "LOW")
+
+        let bt: BlockIdTable = parse_block_properties(sample)
+        let no_props: Vec<BlockPropFilter> = Vec.new<BlockPropFilter>()
+        let _lk: Option<i32> = bt.lookup("minecraft:stone", no_props.view_of())
+
+        let db: DrawBufferDirective = parse_draw_buffers(sample)
+        assert db.count <= 8u8
+
+        let _opts: Vec<ShaderOption> = scan_options(sample)
+        let cd: ConstDirectives = ConstDirectives.defaults()
+        scan_const_directives(sample, mut cd)
+
+        // `#line` diagnostics point at the original file, so rewriting must not move lines.
+        let rewritten: str = apply_option_overrides(sample, ovs.view_of())
+        assert std.text.count(rewritten, "\n") == std.text.count(sample, "\n")
+        let _np: Result<str, GlslErr> = normalize_include_path("shaders/lib/a.glsl", sample, seed.to_u32())
+        let _fmt: Option<u16> = parse_colortex_format(sample)
+
+        seed += 1u64
+    }
+}
+
+/// Zero-allocation budget probe for `stage_name_to_bridge_id`.
+@budget(max_heap_allocs: 0)
+priv fn t_stage_bridge_id_zero_alloc() -> u32 {
+    let acc: u32 = 0u32
+    if stage_name_to_bridge_id("shadow") is .Some(v) { acc += v }
+    if stage_name_to_bridge_id("shadow_entities") is .Some(v) { acc += v }
+    if stage_name_to_bridge_id("gbuffers_terrain") is .Some(v) { acc += v }
+    if stage_name_to_bridge_id("gbuffers_water") is .Some(v) { acc += v }
+    if stage_name_to_bridge_id("gbuffers_textured_lit") is .Some(v) { acc += v }
+    if stage_name_to_bridge_id("unknown_stage") is .Some(v) { acc += v }
+    acc
+}
+
+test "stage bridge ids match ShaderGbufferBridge.java" {
+    let stages: [(u32, str); 23] = [
+        (0u32, "none"), (1u32, "shadow"), (2u32, "shadow_solid"),
+        (3u32, "shadow_cutout"), (4u32, "shadow_water"), (5u32, "shadow_entities"),
+        (10u32, "gbuffers_basic"), (11u32, "gbuffers_skybasic"), (12u32, "gbuffers_skytextured"),
+        (13u32, "gbuffers_clouds"), (14u32, "gbuffers_terrain"), (15u32, "gbuffers_damagedblock"),
+        (16u32, "gbuffers_block"), (17u32, "gbuffers_beaconbeam"), (18u32, "gbuffers_item"),
+        (19u32, "gbuffers_entities"), (20u32, "gbuffers_armor_glint"), (21u32, "gbuffers_weather"),
+        (22u32, "gbuffers_hand"), (23u32, "gbuffers_water"), (24u32, "gbuffers_hand_water"),
+        (25u32, "gbuffers_textured"), (26u32, "gbuffers_textured_lit"),
+    ]
+    let i: u64 = 0u64
+    while i < stages.len() {
+        std.test.assert_eq(stages[i].1, stage_name_to_bridge_id(stages[i].1) ?? std.u32.MAX, stages[i].0)
+        assert bridge_id_to_stage_name(stages[i].0) == .Some(stages[i].1.clone())
+        i += 1u64
+    }
+    // The gap is reserved on both sides; 27 is the length of the exported stage table.
+    let unused: [u32; 5] = [6u32, 7u32, 8u32, 9u32, 27u32]
+    i = 0u64
+    while i < unused.len() {
+        assert bridge_id_to_stage_name(unused[i]) is .None
+        i += 1u64
+    }
+    assert STAGE_ID_TABLE_SIZE == 27u32
+    assert t_stage_bridge_id_zero_alloc() == 69u32
+}
+
+test "a stage missing from the pack falls back as in ShaderGbufferBridge.java" {
+    let fallbacks: [(str, str); 33] = [
+        ("gbuffers_terrain_solid", "gbuffers_terrain"), ("gbuffers_terrain", "gbuffers_textured_lit"),
+        ("gbuffers_textured_lit", "gbuffers_textured"), ("gbuffers_textured", "gbuffers_basic"),
+        ("shadow_water", "shadow_solid"), ("shadow_solid", "shadow"),
+        ("shadow_cutout", "shadow"), ("shadow_entities", "shadow"),
+        ("shadow_block", "shadow"), ("gbuffers_hand_water", "gbuffers_water"),
+        ("gbuffers_water", "gbuffers_terrain"), ("gbuffers_terrain_cutout_mip", "gbuffers_terrain"),
+        ("gbuffers_terrain_cutout", "gbuffers_terrain"), ("gbuffers_damagedblock", "gbuffers_terrain"),
+        ("gbuffers_block", "gbuffers_terrain"), ("gbuffers_block_translucent", "gbuffers_block"),
+        ("gbuffers_item", "gbuffers_textured_lit"), ("gbuffers_entities", "gbuffers_textured_lit"),
+        ("gbuffers_entities_glowing", "gbuffers_entities"), ("gbuffers_entities_translucent", "gbuffers_entities"),
+        ("gbuffers_lightning", "gbuffers_entities"), ("gbuffers_weather", "gbuffers_textured_lit"),
+        ("gbuffers_hand", "gbuffers_textured_lit"), ("gbuffers_particles", "gbuffers_textured_lit"),
+        ("gbuffers_particles_translucent", "gbuffers_particles"), ("gbuffers_clouds", "gbuffers_textured"),
+        ("gbuffers_beaconbeam", "gbuffers_textured"), ("gbuffers_spidereyes", "gbuffers_textured"),
+        ("gbuffers_armor_glint", "gbuffers_textured"), ("gbuffers_skytextured", "gbuffers_textured"),
+        ("gbuffers_text", "gbuffers_textured"), ("gbuffers_skybasic", "gbuffers_basic"),
+        ("gbuffers_line", "gbuffers_basic"),
+    ]
+    let i: u64 = 0u64
+    while i < fallbacks.len() {
+        std.test.assert_eq(fallbacks[i].0, stage_fallback_name(fallbacks[i].0) ?? "none", fallbacks[i].1.clone())
+        i += 1u64
+    }
+    assert stage_fallback_name("shadow") is .None
+    assert stage_fallback_name("gbuffers_basic") is .None
+    assert stage_fallback_name("final") is .None
+}
+
+test "glsl include path strips /shaders/ prefix and rejects escape" {
+    assert normalize_include_path("shaders/final.fsh", "/shaders/lib/util.glsl", 1u32) == .Ok("shaders/lib/util.glsl")
+    assert normalize_include_path("shaders/world0/gbuffers_terrain.vsh", "/shaders/lib/sub/../a.glsl", 2u32) == .Ok("shaders/lib/a.glsl")
+    assert normalize_include_path("shaders/final.fsh", "/shaders/../secret.glsl", 3u32) is .Err(.PathTraversal { .. })
+    assert normalize_include_path("shaders/final.fsh", "/shaders/", 4u32) is .Err(.BadInclude { .. })
+}
+
+test "glsl compile handles bufferFlip gbuffers_line shadow_entities and shadow2DLod" {
+    let m: SourceMap = SourceMap.new()
+    let props: str = "bufferFlip.composite.colortex0 = false\n"
+    m.insert("shaders/shaders.properties", props)
+    let v_min: str = "#version 120\nvoid main() { gl_Position = ftransform(); }\n"
+    m.insert("shaders/shadow.vsh", v_min)
+    m.insert("shaders/shadow.fsh", "#version 120\nvoid main() {}\n")
+    m.insert("shaders/gbuffers_basic.vsh", v_min)
+    m.insert("shaders/gbuffers_basic.fsh", "#version 120\nvoid main() { gl_FragColor = vec4(1.0); }\n")
+    m.insert("shaders/gbuffers_line.vsh", v_min)
+    m.insert("shaders/gbuffers_line.fsh", "#version 120\nvoid main() { gl_FragColor = vec4(1.0); }\n")
+    m.insert("shaders/composite.vsh", v_min)
+    let db0: str = concat3(raw_to_str([47u8, 42u8]), " DRAWBUFFERS:0 ", raw_to_str([42u8, 47u8]))
+    m.insert("shaders/composite.fsh", concat3("#version 120\n", db0, "\nuniform sampler2DShadow shadow;\nvoid main() { float s = shadow2DLod(shadow, vec3(0.5), 0.0).r; gl_FragData[0] = vec4(s); }\n"))
+    let no_ov: Vec<OptionOverride> = Vec.new<OptionOverride>()
+    let g: CompiledPassGraph = match compile_shaderpack_map(m, 0i32, "", no_ov.view_of()) {
+        .Ok(x) => move x,
+        .Err(_) => {
+            assert false
+            return
+        },
+    }
+    assert g.find_exact_pass("gbuffers_line") is .Some(_)
+    assert g.resolve_stage("shadow_entities") == g.find_exact_pass("shadow")
+    assert g.resolve_stage("shadow_block") == g.find_exact_pass("shadow")
+    if g.find_exact_pass("composite") is .Some(ci) {
+        assert g.passes[ci.to_u64()].flip_mask == 0u16
+        assert (g.passes[ci.to_u64()].shadow_mask & SHADOW_TEX0_BIT) != 0u8
+    } else {
+        assert false
+    }
+}
+
+/// Zero-allocation budget probe for `parse_alpha_func`, `parse_flip_bool`, and `parse_colortex_index`.
+@budget(max_heap_allocs: 0)
+priv fn t_props_alpha_flip_tokens_zero_alloc() -> u64 {
+    let acc: u64 = 0u64
+    if parse_alpha_func("false") == .Some(.Off) { acc += 1u64 }
+    if parse_alpha_func("FALSE") == .Some(.Off) { acc += 2u64 }
+    if parse_alpha_func("off") == .Some(.Off) { acc += 4u64 }
+    if parse_alpha_func("GREATER") == .Some(.Greater) { acc += 8u64 }
+    if parse_alpha_func("GL_GEQUAL") == .Some(.Gequal) { acc += 16u64 }
+    if parse_alpha_func("GL_FALSE") is .None { acc += 32u64 }
+    if parse_flip_bool("true") == .Some(true) { acc += 64u64 }
+    if parse_flip_bool("FALSE") == .Some(false) { acc += 128u64 }
+    if parse_flip_bool("maybe") is .None { acc += 256u64 }
+    if parse_colortex_index("colortex2") == .Some(2u8) { acc += 512u64 }
+    if parse_colortex_index("gaux1") == .Some(4u8) { acc += 1024u64 }
+    if parse_colortex_index("colortex99") is .None { acc += 2048u64 }
+    acc
+}
+
+/// Zero-allocation budget probe for `parse_shader_properties` on empty input and `parse_flip_entry` on invalid keys.
+@budget(max_heap_allocs: 0)
+priv fn t_props_empty_and_invalid_flip_zero_alloc() -> u64 {
+    let empty: ShaderProps = parse_shader_properties("")
+    let flips: Vec<FlipOverride> = Vec.new<FlipOverride>()
+    parse_flip_entry("nodot", "false", mut flips)
+    parse_flip_entry("composite.colortex99", "false", mut flips)
+    parse_flip_entry("composite.colortex2", "maybe", mut flips)
+    empty.alpha_tests.len() + empty.flips.len() + empty.extras.len() + flips.len()
+}
+
+test "glsl parse_shader_properties normalizes alphaTest false and bufferFlip" {
+    let pb: std.bytes.Bytes = std.bytes.Bytes.new()
+    pb.push_str("alphaTest.gbuffers_terrain = GREATER 0.5\n")
+    pb.push_str("alphaTest.gbuffers_terrain = false\n")
+    pb.push_str("alphaTest.gbuffers_weather = FALSE 0.25\n")
+    pb.push_str("alphaTest.gbuffers_entities = GREATER 0.1\n")
+    pb.push_str("alphaTest.gbuffers_basic = GL_FALSE\n")
+    pb.push_str("bufferFlip.composite.colortex2 = false\n")
+    pb.push_str("flip.composite.colortex1 = true\n")
+    pb.push_str("bufferFlip.composite1.gaux1 = TRUE\n")
+    pb.push_str("bufferFlip.composite.colortex99 = false\n")
+    pb.push_str("bufferFlip.nodot = false\n")
+    pb.push_str("bufferFlip.composite.colortex3 = maybe\n")
+    let doc: str = bytes_buf_to_str(pb)
+    let props: ShaderProps = parse_shader_properties(doc)
+
+    // alphaTest entries: false normalizes to .Off with reference 0.0 and overwrites earlier rule.
+    assert props.alpha_tests.len() == 3u64
+    assert props.alpha_tests[0u64].pass == "gbuffers_terrain"
+    assert props.alpha_tests[0u64].func == .Off
+    assert t_near(props.alpha_tests[0u64].reference, 0.0f32, 0.0001f32)
+    assert props.alpha_tests[1u64].pass == "gbuffers_weather"
+    assert props.alpha_tests[1u64].func == .Off
+    assert t_near(props.alpha_tests[1u64].reference, 0.0f32, 0.0001f32)
+    assert props.alpha_tests[2u64].pass == "gbuffers_entities"
+    assert props.alpha_tests[2u64].func == .Greater
+    assert t_near(props.alpha_tests[2u64].reference, 0.1f32, 0.0001f32)
+
+    // flip and bufferFlip entries: bufferFlip applied after flip matching parse_shader_properties_env.
+    assert props.flips.len() == 3u64
+    assert props.flips[0u64].pass == "composite" && props.flips[0u64].buffer == 1u8 && props.flips[0u64].flip
+    assert props.flips[1u64].pass == "composite" && props.flips[1u64].buffer == 2u8 && !props.flips[1u64].flip
+    assert props.flips[2u64].pass == "composite1" && props.flips[2u64].buffer == 4u8 && props.flips[2u64].flip
+
+    // Neither alphaTest.* nor bufferFlip.* leaks into extras.
+    assert props.extras.len() == 0u64
+
+    // Exact parity with parse_shader_properties_env when no conditionals are present.
+    let env: Map<str, str> = Map.new<str, str>()
+    match parse_shader_properties_env(doc, env) {
+        .Ok(env_props) => {
+            assert env_props.alpha_tests.len() == props.alpha_tests.len()
+            assert env_props.flips.len() == props.flips.len()
+            assert env_props.extras.len() == 0u64
+            let ai: u64 = 0u64
+            while ai < props.alpha_tests.len() {
+                assert env_props.alpha_tests[ai] == props.alpha_tests[ai]
+                ai += 1u64
+            }
+            let fi: u64 = 0u64
+            while fi < props.flips.len() {
+                assert env_props.flips[fi] == props.flips[fi]
+                fi += 1u64
+            }
+        },
+        .Err(_) => assert false,
+    }
+
+    // Zero-allocation probes.
+    assert t_props_alpha_flip_tokens_zero_alloc() == 4095u64
+    assert t_props_empty_and_invalid_flip_zero_alloc() == 0u64
+}
+
+test "glsl profile expansion handles mixed-case cycle and diamond fan-out" {
+    let sp_cyc: ShaderProps = parse_shader_properties(
+        "profile.LOW = profile.low X\nprofile.A = profile.B Y\nprofile.B = profile.a Z\n",
+    )
+    let ov_low: Vec<OptionOverride> = resolve_profile_overrides(sp_cyc, "LOW")
+    assert ov_low.len() == 1u64
+    let ov_a: Vec<OptionOverride> = resolve_profile_overrides(sp_cyc, "a")
+    assert ov_a.len() == 2u64
+
+    let dag: std.bytes.Bytes = std.bytes.Bytes.new()
+    dag.push_str("profile.P0 = profile.P1 profile.P1 profile.P1 profile.P1\n")
+    dag.push_str("profile.P1 = profile.P2 profile.P2 profile.P2 profile.P2\n")
+    dag.push_str("profile.P2 = profile.P3 profile.P3 profile.P3 profile.P3\n")
+    dag.push_str("profile.P3 = profile.P4 profile.P4 profile.P4 profile.P4\n")
+    dag.push_str("profile.P4 = profile.P5 profile.P5 profile.P5 profile.P5\n")
+    dag.push_str("profile.P5 = profile.P6 profile.P6 profile.P6 profile.P6\n")
+    dag.push_str("profile.P6 = profile.P7 profile.P7 profile.P7 profile.P7\n")
+    dag.push_str("profile.P7 = profile.P8 profile.P8 profile.P8 profile.P8\n")
+    dag.push_str("profile.P8 = profile.P9 profile.P9 profile.P9 profile.P9\n")
+    dag.push_str("profile.P9 = profile.P10 profile.P10 profile.P10 profile.P10\n")
+    dag.push_str("profile.P10 = LEAF\n")
+    let dag_src: str = std.text.from_utf8_lossy(dag.view_of())
+    let sp_dag: ShaderProps = parse_shader_properties(dag_src)
+    let ov_dag: Vec<OptionOverride> = resolve_profile_overrides(sp_dag, "P0")
+    assert ov_dag.len() > 0u64 && ov_dag.len() <= 1024u64
+
+    // Distinct profiles differing only by ASCII case both expand; a mutual cycle still stops.
+    let sp_case: ShaderProps = parse_shader_properties(
+        "profile.A = profile.a X\nprofile.a = Y\n",
+    )
+    let ov_case: Vec<OptionOverride> = resolve_profile_overrides(sp_case, "A")
+    assert ov_case.len() == 2u64
+    assert ov_case[0u64].name == "Y"
+    assert ov_case[1u64].name == "X"
+
+    let sp_case_cyc: ShaderProps = parse_shader_properties(
+        "profile.A = profile.a X\nprofile.a = profile.A Y\n",
+    )
+    let ov_case_cyc: Vec<OptionOverride> = resolve_profile_overrides(sp_case_cyc, "A")
+    assert ov_case_cyc.len() == 2u64
+    assert ov_case_cyc[0u64].name == "Y"
+    assert ov_case_cyc[1u64].name == "X"
+}

@@ -1,0 +1,636 @@
+namespace http
+
+priv fn req_err(raw: [u8], max_hdrs: u32, max_body: u64) -> Option<HttpError> {
+    try {
+        let _r: ParsedReq = parse_request(raw, max_hdrs, max_body)?
+        .None
+    } catch {
+        e => .Some(e),
+    }
+}
+
+priv fn resp_err(raw: [u8], max_hdrs: u32) -> Option<HttpError> {
+    try {
+        let _r: ParsedResp = parse_response(raw, max_hdrs)?
+        .None
+    } catch {
+        e => .Some(e),
+    }
+}
+
+priv fn pct_err(s: str) -> Option<HttpError> {
+    try {
+        let _d: str = percent_decode(s)?
+        .None
+    } catch {
+        e => .Some(e),
+    }
+}
+
+priv fn b64_err(s: str) -> Option<HttpError> {
+    try {
+        let _d: Vec<u8> = base64_decode(s)?
+        .None
+    } catch {
+        e => .Some(e),
+    }
+}
+
+priv fn span_text(raw: [u8], s: Span) -> str {
+    let off: u64 = s.off.to_u64()
+    let len: u64 = s.len.to_u64()
+    std.text.from_utf8_lossy(raw[off..(off + len)])
+}
+
+priv fn opt_bytes_eq(opt: Option<[u8]>, expected: str) -> bool {
+    let eb: [u8] = expected
+    match opt {
+        .Some(v) => eq_bytes_exact(v, eb),
+        .None => false,
+    }
+}
+
+priv fn xorshift64(mut state: u64) -> u64 {
+    prim.xorshift64_star(mut state)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_hot_paths(raw: [u8], hdrs: [HeaderSpan], path: str) -> bool {
+    let ci_ok: bool = eq_ascii_ci("Content-Type", "content-type")
+        && eq_ascii_ci("X-Custom-123", "x-custom-123")
+        && !eq_ascii_ci("Host", "hosts")
+    let found: bool = match find_header(raw, hdrs, "x-trace-id") {
+        .Some(v) => eq_ascii_ci(v, "abc-99"),
+        .None => false,
+    }
+    let missing: bool = find_header(raw, hdrs, "x-nope").is_none()
+    let cnt: u32 = count_header(raw, hdrs, "X-Trace-Id")
+    let mime: str = mime_for_ext(path)
+    let mime_ok: bool = eq_ascii_ci(mime, "image/webp")
+    let mime_def: str = mime_for_ext("/no/extension")
+    let def_ok: bool = eq_ascii_ci(mime_def, "application/octet-stream")
+    ci_ok && found && missing && cnt == 2u32 && mime_ok && def_ok
+}
+
+test "a formatted request parses back to the same parts" {
+    let body: [u8] = "{\"type\":\"click\",\"id\":\"go\"}"
+    let wire: Vec<u8> = format_request("POST", "/act?dry=1&tag=a%2Cb", "127.0.0.1:41234", "tok-secret", body)
+    let raw: [u8] = wire.view_of()
+
+    let req: ParsedReq = parse_request(raw, 16u32, 4096u64)?
+    let hs: [HeaderSpan] = req.hdrs.view_of()
+    assert span_text(raw, req.method) == "POST"
+    assert span_text(raw, req.path) == "/act"
+    assert span_text(raw, req.query) == "dry=1&tag=a%2Cb"
+    assert req.content_len == body.len()
+    assert req.body_off == req.hdr_end + 4u32
+    assert eq_bytes_exact(raw[req.body_off.to_u64()..raw.len()], body)
+    assert opt_bytes_eq(find_header(raw, hs, "host"), "127.0.0.1:41234")
+    assert opt_bytes_eq(find_header(raw, hs, "HOST"), "127.0.0.1:41234")
+    assert opt_bytes_eq(find_header(raw, hs, "authorization"), "Bearer tok-secret")
+    assert opt_bytes_eq(find_header(raw, hs, "Content-Length"), "26")
+    assert count_header(raw, hs, "host") == 1u32
+    assert count_header(raw, hs, "origin") == 0u32
+    assert find_header(raw, hs, "origin").is_none()
+
+    // GET without bearer or body omits Authorization and Content-Length.
+    let get_wire: Vec<u8> = format_request("GET", "/state", "localhost:8080", "", [])
+    let graw: [u8] = get_wire.view_of()
+    let greq: ParsedReq = parse_request(graw, 16u32, 0u64)?
+    let ghs: [HeaderSpan] = greq.hdrs.view_of()
+    assert span_text(graw, greq.method) == "GET"
+    assert span_text(graw, greq.path) == "/state"
+    assert greq.query.len == 0u32
+    assert greq.content_len == 0u64
+    assert find_header(graw, ghs, "authorization").is_none()
+    assert find_header(graw, ghs, "content-length").is_none()
+}
+
+test "line breaks in request arguments cannot add headers" {
+    let wire: Vec<u8> = format_request("GET", "/ok\r\nX-Inj: 1", "localhost\nEvil: 2", "t\rk", [])
+    let raw: [u8] = wire.view_of()
+    let req: ParsedReq = parse_request(raw, 16u32, 1024u64)?
+    let hs: [HeaderSpan] = req.hdrs.view_of()
+    assert find_header(raw, hs, "x-inj").is_none()
+    assert find_header(raw, hs, "evil").is_none()
+    assert opt_bytes_eq(find_header(raw, hs, "authorization"), "Bearer tk")
+}
+
+test "identical repeated Content-Length is accepted, as RFC 9112 permits" {
+    let dup_ok: [u8] = "POST /x HTTP/1.1\r\nHost: a\r\nContent-Length: 5\r\ncontent-length: 5\r\n\r\nhello"
+    let dreq: ParsedReq = parse_request(dup_ok, 8u32, 5u64)?
+    assert dreq.content_len == 5u64
+    assert count_header(dup_ok, dreq.hdrs.view_of(), "Content-Length") == 2u32
+}
+
+test "an HTTP/1.0 request needs no headers" {
+    let min_req: [u8] = "GET /ping? HTTP/1.0\r\n\r\n"
+    let mreq: ParsedReq = parse_request(min_req, 4u32, 0u64)?
+    assert span_text(min_req, mreq.path) == "/ping"
+    assert mreq.query.len == 0u32
+    assert mreq.hdrs.len() == 0u64
+}
+
+test "header lookup ignores spans outside the buffer" {
+    let raw: [u8] = "Host: a"
+    let name: Span = Span { off: 0u32, len: 4u32 }
+    let val: Span = Span { off: 6u32, len: 1u32 }
+    assert opt_bytes_eq(find_header(raw, [HeaderSpan { name: name, val: val }], "host"), "a")
+    assert find_header(raw, [HeaderSpan { name: name, val: Span { off: 6u32, len: 2u32 } }], "host").is_none()
+    assert find_header(raw, [HeaderSpan { name: name, val: Span { off: 8u32, len: 0u32 } }], "host").is_none()
+    assert count_header(raw, [HeaderSpan { name: Span { off: 5u32, len: 4u32 }, val: val }], "host") == 0u32
+    assert count_header(raw, [HeaderSpan { name: Span { off: 999u32, len: 4u32 }, val: val }], "host") == 0u32
+}
+
+test "a request without its blank line is incomplete" {
+    assert req_err("", 16u32, 1024u64) == .Some(HttpError.Incomplete)
+    assert req_err("GET / HTTP/1.1\r\nHost: a\r\n", 16u32, 1024u64) == .Some(HttpError.Incomplete)
+    assert req_err("GET / HTTP/1.1\r\n", 16u32, 1024u64) == .Some(HttpError.Incomplete)
+    assert req_err("GET / HTTP/1.1\n\n", 16u32, 1024u64) == .Some(HttpError.Incomplete)
+}
+
+test "whitespace before a colon and folded lines are refused as smuggling" {
+    assert req_err("GET / HTTP/1.1\r\nHost : x\r\n\r\n", 16u32, 1024u64) == .Some(HttpError.SmugglingWhitespace)
+    assert req_err("GET / HTTP/1.1\r\nHost\t: x\r\n\r\n", 16u32, 1024u64) == .Some(HttpError.SmugglingWhitespace)
+    assert req_err("GET / HTTP/1.1\r\nX Bad: 1\r\n\r\n", 16u32, 1024u64) == .Some(HttpError.SmugglingWhitespace)
+    assert req_err("GET / HTTP/1.1\r\nHost: x\r\n folded\r\n\r\n", 16u32, 1024u64) == .Some(HttpError.SmugglingWhitespace)
+    assert req_err("GET / HTTP/1.1\r\nHost: x\r\n\tfolded\r\n\r\n", 16u32, 1024u64) == .Some(HttpError.SmugglingWhitespace)
+    assert req_err("GET / HTTP/1.1\r\n Host: x\r\n\r\n", 16u32, 1024u64) == .Some(HttpError.SmugglingWhitespace)
+}
+
+test "conflicting Content-Length headers are refused before the size limit applies" {
+    assert req_err(
+        "POST / HTTP/1.1\r\nContent-Length: 4\r\nContent-Length: 8\r\n\r\n",
+        16u32,
+        1024u64,
+    ) == .Some(HttpError.DuplicateContentLength)
+    assert req_err(
+        "POST / HTTP/1.1\r\ncontent-length: 0\r\nCONTENT-LENGTH: 1\r\n\r\n",
+        16u32,
+        1024u64,
+    ) == .Some(HttpError.DuplicateContentLength)
+    assert req_err(
+        "POST / HTTP/1.1\r\nContent-Length: 100\r\nContent-Length: 200\r\n\r\n",
+        16u32,
+        10u64,
+    ) == .Some(HttpError.DuplicateContentLength)
+}
+
+test "a declared body over the limit is refused before it arrives" {
+    assert req_err("POST / HTTP/1.1\r\nContent-Length: 11\r\n\r\n", 16u32, 10u64) == .Some(HttpError.BodyTooLarge)
+    assert req_err("POST / HTTP/1.1\r\nContent-Length: 99999999999999999999999\r\n\r\n", 16u32, 10u64) == .Some(HttpError.BodyTooLarge)
+}
+
+test "malformed request lines are refused" {
+    assert req_err("\r\n\r\n", 16u32, 1024u64) == .Some(HttpError.BadRequestLine)
+    assert req_err("GET  / HTTP/1.1\r\n\r\n", 16u32, 1024u64) == .Some(HttpError.BadRequestLine)
+    assert req_err("GET / HTTP/2.0\r\n\r\n", 16u32, 1024u64) == .Some(HttpError.BadRequestLine)
+    assert req_err("GET ?a=1 HTTP/1.1\r\n\r\n", 16u32, 1024u64) == .Some(HttpError.BadRequestLine)
+    assert req_err(" GET / HTTP/1.1\r\n\r\n", 16u32, 1024u64) == .Some(HttpError.BadRequestLine)
+    assert req_err("GET / HTTP/1.1 \r\n\r\n", 16u32, 1024u64) == .Some(HttpError.BadRequestLine)
+    assert req_err("GET / HTTP/1.1\nHost: a\r\n\r\n", 16u32, 1024u64) == .Some(HttpError.BadRequestLine)
+}
+
+test "malformed headers are refused" {
+    assert req_err("GET / HTTP/1.1\r\nNoColon\r\n\r\n", 16u32, 1024u64) == .Some(HttpError.BadHeader)
+    assert req_err("GET / HTTP/1.1\r\n: val\r\n\r\n", 16u32, 1024u64) == .Some(HttpError.BadHeader)
+    assert req_err("GET / HTTP/1.1\r\nX/Bad: 1\r\n\r\n", 16u32, 1024u64) == .Some(HttpError.BadHeader)
+    assert req_err("GET / HTTP/1.1\r\nHost: a\nEvil: b\r\n\r\n", 16u32, 1024u64) == .Some(HttpError.BadHeader)
+    assert req_err("POST / HTTP/1.1\r\nContent-Length: +5\r\n\r\n", 16u32, 1024u64) == .Some(HttpError.BadHeader)
+    assert req_err("POST / HTTP/1.1\r\nContent-Length: \r\n\r\n", 16u32, 1024u64) == .Some(HttpError.BadHeader)
+    assert req_err("GET / HTTP/1.1\r\nA: 1\r\nB: 2\r\n\r\n", 1u32, 1024u64) == .Some(HttpError.BadHeader)
+}
+
+test "a formatted response parses back to the same parts" {
+    assert status_reason(200u16) == "OK"
+    assert status_reason(401u16) == "Unauthorized"
+    assert status_reason(403u16) == "Forbidden"
+    assert status_reason(404u16) == "Not Found"
+    assert status_reason(500u16) == "Internal Server Error"
+    assert status_reason(599u16) == "Error"
+
+    let body: [u8] = "hello marrow"
+    let wire: Vec<u8> = format_response(200u16, "text/plain; charset=utf-8", body)
+    let raw: [u8] = wire.view_of()
+    let resp: ParsedResp = parse_response(raw, 16u32)?
+    let hs: [HeaderSpan] = resp.hdrs.view_of()
+    assert resp.status == 200u16
+    assert span_text(raw, resp.reason) == "OK"
+    assert resp.has_content_len
+    assert resp.content_len == 12u64
+    assert opt_bytes_eq(find_header(raw, hs, "content-type"), "text/plain; charset=utf-8")
+    assert opt_bytes_eq(find_header(raw, hs, "connection"), "close")
+    assert eq_bytes_exact(raw[resp.body_off.to_u64()..raw.len()], body)
+}
+
+test "line breaks in a content type cannot add headers" {
+    let inj_wire: Vec<u8> = format_response(200u16, "text/plain\r\nSet-Cookie: a=1", [])
+    let iraw: [u8] = inj_wire.view_of()
+    let iresp: ParsedResp = parse_response(iraw, 16u32)?
+    assert find_header(iraw, iresp.hdrs.view_of(), "set-cookie").is_none()
+}
+
+test "a response may omit its reason and Content-Length" {
+    let no_cl: [u8] = "HTTP/1.1 204 \r\nX-A:  trimmed \t \r\n\r\n"
+    let nresp: ParsedResp = parse_response(no_cl, 8u32)?
+    assert nresp.status == 204u16
+    assert nresp.reason.len == 0u32
+    assert !nresp.has_content_len
+    assert nresp.content_len == 0u64
+    assert opt_bytes_eq(find_header(no_cl, nresp.hdrs.view_of(), "x-a"), "trimmed")
+
+    let bare_204: [u8] = "HTTP/1.1 204\r\n\r\n"
+    let bresp: ParsedResp = parse_response(bare_204, 8u32)?
+    assert bresp.status == 204u16
+    assert bresp.reason.len == 0u32
+}
+
+test "malformed responses are refused" {
+    assert resp_err("HTTP/1.1 200 OK\r\n", 8u32) == .Some(HttpError.Incomplete)
+    assert resp_err("HTTP/1.1 20 OK\r\n\r\n", 8u32) == .Some(HttpError.BadStatusLine)
+    assert resp_err("HTTP/1.1 2000 OK\r\n\r\n", 8u32) == .Some(HttpError.BadStatusLine)
+    assert resp_err("HTTP/1.1 200OK\r\n\r\n", 8u32) == .Some(HttpError.BadStatusLine)
+    assert resp_err("HTTP/1.1 099 Low\r\n\r\n", 8u32) == .Some(HttpError.BadStatusLine)
+    assert resp_err("HTTP/2.0 200 OK\r\n\r\n", 8u32) == .Some(HttpError.BadStatusLine)
+    assert resp_err("HTTP/1.1 200 OK\r\nBad : hdr\r\n\r\n", 8u32) == .Some(HttpError.SmugglingWhitespace)
+    assert resp_err("HTTP/1.1 200 OK\r\nContent-Length: 1\r\nContent-Length: 2\r\n\r\n", 8u32) == .Some(HttpError.DuplicateContentLength)
+}
+
+test "percent encoding round-trips and leaves unreserved characters alone" {
+    assert percent_encode("abcXYZ019-._~") == "abcXYZ019-._~"
+    assert percent_encode("10,20 hello+world/100%") == "10%2C20%20hello%2Bworld%2F100%25"
+    assert percent_encode("") == ""
+
+    assert percent_decode("10%2C20%2c30")? == "10,20,30"
+    assert percent_decode("hello%20world+plus")? == "hello world+plus"
+    assert percent_decode("caf%C3%A9")? == "café"
+    assert percent_decode("plain")? == "plain"
+    assert percent_decode("")? == ""
+    let enc: str = percent_encode("café: a=b&c=d 100%, [ok]")
+    assert percent_decode(enc)? == "café: a=b&c=d 100%, [ok]"
+}
+
+test "broken percent escapes and invalid UTF-8 are refused" {
+    assert pct_err("%ZZ") == .Some(HttpError.BadPercent)
+    assert pct_err("%2G") == .Some(HttpError.BadPercent)
+    assert pct_err("%2") == .Some(HttpError.BadPercent)
+    assert pct_err("%") == .Some(HttpError.BadPercent)
+    assert pct_err("abc%") == .Some(HttpError.BadPercent)
+    assert pct_err("abc%1") == .Some(HttpError.BadPercent)
+    assert pct_err("%FF") == .Some(HttpError.BadPercent)
+    assert pct_err("%C0%AF") == .Some(HttpError.BadPercent)
+}
+
+test "query lookup decodes keys and values" {
+    assert query_get("stage=final&crop=10%2C20%2C30%2C40&msg=hi%20there", "stage") == .Some("final")
+    assert query_get("stage=final&crop=10%2C20%2C30%2C40&msg=hi%20there", "crop") == .Some("10,20,30,40")
+    assert query_get("stage=final&crop=10%2C20%2C30%2C40&msg=hi%20there", "msg") == .Some("hi there")
+    assert query_get("?a=1&b=", "a") == .Some("1")
+    assert query_get("?a=1&b=", "b") == .Some("")
+    assert query_get("flag&x=2", "flag") == .Some("")
+    assert query_get("a%20b=ok%21", "a b") == .Some("ok!")
+    assert query_get("a=1&a=2", "a") == .Some("1")
+    assert query_get("a=%ZZ", "a") == .None
+    assert query_get("a=1", "missing") == .None
+    assert query_get("", "a") == .None
+}
+
+test "the MIME type follows the last extension of the path" {
+    assert mime_for_ext("index.html") == "text/html; charset=utf-8"
+    assert mime_for_ext("INDEX.HTML") == "text/html; charset=utf-8"
+    assert mime_for_ext("app.js?v=42") == "text/javascript; charset=utf-8"
+    assert mime_for_ext("site.css#top") == "text/css; charset=utf-8"
+    assert mime_for_ext("data.json") == "application/json"
+    assert mime_for_ext("frame.png") == "image/png"
+    assert mime_for_ext("shot.webp") == "image/webp"
+    assert mime_for_ext("icon.svg") == "image/svg+xml"
+    assert mime_for_ext("demo.mp4") == "video/mp4"
+    assert mime_for_ext("bgm.ogg") == "audio/ogg"
+    assert mime_for_ext("sfx.wav") == "audio/wav"
+    assert mime_for_ext("mod.wasm") == "application/wasm"
+    assert mime_for_ext("font.woff2") == "font/woff2"
+    assert mime_for_ext("notes.txt") == "text/plain; charset=utf-8"
+    assert mime_for_ext("feed.xml") == "application/xml"
+    assert mime_for_ext("/dir.html/noext") == "application/octet-stream"
+    assert mime_for_ext("trailing.") == "application/octet-stream"
+    assert mime_for_ext("archive.bin") == "application/octet-stream"
+    assert mime_for_ext("") == "application/octet-stream"
+}
+
+test "base64 matches the RFC 4648 vectors and round-trips binary data" {
+    assert base64_encode("") == ""
+    assert base64_encode("f") == "Zg=="
+    assert base64_encode("fo") == "Zm8="
+    assert base64_encode("foo") == "Zm9v"
+    assert base64_encode("foob") == "Zm9vYg=="
+    assert base64_encode("fooba") == "Zm9vYmE="
+    assert base64_encode("foobar") == "Zm9vYmFy"
+
+    assert base64_decode("")?.len() == 0u64
+    assert eq_bytes_exact(base64_decode("Zg==")?.view_of(), "f")
+    assert eq_bytes_exact(base64_decode("Zm8=")?.view_of(), "fo")
+    assert eq_bytes_exact(base64_decode("Zm9v")?.view_of(), "foo")
+    assert eq_bytes_exact(base64_decode("Zm9vYg==")?.view_of(), "foob")
+    assert eq_bytes_exact(base64_decode("Zm9vYmE=")?.view_of(), "fooba")
+    assert eq_bytes_exact(base64_decode("Zm9vYmFy")?.view_of(), "foobar")
+
+    let seed: u64 = 0x517CC1B727220A95u64
+    let case_i: u64 = 0u64
+    while case_i < 100u64 {
+        let len: u64 = (case_i * 7u64) % 97u64
+        let input: Vec<u8> = Vec.with_capacity<u8>(len)
+        let j: u64 = 0u64
+        while j < len {
+            let r: u64 = xorshift64(mut seed)
+            input.push((r & 255u64).to_u8())
+            j += 1u64
+        }
+        let enc: str = base64_encode(input.view_of())
+        assert (enc.len() & 3u64) == 0u64
+        let dec: Vec<u8> = base64_decode(enc)?
+        assert eq_bytes_exact(dec.view_of(), input.view_of())
+        case_i += 1u64
+    }
+}
+
+test "base64 with a wrong alphabet, length or padding is refused" {
+    assert b64_err("Z") == .Some(HttpError.BadBase64)
+    assert b64_err("Zg") == .Some(HttpError.BadBase64)
+    assert b64_err("Zg=") == .Some(HttpError.BadBase64)
+    assert b64_err("Zg===") == .Some(HttpError.BadBase64)
+    assert b64_err("Zm 9v") == .Some(HttpError.BadBase64)
+    assert b64_err("Zm9\n") == .Some(HttpError.BadBase64)
+    assert b64_err("Zm-v") == .Some(HttpError.BadBase64)
+    assert b64_err("Zm_v") == .Some(HttpError.BadBase64)
+    assert b64_err("====") == .Some(HttpError.BadBase64)
+    assert b64_err("Z===") == .Some(HttpError.BadBase64)
+    assert b64_err("Zg=A") == .Some(HttpError.BadBase64)
+    assert b64_err("Zg==Zm9v") == .Some(HttpError.BadBase64)
+    assert b64_err("Zm8=Zm9v") == .Some(HttpError.BadBase64)
+    assert b64_err("Zh==") == .Some(HttpError.BadBase64)
+    assert b64_err("Zm9=") == .Some(HttpError.BadBase64)
+}
+
+test "RPC frames escape messages and stay parseable JSON" {
+    let raw_ctrl: std.bytes.Bytes = std.bytes.Bytes.new()
+    raw_ctrl.push_str("a\"b\\c")
+    raw_ctrl.push_byte(8u8)
+    raw_ctrl.push_byte(12u8)
+    raw_ctrl.push_byte(10u8)
+    raw_ctrl.push_byte(13u8)
+    raw_ctrl.push_byte(9u8)
+    raw_ctrl.push_byte(1u8)
+    let ctrl_str: str = finish_utf8_unchecked(raw_ctrl)
+    assert json_escape(ctrl_str) == "a\\\"b\\\\c\\b\\f\\n\\r\\t\\u0001"
+
+    let ok_frame: str = rpc_ok_frame("42", "{\"tools\":[\"mc_state\"],\"ok\":true}")
+    let c_ok: std.json.Cursor = std.json.Cursor.new(ok_frame)
+    assert c_ok.field("jsonrpc")?.as_str()? == "2.0"
+    assert c_ok.field("id")?.as_u64()? == 42u64
+    let res: std.json.Cursor = c_ok.field("result")?
+    assert res.field("tools")?.index(0u64)?.as_str()? == "mc_state"
+    assert res.field("ok")?.as_bool()?
+
+    let err_frame: str = rpc_err_frame("\"req-7\"", -32601i32, "Method \"nope\"\nmissing")
+    let c_err: std.json.Cursor = std.json.Cursor.new(err_frame)
+    assert c_err.field("jsonrpc")?.as_str()? == "2.0"
+    assert c_err.field("id")?.as_str()? == "req-7"
+    let err_obj: std.json.Cursor = c_err.field("error")?
+    assert eq_bytes_exact(err_obj.field("code")?.raw()?, "-32601")
+    assert err_obj.field("message")?.as_str()? == "Method \"nope\"\nmissing"
+
+    // Empty raw id defaults to JSON `null`.
+    let null_frame: str = rpc_err_frame("", -32700i32, "Parse error")
+    let cn: std.json.Cursor = std.json.Cursor.new(null_frame)
+    assert eq_bytes_exact(cn.field("id")?.raw()?, "null")
+    assert rpc_ok_frame("", "") == "{\"jsonrpc\":\"2.0\",\"id\":null,\"result\":null}"
+}
+
+test "header lookup and MIME lookup allocate nothing" {
+    let raw: [u8] = "GET /assets/shot.WEBP?v=1 HTTP/1.1\r\nHost: 127.0.0.1:41234\r\nX-Trace-ID: ABC-99\r\nx-trace-id: second\r\n\r\n"
+    let req: ParsedReq = parse_request(raw, 16u32, 0u64)?
+    let hs: [HeaderSpan] = req.hdrs.view_of()
+    assert zero_alloc_hot_paths(raw, hs, "/assets/shot.WEBP?v=1")
+}
+
+priv fn t_build_many_req_headers(count: u32) -> Vec<u8> {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    b.push_str("GET / HTTP/1.1\r\nHost: a\r\n")
+    let i: u32 = 1u32
+    while i < count {
+        b.push_str("X-H-")
+        b.push_u64(i.to_u64())
+        b.push_str(": v\r\n")
+        i += 1u32
+    }
+    b.push_str("\r\n")
+    b.into_vec()
+}
+
+test "Content-Length together with Transfer-Encoding is refused" {
+    assert req_err(
+        "POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 5\r\nTransfer-Encoding: chunked\r\n\r\n",
+        16u32,
+        1024u64,
+    ) == .Some(HttpError.BadHeader)
+    assert req_err(
+        "POST / HTTP/1.1\r\nHost: a\r\ntransfer-encoding: chunked\r\ncontent-length: 0\r\n\r\n",
+        16u32,
+        1024u64,
+    ) == .Some(HttpError.BadHeader)
+    assert req_err(
+        "POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 0\r\nTransfer-Encoding: identity\r\n\r\n",
+        16u32,
+        1024u64,
+    ) == .Some(HttpError.BadHeader)
+
+    assert resp_err(
+        "HTTP/1.1 200 OK\r\nContent-Length: 5\r\nTransfer-Encoding: chunked\r\n\r\n",
+        16u32,
+    ) == .Some(HttpError.BadHeader)
+    assert resp_err(
+        "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Length: 5\r\n\r\n",
+        16u32,
+    ) == .Some(HttpError.BadHeader)
+}
+
+test "Transfer-Encoding must be HTTP/1.1, single, and end in chunked" {
+    assert req_err("POST / HTTP/1.0\r\nTransfer-Encoding: chunked\r\n\r\n", 16u32, 1024u64) == .Some(HttpError.BadHeader)
+    assert resp_err("HTTP/1.0 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n", 16u32) == .Some(HttpError.BadHeader)
+    assert req_err(
+        "POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: gzip\r\nTransfer-Encoding: chunked\r\n\r\n",
+        16u32,
+        1024u64,
+    ) == .Some(HttpError.BadHeader)
+    assert req_err("POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: \r\n\r\n", 16u32, 1024u64) == .Some(HttpError.BadHeader)
+    assert req_err("POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked, gzip\r\n\r\n", 16u32, 1024u64) == .Some(HttpError.BadHeader)
+    assert req_err("POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked, chunked\r\n\r\n", 16u32, 1024u64) == .Some(HttpError.BadHeader)
+    assert req_err("POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: ,chunked\r\n\r\n", 16u32, 1024u64) == .Some(HttpError.BadHeader)
+    let te_ok: ParsedResp = parse_response("HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip, chunked\r\n\r\n", 16u32)?
+    assert te_ok.status == 200u16
+    assert !te_ok.has_content_len
+}
+
+test "Content-Length values that other parsers read differently are refused" {
+    assert req_err(
+        "POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 010\r\nContent-Length: 10\r\n\r\n",
+        16u32,
+        1024u64,
+    ) == .Some(HttpError.DuplicateContentLength)
+    assert req_err(
+        "POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 5, 5\r\n\r\n",
+        16u32,
+        1024u64,
+    ) == .Some(HttpError.BadHeader)
+}
+
+test "a missing, repeated or invalid Host is refused" {
+    assert req_err("GET / HTTP/1.1\r\n\r\n", 16u32, 1024u64) == .Some(HttpError.BadHeader)
+    assert req_err("GET / HTTP/1.1\r\nHost: a\r\nHost: b\r\n\r\n", 16u32, 1024u64) == .Some(HttpError.BadHeader)
+    assert req_err("GET / HTTP/1.1\r\nHost: a\r\nhost: a\r\n\r\n", 16u32, 1024u64) == .Some(HttpError.BadHeader)
+    assert req_err("GET / HTTP/1.0\r\nHost: a\r\nHost: a\r\n\r\n", 16u32, 1024u64) == .Some(HttpError.BadHeader)
+    assert req_err("GET / HTTP/1.1\r\nHost: \r\n\r\n", 16u32, 1024u64) == .Some(HttpError.BadHeader)
+    assert req_err("GET / HTTP/1.1\r\nHost: a b\r\n\r\n", 16u32, 1024u64) == .Some(HttpError.BadHeader)
+    assert req_err("GET / HTTP/1.1\r\nHost: user@a\r\n\r\n", 16u32, 1024u64) == .Some(HttpError.BadHeader)
+    assert req_err("GET / HTTP/1.1\r\nHost: a/path\r\n\r\n", 16u32, 1024u64) == .Some(HttpError.BadHeader)
+    assert req_err("GET / HTTP/1.1\r\nHost: a?q\r\n\r\n", 16u32, 1024u64) == .Some(HttpError.BadHeader)
+    assert req_err("GET / HTTP/1.1\r\nHost: a#f\r\n\r\n", 16u32, 1024u64) == .Some(HttpError.BadHeader)
+    assert req_err("GET / HTTP/1.1\r\nHost: a\\b\r\n\r\n", 16u32, 1024u64) == .Some(HttpError.BadHeader)
+    let ipv6_req: ParsedReq = parse_request("GET / HTTP/1.1\r\nHost: [::1]:8080\r\n\r\n", 16u32, 0u64)?
+    assert opt_bytes_eq(find_header("GET / HTTP/1.1\r\nHost: [::1]:8080\r\n\r\n", ipv6_req.hdrs.view_of(), "host"), "[::1]:8080")
+}
+
+test "a bare CR or LF does not end a line" {
+    assert req_err("GET / HTTP/1.1\rHost: a\r\n\r\n", 16u32, 0u64) == .Some(HttpError.BadRequestLine)
+    assert req_err("GET / HTTP/1.1\r\nHost: a\rEvil: b\r\n\r\n", 16u32, 0u64) == .Some(HttpError.BadHeader)
+    assert req_err("GET / HTTP/1.1\r\nHost: a\r\r\n\r\n", 16u32, 0u64) == .Some(HttpError.BadHeader)
+    assert req_err("GET / HTTP/1.1\r\nHost: a\n\r\n\r\n", 16u32, 0u64) == .Some(HttpError.BadHeader)
+    assert resp_err("HTTP/1.1 200 OK\nX: 1\r\n\r\n", 16u32) == .Some(HttpError.BadStatusLine)
+    assert resp_err("HTTP/1.1 200 OK\r\nX: 1\rY: 2\r\n\r\n", 16u32) == .Some(HttpError.BadHeader)
+}
+
+test "formatting strips bytes that are illegal in each position" {
+    let f_req: Vec<u8> = format_request("PO\r\nST", "/x\x7f\u{00E9}", "a@b.com/p?q#f", "t\x0b\x0c\x7fk", [])
+    let f_raw: [u8] = f_req.view_of()
+    let f_parsed: ParsedReq = parse_request(f_raw, 16u32, 0u64)?
+    assert span_text(f_raw, f_parsed.method) == "POST"
+    assert span_text(f_raw, f_parsed.path) == "/x"
+    assert opt_bytes_eq(find_header(f_raw, f_parsed.hdrs.view_of(), "host"), "ab.compqf")
+    assert opt_bytes_eq(find_header(f_raw, f_parsed.hdrs.view_of(), "authorization"), "Bearer tk")
+    assert opt_bytes_eq(find_header(f_raw, f_parsed.hdrs.view_of(), "content-length"), "0")
+
+    let empty_auth: Vec<u8> = format_request("GET", "/", "example.com", "\r\n\x00\x0b", [])
+    let ea_parsed: ParsedReq = parse_request(empty_auth.view_of(), 16u32, 0u64)?
+    assert find_header(empty_auth.view_of(), ea_parsed.hdrs.view_of(), "authorization").is_none()
+
+    let f_resp: Vec<u8> = format_response(42u16, "\r\n\x0c", [])
+    let fr_parsed: ParsedResp = parse_response(f_resp.view_of(), 16u32)?
+    assert fr_parsed.status == 500u16
+    assert find_header(f_resp.view_of(), fr_parsed.hdrs.view_of(), "content-type").is_none()
+
+    let f_resp2: Vec<u8> = format_response(1234u16, "text/plain\x0b\x7f", [])
+    let fr_parsed2: ParsedResp = parse_response(f_resp2.view_of(), 16u32)?
+    assert fr_parsed2.status == 500u16
+    assert opt_bytes_eq(find_header(f_resp2.view_of(), fr_parsed2.hdrs.view_of(), "content-type"), "text/plain")
+}
+
+test "the header limit counts exactly" {
+    assert req_err("GET / HTTP/1.1\r\nHost: a\r\n\r\n", 0u32, 0u64) == .Some(HttpError.BadHeader)
+    let h64: Vec<u8> = t_build_many_req_headers(64u32)
+    let p64: ParsedReq = parse_request(h64.view_of(), 64u32, 0u64)?
+    assert p64.hdrs.len() == 64u64
+    let h65: Vec<u8> = t_build_many_req_headers(65u32)
+    assert req_err(h65.view_of(), 64u32, 0u64) == .Some(HttpError.BadHeader)
+    let h500: Vec<u8> = t_build_many_req_headers(500u32)
+    assert req_err(h500.view_of(), 100u32, 0u64) == .Some(HttpError.BadHeader)
+    assert resp_err("HTTP/1.1 200 OK\r\nX-1: a\r\n\r\n", 0u32) == .Some(HttpError.BadHeader)
+}
+
+test "responses that forbid a body are sent without one" {
+    let bodyless_codes: [u16; 6] = [100u16, 101u16, 199u16, 204u16, 205u16, 304u16]
+    let i: u64 = 0u64
+    while i < bodyless_codes.len() {
+        let code: u16 = bodyless_codes[i]
+        let with_body: Vec<u8> = format_response(code, "text/plain", "ok")
+        let wb_raw: [u8] = with_body.view_of()
+        let wb_resp: ParsedResp = parse_response(wb_raw, 16u32)?
+        assert wb_resp.status == code
+        assert !wb_resp.has_content_len
+        assert wb_resp.content_len == 0u64
+        assert find_header(wb_raw, wb_resp.hdrs.view_of(), "content-length").is_none()
+        assert opt_bytes_eq(find_header(wb_raw, wb_resp.hdrs.view_of(), "content-type"), "text/plain")
+        assert opt_bytes_eq(find_header(wb_raw, wb_resp.hdrs.view_of(), "connection"), "close")
+        assert wb_resp.body_off.to_u64() == wb_raw.len()
+
+        let empty_body: Vec<u8> = format_response(code, "", [])
+        let eb_raw: [u8] = empty_body.view_of()
+        let eb_resp: ParsedResp = parse_response(eb_raw, 16u32)?
+        assert eb_resp.status == code
+        assert !eb_resp.has_content_len
+        assert find_header(eb_raw, eb_resp.hdrs.view_of(), "content-length").is_none()
+        assert eb_resp.body_off.to_u64() == eb_raw.len()
+        i += 1u64
+    }
+
+    assert eq_bytes_exact(
+        format_response(204u16, "text/plain", "ok").view_of(),
+        "HTTP/1.1 204 No Content\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\n"
+    )
+    assert eq_bytes_exact(
+        format_response(204u16, "", []).view_of(),
+        "HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n"
+    )
+    assert eq_bytes_exact(
+        format_response(205u16, "text/plain", "x").view_of(),
+        "HTTP/1.1 205 Reset Content\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\n"
+    )
+    assert eq_bytes_exact(
+        format_response(205u16, "", []).view_of(),
+        "HTTP/1.1 205 Reset Content\r\nConnection: close\r\n\r\n"
+    )
+    assert eq_bytes_exact(
+        format_response(304u16, "", "stale").view_of(),
+        "HTTP/1.1 304 Not Modified\r\nConnection: close\r\n\r\n"
+    )
+    assert eq_bytes_exact(
+        format_response(100u16, "", "ignored").view_of(),
+        "HTTP/1.1 100 Continue\r\nConnection: close\r\n\r\n"
+    )
+
+    // Non-bodyless responses keep Content-Length and body, including empty 200.
+    assert eq_bytes_exact(
+        format_response(200u16, "", []).view_of(),
+        "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+    )
+}
+
+test "status codes outside 100 to 599 are refused, and sent as 500" {
+    let r100: ParsedResp = parse_response("HTTP/1.1 100 Continue\r\n\r\n", 8u32)?
+    assert r100.status == 100u16
+    let r599_wire: Vec<u8> = format_response(599u16, "text/plain", "ok")
+    let r599: ParsedResp = parse_response(r599_wire.view_of(), 8u32)?
+    assert r599.status == 599u16
+    assert r599.has_content_len
+    assert r599.content_len == 2u64
+
+    // Status codes outside 100..=599 are rejected by parse_response and mapped to 500 by format_response.
+    assert resp_err("HTTP/1.1 000 Zero\r\n\r\n", 8u32) == .Some(HttpError.BadStatusLine)
+    assert resp_err("HTTP/1.1 099 Low\r\n\r\n", 8u32) == .Some(HttpError.BadStatusLine)
+    assert resp_err("HTTP/1.1 600 High\r\n\r\n", 8u32) == .Some(HttpError.BadStatusLine)
+    assert resp_err("HTTP/1.1 600\r\n\r\n", 8u32) == .Some(HttpError.BadStatusLine)
+    assert resp_err("HTTP/1.1 601 High\r\n\r\n", 8u32) == .Some(HttpError.BadStatusLine)
+    assert resp_err("HTTP/1.1 999 Max\r\n\r\n", 8u32) == .Some(HttpError.BadStatusLine)
+
+    let bad_codes: [u16; 7] = [0u16, 42u16, 99u16, 600u16, 601u16, 999u16, 65535u16]
+    let i: u64 = 0u64
+    while i < bad_codes.len() {
+        let wire: Vec<u8> = format_response(bad_codes[i], "text/plain", "err")
+        let raw: [u8] = wire.view_of()
+        let parsed: ParsedResp = parse_response(raw, 8u32)?
+        assert parsed.status == 500u16
+        assert parsed.has_content_len
+        assert parsed.content_len == 3u64
+        assert eq_bytes_exact(raw[parsed.body_off.to_u64()..raw.len()], "err")
+        i += 1u64
+    }
+}
