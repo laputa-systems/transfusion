@@ -25,6 +25,15 @@ Target slice: the re-anchored frontier's `outcome/passed-to-failed` rows
 No implicit downloads; all commands ran offline against the verified store and
 shared cache.
 
+`origin/main` moved ahead during this lane (base `41319c2` is 10 commits behind
+`93e50957`, including the Blood v0.0.22 toolchain pin promotion, frontier-names
+and frontier-types merges, and the protected-baseline ratchet to 610). A trial
+merge of `origin/main` produced a content conflict in
+`apps/bxsh/src/checker.blood` and would replace the pinned toolchain/baseline;
+the merge was aborted so this lane stays on its pinned toolchain and the
+requested 486 protected baseline. The branch is pushed unmerged on top of
+`41319c2` for the coordinator to rebase/merge after the pin moves.
+
 ## Files changed
 
 - `apps/bxsh/src/ir.blood` — new opcodes with independent verifier rules:
