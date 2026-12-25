@@ -1,12 +1,14 @@
 # Compatibility frontier — measured baselines (macOS arm64)
 
-This directory holds five ratcheted baselines over the same frozen native
+This directory holds six ratcheted baselines over the same frozen native
 reference (1,235 files, 17,829 test bodies): the initial baseline at `main`
 `5a64d1b` (runs 1–2), the refreshed baseline at `main` `016a178` after X10
 slice 1 (runs 3–4), the first nonzero protected baseline at `main` `ec9f20c`
 after the ambient `cpu.count()` vertical slice (runs 5–6), the X10
-integration baseline at `main` `81908d8` (runs 7–8, protected 8), and the
-post-merge baseline at `main` `3f40962` (runs 9–10, protected 149).
+integration baseline at `main` `81908d8` (runs 7–8, protected 8), the
+post-merge baseline at `main` `3f40962` (runs 9–10, protected 149; later
+found vacuous, see below), and the real-execution re-anchor at `main`
+`48edd20` (runs 11–12, protected 486).
 
 Ticket: TRF-42 (P1). Harness: [`scripts/frontier.py`](../../scripts/frontier.py)
 (merged in `ce1984b`). Frozen reference: `apps/bxsh/compat/reference/native`
@@ -361,6 +363,100 @@ By reference root:
 | `bench/codemode/harness_xsh/tests` | 74 | 0 | 74 | 0 |
 | `formal/tests/scripts` | 45 | 0 | 45 | 0 |
 
+## Real-execution re-anchor — `main` `48edd20` (runs 11–12)
+
+**Correction of the runs 9–10 baseline.** The 149 protected outcomes recorded
+at `ffead90` (runs 9–10) were inflated by vacuous passes. At `3f40962`/
+`8dc778c`, `Lower.stmt` had no `NK_FOR` branch and `Lower.expr` had no
+standard-module-call lowering, so a top-level `for` loop, `test.expect(...)`
+and `test.run_script(...)` lowered to unit constants and their assertions
+never ran: a probe `for x in [1,2] { assert false }` reported `ok` on main's
+`xsht` but FAILED on the pinned Rust reference. 134 of the 149 protected
+tests wrap their assertions in such a top-level loop and therefore passed
+without executing. That is a silent skip, which this campaign's rules forbid
+(no unsupported-as-pass); those outcomes were not real compatibility.
+
+PR #36 (TRF-23, `48edd20`) implements real `for`/`range`/nested `test.*`
+execution and widening of the xsht runner host capabilities; with real
+execution the vacuous passes disappear. As agreed with the Chief of Staff,
+the baseline was **deliberately re-anchored** on `48edd20` from two
+agreeing complete runs with the old `baseline.json` removed (a fresh
+ratchet: every matched row becomes protected; no protected regression was
+accepted against the inflated set). The old baseline (sha256
+`f0c60852cc82448c512d4ed0b7bcd7088daabdfc49509801a1a3881157ed0076`) and its
+149-id protected list are preserved for the record at
+[`baseline-vacuous-149.json`](baseline-vacuous-149.json); of those 149 ids,
+49 still genuinely match and 100 now differ/refuse under real execution.
+
+Candidate pair rebuilt from `48edd20`:
+
+- `xsh`  `4f36bda7174d618cee5d1a0eda3cc688e7e26c0906fb8aba51bc06f4334379f0` (1,013,264 B)
+- `xsht` `8e9fd812d84da788b38caece8dd65f6684f10a541930ce1330e57abfc0e92c48` (1,529,425 B)
+
+Both runs are complete bounded sweeps (`--jobs 2 --timeout 10 --memory-mb 512`):
+
+| run | elapsed s | scope | matched | refused | differ | problems | run.json |
+|---|---|---|---|---|---|---|---|
+| 11 | 509.7 | 1,235 files / 17,829 tests (complete, full scope) | 486 | 14,266 | 3,077 | none | [`run-11/run.json`](run-11/run.json) |
+| 12 | 594.4 | 1,235 files / 17,829 tests (complete, full scope) | 486 | 14,266 | 3,077 | none | [`run-12/run.json`](run-12/run.json) |
+
+Runs 11 and 12 agree on `counts`, `first_cause`, and `matched_sha256`
+(`9d10d1251b76cc6380084729d229206bd52b40ea0508fcd678f25eb420e7896d`); their
+`frontier.tsv` files differ only in free-text `detail` wording on a few
+non-matching rows (`rows` sha256 `29d79b86…` vs `ffb917c9…`), and the
+ratchet checks the matched-outcome map (which agrees) rather than the row
+text. `python3 scripts/frontier.py ratchet --run receipts/frontier/run-11/run.json
+--run receipts/frontier/run-12/run.json` (with no pre-existing baseline)
+wrote `apps/bxsh/compat/frontier/{baseline.json,passing.txt,frontier.tsv.gz,summary.json}`:
+
+- **matched 486 / 17,829, protected outcomes: 486** (469 `passed` + 17
+  `failed` whose failing outcome matches the frozen native reference;
+  `passing.txt` lists all 486 ids)
+- refused 14,266, differ 3,077
+- `python3 scripts/frontier.py verify` → `verify: ok`, protected 486
+
+First-cause distribution (non-matching rows):
+
+| first cause | tests | share |
+|---|---|---|
+| `refused/check.unknown-type` | 5,749 | 32.2% |
+| `outcome/passed-to-failed` | 3,001 | 16.8% |
+| `refused/check.argument-name` | 1,845 | 10.3% |
+| `refused/check.unresolved-name` | 1,712 | 9.6% |
+| `refused/check.type-mismatch` | 1,681 | 9.4% |
+| `refused/check.unresolved-call` | 1,109 | 6.2% |
+| `refused/check.display-conversion` | 1,046 | 5.9% |
+| `refused/check.unknown-method` | 292 | 1.6% |
+| `refused/check.membership-type` | 220 | 1.2% |
+| `refused/check.slice-type` | 155 | 0.9% |
+| `refused/check.duplicate-name` | 105 | 0.6% |
+| `refused/check.for-source` | 91 | 0.5% |
+| `refused/check.unknown-variant` | 84 | 0.5% |
+| `outcome/skipped-to-failed` | 71 | 0.4% |
+| `refused/check.index-type` | 35 | 0.2% |
+| `refused/check.unknown-module-api` | 35 | 0.2% |
+| `refused/parse.unexpected-token` | 32 | 0.2% |
+| `refused/verify.invalid-ir` | 25 | 0.1% |
+| `refused/check.unknown-field` | 23 | 0.1% |
+| `refused/check.not-callable` | 16 | 0.1% |
+| `refused/check.require-target` | 11 | <0.1% |
+| `error/memory-limit`, `error/trap-integer_overflow`, `signaled/signal-15`, `outcome/skipped-to-passed` | 2 / 1 / 1 / 1 | <0.1% |
+| `match` | 486 | 2.7% |
+
+By reference root:
+
+| root | tests | matched | refused | differ |
+|---|---|---|---|---|
+| `core/tests` | 10,374 | 15 | 9,577 | 782 |
+| `tests/xsh` | 6,032 | 470 | 3,335 | 2,227 |
+| `dev/tests` | 1,216 | 0 | 1,209 | 7 |
+| `showcase/tests` | 88 | 1 | 26 | 61 |
+| `bench/codemode/harness_xsh/tests` | 74 | 0 | 74 | 0 |
+| `formal/tests/scripts` | 45 | 0 | 45 | 0 |
+
+The new protected set is what real execution actually matches today (469
+passed and 17 expected-failure tests); future ratchets must preserve it.
+
 ## Negative controls
 
 [`selftest.json`](selftest.json) records `python3 scripts/frontier.py self-test`
@@ -386,8 +482,10 @@ python3 scripts/frontier.py ratchet \
 # python3 scripts/frontier.py ratchet --run receipts/frontier/run-5/run.json --run receipts/frontier/run-6/run.json
 # or, for the X10 integration baseline:
 # python3 scripts/frontier.py ratchet --run receipts/frontier/run-7/run.json --run receipts/frontier/run-8/run.json
-# or, for the post-merge baseline:
+# or, for the post-merge baseline (vacuous 149; see re-anchor below):
 # python3 scripts/frontier.py ratchet --run receipts/frontier/run-9/run.json --run receipts/frontier/run-10/run.json
+# or, for the real-execution re-anchor:
+# python3 scripts/frontier.py ratchet --run receipts/frontier/run-11/run.json --run receipts/frontier/run-12/run.json
 python3 scripts/frontier.py verify
 ```
 
