@@ -1,0 +1,552 @@
+/// CI-filter table and glob subset for Transfusion `formats`: `@groups NAME...` plus
+/// `PATTERN GROUPS` rules, glob matching where only `*` is special and crosses `/`,
+/// first-match group selection, touched-group accumulation and the report lines.
+///
+/// Behaviour is pinned to the unchanged Buildlib `ci_filter.xsh` fixture (sha256
+/// `c7491b85…`) and the XSH oracle probes recorded in `receipts/TRF-13/README.md`.
+/// Pure Blood, no capabilities.
+namespace formats
+
+/// Why a table could not be read. Every variant names the 1-based line where it was found,
+/// except `NoGroups`, which is reported after all lines are read.
+@derive(Eq, Show)
+pub enum TableError {
+    NoGroups,
+    GroupsAfterRules(i64),
+    BadGroups(i64),
+    BadRule(i64, str),
+    UnsupportedGlob(i64, str),
+    UndeclaredGroup(i64, str),
+}
+
+/// What a matching rule does to the groups.
+@derive(Eq, Show)
+pub enum Effect {
+    EveryGroup,
+    NoGroup,
+    NamedGroups(Vec<str>),
+}
+
+/// A path pattern and its effect, in file order.
+@derive(Eq, Show)
+pub struct Rule {
+    pub pattern: str
+    pub effect: Effect
+}
+
+/// The declared groups and the rules, in file order.
+@derive(Eq, Show)
+pub struct Table {
+    pub groups: Vec<str>
+    pub rules: Vec<Rule>
+}
+
+priv fn table_scalar_at(s: str, at: u64) -> (u32, u64) {
+    let bytes: [u8] = s
+    match unicode.decode_scalar(bytes, at) {
+        .Ok(pair) => pair,
+        .Err(_) => (0xFFFDu32, 1u64),
+    }
+}
+
+/// XSH `Str.lines()`: split at each `\n`, drop one `\r` directly before a `\n` (never a
+/// lone trailing `\r`), and emit no line after a final `\n`.
+priv fn table_lines(text: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new<str>()
+    let n: u64 = text.len()
+    if n == 0u64 {
+        return out
+    }
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        if text.byte(i) == 10u8 {
+            let end: u64 = i
+            let cut: u64 = if end > start && text.byte(end - 1u64) == 13u8 { end - 1u64 } else { end }
+            out.push(text[start..cut].clone())
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    if start < n {
+        out.push(text[start..n].clone())
+    }
+    out
+}
+
+/// XSH `Str.split("#")[0]`: the text before the first `#`.
+priv fn table_strip_hash(line: str) -> str {
+    let bytes: [u8] = line
+    let i: u64 = 0u64
+    while i < bytes.len() {
+        if bytes[i] == 35u8 {
+            return line[0..i].clone()
+        }
+        i += 1u64
+    }
+    line.clone()
+}
+
+/// XSH `Str.fields()`: runs of Unicode whitespace separate words; empty runs are dropped.
+priv fn table_fields(text: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new<str>()
+    let n: u64 = text.len()
+    let i: u64 = 0u64
+    while i < n {
+        while i < n {
+            let (cp, w) = table_scalar_at(text, i)
+            if unicode.is_whitespace_scalar(cp) {
+                i += w
+            } else {
+                break
+            }
+        }
+        if i >= n {
+            break
+        }
+        let start: u64 = i
+        while i < n {
+            let (cp, w) = table_scalar_at(text, i)
+            if unicode.is_whitespace_scalar(cp) {
+                break
+            }
+            i += w
+        }
+        out.push(text[start..i].clone())
+    }
+    out
+}
+
+/// `GROUP_NAME` from the fixture: `^[A-Za-z0-9_-]+$`.
+priv fn table_valid_group_name(name: str) -> bool {
+    let bytes: [u8] = name
+    if bytes.len() == 0u64 {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < bytes.len() {
+        let b: u8 = bytes[i]
+        let ok: bool = (b >= 65u8 && b <= 90u8)
+            || (b >= 97u8 && b <= 122u8)
+            || (b >= 48u8 && b <= 57u8)
+            || b == 45u8
+            || b == 95u8
+        if !ok {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn table_group_in(groups: Vec<str>, name: str) -> bool {
+    let i: u64 = 0u64
+    while i < groups.len() {
+        if groups[i] == name {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn table_effect_of(word: str, groups: Vec<str>, line: i64) -> Result<Effect, TableError> {
+    if word == "*" {
+        return .Ok(.EveryGroup)
+    }
+    if word == "-" {
+        return .Ok(.NoGroup)
+    }
+    let named: Vec<str> = std.text.split(word, ",")
+    let i: u64 = 0u64
+    while i < named.len() {
+        if !table_group_in(groups, named[i]) {
+            return .Err(.UndeclaredGroup(line, named[i].clone()))
+        }
+        i += 1u64
+    }
+    .Ok(.NamedGroups(named))
+}
+
+/// Reads the table: `@groups NAME...` once before the rules, then one `PATTERN GROUPS`
+/// rule per line, where GROUPS is `*`, `-` or a comma-separated list. `#` starts a comment.
+pub fn parse_table(text: str) -> Result<Table, TableError> {
+    let lines: Vec<str> = table_lines(text)
+    let groups: Vec<str> = Vec.new<str>()
+    let rules: Vec<Rule> = Vec.new<Rule>()
+    let line: i64 = 0i64
+    let i: u64 = 0u64
+    while i < lines.len() {
+        line += 1i64
+        let stripped: str = table_strip_hash(lines[i])
+        let words: Vec<str> = table_fields(stripped)
+        if words.len() == 0u64 {
+            i += 1u64
+            continue
+        }
+        if words[0] == "@groups" {
+            if groups.len() != 0u64 || words.len() == 1u64 {
+                return .Err(.BadGroups(line))
+            }
+            let j: u64 = 1u64
+            while j < words.len() {
+                if !table_valid_group_name(words[j]) || words[j] == "groups" {
+                    return .Err(.BadGroups(line))
+                }
+                j += 1u64
+            }
+            groups = words.slice(1u64, words.len())
+            i += 1u64
+            continue
+        }
+        if groups.len() == 0u64 {
+            return .Err(.GroupsAfterRules(line))
+        }
+        if words.len() != 2u64 {
+            let joined: str = std.text.join(words.clone(), " ")
+            return .Err(.BadRule(line, joined))
+        }
+        if std.text.contains(words[0], "?") || std.text.contains(words[0], "[") {
+            return .Err(.UnsupportedGlob(line, words[0].clone()))
+        }
+        let eff: Effect = table_effect_of(words[1], groups, line)?
+        rules.push(Rule { pattern: words[0].clone(), effect: eff })
+        i += 1u64
+    }
+    if groups.len() == 0u64 {
+        return .Err(.NoGroups)
+    }
+    .Ok(Table { groups: groups, rules: rules })
+}
+
+/// Whether `path` matches `pattern`, where each `*` stands for any run of characters,
+/// `/` included. Every other byte is literal.
+pub fn glob_matches(pattern: str, path: str) -> bool {
+    let pieces: Vec<str> = std.text.split(pattern, "*")
+    if pieces.len() == 1u64 {
+        return path == pattern
+    }
+    let first: str = pieces[0].clone()
+    let last: str = pieces[pieces.len() - 1u64].clone()
+    if !std.text.starts_with(path, first) || !std.text.ends_with(path, last) {
+        return false
+    }
+    let end: u64 = path.len() - last.len()
+    let at: u64 = first.len()
+    if end < at {
+        return false
+    }
+    let i: u64 = 1u64
+    while i + 1u64 < pieces.len() {
+        let middle: str = pieces[i].clone()
+        let found: u64 = match std.text.find_sub_in(path, at, path.len(), middle) {
+            .Some(x) => x,
+            .None => return false,
+        }
+        at = found + middle.len()
+        if at > end {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+/// The groups one path touches: those of the first rule that matches it, and every group
+/// when no rule names it.
+pub fn groups_of(table: Table, path: str) -> Vec<str> {
+    let i: u64 = 0u64
+    while i < table.rules.len() {
+        let rule = table.rules[i]
+        if glob_matches(rule.pattern, path) {
+            return match rule.effect {
+                .EveryGroup => table.groups.clone(),
+                .NoGroup => Vec.new<str>(),
+                .NamedGroups(named) => named.clone(),
+            }
+        }
+        i += 1u64
+    }
+    table.groups.clone()
+}
+
+/// The groups some path touches, in the table's order.
+pub fn touched(table: Table, paths: Vec<str>) -> Vec<str> {
+    let hit: Vec<str> = Vec.new<str>()
+    let i: u64 = 0u64
+    while i < paths.len() {
+        let gs: Vec<str> = groups_of(table, paths[i])
+        let j: u64 = 0u64
+        while j < gs.len() {
+            if !table_group_in(hit, gs[j]) {
+                hit.push(gs[j].clone())
+            }
+            j += 1u64
+        }
+        i += 1u64
+    }
+    let out: Vec<str> = Vec.new<str>()
+    let k: u64 = 0u64
+    while k < table.groups.len() {
+        if table_group_in(hit, table.groups[k]) {
+            out.push(table.groups[k].clone())
+        }
+        k += 1u64
+    }
+    out
+}
+
+priv fn table_flag(on: bool) -> str {
+    if on { "true" } else { "false" }
+}
+
+/// One `GROUP=true|false` line per declared group, then `groups=` and the same flags as a
+/// JSON object.
+pub fn report(table: Table, hit: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = Vec.new<str>()
+    let object: str = std.text.with_capacity(32u64)
+    std.text.push(mut object, "{")
+    let i: u64 = 0u64
+    while i < table.groups.len() {
+        let group: str = table.groups[i].clone()
+        let on: bool = table_group_in(hit, group)
+        let flag: str = table_flag(on)
+        let line: str = std.text.with_capacity(group.len() + 6u64)
+        std.text.push(mut line, group)
+        std.text.push(mut line, "=")
+        std.text.push(mut line, flag)
+        out.push(line)
+        if i > 0u64 {
+            std.text.push(mut object, ",")
+        }
+        std.text.push(mut object, "\"")
+        std.text.push(mut object, group)
+        std.text.push(mut object, "\":")
+        std.text.push(mut object, flag)
+        i += 1u64
+    }
+    std.text.push(mut object, "}")
+    let tail: str = std.text.with_capacity(8u64 + object.len())
+    std.text.push(mut tail, "groups=")
+    std.text.push(mut tail, object)
+    out.push(tail)
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Seeded tests: fixture-known answers plus negative controls for every error variant.
+
+priv fn table_of(text: str) -> Table {
+    match parse_table(text) {
+        .Ok(t) => t,
+        .Err(_) => {
+            assert false
+            return Table { groups: Vec.new<str>(), rules: Vec.new<Rule>() }
+        }
+    }
+}
+
+test "table glob matching is byte exact and star crosses slash" {
+    assert glob_matches("TODO.md", "TODO.md")
+    assert !glob_matches("TODO.md", "docs/TODO.md")
+    assert glob_matches("docs/rfc/*.md", "docs/rfc/a.md")
+    assert glob_matches("docs/rfc/*.md", "docs/rfc/sub/a.md")
+    assert !glob_matches("docs/rfc/*.md", "docs/rfc/a.mdx")
+    assert !glob_matches("docs/rfc/*.md", "docs/rfcs/a.md")
+    assert !glob_matches("docs/rfc/*.md", "docs/rfc/.md.x")
+    assert glob_matches("*", "")
+    assert glob_matches("*", "any/path")
+    assert glob_matches("a*b*c", "abc")
+    assert glob_matches("a*b*c", "aXbYc")
+    assert glob_matches("a*b*c", "abbc")
+    assert !glob_matches("a*b*c", "ab")
+    assert !glob_matches("a*b*c", "acb")
+    assert !glob_matches("ab*ba", "aba")
+    assert glob_matches("ab*ba", "abba")
+    assert glob_matches(".github/**", ".github/workflows/ci.yml")
+    assert !glob_matches(".github/**", "xgithub/a")
+    assert glob_matches("*/Cargo.toml", "crates/a/Cargo.toml")
+    assert glob_matches("a.b", "a.b")
+    assert !glob_matches("a.b", "aXb")
+    assert glob_matches("", "")
+    assert !glob_matches("", "a")
+    assert !glob_matches("?", "a")
+    assert !glob_matches("a?c", "abc")
+    assert glob_matches("ci/**", "ci/a/b")
+    assert glob_matches("src/*", "src/")
+    assert glob_matches("**", "")
+    assert glob_matches("a**b", "axxb")
+    assert glob_matches("*.yml", "dir/ci.yml")
+    assert !glob_matches("*b", "ba")
+    assert !glob_matches("a*c", "a")
+    assert glob_matches("a*c", "ac")
+}
+
+test "table parses the example table and reports groups" {
+    let example = "# header comment\n\n@groups code\n\n.github/** *\nTODO.md -\ndocs/*.md -\n"
+    let t = table_of(example)
+    assert t.groups.len() == 1u64 && t.groups[0] == "code"
+    assert t.rules.len() == 3u64
+    assert t.rules[0].pattern == ".github/**"
+    match t.rules[0].effect {
+        .EveryGroup => {}
+        _ => assert false,
+    }
+    match t.rules[1].effect {
+        .NoGroup => {}
+        _ => assert false,
+    }
+    assert groups_of(t, ".github/workflows/ci.yml") == ["code"]
+    assert groups_of(t, "TODO.md") == Vec.new<str>()
+    assert groups_of(t, "docs/x.md").len() == 0u64
+    assert groups_of(t, "src/lib.rs") == ["code"]
+    assert touched(t, ["TODO.md", "docs/x.md"]) == Vec.new<str>()
+    assert touched(t, ["TODO.md", "src/lib.rs", ".github/x"]) == ["code"]
+    assert report(t, ["code"]) == ["code=true", "groups={\"code\":true}"]
+    assert report(t, []) == ["code=false", "groups={\"code\":false}"]
+}
+
+test "table two groups first match wins and order is table order" {
+    let text = "  @groups app site\n  app/* app   # comment\n  site/* site\n  notes/keep.md app,site\n  notes/* -\n  "
+    let t = table_of(text)
+    assert t.groups == ["app", "site"]
+    assert t.rules.len() == 4u64
+    assert groups_of(t, "app/a") == ["app"]
+    assert groups_of(t, "site/a") == ["site"]
+    assert groups_of(t, "notes/other.md").len() == 0u64
+    assert groups_of(t, "notes/keep.md") == ["app", "site"]
+    assert groups_of(t, "other") == ["app", "site"]
+    assert groups_of(t, "app/site") == ["app"]
+    assert touched(t, ["app/a", "site/b"]) == ["app", "site"]
+    assert touched(t, ["site/b", "app/a"]) == ["app", "site"]
+    assert touched(t, ["notes/keep.md", "site/b", "app/a"]) == ["app", "site"]
+    assert touched(t, ["other", "app/a"]) == ["app", "site"]
+    assert touched(t, []).len() == 0u64
+    assert report(t, ["site"]) == ["app=false", "site=true", "groups={\"app\":false,\"site\":true}"]
+    assert report(t, t.groups) == ["app=true", "site=true", "groups={\"app\":true,\"site\":true}"]
+}
+
+test "table accepts whitespace comments unicode fields and last line dash" {
+    let no_newline = "@groups a b\nsrc/a a # comment\nsrc/b -\n*.md\t-"
+    let t = table_of(no_newline)
+    assert t.groups == ["a", "b"]
+    assert t.rules.len() == 3u64
+    assert groups_of(t, "src/b") == Vec.new<str>()
+    assert groups_of(t, "x.md").len() == 0u64
+    assert groups_of(t, "x.rs") == ["a", "b"]
+    let crlf = "@groups a\tb\r\nsrc/a a\r\nsrc/b - \r\n"
+    let c = table_of(crlf)
+    assert c.groups == ["a", "b"]
+    assert groups_of(c, "src/b").len() == 0u64
+    let unicode_ws = "@groups a\u{a0}b\nsrc/x\u{3000}a\n"
+    let u = table_of(unicode_ws)
+    assert u.groups == ["a", "b"]
+    assert groups_of(u, "src/x") == ["a"]
+    assert groups_of(u, "other") == ["a", "b"]
+    let only_groups = table_of("@groups a-b_1 X\n")
+    assert only_groups.groups == ["a-b_1", "X"]
+    assert only_groups.rules.len() == 0u64
+    assert groups_of(only_groups, "anything") == ["a-b_1", "X"]
+}
+
+test "table rejects missing or malformed groups with NoGroups BadGroups GroupsAfterRules" {
+    match parse_table("") {
+        .Err(.NoGroups) => {}
+        _ => assert false,
+    }
+    match parse_table("# only comments\n\n") {
+        .Err(.NoGroups) => {}
+        _ => assert false,
+    }
+    match parse_table("x/* a\n") {
+        .Err(.GroupsAfterRules(1i64)) => {}
+        _ => assert false,
+    }
+    match parse_table("# comment\n\nx/* a\n") {
+        .Err(.GroupsAfterRules(3i64)) => {}
+        _ => assert false,
+    }
+    match parse_table("@groups\n") {
+        .Err(.BadGroups(1i64)) => {}
+        _ => assert false,
+    }
+    match parse_table("@groups a\n@groups b\n") {
+        .Err(.BadGroups(2i64)) => {}
+        _ => assert false,
+    }
+    match parse_table("@groups a\nx/* a\n@groups b\n") {
+        .Err(.BadGroups(3i64)) => {}
+        _ => assert false,
+    }
+    match parse_table("@groups groups a\n") {
+        .Err(.BadGroups(1i64)) => {}
+        _ => assert false,
+    }
+    match parse_table("@groups @groups\n") {
+        .Err(.BadGroups(1i64)) => {}
+        _ => assert false,
+    }
+    match parse_table("@groups a=b\n") {
+        .Err(.BadGroups(1i64)) => {}
+        _ => assert false,
+    }
+    match parse_table("@groups a.b\n") {
+        .Err(.BadGroups(1i64)) => {}
+        _ => assert false,
+    }
+    match parse_table("@groups é\n") {
+        .Err(.BadGroups(1i64)) => {}
+        _ => assert false,
+    }
+}
+
+test "table rejects malformed rules unsupported globs and undeclared groups" {
+    match parse_table("@groups a\nsrc/a\n") {
+        .Err(.BadRule(2i64, text)) => assert text == "src/a",
+        _ => assert false,
+    }
+    match parse_table("@groups a\nsrc/a b c\n") {
+        .Err(.BadRule(2i64, text)) => assert text == "src/a b c",
+        _ => assert false,
+    }
+    match parse_table("@groups a\n  src/a   b\tc  # note\n") {
+        .Err(.BadRule(2i64, text)) => assert text == "src/a b c",
+        _ => assert false,
+    }
+    match parse_table("@groups a\nrule#with#hash a\n") {
+        .Err(.BadRule(2i64, text)) => assert text == "rule",
+        _ => assert false,
+    }
+    match parse_table("@groups a\nsrc/? *\n") {
+        .Err(.UnsupportedGlob(2i64, pattern)) => assert pattern == "src/?",
+        _ => assert false,
+    }
+    match parse_table("@groups a\nsrc/[ab] *\n") {
+        .Err(.UnsupportedGlob(2i64, pattern)) => assert pattern == "src/[ab]",
+        _ => assert false,
+    }
+    match parse_table("@groups a\nsrc/?\n") {
+        .Err(.BadRule(2i64, text)) => assert text == "src/?",
+        _ => assert false,
+    }
+    match parse_table("@groups a\nsrc/a b\n") {
+        .Err(.UndeclaredGroup(2i64, group)) => assert group == "b",
+        _ => assert false,
+    }
+    match parse_table("@groups a\nsrc/a a,b\n") {
+        .Err(.UndeclaredGroup(2i64, group)) => assert group == "b",
+        _ => assert false,
+    }
+    match parse_table("@groups a\nsrc/a -,-\n") {
+        .Err(.UndeclaredGroup(2i64, group)) => assert group == "-",
+        _ => assert false,
+    }
+    match parse_table("@groups a\nsrc/a a,\n") {
+        .Err(.UndeclaredGroup(2i64, group)) => assert group == "",
+        _ => assert false,
+    }
+    match parse_table("@groups a\n@groupsx b\n") {
+        .Err(.UndeclaredGroup(2i64, group)) => assert group == "b",
+        _ => assert false,
+    }
+}

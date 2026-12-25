@@ -1,0 +1,1322 @@
+/// Bounded INI helper for Transfusion `formats`: the pinned reference `ini.decode` and
+/// `ini.encode` observable subset (globals and one section level, `=`/`:` delimiters,
+/// `;`/`#` comments, quoted values, indented continuations, duplicate-key rejection).
+///
+/// Behaviour is pinned to the XSH oracle probes recorded in `receipts/TRF-13/README.md`.
+/// Pure Blood, no capabilities.
+namespace formats
+
+/// The class of an INI failure. Decode failures carry 1-based line/column and byte offset;
+/// encode failures are `UnsupportedValue` with zero coordinates.
+@derive(Copy, Eq, Show)
+pub enum IniErrorKind {
+    Syntax,
+    DuplicateKey,
+    UnsupportedValue,
+}
+
+@derive(Eq, Show)
+pub struct IniError {
+    pub kind: IniErrorKind
+    pub message: str
+    pub line: u64
+    pub column: u64
+    pub offset: u64
+}
+
+@derive(Eq, Show)
+pub enum IniValue {
+    Str(str),
+    Section(Vec<IniEntry>),
+}
+
+@derive(Eq, Show)
+pub struct IniEntry {
+    pub key: str
+    pub value: IniValue
+}
+
+@derive(Eq, Show)
+pub struct IniDocument {
+    pub entries: Vec<IniEntry>
+}
+
+pub fn IniDocument.get(doc: IniDocument, key: str) -> Option<IniValue> {
+    let i: u64 = 0u64
+    while i < doc.entries.len() {
+        if doc.entries[i].key == key {
+            return .Some(doc.entries[i].value.clone())
+        }
+        i += 1u64
+    }
+    .None
+}
+
+pub fn IniValue.as_str(value: IniValue) -> Option<str> {
+    match value {
+        .Str(s) => .Some(s.clone()),
+        _ => .None,
+    }
+}
+
+pub fn IniValue.section_entries(value: IniValue) -> Option<Vec<IniEntry>> {
+    match value {
+        .Section(entries) => .Some(entries.clone()),
+        _ => .None,
+    }
+}
+
+@derive(Copy)
+priv enum IniRootChild {
+    Key(u64),
+    Section(u64),
+}
+
+priv struct IniKeyBuild {
+    key: str
+    start: u64
+    values: Vec<str>
+}
+
+priv struct IniSecBuild {
+    name: str
+    start: u64
+    keys: Vec<IniKeyBuild>
+}
+
+priv fn ini_scalar_at(s: str, at: u64) -> (u32, u64) {
+    let bytes: [u8] = s
+    match unicode.decode_scalar(bytes, at) {
+        .Ok(pair) => pair,
+        .Err(_) => (0xFFFDu32, 1u64),
+    }
+}
+
+priv fn ini_coords(text: str, at: u64) -> (u64, u64) {
+    let bytes: [u8] = text
+    let lim: u64 = if at < bytes.len() { at } else { bytes.len() }
+    let line: u64 = 1u64
+    let line_start: u64 = 0u64
+    let i: u64 = 0u64
+    while i < lim {
+        if bytes[i] == 10u8 {
+            line += 1u64
+            line_start = i + 1u64
+        }
+        i += 1u64
+    }
+    (line, at - line_start + 1u64)
+}
+
+priv fn ini_error(text: str, kind: IniErrorKind, message: str, offset: u64) -> IniError {
+    let coords: (u64, u64) = ini_coords(text, offset)
+    IniError {
+        kind: kind,
+        message: message.clone(),
+        line: coords.0,
+        column: coords.1,
+        offset: offset,
+    }
+}
+
+priv fn ini_unsupported(message: str) -> IniError {
+    IniError { kind: .UnsupportedValue, message: message.clone(), line: 0u64, column: 0u64, offset: 0u64 }
+}
+
+priv fn ini_duplicate_message(name: str) -> str {
+    let msg: str = std.text.with_capacity(name.len() + 16u64)
+    std.text.push(mut msg, "duplicate key `")
+    std.text.push(mut msg, name)
+    std.text.push(mut msg, "`")
+    msg
+}
+
+priv fn ini_key_section_message(name: str) -> str {
+    let msg: str = std.text.with_capacity(name.len() + 30u64)
+    std.text.push(mut msg, "`")
+    std.text.push(mut msg, name)
+    std.text.push(mut msg, "` is a key and a section")
+    msg
+}
+
+/// Reference `InlineComments::AfterWhitespace`: `;` after space/tab starts a comment, and
+/// so does `#` after space/tab once some non-whitespace text has come before.
+priv fn ini_comment_start(text: str) -> u64 {
+    let bytes: [u8] = text
+    let text_before: bool = false
+    let i: u64 = 0u64
+    while i < bytes.len() {
+        let b: u8 = bytes[i]
+        let after_ws: bool = i > 0u64 && (bytes[i - 1u64] == 32u8 || bytes[i - 1u64] == 9u8)
+        if after_ws && (b == 59u8 || (b == 35u8 && text_before)) {
+            return i
+        }
+        if b != 32u8 && b != 9u8 {
+            text_before = true
+        }
+        i += 1u64
+    }
+    bytes.len()
+}
+
+priv fn ini_trim_end_spaces(s: str) -> str {
+    let e: u64 = s.len()
+    while e > 0u64 && (s.byte(e - 1u64) == 32u8 || s.byte(e - 1u64) == 9u8) {
+        e -= 1u64
+    }
+    s[0..e].clone()
+}
+
+priv fn ini_scan_quote(raw: str, lead: u64, quote: u8) -> (u64, bool, bool) {
+    let n: u64 = raw.len()
+    let pos: u64 = lead + 1u64
+    let escapes: bool = false
+    while pos < n {
+        let b: u8 = raw.byte(pos)
+        if quote == 34u8 && b == 92u8 && pos + 1u64 < n {
+            let nb: u8 = raw.byte(pos + 1u64)
+            if nb == 34u8 || nb == 92u8 {
+                escapes = true
+                pos += 2u64
+                continue
+            }
+        }
+        if b == quote {
+            return (pos, true, escapes)
+        }
+        pos += 1u64
+    }
+    (n, false, escapes)
+}
+
+priv fn ini_unescape_double(inner: str) -> str {
+    let out: str = std.text.with_capacity(inner.len())
+    let n: u64 = inner.len()
+    let i: u64 = 0u64
+    while i < n {
+        if inner.byte(i) == 92u8 {
+            i += 1u64
+            if i < n {
+                let (cp, w) = ini_scalar_at(inner, i)
+                std.text.push_scalar(mut out, cp)
+                i += w
+            }
+        } else {
+            let (cp, w) = ini_scalar_at(inner, i)
+            std.text.push_scalar(mut out, cp)
+            i += w
+        }
+    }
+    out
+}
+
+priv fn ini_decode_value(raw: str) -> str {
+    let n: u64 = raw.len()
+    let lead: u64 = 0u64
+    while lead < n && (raw.byte(lead) == 32u8 || raw.byte(lead) == 9u8) {
+        lead += 1u64
+    }
+    if lead < n {
+        let q: u8 = raw.byte(lead)
+        if q == 34u8 || q == 39u8 {
+            let scan: (u64, bool, bool) = ini_scan_quote(raw, lead, q)
+            let close: u64 = scan.0
+            let found: bool = scan.1
+            let escapes: bool = scan.2
+            if found {
+                let rest_at: u64 = close + 1u64
+                let at: u64 = rest_at
+                while at < n && (raw.byte(at) == 32u8 || raw.byte(at) == 9u8) {
+                    at += 1u64
+                }
+                let rest_ok: bool = at >= n || raw.byte(at) == 59u8 || raw.byte(at) == 35u8
+                if rest_ok {
+                    let inner: str = raw[lead + 1u64..close].clone()
+                    if q == 34u8 && escapes {
+                        return ini_unescape_double(inner)
+                    }
+                    return inner
+                }
+            }
+        }
+    }
+    let end: u64 = ini_comment_start(raw)
+    let start: u64 = if lead < end { lead } else { end }
+    let piece: str = raw[start..end].clone()
+    ini_trim_end_spaces(piece)
+}
+
+priv fn ini_section_name(text: str, content: str, start: u64) -> Result<str, IniError> {
+    let bytes: [u8] = content
+    let n: u64 = content.len()
+    let i: u64 = 1u64
+    let close: u64 = 0u64
+    let found: bool = false
+    while i < n {
+        if bytes[i] == 93u8 {
+            let rest: u64 = i + 1u64
+            while rest < n && (bytes[rest] == 32u8 || bytes[rest] == 9u8) {
+                rest += 1u64
+            }
+            if rest >= n || bytes[rest] == 59u8 || bytes[rest] == 35u8 {
+                close = i
+                found = true
+                break
+            }
+        }
+        i += 1u64
+    }
+    if !found {
+        let has_close: bool = std.text.contains(content, "]")
+        let msg: str = if has_close {
+            "unexpected text after the section header"
+        } else {
+            "missing `]` of the section header"
+        }
+        return .Err(ini_error(text, .Syntax, msg, start))
+    }
+    .Ok(content[1u64..close].clone())
+}
+
+priv fn ini_find_delimiter(content: str) -> Option<u64> {
+    let bytes: [u8] = content
+    let i: u64 = 0u64
+    while i < bytes.len() {
+        if bytes[i] == 61u8 || bytes[i] == 58u8 {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn ini_find_key(keys: Vec<IniKeyBuild>, name: str) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < keys.len() {
+        if keys[i].key == name {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn ini_find_section(sections: Vec<IniSecBuild>, name: str) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < sections.len() {
+        if sections[i].name == name {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn ini_new_key(key: str, start: u64, value: str) -> IniKeyBuild {
+    let values: Vec<str> = Vec.new<str>()
+    values.push(value.clone())
+    IniKeyBuild { key: key.clone(), start: start, values: values }
+}
+
+priv fn ini_finish_pending(
+    mut root_keys: Vec<IniKeyBuild>,
+    mut root_order: Vec<IniRootChild>,
+    mut root_sections: Vec<IniSecBuild>,
+    table: i64,
+    key: str,
+    key_start: u64,
+    value: str,
+) {
+    if table < 0i64 {
+        match ini_find_key(root_keys, key) {
+            .Some(idx) => {
+                root_keys[idx].values.push(value.clone())
+            }
+            .None => {
+                let idx: u64 = root_keys.len()
+                root_keys.push(ini_new_key(key, key_start, value))
+                root_order.push(.Key(idx))
+            }
+        }
+    } else {
+        let sidx: u64 = table.to_u64()
+        match ini_find_key(root_sections[sidx].keys, key) {
+            .Some(idx) => {
+                root_sections[sidx].keys[idx].values.push(value.clone())
+            }
+            .None => {
+                root_sections[sidx].keys.push(ini_new_key(key, key_start, value))
+            }
+        }
+    }
+}
+
+priv fn ini_validate_duplicates(
+    text: str,
+    root_keys: Vec<IniKeyBuild>,
+    root_sections: Vec<IniSecBuild>,
+    root_order: Vec<IniRootChild>,
+) -> Result<(), IniError> {
+    let i: u64 = 0u64
+    while i < root_order.len() {
+        match root_order[i] {
+            .Key(kidx) => {
+                if root_keys[kidx].values.len() > 1u64 {
+                    let offset: u64 = if i + 1u64 < root_order.len() {
+                        match root_order[i + 1u64] {
+                            .Key(nk) => root_keys[nk].start,
+                            .Section(ns) => root_sections[ns].start,
+                        }
+                    } else {
+                        text.len()
+                    }
+                    let msg: str = ini_duplicate_message(root_keys[kidx].key)
+                    return .Err(ini_error(text, .DuplicateKey, msg, offset))
+                }
+            }
+            .Section(sidx) => {
+                let kidx: u64 = 0u64
+                while kidx < root_sections[sidx].keys.len() {
+                    if root_sections[sidx].keys[kidx].values.len() > 1u64 {
+                        let offset: u64 = if kidx + 1u64 < root_sections[sidx].keys.len() {
+                            root_sections[sidx].keys[kidx + 1u64].start
+                        } else {
+                            root_sections[sidx].start
+                        }
+                        let msg: str = ini_duplicate_message(root_sections[sidx].keys[kidx].key)
+                        return .Err(ini_error(text, .DuplicateKey, msg, offset))
+                    }
+                    kidx += 1u64
+                }
+            }
+        }
+        i += 1u64
+    }
+    .Ok(())
+}
+
+priv fn ini_sort_entries(mut entries: Vec<IniEntry>) {
+    entries.sort_by(|a: IniEntry, b: IniEntry| -> std.Ordering {
+        std.text.cmp(a.key, b.key)
+    })
+}
+
+priv fn ini_build_document(
+    root_keys: Vec<IniKeyBuild>,
+    root_sections: Vec<IniSecBuild>,
+    root_order: Vec<IniRootChild>,
+) -> IniDocument {
+    let entries: Vec<IniEntry> = Vec.new<IniEntry>()
+    let i: u64 = 0u64
+    while i < root_order.len() {
+        match root_order[i] {
+            .Key(kidx) => {
+                entries.push(IniEntry {
+                    key: root_keys[kidx].key.clone(),
+                    value: IniValue.Str(root_keys[kidx].values[0u64].clone()),
+                })
+            }
+            .Section(sidx) => {
+                let children: Vec<IniEntry> = Vec.new<IniEntry>()
+                let j: u64 = 0u64
+                while j < root_sections[sidx].keys.len() {
+                    children.push(IniEntry {
+                        key: root_sections[sidx].keys[j].key.clone(),
+                        value: IniValue.Str(root_sections[sidx].keys[j].values[0u64].clone()),
+                    })
+                    j += 1u64
+                }
+                ini_sort_entries(mut children)
+                entries.push(IniEntry {
+                    key: root_sections[sidx].name.clone(),
+                    value: IniValue.Section(children),
+                })
+            }
+        }
+        i += 1u64
+    }
+    ini_sort_entries(mut entries)
+    IniDocument { entries: entries }
+}
+
+/// Decode INI text into the bounded reference subset: globals, one section level, quoted
+/// values, comments, indented continuations and duplicate-key rejection.
+pub fn ini_decode(text: str) -> Result<IniDocument, IniError> {
+    let root_keys: Vec<IniKeyBuild> = Vec.new<IniKeyBuild>()
+    let root_order: Vec<IniRootChild> = Vec.new<IniRootChild>()
+    let root_sections: Vec<IniSecBuild> = Vec.new<IniSecBuild>()
+    let table: i64 = -1i64
+    let has_pending: bool = false
+    let p_key: str = ""
+    let p_key_start: u64 = 0u64
+    let p_indent: u64 = 0u64
+    let p_value: str = ""
+    let p_continued: bool = false
+    let p_blanks: u64 = 0u64
+    let n: u64 = text.len()
+    let pos: u64 = if std.text.starts_with(text, "\u{feff}") { 3u64 } else { 0u64 }
+    while pos < n {
+        let start: u64 = pos
+        let i: u64 = start
+        while i < n {
+            let b: u8 = text.byte(i)
+            if b == 10u8 || b == 13u8 {
+                break
+            }
+            i += 1u64
+        }
+        if i < n {
+            if text.byte(i) == 13u8 && i + 1u64 < n && text.byte(i + 1u64) == 10u8 {
+                pos = i + 2u64
+            } else {
+                pos = i + 1u64
+            }
+        } else {
+            pos = n
+        }
+        let cs: u64 = start
+        while cs < i && (text.byte(cs) == 32u8 || text.byte(cs) == 9u8) {
+            cs += 1u64
+        }
+        if cs == i {
+            if has_pending {
+                p_blanks += 1u64
+            }
+            continue
+        }
+        let ce: u64 = i
+        while ce > cs && (text.byte(ce - 1u64) == 32u8 || text.byte(ce - 1u64) == 9u8) {
+            ce -= 1u64
+        }
+        let content: str = text[cs..ce].clone()
+        let indent: u64 = cs - start
+        let first_byte: u8 = content.byte(0u64)
+        if first_byte == 59u8 || first_byte == 35u8 {
+            continue
+        }
+        if has_pending && indent > p_indent {
+            let cut: u64 = ini_comment_start(content)
+            let piece: str = ini_trim_end_spaces(content[0u64..cut].clone())
+            if p_value.len() != 0u64 || p_continued {
+                let b: u64 = 0u64
+                while b <= p_blanks {
+                    std.text.push(mut p_value, "\n")
+                    b += 1u64
+                }
+            }
+            std.text.push(mut p_value, piece)
+            p_continued = true
+            p_blanks = 0u64
+            continue
+        }
+        if has_pending {
+            ini_finish_pending(mut root_keys, mut root_order, mut root_sections, table, p_key, p_key_start, p_value)
+            has_pending = false
+        }
+        if first_byte == 91u8 {
+            let name: str = match ini_section_name(text, content, cs) {
+                .Ok(x) => x,
+                .Err(e) => return .Err(e),
+            }
+            match ini_find_key(root_keys, name) {
+                .Some(_) => {
+                    let msg: str = ini_key_section_message(name)
+                    return .Err(ini_error(text, .DuplicateKey, msg, cs))
+                }
+                .None => {}
+            }
+            match ini_find_section(root_sections, name) {
+                .Some(idx) => {
+                    table = idx.to_i64()
+                }
+                .None => {
+                    let idx: u64 = root_sections.len()
+                    root_sections.push(IniSecBuild { name: name, start: cs, keys: Vec.new<IniKeyBuild>() })
+                    root_order.push(.Section(idx))
+                    table = idx.to_i64()
+                }
+            }
+            continue
+        }
+        let delimiter: u64 = match ini_find_delimiter(content) {
+            .Some(d) => d,
+            .None => {
+                return .Err(ini_error(text, .Syntax, "expected `=` or `:` after the key", cs))
+            }
+        }
+        let key: str = ini_trim_end_spaces(content[0u64..delimiter].clone())
+        if key.len() == 0u64 {
+            return .Err(ini_error(text, .Syntax, "missing key before the delimiter", cs))
+        }
+        let raw: str = content[delimiter + 1u64..content.len()].clone()
+        p_key = key
+        p_key_start = cs
+        p_indent = indent
+        p_value = ini_decode_value(raw)
+        p_continued = false
+        p_blanks = 0u64
+        has_pending = true
+    }
+    if has_pending {
+        ini_finish_pending(mut root_keys, mut root_order, mut root_sections, table, p_key, p_key_start, p_value)
+    }
+    ini_validate_duplicates(text, root_keys, root_sections, root_order)?
+    .Ok(ini_build_document(root_keys, root_sections, root_order))
+}
+
+priv fn ini_debug_quote(s: str) -> str {
+    let out: str = std.text.with_capacity(s.len() + 2u64)
+    std.text.push(mut out, "\"")
+    let n: u64 = s.len()
+    let i: u64 = 0u64
+    while i < n {
+        let scalar: (u32, u64) = ini_scalar_at(s, i)
+        let cp: u32 = scalar.0
+        let w: u64 = scalar.1
+        if cp == 34u32 {
+            std.text.push(mut out, "\\\"")
+        } else if cp == 92u32 {
+            std.text.push(mut out, "\\\\")
+        } else if cp == 10u32 {
+            std.text.push(mut out, "\\n")
+        } else if cp == 13u32 {
+            std.text.push(mut out, "\\r")
+        } else if cp == 9u32 {
+            std.text.push(mut out, "\\t")
+        } else if cp == 0xFEFFu32 || cp < 0x20u32 || (cp >= 0x7Fu32 && cp <= 0x9Fu32) {
+            std.text.push(mut out, "\\u{")
+            std.text.push_hex_u64(mut out, cp.to_u64(), 0u64)
+            std.text.push(mut out, "}")
+        } else {
+            std.text.push_scalar(mut out, cp)
+        }
+        i += w
+    }
+    std.text.push(mut out, "\"")
+    out
+}
+
+priv fn ini_check_key(key: str) -> Result<(), IniError> {
+    if key.len() == 0u64 {
+        let msg: str = std.text.with_capacity(key.len() + 32u64)
+        std.text.push(mut msg, "key ")
+        std.text.push(mut msg, ini_debug_quote(key))
+        std.text.push(mut msg, " cannot be written")
+        return .Err(ini_unsupported(msg))
+    }
+    if std.text.trim_matches(key, " \t") != key
+        || std.text.starts_with(key, "[")
+        || std.text.starts_with(key, ";")
+        || std.text.starts_with(key, "#")
+        || std.text.starts_with(key, "\u{feff}")
+        || std.text.contains(key, "=")
+        || std.text.contains(key, ":")
+        || std.text.contains(key, "\n")
+        || std.text.contains(key, "\r")
+    {
+        let msg: str = std.text.with_capacity(key.len() + 32u64)
+        std.text.push(mut msg, "key ")
+        std.text.push(mut msg, ini_debug_quote(key))
+        std.text.push(mut msg, " cannot be written")
+        return .Err(ini_unsupported(msg))
+    }
+    .Ok(())
+}
+
+priv fn ini_check_section(name: str) -> Result<(), IniError> {
+    if !std.text.contains(name, "\n") && !std.text.contains(name, "\r") {
+        let bytes: [u8] = name
+        let i: u64 = 0u64
+        let bad: bool = false
+        while i < bytes.len() {
+            if bytes[i] == 93u8 {
+                let rest: u64 = i + 1u64
+                while rest < bytes.len() && (bytes[rest] == 32u8 || bytes[rest] == 9u8) {
+                    rest += 1u64
+                }
+                if rest < bytes.len() && (bytes[rest] == 59u8 || bytes[rest] == 35u8) {
+                    bad = true
+                }
+            }
+            i += 1u64
+        }
+        if !bad {
+            return .Ok(())
+        }
+    }
+    let msg: str = std.text.with_capacity(name.len() + 36u64)
+    std.text.push(mut msg, "section ")
+    std.text.push(mut msg, ini_debug_quote(name))
+    std.text.push(mut msg, " cannot be written")
+    .Err(ini_unsupported(msg))
+}
+
+priv fn ini_needs_quotes(value: str) -> bool {
+    if std.text.trim_matches(value, " \t") != value {
+        return true
+    }
+    if ini_comment_start(value) < value.len() {
+        return true
+    }
+    std.text.starts_with(value, "\"") || std.text.starts_with(value, "'")
+}
+
+priv fn ini_multiline_value(value: str) -> Result<str, IniError> {
+    let lines: Vec<str> = std.text.split(value, "\n")
+    let valid: bool = !std.text.contains(value, "\r")
+        && lines[0u64].len() != 0u64
+        && lines[lines.len() - 1u64].len() != 0u64
+    let ok: bool = valid
+    let i: u64 = 0u64
+    while ok && i < lines.len() {
+        let line: str = lines[i].clone()
+        if line.len() != 0u64 {
+            if ini_needs_quotes(line) || std.text.starts_with(line, "#") || std.text.starts_with(line, ";") {
+                ok = false
+            }
+        }
+        i += 1u64
+    }
+    if !ok {
+        let msg: str = std.text.with_capacity(value.len() + 48u64)
+        std.text.push(mut msg, "value ")
+        std.text.push(mut msg, ini_debug_quote(value))
+        std.text.push(mut msg, " cannot be written as continuation lines")
+        return .Err(ini_unsupported(msg))
+    }
+    let out: str = std.text.with_capacity(value.len() + 8u64)
+    std.text.push(mut out, lines[0u64])
+    let j: u64 = 1u64
+    while j < lines.len() {
+        std.text.push(mut out, "\n")
+        if lines[j].len() != 0u64 {
+            std.text.push(mut out, "    ")
+            std.text.push(mut out, lines[j])
+        }
+        j += 1u64
+    }
+    .Ok(out)
+}
+
+priv fn ini_quote_value(value: str) -> str {
+    let out: str = std.text.with_capacity(value.len() + 2u64)
+    std.text.push(mut out, "\"")
+    let n: u64 = value.len()
+    let i: u64 = 0u64
+    while i < n {
+        let scalar: (u32, u64) = ini_scalar_at(value, i)
+        let cp: u32 = scalar.0
+        let w: u64 = scalar.1
+        if cp == 92u32 || cp == 34u32 {
+            std.text.push(mut out, "\\")
+        }
+        std.text.push_scalar(mut out, cp)
+        i += w
+    }
+    std.text.push(mut out, "\"")
+    out
+}
+
+priv fn ini_encode_value(value: str) -> Result<str, IniError> {
+    if std.text.contains(value, "\n") || std.text.contains(value, "\r") {
+        return ini_multiline_value(value)
+    }
+    if !ini_needs_quotes(value) {
+        return .Ok(value.clone())
+    }
+    .Ok(ini_quote_value(value))
+}
+
+priv fn ini_write_entry(mut out: str, key: str, value: str) -> Result<(), IniError> {
+    ini_check_key(key)?
+    std.text.push(mut out, key)
+    std.text.push(mut out, " =")
+    let encoded: str = ini_encode_value(value)?
+    if encoded.len() != 0u64 && !std.text.starts_with(encoded, ";") {
+        std.text.push(mut out, " ")
+    }
+    std.text.push(mut out, encoded)
+    std.text.push(mut out, "\n")
+    .Ok(())
+}
+
+priv fn ini_is_section(entry: IniEntry) -> bool {
+    match entry.value {
+        .Section(_) => true,
+        _ => false,
+    }
+}
+
+priv fn ini_duplicate_error(key: str) -> IniError {
+    let msg: str = ini_duplicate_message(key)
+    ini_unsupported(msg)
+}
+
+/// Encode a document in the reference layout: sorted globals before sorted sections,
+/// blank lines between sections, quoted values when needed, continuation lines for
+/// multiline values, and typed errors for unrepresentable keys, sections and nesting.
+pub fn ini_encode(doc: IniDocument) -> Result<str, IniError> {
+    let sorted: Vec<IniEntry> = doc.entries.clone()
+    ini_sort_entries(mut sorted)
+    let global_text: str = std.text.with_capacity(64u64)
+    let sections_text: str = std.text.with_capacity(64u64)
+    let section_count: u64 = 0u64
+    let i: u64 = 0u64
+    while i < sorted.len() {
+        let key: str = sorted[i].key.clone()
+        if i > 0u64 && sorted[i - 1u64].key == key {
+            let was_section: bool = ini_is_section(sorted[i - 1u64])
+            let is_section: bool = ini_is_section(sorted[i])
+            if was_section != is_section {
+                return .Err(ini_unsupported("a key and a section have the same name"))
+            }
+            return .Err(ini_duplicate_error(key))
+        }
+        match sorted[i].value {
+            .Str(_) => {
+                let value: str = match sorted[i].value {
+                    .Str(v) => v.clone(),
+                    _ => "",
+                }
+                ini_write_entry(mut global_text, key, value)?
+            }
+            .Section(_) => {
+                ini_check_section(key)?
+                if section_count > 0u64 {
+                    std.text.push(mut sections_text, "\n")
+                }
+                section_count += 1u64
+                std.text.push(mut sections_text, "[")
+                std.text.push(mut sections_text, key)
+                std.text.push(mut sections_text, "]\n")
+                let children: Vec<IniEntry> = match sorted[i].value {
+                    .Section(c) => c.clone(),
+                    _ => Vec.new<IniEntry>(),
+                }
+                ini_sort_entries(mut children)
+                let j: u64 = 0u64
+                while j < children.len() {
+                    let ckey: str = children[j].key.clone()
+                    if j > 0u64 && children[j - 1u64].key == ckey {
+                        return .Err(ini_duplicate_error(ckey))
+                    }
+                    match children[j].value {
+                        .Section(_) => {
+                            return .Err(ini_unsupported("INI supports globals and one level of sections"))
+                        }
+                        .Str(_) => {}
+                    }
+                    let cval: str = match children[j].value {
+                        .Str(v) => v.clone(),
+                        _ => "",
+                    }
+                    ini_write_entry(mut sections_text, ckey, cval)?
+                    j += 1u64
+                }
+            }
+        }
+        i += 1u64
+    }
+    if global_text.len() != 0u64 && sections_text.len() != 0u64 {
+        std.text.push(mut global_text, "\n")
+    }
+    std.text.push(mut global_text, sections_text)
+    .Ok(global_text)
+}
+
+// ---------------------------------------------------------------------------
+// Seeded tests: oracle-known answers and negative controls.
+
+priv fn ini_decoded(text: str) -> IniDocument {
+    match ini_decode(text) {
+        .Ok(d) => d,
+        .Err(_) => {
+            assert false
+            IniDocument { entries: Vec.new<IniEntry>() }
+        }
+    }
+}
+
+priv fn ini_test_entry(key: str, value: str) -> IniEntry {
+    IniEntry { key: key.clone(), value: IniValue.Str(value.clone()) }
+}
+
+priv fn ini_test_section(key: str, children: Vec<IniEntry>) -> IniEntry {
+    IniEntry { key: key.clone(), value: IniValue.Section(children.clone()) }
+}
+
+test "ini decodes globals sections comments and whitespace" {
+    let empty = ini_decoded("")
+    assert empty.entries.len() == 0u64
+    let one = ini_decoded("a = 1\n")
+    assert one.get("a") == .Some(IniValue.Str("1"))
+    assert one.get("missing") == .None
+    let spaced = ini_decoded("  a   =   b  \n")
+    assert spaced.get("a") == .Some(IniValue.Str("b"))
+    let two = ini_decoded("b=2\na=1\n")
+    assert two.entries.len() == 2u64
+    assert two.entries[0u64].key == "a" && two.entries[1u64].key == "b"
+    assert ini_decoded("a=\n").get("a") == .Some(IniValue.Str(""))
+    assert ini_decoded("a=b=c\n").get("a") == .Some(IniValue.Str("b=c"))
+    assert ini_decoded("a:1\n").get("a") == .Some(IniValue.Str("1"))
+    assert ini_decoded("a : 1\n").get("a") == .Some(IniValue.Str("1"))
+    assert ini_decoded("a\tb = c\n").get("a\tb") == .Some(IniValue.Str("c"))
+    assert ini_decoded("A = 1\na = 2\n").entries.len() == 2u64
+    let caseless = ini_decoded("A = 1\na = 2\n")
+    assert caseless.get("A") == .Some(IniValue.Str("1"))
+    assert caseless.get("a") == .Some(IniValue.Str("2"))
+    assert ini_decoded("\u{feff}a=1\n").get("a") == .Some(IniValue.Str("1"))
+    assert ini_decoded("a=1\r\nb=2\r\n").get("b") == .Some(IniValue.Str("2"))
+    assert ini_decoded("a=1\rb=2\r").get("b") == .Some(IniValue.Str("2"))
+    assert ini_decoded("a=1\n\nb=2\n").entries.len() == 2u64
+    assert ini_decoded("\n").entries.len() == 0u64
+    assert ini_decoded("; comment\na=1\n# comment\n").get("a") == .Some(IniValue.Str("1"))
+    assert ini_decoded("a=1 ; trailing\n").get("a") == .Some(IniValue.Str("1"))
+    assert ini_decoded("a=1 # trailing\n").get("a") == .Some(IniValue.Str("1"))
+    assert ini_decoded("a=1;comment\n").get("a") == .Some(IniValue.Str("1;comment"))
+    assert ini_decoded("a=1; comment\n").get("a") == .Some(IniValue.Str("1; comment"))
+    assert ini_decoded("a = #ff0000\n").get("a") == .Some(IniValue.Str("#ff0000"))
+    assert ini_decoded("a = ; comment\n").get("a") == .Some(IniValue.Str(""))
+    assert ini_decoded("a = # comment\n").get("a") == .Some(IniValue.Str("# comment"))
+    let section = ini_decoded("[sec]\nk = v\n")
+    match section.get("sec") {
+        .Some(v) => match v.as_str() {
+            .Some(_) => assert false,
+            .None => {}
+        },
+        .None => assert false,
+    }
+    match section.get("sec") {
+        .Some(v) => match v.section_entries() {
+            .Some(entries) => {
+                assert entries.len() == 1u64 && entries[0u64].key == "k"
+                assert entries[0u64].value == IniValue.Str("v")
+            }
+            .None => assert false,
+        },
+        .None => assert false,
+    }
+    let root_and_section = ini_decoded("g = 1\n[sec]\nk = v\n")
+    assert root_and_section.entries.len() == 2u64
+    assert root_and_section.entries[0u64].key == "g"
+    assert root_and_section.entries[1u64].key == "sec"
+    let multiple = ini_decoded("[sec]\nk = v\n[other]\nj = w\n")
+    assert multiple.entries[0u64].key == "other" && multiple.entries[1u64].key == "sec"
+    let merged = ini_decoded("[sec]\nk=1\n[sec]\nj=2\n")
+    match merged.get("sec") {
+        .Some(v) => match v.section_entries() {
+            .Some(entries) => {
+                assert entries.len() == 2u64
+                assert entries[0u64].key == "j" && entries[1u64].key == "k"
+            }
+            .None => assert false,
+        },
+        .None => assert false,
+    }
+    assert ini_decoded("[ sec ]\nk=v\n").get(" sec ") is .Some(_)
+    assert ini_decoded("[]\nk=v\n").get("") is .Some(_)
+    assert ini_decoded("[sec] # comment\nk=v\n").get("sec") is .Some(_)
+    assert ini_decoded("[sec];comment\n").get("sec") is .Some(_)
+    assert ini_decoded("[[sec]]\nk=v\n").get("[sec]") is .Some(_)
+    let nested_key = ini_decoded("[sec]\nsec=root\n")
+    match nested_key.get("sec") {
+        .Some(v) => {
+            let inner = match v.section_entries() {
+                .Some(entries) => entries,
+                .None => Vec.new<IniEntry>(),
+            }
+            assert inner.len() == 1u64 && inner[0u64].key == "sec"
+            assert inner[0u64].value == IniValue.Str("root")
+        }
+        .None => assert false,
+    }
+}
+
+test "ini decodes quoted values and indented continuations" {
+    assert ini_decoded("a = \"quoted\"\n").get("a") == .Some(IniValue.Str("quoted"))
+    assert ini_decoded("a = 'quoted'\n").get("a") == .Some(IniValue.Str("quoted"))
+    assert ini_decoded("a = \"\"\n").get("a") == .Some(IniValue.Str(""))
+    assert ini_decoded("a = ''\n").get("a") == .Some(IniValue.Str(""))
+    assert ini_decoded("a = \"a b\"\n").get("a") == .Some(IniValue.Str("a b"))
+    assert ini_decoded("a = \"  x  \"\n").get("a") == .Some(IniValue.Str("  x  "))
+    assert ini_decoded("a = \"a\\\"b\"\n").get("a") == .Some(IniValue.Str("a\"b"))
+    assert ini_decoded("a = \"a\\\\b\"\n").get("a") == .Some(IniValue.Str("a\\b"))
+    assert ini_decoded("a = \"a\\q\"\n").get("a") == .Some(IniValue.Str("a\\q"))
+    assert ini_decoded("a = \"a\\q\\\"b\"\n").get("a") == .Some(IniValue.Str("aq\"b"))
+    assert ini_decoded("a = 'a\\'b'\n").get("a") == .Some(IniValue.Str("'a\\'b'"))
+    assert ini_decoded("a = \"v; w\" ; c\n").get("a") == .Some(IniValue.Str("v; w"))
+    assert ini_decoded("a = 'v#w' # c\n").get("a") == .Some(IniValue.Str("v#w"))
+    assert ini_decoded("a = \"x\";c\n").get("a") == .Some(IniValue.Str("x"))
+    assert ini_decoded("a = \"x\"#c\n").get("a") == .Some(IniValue.Str("x"))
+    assert ini_decoded("a = \"x\" trailing\n").get("a") == .Some(IniValue.Str("\"x\" trailing"))
+    assert ini_decoded("a = \"unterminated\n").get("a") == .Some(IniValue.Str("\"unterminated"))
+    assert ini_decoded("a = 'unterminated\n").get("a") == .Some(IniValue.Str("'unterminated"))
+    assert ini_decoded("a = multi\n    line\n").get("a") == .Some(IniValue.Str("multi\nline"))
+    assert ini_decoded("a = multi\n  line\n").get("a") == .Some(IniValue.Str("multi\nline"))
+    assert ini_decoded("a = multi\n\tline\n").get("a") == .Some(IniValue.Str("multi\nline"))
+    assert ini_decoded("a = line1\n    line2\n    line3\n").get("a") == .Some(IniValue.Str("line1\nline2\nline3"))
+    assert ini_decoded("a = multi\n\n    line\n").get("a") == .Some(IniValue.Str("multi\n\nline"))
+    assert ini_decoded("a = 1\n  \n    cont\n").get("a") == .Some(IniValue.Str("1\n\ncont"))
+    assert ini_decoded("a = 1\n# comment\n    cont\n").get("a") == .Some(IniValue.Str("1\ncont"))
+    assert ini_decoded("a = 1\n; comment\n    cont\n").get("a") == .Some(IniValue.Str("1\ncont"))
+    assert ini_decoded("a =\n    line1\n    line2\n").get("a") == .Some(IniValue.Str("line1\nline2"))
+    assert ini_decoded("a = 1\n    two # tail\n").get("a") == .Some(IniValue.Str("1\ntwo"))
+    let indented = ini_decoded("  a = 1\n    cont\n  b = 2\n")
+    assert indented.get("a") == .Some(IniValue.Str("1\ncont"))
+    assert indented.get("b") == .Some(IniValue.Str("2"))
+    let bracketed = ini_decoded("a=1\n [s]\nk=v\n")
+    assert bracketed.get("a") == .Some(IniValue.Str("1\n[s]"))
+    assert bracketed.get("k") == .Some(IniValue.Str("v"))
+}
+
+test "ini duplicate keys and key section conflicts match reference coords" {
+    match ini_decode("a=1\na=2\n") {
+        .Err(e) => {
+            assert e.kind == .DuplicateKey
+            assert e.message == "duplicate key `a`"
+            assert e.line == 3u64 && e.column == 1u64 && e.offset == 8u64
+        }
+        .Ok(_) => assert false,
+    }
+    match ini_decode("a=1\na=2") {
+        .Err(e) => assert e.line == 2u64 && e.column == 4u64 && e.offset == 7u64,
+        .Ok(_) => assert false,
+    }
+    match ini_decode("a=1\nb=2\na=3\n") {
+        .Err(e) => {
+            assert e.message == "duplicate key `a`"
+            assert e.line == 2u64 && e.column == 1u64 && e.offset == 4u64
+        }
+        .Ok(_) => assert false,
+    }
+    match ini_decode("a=1\nb=2\nb=3\n") {
+        .Err(e) => {
+            assert e.message == "duplicate key `b`"
+            assert e.line == 4u64 && e.column == 1u64 && e.offset == 12u64
+        }
+        .Ok(_) => assert false,
+    }
+    match ini_decode("a=1\nb=2\nc=3\nb=4\n") {
+        .Err(e) => {
+            assert e.message == "duplicate key `b`"
+            assert e.line == 3u64 && e.column == 1u64 && e.offset == 8u64
+        }
+        .Ok(_) => assert false,
+    }
+    match ini_decode("[sec]\nk=1\nk=2\n") {
+        .Err(e) => {
+            assert e.kind == .DuplicateKey
+            assert e.message == "duplicate key `k`"
+            assert e.line == 1u64 && e.column == 1u64 && e.offset == 0u64
+        }
+        .Ok(_) => assert false,
+    }
+    match ini_decode("x=0\n[sec]\nk=1\nk=2\n") {
+        .Err(e) => {
+            assert e.message == "duplicate key `k`"
+            assert e.line == 2u64 && e.column == 1u64 && e.offset == 4u64
+        }
+        .Ok(_) => assert false,
+    }
+    match ini_decode("[sec]\nk=1\nk=2\n[other]\nj=1\n") {
+        .Err(e) => assert e.message == "duplicate key `k`" && e.offset == 0u64,
+        .Ok(_) => assert false,
+    }
+    match ini_decode("[sec]\nk=1\n\n[other]\nj=1\n\n[sec]\nk=2\n") {
+        .Err(e) => assert e.message == "duplicate key `k`" && e.offset == 0u64,
+        .Ok(_) => assert false,
+    }
+    match ini_decode("\u{feff}a=1\na=2\n") {
+        .Err(e) => assert e.message == "duplicate key `a`" && e.line == 3u64 && e.column == 1u64 && e.offset == 11u64,
+        .Ok(_) => assert false,
+    }
+    match ini_decode("a=1\r\na=2\r\n") {
+        .Err(e) => assert e.message == "duplicate key `a`" && e.line == 3u64 && e.column == 1u64 && e.offset == 10u64,
+        .Ok(_) => assert false,
+    }
+    match ini_decode("a=1\ra=2\r") {
+        .Err(e) => assert e.message == "duplicate key `a`" && e.line == 1u64 && e.column == 9u64 && e.offset == 8u64,
+        .Ok(_) => assert false,
+    }
+    match ini_decode("sec=root\n[sec]\nk=v\n") {
+        .Err(e) => {
+            assert e.kind == .DuplicateKey
+            assert e.message == "`sec` is a key and a section"
+            assert e.line == 2u64 && e.column == 1u64 && e.offset == 9u64
+        }
+        .Ok(_) => assert false,
+    }
+    match ini_decode("sec=root\n\n[sec]\n") {
+        .Err(e) => assert e.line == 3u64 && e.column == 1u64 && e.offset == 10u64,
+        .Ok(_) => assert false,
+    }
+    match ini_decode("sec=root\nx=1\n[sec]\n") {
+        .Err(e) => assert e.line == 3u64 && e.column == 1u64 && e.offset == 13u64,
+        .Ok(_) => assert false,
+    }
+    assert ini_decoded("sec=root\n  [sec]\n").get("sec") == .Some(IniValue.Str("root\n[sec]"))
+    assert ini_decoded("[sec]\nk=1\n[other]\nj=1\nk=2\n").entries.len() == 2u64
+    match ini_decode("a=1\nb=2\nb=3\n") {
+        .Err(e) => assert e.kind == .DuplicateKey,
+        .Ok(_) => assert false,
+    }
+}
+
+test "ini syntax errors report expected delimiters headers and coordinates" {
+    match ini_decode("a\n") {
+        .Err(e) => {
+            assert e.kind == .Syntax
+            assert e.message == "expected `=` or `:` after the key"
+            assert e.line == 1u64 && e.column == 1u64 && e.offset == 0u64
+        }
+        .Ok(_) => assert false,
+    }
+    match ini_decode("a=1\nb\n") {
+        .Err(e) => {
+            assert e.message == "expected `=` or `:` after the key"
+            assert e.line == 2u64 && e.column == 1u64 && e.offset == 4u64
+        }
+        .Ok(_) => assert false,
+    }
+    match ini_decode("  a\n") {
+        .Err(e) => assert e.line == 1u64 && e.column == 3u64 && e.offset == 2u64,
+        .Ok(_) => assert false,
+    }
+    match ini_decode("\ta\n") {
+        .Err(e) => assert e.line == 1u64 && e.column == 2u64 && e.offset == 1u64,
+        .Ok(_) => assert false,
+    }
+    match ini_decode("=1\n") {
+        .Err(e) => {
+            assert e.kind == .Syntax
+            assert e.message == "missing key before the delimiter"
+            assert e.line == 1u64 && e.column == 1u64 && e.offset == 0u64
+        }
+        .Ok(_) => assert false,
+    }
+    match ini_decode("  =1\n") {
+        .Err(e) => assert e.message == "missing key before the delimiter" && e.offset == 2u64,
+        .Ok(_) => assert false,
+    }
+    match ini_decode("[sec\nk=v\n") {
+        .Err(e) => {
+            assert e.message == "missing `]` of the section header"
+            assert e.line == 1u64 && e.column == 1u64 && e.offset == 0u64
+        }
+        .Ok(_) => assert false,
+    }
+    match ini_decode("  [sec\n") {
+        .Err(e) => assert e.line == 1u64 && e.column == 3u64 && e.offset == 2u64,
+        .Ok(_) => assert false,
+    }
+    match ini_decode("[sec] trailing\n") {
+        .Err(e) => {
+            assert e.kind == .Syntax
+            assert e.message == "unexpected text after the section header"
+            assert e.line == 1u64 && e.column == 1u64 && e.offset == 0u64
+        }
+        .Ok(_) => assert false,
+    }
+    match ini_decode("\t[sec] trailing\n") {
+        .Err(e) => assert e.column == 2u64 && e.offset == 1u64,
+        .Ok(_) => assert false,
+    }
+    match ini_decode("sec]\nk=v\n") {
+        .Err(e) => assert e.message == "expected `=` or `:` after the key",
+        .Ok(_) => assert false,
+    }
+    assert ini_decoded("[sec]] ; c\n").get("sec]") is .Some(_)
+    assert ini_decoded("[sec] ]\n").get("sec] ") is .Some(_)
+}
+
+test "ini encodes documents like the reference writer" {
+    let empty = IniDocument { entries: Vec.new<IniEntry>() }
+    assert ini_encode(empty) is .Ok("")
+    let globals = IniDocument { entries: [ini_test_entry("b", "2"), ini_test_entry("a", "1")] }
+    match ini_encode(globals) {
+        .Ok(s) => assert s == "a = 1\nb = 2\n",
+        .Err(_) => assert false,
+    }
+    let mixed = IniDocument {
+        entries: [
+            ini_test_entry("a", "1"),
+            ini_test_section("sec", [ini_test_entry("k", "v")]),
+        ],
+    }
+    match ini_encode(mixed) {
+        .Ok(s) => assert s == "a = 1\n\n[sec]\nk = v\n",
+        .Err(_) => assert false,
+    }
+    let sorted_sections = IniDocument {
+        entries: [
+            ini_test_section("b", [ini_test_entry("z", "1"), ini_test_entry("a", "2")]),
+            ini_test_section("a", [ini_test_entry("m", "3")]),
+        ],
+    }
+    match ini_encode(sorted_sections) {
+        .Ok(s) => assert s == "[a]\nm = 3\n\n[b]\na = 2\nz = 1\n",
+        .Err(_) => assert false,
+    }
+    match ini_encode(IniDocument { entries: [ini_test_section("sec", Vec.new<IniEntry>())] }) {
+        .Ok(s) => assert s == "[sec]\n",
+        .Err(_) => assert false,
+    }
+    match ini_encode(IniDocument {
+        entries: [
+            ini_test_section("s", Vec.new<IniEntry>()),
+            ini_test_section("t", Vec.new<IniEntry>()),
+        ],
+    }) {
+        .Ok(s) => assert s == "[s]\n\n[t]\n",
+        .Err(_) => assert false,
+    }
+    match ini_encode(IniDocument { entries: [ini_test_entry("a", "")] }) {
+        .Ok(s) => assert s == "a =\n",
+        .Err(_) => assert false,
+    }
+    match ini_encode(IniDocument { entries: [ini_test_entry("a", ";x")] }) {
+        .Ok(s) => assert s == "a =;x\n",
+        .Err(_) => assert false,
+    }
+    match ini_encode(IniDocument { entries: [ini_test_entry("a", "#x")] }) {
+        .Ok(s) => assert s == "a = #x\n",
+        .Err(_) => assert false,
+    }
+    match ini_encode(IniDocument { entries: [ini_test_entry("a", "  x  ")] }) {
+        .Ok(s) => assert s == "a = \"  x  \"\n",
+        .Err(_) => assert false,
+    }
+    match ini_encode(IniDocument { entries: [ini_test_entry("a", "a #b")] }) {
+        .Ok(s) => assert s == "a = \"a #b\"\n",
+        .Err(_) => assert false,
+    }
+    match ini_encode(IniDocument { entries: [ini_test_entry("a", "\"q\"")] }) {
+        .Ok(s) => assert s == "a = \"\\\"q\\\"\"\n",
+        .Err(_) => assert false,
+    }
+    match ini_encode(IniDocument { entries: [ini_test_entry("a", "multi\nline")] }) {
+        .Ok(s) => assert s == "a = multi\n    line\n",
+        .Err(_) => assert false,
+    }
+    match ini_encode(IniDocument { entries: [ini_test_entry("a", "x\n\ny")] }) {
+        .Ok(s) => assert s == "a = x\n\n    y\n",
+        .Err(_) => assert false,
+    }
+    match ini_encode(IniDocument { entries: [ini_test_entry("a", "x\n\n\ny")] }) {
+        .Ok(s) => assert s == "a = x\n\n\n    y\n",
+        .Err(_) => assert false,
+    }
+    let d1 = ini_decoded("g=1\n[sec]\nk=v\n")
+    match ini_encode(d1) {
+        .Ok(s) => assert s == "g = 1\n\n[sec]\nk = v\n",
+        .Err(_) => assert false,
+    }
+    let d2 = ini_decoded("[ sec ]\nk=v\n")
+    match ini_encode(d2) {
+        .Ok(s) => assert s == "[ sec ]\nk = v\n",
+        .Err(_) => assert false,
+    }
+    let d3 = ini_decoded("[]\nk=v\n")
+    match ini_encode(d3) {
+        .Ok(s) => assert s == "[]\nk = v\n",
+        .Err(_) => assert false,
+    }
+    let d4 = ini_decoded("a = \"quoted\"\nb = 'single' ; c\n")
+    match ini_encode(d4) {
+        .Ok(s) => assert s == "a = quoted\nb = single\n",
+        .Err(_) => assert false,
+    }
+    let d5 = ini_decoded("[sec]\nk=1\nk2=2\n")
+    match ini_encode(d5) {
+        .Ok(s) => assert s == "[sec]\nk = 1\nk2 = 2\n",
+        .Err(_) => assert false,
+    }
+}
+
+test "ini encode rejects unrepresentable keys sections nesting and duplicates" {
+    let nested = IniDocument {
+        entries: [ini_test_section("a", [ini_test_section("b", [ini_test_entry("c", "1")])])],
+    }
+    match ini_encode(nested) {
+        .Err(e) => {
+            assert e.kind == .UnsupportedValue
+            assert e.message == "INI supports globals and one level of sections"
+        }
+        .Ok(_) => assert false,
+    }
+    let bad_keys = ["a=b", "[s]", "", "a\nb", "a:b", " a", ";a", "#a", "\u{feff}a"]
+    let bad_messages = [
+        "key \"a=b\" cannot be written",
+        "key \"[s]\" cannot be written",
+        "key \"\" cannot be written",
+        "key \"a\\nb\" cannot be written",
+        "key \"a:b\" cannot be written",
+        "key \" a\" cannot be written",
+        "key \";a\" cannot be written",
+        "key \"#a\" cannot be written",
+        "key \"\\u{feff}a\" cannot be written",
+    ]
+    let i: u64 = 0u64
+    while i < bad_keys.len() {
+        let doc = IniDocument { entries: [ini_test_entry(bad_keys[i], "1")] }
+        match ini_encode(doc) {
+            .Err(e) => {
+                assert e.kind == .UnsupportedValue
+                assert e.message == bad_messages[i]
+            }
+            .Ok(_) => assert false,
+        }
+        i += 1u64
+    }
+    let bad_sections = ["s] ;c", "s\nx"]
+    let bad_section_messages = [
+        "section \"s] ;c\" cannot be written",
+        "section \"s\\nx\" cannot be written",
+    ]
+    let j: u64 = 0u64
+    while j < bad_sections.len() {
+        let doc = IniDocument { entries: [ini_test_section(bad_sections[j], [ini_test_entry("x", "1")])] }
+        match ini_encode(doc) {
+            .Err(e) => {
+                assert e.kind == .UnsupportedValue
+                assert e.message == bad_section_messages[j]
+            }
+            .Ok(_) => assert false,
+        }
+        j += 1u64
+    }
+    let bad_values = ["\nx", "x\n", "x\ry", "x\n#y", "x\n\"y", "x\n y", "x\n;y"]
+    let bad_value_messages = [
+        "value \"\\nx\" cannot be written as continuation lines",
+        "value \"x\\n\" cannot be written as continuation lines",
+        "value \"x\\ry\" cannot be written as continuation lines",
+        "value \"x\\n#y\" cannot be written as continuation lines",
+        "value \"x\\n\\\"y\" cannot be written as continuation lines",
+        "value \"x\\n y\" cannot be written as continuation lines",
+        "value \"x\\n;y\" cannot be written as continuation lines",
+    ]
+    let k: u64 = 0u64
+    while k < bad_values.len() {
+        let doc = IniDocument { entries: [ini_test_entry("a", bad_values[k])] }
+        match ini_encode(doc) {
+            .Err(e) => {
+                assert e.kind == .UnsupportedValue
+                assert e.message == bad_value_messages[k]
+            }
+            .Ok(_) => assert false,
+        }
+        k += 1u64
+    }
+    let duplicate = IniDocument { entries: [ini_test_entry("a", "1"), ini_test_entry("a", "2")] }
+    match ini_encode(duplicate) {
+        .Err(e) => assert e.kind == .UnsupportedValue && e.message == "duplicate key `a`",
+        .Ok(_) => assert false,
+    }
+    let conflict = IniDocument {
+        entries: [ini_test_entry("sec", "1"), ini_test_section("sec", Vec.new<IniEntry>())],
+    }
+    match ini_encode(conflict) {
+        .Err(e) => assert e.kind == .UnsupportedValue && e.message == "a key and a section have the same name",
+        .Ok(_) => assert false,
+    }
+}
