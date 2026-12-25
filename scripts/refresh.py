@@ -12,12 +12,15 @@ Offline tooling on top of the manual TRF-33 v0.0.22 promotion procedure:
             build.xsh), the exact bootstrap closure inputs and the rollback
             pointer (current pin plus dev-store identity to preserve).
   verify    verify a post-promotion (no-op) plan receipt against the current
-            working tree: input digests match, the promoted dev-store identity
-            entry is sealed and digest-verified, the TRF-33 promotion gate
-            receipts are present and internally consistent (oracles pass, two
-            frontier runs agree, protected set preserved, baseline digest
-            matches), the rollback entry is still present and the inventory is
-            digest-verified. Any mismatch fails closed.
+            working tree: input digests match, the current tree's dev-build
+            identity entry (recomputed from the tree's inputs) is sealed and
+            digest-verified, the TRF-33 promotion gate receipts are present and
+            internally consistent against the preserved 486-protected baseline
+            (oracles pass, two frontier runs agree, protected set preserved),
+            the current 610-protected baseline ratchet receipts agree with the
+            committed baseline and its frontier.tsv.gz, the rollback entry is
+            still present and the inventory is digest-verified. Any mismatch
+            fails closed.
   selftest  offline positive and negative controls against a fixture and the
             repository's promoted v0.0.22 state.
 
@@ -56,8 +59,15 @@ BASELINE_SCHEMA = "transfusion.compat.frontier-baseline/v1"
 
 DEFAULT_PLAN = "receipts/TRF-41/plan-v0.0.22.json"
 DEFAULT_IDENTITY_RECORD = "receipts/TRF-33/promotion/dev-identity.tsv"
-DEFAULT_BASELINE = "apps/bxsh/compat/frontier/baseline.json"
+DEFAULT_PROMOTION_BASELINE = "receipts/frontier/baseline-protected-486.json"
 DEFAULT_BASELINE_USED = "receipts/TRF-33/frontier-final2/baseline-used.json"
+CURRENT_BASELINE_PATH = "apps/bxsh/compat/frontier/baseline.json"
+DEFAULT_CURRENT_BASELINE = CURRENT_BASELINE_PATH
+DEFAULT_PRESERVED_BASELINE = "receipts/frontier/baseline-protected-486.json"
+DEFAULT_RATCHET_RUNS = [
+    "receipts/frontier/run-13/run.json",
+    "receipts/frontier/run-14/run.json",
+]
 DEFAULT_ORACLES = [
     ("s1-promotion", "receipts/TRF-33/promotion/verify-s1.json"),
     ("x12a-promotion", "receipts/TRF-33/promotion/verify-x12a.json"),
@@ -413,6 +423,68 @@ def script_expected_digests(root):
 
 def expected_as_strings(expected):
     return {key: str(expected[key]) for key in EXPECTED_KEYS}
+
+
+def identity_source_tree_digest(root):
+    base = Path(root) / "upstream/blood"
+    if not base.is_dir() or base.is_symlink():
+        return "absent"
+    hashed = []
+    executable = []
+    for current, dirs, files in os.walk(base):
+        dirs.sort()
+        files.sort()
+        for name in files:
+            path = Path(current) / name
+            rel = path.relative_to(base).as_posix()
+            if path.is_symlink() or not path.is_file():
+                raise RefreshError("unsupported entry in upstream/blood: %s" % rel)
+            hashed.append(("./" + rel, sha256_file(path)))
+            if path.stat().st_mode & 0o111:
+                executable.append("./" + rel)
+    hashed.sort(key=lambda item: item[0])
+    executable.sort()
+    lines = ["%s  %s\n" % (digest, name) for name, digest in hashed]
+    lines.append("--executable--\n")
+    lines.extend(name + "\n" for name in executable)
+    return sha256_bytes("".join(lines).encode("utf-8"))
+
+
+def host_clang_line():
+    try:
+        proc = subprocess.run(["/usr/bin/clang", "--version"], stdout=subprocess.PIPE,
+                              stderr=subprocess.DEVNULL)
+    except OSError:
+        return ""
+    if proc.returncode != 0:
+        return ""
+    lines = proc.stdout.decode("utf-8", "replace").splitlines()
+    return lines[0] if lines else ""
+
+
+def compute_dev_identity(root, expected):
+    """Replicate scripts/bootstrap-chain.sh dev_identity_compute offline."""
+    if sys.platform != "darwin" or platform.machine() != "arm64":
+        raise RefreshError("dev-build identity is defined on macOS arm64 only")
+    lines = [
+        "devbuild-identity-schema\t1",
+        "host\t%s/%s" % (os.uname().sysname, os.uname().machine),
+        "host_cc\t%s" % host_clang_line(),
+    ]
+    tree_digest = identity_source_tree_digest(root)
+    lines.append("input\tupstream/blood-tree\t%s" % tree_digest)
+    for rel in IDENTITY_INPUT_ORDER[1:]:
+        path = Path(root) / rel
+        if is_regular(path):
+            value = sha256_file(path)
+        else:
+            value = "absent"
+        lines.append("input\t%s\t%s" % (rel, value))
+    for key in EXPECTED_KEYS:
+        lines.append("expected\t%s\t%s" % (key, expected[key]))
+    lines.append("probe\ttransfusion-dev-identity-probe\tabsent")
+    text = "\n".join(lines) + "\n"
+    return sha256_bytes(text.encode("utf-8")), text, tree_digest
 
 
 def load_lock(root):
@@ -1199,6 +1271,20 @@ def build_plan(args):
     drift["notices"] = notices
 
     current_deferred = sorted(lock["deferred"], key=lambda item: item.get("target", ""))
+    tree_identity, tree_identity_text, tree_digest = compute_dev_identity(root, expected)
+    if args.current_dev_identity is not None and args.current_dev_identity != tree_identity:
+        raise RefreshError("--current-dev-identity %s does not match computed current tree identity %s"
+                           % (args.current_dev_identity, tree_identity))
+    dev_store = {
+        "current_tree_identity": tree_identity,
+        "entry_relpath": "entries/%s" % tree_identity,
+        "identity_record_relpath": "identities/%s.tsv" % tree_identity,
+        "expected": expected,
+        "source_tree_digest": tree_digest,
+        "host": "%s/%s" % (os.uname().sysname, os.uname().machine),
+        "host_cc": host_clang_line(),
+        "probe": "absent",
+    }
     identity_record = args.identity_record
     identity_record_path = None
     current_dev_identity = args.current_dev_identity
@@ -1336,6 +1422,7 @@ def build_plan(args):
         },
         "drift": {"classes": drift},
         "inputs": inputs,
+        "dev_store": dev_store,
         "bootstrap_closure": {
             "manifest": "tools/bootstrap-members.txt",
             "current": current_closure,
@@ -1375,8 +1462,11 @@ def build_promotion_section(root, identity, identity_record_path, expected, args
         raise RefreshError("promotion identity record expected digests do not match scripts/bootstrap-chain.sh")
     oracle_entries = args.oracle if args.oracle else DEFAULT_ORACLES
     frontier_runs = args.frontier_run if args.frontier_run else DEFAULT_FRONTIER_RUNS
-    baseline_path = args.baseline or DEFAULT_BASELINE
+    baseline_path = args.baseline or DEFAULT_PROMOTION_BASELINE
     baseline_used = args.baseline_used or DEFAULT_BASELINE_USED
+    current_baseline = args.current_baseline or DEFAULT_CURRENT_BASELINE
+    preserved_baseline = args.preserved_baseline or DEFAULT_PRESERVED_BASELINE
+    ratchet_runs = args.ratchet_run if args.ratchet_run else DEFAULT_RATCHET_RUNS
     subset_receipt = args.subset_receipt or DEFAULT_SUBSET_RECEIPT
     subset_baseline = args.subset_baseline or DEFAULT_SUBSET_BASELINE
     logs = args.gate_log if args.gate_log else DEFAULT_LOGS
@@ -1385,6 +1475,9 @@ def build_promotion_section(root, identity, identity_record_path, expected, args
         "frontier_runs": list(frontier_runs),
         "baseline": baseline_path,
         "baseline_used": baseline_used,
+        "current_baseline": current_baseline,
+        "preserved_baseline": preserved_baseline,
+        "ratchet_runs": list(ratchet_runs),
         "subset_receipt": subset_receipt,
         "subset_baseline": subset_baseline,
         "logs": [(name, path) for name, path in logs],
@@ -1409,6 +1502,9 @@ def gate_paths_from_record(recorded):
         "frontier_runs": [run["path"] for run in recorded["frontier"]["runs"]],
         "baseline": recorded["frontier"]["baseline_path"],
         "baseline_used": recorded["frontier"]["baseline_used_path"],
+        "current_baseline": recorded["current_baseline"]["baseline_path"],
+        "preserved_baseline": recorded["current_baseline"]["preserved_baseline_path"],
+        "ratchet_runs": [run["path"] for run in recorded["current_baseline"]["runs"]],
         "subset_receipt": recorded["protected_subset"]["receipt_path"],
         "subset_baseline": recorded["protected_subset"]["baseline_path"],
         "logs": [(name, recorded["logs"][key]["path"]) for name, key in LOG_RECORD_KEYS],
@@ -1494,6 +1590,9 @@ def build_gate_record(root, paths, identity):
 
     frontier = build_frontier_record(root, paths["frontier_runs"], paths["baseline"],
                                      paths["baseline_used"])
+    current_baseline = build_current_baseline_record(root, paths["current_baseline"],
+                                                     paths["ratchet_runs"],
+                                                     paths["preserved_baseline"])
     subset = build_subset_record(root, paths["subset_receipt"], paths["subset_baseline"], frontier)
 
     logs = build_logs_record(root, paths["logs"], identity)
@@ -1517,43 +1616,41 @@ def build_gate_record(root, paths, identity):
     return {
         "oracles": oracles,
         "frontier": frontier,
+        "current_baseline": current_baseline,
         "protected_subset": subset,
         "logs": logs,
     }
 
 
+def baseline_entries(baseline_data, label):
+    if baseline_data.get("schema") != BASELINE_SCHEMA:
+        raise RefreshError("%s schema is not %s" % (label, BASELINE_SCHEMA))
+    protection = baseline_data.get("protection")
+    protected = baseline_data.get("protected")
+    if not isinstance(protection, dict) or not isinstance(protected, list) or not protected:
+        raise RefreshError("%s lacks protection/protected" % label)
+    outcome_counter = Counter(item.get("outcome") for item in protected)
+    if any(protection.get(key, 0) != outcome_counter.get(key, 0) for key in protection):
+        raise RefreshError("%s protection counts do not match its protected list" % label)
+    if sum(protection.values()) != len(protected):
+        raise RefreshError("%s protection does not sum to protected count" % label)
+    for item in protected:
+        if not isinstance(item.get("test_id"), str) or item.get("outcome") not in protection:
+            raise RefreshError("%s protected entry is malformed" % label)
+    return protection, protected
+
+
 def build_frontier_record(root, run_paths, baseline_path, baseline_used_path):
     if len(run_paths) != 2:
         raise RefreshError("frontier gate requires exactly two run receipts")
-    baseline_file = resolve_under(root, baseline_path)
     baseline_data, baseline_sha = load_receipt_json(root, baseline_path)
-    if baseline_data.get("schema") != BASELINE_SCHEMA:
-        raise RefreshError("baseline schema is not %s" % BASELINE_SCHEMA)
+    protection, protected = baseline_entries(baseline_data, "promotion baseline")
     if not is_regular(resolve_under(root, baseline_used_path)):
         raise RefreshError("baseline-used copy is missing or a symlink: %s" % baseline_used_path)
     baseline_used_sha = sha256_file(resolve_under(root, baseline_used_path))
     if baseline_used_sha != baseline_sha:
-        raise RefreshError("baseline-used copy digest does not match the working-tree baseline")
-    protection = baseline_data.get("protection")
-    protected = baseline_data.get("protected")
-    if not isinstance(protection, dict) or not isinstance(protected, list) or not protected:
-        raise RefreshError("baseline lacks protection/protected")
-    outcome_counter = Counter(item.get("outcome") for item in protected)
-    if any(protection.get(key, 0) != outcome_counter.get(key, 0) for key in protection):
-        raise RefreshError("baseline protection counts do not match its protected list")
-    if sum(protection.values()) != len(protected):
-        raise RefreshError("baseline protection does not sum to protected count")
-    baseline_gz = baseline_file.parent / baseline_data["frontier_tsv_gz"]
-    baseline_rows = read_columns_1_7(baseline_gz)
-    if baseline_rows["gz_sha256"] != baseline_data["frontier_tsv_gz_sha256"] or \
-            baseline_rows["data_sha256"] != baseline_data["frontier_tsv_sha256"] or \
-            baseline_rows["data_bytes"] != baseline_data["frontier_tsv_bytes"]:
-        raise RefreshError("baseline frontier rows file does not match baseline.json digests")
+        raise RefreshError("baseline-used copy digest does not match the preserved promotion baseline")
     baseline_dir_val = baseline_path.rsplit("/", 1)[0] if "/" in baseline_path else "."
-    for item in protected:
-        if not isinstance(item.get("test_id"), str) or item.get("outcome") not in protection:
-            raise RefreshError("baseline protected entry is malformed")
-
     baseline_prefix = baseline_dir_val.rstrip("/") + "/" if baseline_dir_val else ""
     basename_prefix = baseline_dir_val.split("/")[-1] + "/"
     runs = []
@@ -1572,10 +1669,13 @@ def build_frontier_record(root, run_paths, baseline_path, baseline_used_path):
                 raise RefreshError("frontier run %s matched_by_outcome[%s] differs from baseline protection"
                                    % (relpath, key))
         protected_block = data.get("protected", {})
-        if protected_block.get("baseline") not in (baseline_path, baseline_prefix + "baseline.json",
-                                                    basename_prefix + "baseline.json"):
+        recorded_baseline = protected_block.get("baseline")
+        if recorded_baseline == CURRENT_BASELINE_PATH and baseline_path == DEFAULT_PRESERVED_BASELINE:
+            pass
+        elif recorded_baseline not in (baseline_path, baseline_prefix + "baseline.json",
+                                       basename_prefix + "baseline.json"):
             raise RefreshError("frontier run %s protected baseline path %r does not name %s"
-                               % (relpath, protected_block.get("baseline"), baseline_path))
+                               % (relpath, recorded_baseline, baseline_path))
         if protected_block.get("count") != len(protected) or \
                 protected_block.get("matched") != len(protected):
             raise RefreshError("frontier run %s protected counts do not match baseline" % relpath)
@@ -1631,8 +1731,6 @@ def build_frontier_record(root, run_paths, baseline_path, baseline_used_path):
         raise RefreshError("frontier runs disagree on per-root summary")
     if first["columns_1_7_sha256"] != second["columns_1_7_sha256"]:
         raise RefreshError("frontier runs disagree on frontier.tsv columns 1-7")
-    if first["columns_1_7_sha256"] != baseline_rows["columns_1_7_sha256"]:
-        raise RefreshError("frontier run columns 1-7 differ from baseline frontier.tsv")
     if baseline_data.get("reference", {}).get("inputs_sha256") != first["reference_inputs_sha256"]:
         raise RefreshError("frontier runs used reference inputs different from baseline")
     return {
@@ -1642,11 +1740,126 @@ def build_frontier_record(root, run_paths, baseline_path, baseline_used_path):
         "baseline_used_sha256": baseline_used_sha,
         "baseline_protection": {key: protection[key] for key in sorted(protection)},
         "baseline_protected_count": len(protected),
+        "expected_matched_sha256": first["matched_sha256"],
+        "runs": runs,
+    }
+
+
+def build_current_baseline_record(root, baseline_path, ratchet_run_paths, preserved_baseline_path):
+    baseline, baseline_sha = load_receipt_json(root, baseline_path)
+    protection, protected = baseline_entries(baseline, "current baseline")
+    baseline_file = resolve_under(root, baseline_path)
+    baseline_gz = baseline_file.parent / baseline["frontier_tsv_gz"]
+    baseline_rows = read_columns_1_7(baseline_gz)
+    if baseline_rows["gz_sha256"] != baseline["frontier_tsv_gz_sha256"] or \
+            baseline_rows["data_sha256"] != baseline["frontier_tsv_sha256"] or \
+            baseline_rows["data_bytes"] != baseline["frontier_tsv_bytes"]:
+        raise RefreshError("current baseline frontier rows file does not match baseline.json digests")
+    reference_tests = baseline.get("reference", {}).get("tests")
+    if reference_tests is not None and baseline_rows["rows"] != reference_tests:
+        raise RefreshError("current baseline frontier.tsv row count differs from reference test count")
+    protected_map = {item["test_id"]: item for item in protected}
+
+    preserved, preserved_sha = load_receipt_json(root, preserved_baseline_path)
+    preserved_protection, preserved_items = baseline_entries(preserved, "preserved baseline")
+    if preserved["reference"].get("inputs_sha256") != baseline["reference"].get("inputs_sha256"):
+        raise RefreshError("preserved baseline used different reference inputs")
+    for item in preserved_items:
+        found = protected_map.get(item["test_id"])
+        if found is None or found["outcome"] != item["outcome"] or \
+                found.get("reason_kind") != item.get("reason_kind"):
+            raise RefreshError("current baseline does not preserve protected id %r" % item["test_id"])
+
+    if len(ratchet_run_paths) != 2:
+        raise RefreshError("current baseline ratchet requires exactly two run receipts")
+    runs = []
+    for relpath in ratchet_run_paths:
+        data, digest = load_receipt_json(root, relpath)
+        if data.get("schema") != RUN_SCHEMA:
+            raise RefreshError("ratchet run %s schema is not %s" % (relpath, RUN_SCHEMA))
+        if data.get("problems"):
+            raise RefreshError("ratchet run %s reports problems" % relpath)
+        scope = data.get("scope", {})
+        if scope.get("complete") is not True or scope.get("full_scope") is not True:
+            raise RefreshError("ratchet run %s is not a complete full-scope run" % relpath)
+        matched_by_outcome = data.get("counts", {}).get("matched_by_outcome", {})
+        for key, value in protection.items():
+            if matched_by_outcome.get(key) != value:
+                raise RefreshError("ratchet run %s matched_by_outcome[%s] differs from current baseline protection"
+                                   % (relpath, key))
+        protected_block = data.get("protected", {})
+        if protected_block.get("baseline") != baseline_path:
+            raise RefreshError("ratchet run %s protected baseline path %r does not name %s"
+                               % (relpath, protected_block.get("baseline"), baseline_path))
+        if protected_block.get("count") != len(preserved_items) or \
+                protected_block.get("matched") != len(preserved_items):
+            raise RefreshError("ratchet run %s protected counts do not match the preserved baseline" % relpath)
+        if protected_block.get("regressed") != []:
+            raise RefreshError("ratchet run %s reports regressed protected ids" % relpath)
+        if data.get("counts", {}).get("matched") != len(protected):
+            raise RefreshError("ratchet run %s matched count differs from current baseline protected count" % relpath)
+        if data.get("candidate") != baseline.get("candidate"):
+            raise RefreshError("ratchet run %s candidate binaries differ from current baseline candidate" % relpath)
+        if data.get("reference", {}).get("inputs_sha256") != baseline["reference"].get("inputs_sha256"):
+            raise RefreshError("ratchet run %s used reference inputs different from current baseline" % relpath)
+        by_root = data.get("by_root", {})
+        by_root_totals = {
+            root_name: {key: by_root[root_name].get(key) for key in ("tests", "matched", "refused", "differ")}
+            for root_name in sorted(by_root)
+        }
+        runs.append({
+            "path": relpath,
+            "sha256": digest,
+            "matched_sha256": data.get("matched_sha256"),
+            "rows_sha256": data.get("rows", {}).get("sha256"),
+            "counts": data.get("counts"),
+            "protected": protected_block,
+            "candidate": data.get("candidate"),
+            "scope_complete": scope.get("complete"),
+            "scope_full_scope": scope.get("full_scope"),
+            "first_cause_sha256": sha256_bytes(canonical_json(data.get("first_cause", {}))),
+            "by_root_sha256": sha256_bytes(canonical_json(by_root)),
+            "by_root_totals": by_root_totals,
+        })
+    first, second = runs
+    if first["counts"] != second["counts"]:
+        raise RefreshError("ratchet runs disagree on counts")
+    if first["matched_sha256"] != second["matched_sha256"]:
+        raise RefreshError("ratchet runs disagree on matched outcome digest")
+    if not HEX64_RE.match(str(first["matched_sha256"])):
+        raise RefreshError("ratchet matched_sha256 is not sha256")
+    if first["protected"] != second["protected"]:
+        raise RefreshError("ratchet runs disagree on protected outcomes")
+    if first["by_root_totals"] != second["by_root_totals"]:
+        raise RefreshError("ratchet runs disagree on per-root outcome totals")
+    confirmed = baseline.get("confirmed_by")
+    if not isinstance(confirmed, list) or len(confirmed) != 2:
+        raise RefreshError("current baseline confirmed_by does not name two runs")
+    for item, run in zip(confirmed, runs):
+        if item.get("run_json_sha256") != run["sha256"]:
+            raise RefreshError("current baseline confirmed_by run_json_sha256 does not match %s" % run["path"])
+        if item.get("matched_sha256") != run["matched_sha256"]:
+            raise RefreshError("current baseline confirmed_by matched_sha256 does not match %s" % run["path"])
+        if item.get("rows_sha256") != run["rows_sha256"]:
+            raise RefreshError("current baseline confirmed_by rows_sha256 does not match %s" % run["path"])
+    if first["matched_sha256"] != baseline.get("confirmed_by", [{}])[0].get("matched_sha256"):
+        raise RefreshError("ratchet matched_sha256 differs from current baseline")
+    return {
+        "baseline_path": baseline_path,
+        "baseline_sha256": baseline_sha,
+        "baseline_protection": {key: protection[key] for key in sorted(protection)},
+        "baseline_protected_count": len(protected),
+        "baseline_candidate": baseline.get("candidate"),
         "baseline_frontier_tsv_gz_sha256": baseline_rows["gz_sha256"],
         "baseline_frontier_tsv_sha256": baseline_rows["data_sha256"],
         "baseline_frontier_tsv_bytes": baseline_rows["data_bytes"],
+        "baseline_frontier_tsv_rows": baseline_rows["rows"],
         "baseline_columns_1_7_sha256": baseline_rows["columns_1_7_sha256"],
         "expected_matched_sha256": first["matched_sha256"],
+        "preserved_baseline_path": preserved_baseline_path,
+        "preserved_baseline_sha256": preserved_sha,
+        "preserved_protected_count": len(preserved_items),
+        "preserved_protection": {key: preserved_protection[key] for key in sorted(preserved_protection)},
         "runs": runs,
     }
 
@@ -1969,11 +2182,6 @@ def verify_store_entry(store, identity, expected=None, identity_record_bytes=Non
     return problems, fields
 
 
-def plan_inventory_rows(plan):
-    inventory = plan.get("diff", {}).get("inventory", {})
-    return inventory
-
-
 def verify_plan(args):
     root = resolve_root(args.root)
     plan_value = args.plan or os.environ.get("TRANSFUSION_REFRESH_PLAN") or DEFAULT_PLAN
@@ -2111,6 +2319,27 @@ def verify_plan(args):
         "manifest=tools/bootstrap-members.txt")
 
     expected = script_expected_digests(root)
+    tree_identity, tree_identity_text, tree_digest = compute_dev_identity(root, expected)
+    dev_store_plan = plan.get("dev_store")
+    store = resolve_dev_store(root, args.dev_store)
+    current_tree_problems = []
+    if not isinstance(dev_store_plan, dict):
+        current_tree_problems.append("plan has no dev_store section")
+    else:
+        for key, value in (("current_tree_identity", tree_identity), ("expected", expected),
+                           ("source_tree_digest", tree_digest),
+                           ("host", "%s/%s" % (os.uname().sysname, os.uname().machine)),
+                           ("host_cc", host_clang_line()), ("probe", "absent"),
+                           ("entry_relpath", "entries/%s" % tree_identity),
+                           ("identity_record_relpath", "identities/%s.tsv" % tree_identity)):
+            if dev_store_plan.get(key) != value:
+                current_tree_problems.append("plan.dev_store.%s does not match the current tree" % key)
+        entry_problems, _ = verify_store_entry(store, tree_identity, expected=expected,
+                                               identity_record_bytes=tree_identity_text.encode("utf-8"))
+        current_tree_problems.extend(entry_problems)
+    add("dev-store/current-tree", not current_tree_problems,
+        "identity=%s entry=entries/%s sealed-and-verified" % (tree_identity, tree_identity)
+        if not current_tree_problems else "; ".join(current_tree_problems[:6]))
     promotion = plan.get("promotion")
     identity = None
     identity_ok = False
@@ -2142,7 +2371,6 @@ def verify_plan(args):
         identity_detail = "identity=%s record=%s expected=%s" % (
             identity, "ok" if record_ok else "mismatch", "ok" if expected_ok else "mismatch")
         add("dev-store/identity-record", identity_ok, identity_detail)
-        store = resolve_dev_store(root, args.dev_store)
         store_problems = ["no identity"] if not identity else []
         if identity:
             store_problems, _ = verify_store_entry(store, identity, expected=expected,
@@ -2160,11 +2388,15 @@ def verify_plan(args):
                 gate_problems, _ = validate_gate_record(root, gates, identity)
             except RefreshError as error:
                 gate_problems.append(sanitize_text(str(error), root))
+        baseline_record = gates.get("current_baseline", {}) if isinstance(gates, dict) else {}
         add("gates/receipts", not gate_problems,
-            "oracles=%d frontier_runs=2 protected=%s matched_sha256=%s" % (
+            "oracles=%d promotion_frontier_runs=2 promotion_protected=%s promotion_matched_sha256=%s "
+            "current_baseline=%s current_protected=%s ratchet_matched_sha256=%s" % (
                 len(gates.get("oracles", [])) if isinstance(gates, dict) else 0,
                 gates.get("frontier", {}).get("baseline_protected_count") if isinstance(gates, dict) else 0,
-                gates.get("frontier", {}).get("expected_matched_sha256") if isinstance(gates, dict) else "?")
+                gates.get("frontier", {}).get("expected_matched_sha256") if isinstance(gates, dict) else "?",
+                baseline_record.get("baseline_sha256", "?"), baseline_record.get("baseline_protected_count", "?"),
+                baseline_record.get("expected_matched_sha256", "?"))
             if not gate_problems else "; ".join(gate_problems[:6]))
     else:
         add("dev-store/identity-record", False, "plan has no promotion identity section")
@@ -2182,7 +2414,6 @@ def verify_plan(args):
         rollback_problems.append("rollback.current_pin does not match locks/blood.json")
     if rollback_identity and rollback_identity != identity:
         rollback_problems.append("rollback.current_pin.dev_identity differs from promotion identity")
-    store = resolve_dev_store(root, args.dev_store)
     if rollback_identity and HEX64_RE.match(rollback_identity):
         if rollback_identity != identity:
             entry_problems, _ = verify_store_entry(store, rollback_identity)
@@ -2273,6 +2504,11 @@ def verify_plan(args):
             "entry": ("entries/%s" % identity) if identity else None,
             "sealed": bool(identity_ok),
         },
+        "dev_store": {
+            "current_tree_identity": tree_identity,
+            "entry": "entries/%s" % tree_identity,
+            "sealed": not current_tree_problems,
+        },
         "rollback": {
             "current": {"tag": current_pin.get("tag"), "commit": current_pin.get("commit"),
                         "dev_identity": rollback_identity},
@@ -2285,6 +2521,18 @@ def verify_plan(args):
         },
         "gates": {
             "oracles": (promotion or {}).get("gates", {}).get("oracles", []) if isinstance(promotion, dict) else [],
+            "current_baseline": {
+                "baseline_sha256": (promotion or {}).get("gates", {}).get("current_baseline", {}).get("baseline_sha256") if isinstance(promotion, dict) else None,
+                "protected_count": (promotion or {}).get("gates", {}).get("current_baseline", {}).get("baseline_protected_count") if isinstance(promotion, dict) else None,
+                "matched_sha256": (promotion or {}).get("gates", {}).get("current_baseline", {}).get("expected_matched_sha256") if isinstance(promotion, dict) else None,
+                "preserved_baseline_sha256": (promotion or {}).get("gates", {}).get("current_baseline", {}).get("preserved_baseline_sha256") if isinstance(promotion, dict) else None,
+                "runs": [
+                    {"path": run.get("path"), "sha256": run.get("sha256"),
+                     "matched_sha256": run.get("matched_sha256"), "rows_sha256": run.get("rows_sha256")}
+                    for run in ((promotion or {}).get("gates", {}).get("current_baseline", {}).get("runs", [])
+                                if isinstance(promotion, dict) else [])
+                ],
+            },
             "frontier": {
                 "baseline_sha256": (promotion or {}).get("gates", {}).get("frontier", {}).get("baseline_sha256")
                 if isinstance(promotion, dict) else None,
@@ -2343,6 +2591,9 @@ def print_plan_summary(plan, out_path, inventory_path, root):
     print("bootstrap-closure: %d packages, %d files, digest %s; candidate matches current: %s"
           % (len(closure["packages"]), closure["files"], closure["closure_digest"],
              "yes" if plan["bootstrap_closure"]["matches_current"] else "no"))
+    dev_store = plan["dev_store"]
+    print("dev-store current tree identity: %s (entry %s, sealed store verified by refresh-verify)"
+          % (dev_store["current_tree_identity"], dev_store["entry_relpath"]))
     roll = plan["rollback"]
     print("rollback: current pin %s@%s dev-store identity %s; preserved entries: %d"
           % (roll["current_pin"]["tag"], roll["current_pin"]["commit"], roll["current_pin"]["dev_identity"],
@@ -2350,11 +2601,17 @@ def print_plan_summary(plan, out_path, inventory_path, root):
     if plan.get("promotion"):
         gate = plan["promotion"]["gates"]
         frontier = gate["frontier"]
+        current_baseline = gate["current_baseline"]
         print("promotion: identity %s sealed expected; oracles %d; frontier 2 runs agreeing "
               "matched_sha256 %s protected %d/%d baseline %s"
               % (plan["promotion"]["identity"]["dev_store_identity"], len(gate["oracles"]),
                  frontier["expected_matched_sha256"], frontier["baseline_protected_count"],
                  frontier["baseline_protected_count"], frontier["baseline_sha256"]))
+        print("current-baseline: %s sha256 %s protected %d; ratchet 2 runs agreeing matched_sha256 %s; "
+              "preserved baseline %s protected %d"
+              % (current_baseline["baseline_path"], current_baseline["baseline_sha256"],
+                 current_baseline["baseline_protected_count"], current_baseline["expected_matched_sha256"],
+                 current_baseline["preserved_baseline_path"], current_baseline["preserved_protected_count"]))
 
 
 def print_verify_summary(receipt, out_path, root):
@@ -2366,9 +2623,12 @@ def print_verify_summary(receipt, out_path, root):
     for check in receipt["checks"]:
         if not check["ok"]:
             print("  FAIL %s: %s" % (check["name"], check["detail"]))
+    if receipt.get("dev_store"):
+        print("dev-store current tree identity: %s entry %s" % (
+            receipt["dev_store"].get("current_tree_identity"), receipt["dev_store"].get("entry")))
     if receipt.get("identity", {}).get("dev_store_identity"):
-        print("dev-store identity: %s entry %s" % (receipt["identity"]["dev_store_identity"],
-                                                    receipt["identity"]["entry"]))
+        print("promotion dev-store identity: %s entry %s" % (receipt["identity"]["dev_store_identity"],
+                                                               receipt["identity"]["entry"]))
     rollback = receipt.get("rollback", {})
     if rollback.get("current"):
         line = "rollback: current %s@%s identity %s" % (
@@ -2413,6 +2673,9 @@ def build_parser():
     plan.add_argument("--frontier-run", action="append", default=None)
     plan.add_argument("--baseline", default=None)
     plan.add_argument("--baseline-used", default=None)
+    plan.add_argument("--current-baseline", default=None)
+    plan.add_argument("--preserved-baseline", default=None)
+    plan.add_argument("--ratchet-run", action="append", default=None)
     plan.add_argument("--subset-receipt", default=None)
     plan.add_argument("--subset-baseline", default=None)
     plan.add_argument("--gate-log", action="append", nargs=2, metavar=("NAME", "PATH"), default=None)
@@ -2681,6 +2944,9 @@ def _make_fixture(root, tmp):
     tree_b = _git(repo, "rev-parse", "HEAD^{tree}")
     source_b = tmp / "source-b"
     shutil.copytree(repo, source_b, ignore=shutil.ignore_patterns(".git"), copy_function=shutil.copy2)
+    role_record_rel = ".work/tmp/fixture-role.tsv"
+    role_text = "devbuild-identity-schema\t1\nhost\tDarwin/arm64\n"
+    _write_file(fixture / role_record_rel, role_text)
     return {
         "fixture": fixture,
         "repo": repo,
@@ -2692,6 +2958,8 @@ def _make_fixture(root, tmp):
         "sha_b": sha_b,
         "source_b": source_b,
         "files_a": files_a_scan,
+        "role_record_rel": role_record_rel,
+        "role_identity": sha256_bytes(role_text.encode("utf-8")),
     }
 
 
@@ -2844,13 +3112,14 @@ def run_selftest(args):
 
         fixture = _make_fixture(root, tmp)
         fixture_root = fixture["fixture"]
-        fake_identity = "ab" * 32
+        fake_identity = fixture["role_identity"]
+        role_record = fixture["role_record_rel"]
         git_out = ".work/tmp/git-plan.json"
         git_inv = ".work/tmp/git-inventory.tsv"
         rc, out, err = _capture_cli([
             "plan", "--root", str(fixture_root), "--candidate-commit", fixture["commit_b"],
             "--candidate-tree", fixture["tree_b"], "--candidate-git", str(fixture["repo"]),
-            "--archive-size", "222", "--current-dev-identity", fake_identity,
+            "--archive-size", "222", "--identity-record", role_record,
             "--out", git_out, "--inventory-out", git_inv, "--no-gates",
         ])
         git_failed = rc != 0
@@ -2874,6 +3143,7 @@ def run_selftest(args):
                 git_plan["bootstrap_closure"]["candidate"]["packages"] == ["std", "compiler"] and \
                 git_plan["rollback"]["current_pin"]["commit"] == fixture["commit_a"] and \
                 git_plan["rollback"]["current_pin"]["dev_identity"] == fake_identity and \
+                HEX64_RE.match(git_plan["dev_store"]["current_tree_identity"]) is not None and \
                 len(git_plan["diff"]["renames"]) == 1 and git_plan["promotion"] is None
             add("plan/fixture-git", ok, "counts=%s drift=%s" % (counts, {k: drift[k]["count"] for k in
                 ("package", "abi", "ownership", "effect", "syntax", "guide", "build", "target",
@@ -2882,7 +3152,7 @@ def run_selftest(args):
             rc, _, _ = _capture_cli([
                 "plan", "--root", str(fixture_root), "--candidate-commit", fixture["commit_b"],
                 "--candidate-tree", fixture["tree_b"], "--candidate-git", str(fixture["repo"]),
-                "--archive-size", "222", "--current-dev-identity", fake_identity,
+                "--archive-size", "222", "--identity-record", role_record,
                 "--out", git_out, "--inventory-out", git_inv, "--no-gates",
             ])
             add("plan/fixture-git-deterministic",
@@ -2892,7 +3162,7 @@ def run_selftest(args):
             "plan", "--root", str(fixture_root), "--candidate-commit", fixture["commit_b"],
             "--candidate-tree", fixture["tree_b"], "--candidate-git", str(fixture["repo"]),
             "--archive-size", "222", "--archive-sha256", "4" * 64,
-            "--current-dev-identity", fake_identity, "--out", ".work/tmp/bad-seed.json",
+            "--identity-record", role_record, "--out", ".work/tmp/bad-seed.json",
             "--no-gates",
         ])
         add("plan/fixture-seed-mismatch", rc == 1 and "does not match candidate seed manifest" in err,
@@ -2902,7 +3172,7 @@ def run_selftest(args):
         rc, out, err = _capture_cli([
             "plan", "--root", str(fixture_root), "--candidate-commit", fixture["commit_b"],
             "--candidate-tree", fixture["tree_b"], "--candidate-source", str(fixture["source_b"]),
-            "--archive-size", "222", "--current-dev-identity", fake_identity,
+            "--archive-size", "222", "--identity-record", role_record,
             "--out", src_out, "--inventory-out", src_inv, "--no-gates",
         ])
         source_plan = json.loads((fixture_root / src_out).read_text(encoding="utf-8")) \
@@ -2911,6 +3181,11 @@ def run_selftest(args):
             source_plan.get("candidate", {}).get("source_mode") == "source-tree" and \
             not git_failed and source_plan.get("diff", {}).get("counts") == git_plan.get("diff", {}).get("counts")
         add("plan/fixture-source", ok, "counts=%s" % source_plan.get("diff", {}).get("counts"))
+        fixture_tree_identity = compute_dev_identity(fixture_root, script_expected_digests(fixture_root))[0] \
+            if fixture_root.is_dir() else None
+        add("plan/current-tree-identity", bool(git_plan) and
+            git_plan.get("dev_store", {}).get("current_tree_identity") == fixture_tree_identity,
+            "identity=%s" % (git_plan.get("dev_store", {}).get("current_tree_identity")))
         bad_source = tmp / "source-bad"
         shutil.copytree(fixture["source_b"], bad_source, copy_function=shutil.copy2)
         with open(bad_source / "std/a.blood", "ab") as handle:
@@ -2918,7 +3193,7 @@ def run_selftest(args):
         rc, out, err = _capture_cli([
             "plan", "--root", str(fixture_root), "--candidate-commit", fixture["commit_b"],
             "--candidate-tree", fixture["tree_b"], "--candidate-source", str(bad_source),
-            "--archive-size", "222", "--current-dev-identity", fake_identity,
+            "--archive-size", "222", "--identity-record", role_record,
             "--out", ".work/tmp/bad-source.json", "--no-gates",
         ])
         add("plan/fixture-source-tamper", rc == 1 and "does not match candidate tree" in err,
@@ -3075,6 +3350,28 @@ def run_selftest(args):
         receipt = json.loads((root / tmp_rel / "verify-tamper-identity.json").read_text(encoding="utf-8"))
         add("verify/tampered-identity-rejected", rc == 1 and receipt["status"] == "fail" and
             any(item["name"] == "dev-store/entry" and not item["ok"] for item in receipt["checks"]),
+            "; ".join(receipt["problems"][:2]))
+
+        tampered = json.loads(first_bytes.decode("utf-8"))
+        tampered["dev_store"]["current_tree_identity"] = "0" * 64
+        plan_copy.write_text(pretty_json(tampered), encoding="utf-8")
+        rc, out, err = _capture_cli(["verify", "--root", str(root), "--plan",
+                                     tmp_rel + "/plan-tamper-input.json",
+                                     "--out", tmp_rel + "/verify-tamper-current-tree.json"])
+        receipt = json.loads((root / tmp_rel / "verify-tamper-current-tree.json").read_text(encoding="utf-8"))
+        add("verify/tampered-current-tree-identity-rejected", rc == 1 and receipt["status"] == "fail" and
+            any(item["name"] == "dev-store/current-tree" and not item["ok"] for item in receipt["checks"]),
+            "; ".join(receipt["problems"][:2]))
+
+        tampered = json.loads(first_bytes.decode("utf-8"))
+        tampered["promotion"]["gates"]["current_baseline"]["expected_matched_sha256"] = "0" * 64
+        plan_copy.write_text(pretty_json(tampered), encoding="utf-8")
+        rc, out, err = _capture_cli(["verify", "--root", str(root), "--plan",
+                                     tmp_rel + "/plan-tamper-input.json",
+                                     "--out", tmp_rel + "/verify-tamper-current-baseline.json"])
+        receipt = json.loads((root / tmp_rel / "verify-tamper-current-baseline.json").read_text(encoding="utf-8"))
+        add("verify/tampered-current-baseline-rejected", rc == 1 and receipt["status"] == "fail" and
+            any(item["name"] == "gates/receipts" and not item["ok"] for item in receipt["checks"]),
             "; ".join(receipt["problems"][:2]))
     finally:
         if not args.keep:

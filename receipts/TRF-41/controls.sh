@@ -45,6 +45,8 @@ verify_negative() {
 verify_negative tampered-plan-input "$NEG/plan-tampered-input.json"
 verify_negative tampered-plan-gate "$NEG/plan-tampered-gate.json"
 verify_negative tampered-plan-frontier "$NEG/plan-tampered-frontier.json"
+verify_negative tampered-plan-current-baseline "$NEG/plan-tampered-current-baseline.json"
+verify_negative tampered-plan-current-tree "$NEG/plan-tampered-current-tree.json"
 verify_negative tampered-plan-identity "$NEG/plan-tampered-identity.json"
 verify_negative missing-rollback-entry "$NEG/plan-missing-rollback.json"
 
@@ -87,7 +89,7 @@ cp "$TREE/.work/tmp/verify-tree-tampered-gate.json" "$OUT/tampered-tree-gate.ver
 cp "$NEG/tampered-tree-gate.log" "$OUT/tampered-tree-gate.log"
 
 if [ "$failures" -eq 0 ]; then
-    printf 'refresh-controls: OK (8 negative controls rejected)\n' >> "$log"
+    printf 'refresh-controls: OK (10 negative controls rejected)\n' >> "$log"
     printf 'refresh-controls: OK\n'
     exit 0
 fi

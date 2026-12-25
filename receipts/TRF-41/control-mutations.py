@@ -34,6 +34,11 @@ def write_plans(out_dir):
           lambda d: d["promotion"]["gates"]["oracles"][0].__setitem__("sha256", "0" * 64))
     write("plan-tampered-frontier.json",
           lambda d: d["promotion"]["gates"]["frontier"].__setitem__("expected_matched_sha256", "0" * 64))
+    write("plan-tampered-current-baseline.json",
+          lambda d: d["promotion"]["gates"]["current_baseline"].__setitem__(
+              "expected_matched_sha256", "0" * 64))
+    write("plan-tampered-current-tree.json",
+          lambda d: d["dev_store"].__setitem__("current_tree_identity", "0" * 64))
     write("plan-tampered-identity.json",
           lambda d: d["promotion"]["identity"].__setitem__("dev_store_identity", "0" * 64))
     write("plan-missing-rollback.json", lambda d: d["rollback"].__setitem__(
