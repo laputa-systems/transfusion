@@ -1,0 +1,137 @@
+/// Sharing out work on thousands of processes among several copies of this program.
+///
+/// Reading `/proc` is work for the kernel, a few microseconds per file, and other processors can do it
+/// at the same time. The copies are made after the list of processes was read, so they never show up
+/// in it, and this process stays without threads and takes the part it is in itself, so that its own
+/// line looks as ever.
+namespace bproc
+
+pub extern service Kids {
+    fn kid_fork() -> i32 = "bproc_fork";
+    fn kid_wait(pid: i32, status: u64, flags: i32) -> i32 = "waitpid";
+    fn kid_pipe(@ptr mut ends: [i32], flags: i32) -> i32 = "pipe2";
+    fn kid_cpus(pid: i32, size: u64, @ptr mut set: [u8]) -> i32 = "sched_getaffinity";
+    fn kid_seek(fd: i32, off: i64, whence: i32) -> i64 = "lseek";
+}
+
+/// `me` is the part this copy works on. The first process has the part `home`.
+pub struct Crew { total: u64, parts: u64, home: u64, me: u64, kids: Vec<i32>, files: Vec<i32> }
+
+/// How many items are worth another copy. Making one takes about as long as reading twenty processes.
+priv const SHARE: u64 = 100
+
+/// From how many processes on copies of the program are quicker than the helpers in `build/hands.c`, which
+/// leave the rest of the work to this one.
+pub const CROWD: u64 = 800
+
+/// One that does all of it.
+pub fn Crew.alone(total: u64) -> Crew { Crew { total, parts: 1, home: 0, me: 0, kids: [], files: [] } }
+
+/// Splits `total` items. The first process keeps the part that holds item `own`.
+pub fn Crew.start(total: u64, own: u64) -> Crew needs { Sys, Kids } {
+    let w = Crew { total, parts: 1, home: 0, me: 0, kids: [], files: [] }
+    if total < SHARE * 2 { return w }
+    let set: [u8; 128] = [0; 128]
+    let cpus: u64 = 0
+    if Kids.kid_cpus(0, 128, mut set) >= 0 { for b in set { cpus += b.popcount().to_u64() } }
+    w.parts = if cpus > 8 { 8 } else if cpus < 1 { 1 } else { cpus }
+    if total / SHARE < w.parts { w.parts = total / SHARE }
+    if w.parts < 2 { w.parts = 1; return w }
+    for k in 0..w.parts { if own >= w.from(k) && own < w.from(k + 1) { w.home = k } }
+    w.me = w.home
+    for k in 0..w.parts {
+        w.files.push(-1)
+        w.kids.push(-1)
+        let ends: [i32; 2] = [-1, -1]
+        if k == w.home || Kids.kid_pipe(mut ends, 0x80000) != 0 { continue }
+        // Room for a whole part, so that no copy waits for the others to be read. Without it that takes longer.
+        let _ = Sys.sys_fd_set(ends[1], 1031, 1048576)
+        let pid = Kids.kid_fork()
+        // Nobody but the copy itself keeps the end it writes to: that is how its end shows.
+        let _ = Sys.sys_close(if pid == 0 { ends[0] } else { ends[1] })
+        if pid == 0 { w.files[k] = ends[1]; w.me = k; return w }
+        w.kids[k] = pid
+        w.files[k] = ends[0]
+    }
+    w
+}
+
+/// The first item of part `k`.
+pub fn Crew.from(w: Crew, k: u64) -> u64 { w.total * k / w.parts }
+
+pub fn Crew.is_copy(w: Crew) -> bool { w.me != w.home }
+
+/// The end of a copy: leaves its result, with `code` behind it as a sign that it is complete.
+pub fn Crew.hand_in(w: Crew, mut result: std.bytes.Bytes, code: u64) needs { Sys } {
+    result.push_u64_le(code)
+    result.push_u64_le(0x6b63_6f72_7062)
+    let _ = write_all(w.files[w.me], result)
+    Sys.sys_exit(0)
+}
+
+/// Waits for part `k` and puts its result into `buf`. `None` when nobody did it, and then the caller
+/// has to.
+pub fn Crew.collect(w: Crew, k: u64, mut buf: std.bytes.Bytes) -> Option<u64> needs { Sys, Kids } {
+    buf.clear()
+    if w.files[k] < 0 { return .None }
+    let code = if w.kids[k] > 0 { drain(w.files[k], mut buf) } else { 1 }
+    let _ = Sys.sys_close(w.files[k])
+    if w.kids[k] <= 0 { return .None }
+    while Kids.kid_wait(w.kids[k], 0, 0) < 0 && errno() == 4 {}
+    let n = buf.len()
+    if code != 0 || n < 16 || std.bytes.load_u64_le(buf, n - 8) != 0x6b63_6f72_7062 { return .None }
+    let r = std.bytes.load_u64_le(buf, n - 16)
+    buf.truncate(n - 16)
+    .Some(r)
+}
+
+/// Which of `pids` have a socket open that `wanted` knows, for the caller to look at closely.
+pub fn holders_among(mut dir: ProcDir, pids: Vec<u64>, wanted: Map<u64, u64>) -> Vec<u64> needs { Sys, Kids } {
+    let w = Crew.start(pids.len(), 0)
+    if w.parts == 1 { return pids.clone() }
+    let own_part: Vec<u64> = []
+    dir.search(pids, w.from(w.me), w.from(w.me + 1), wanted, w.is_copy(), mut own_part)
+    if w.is_copy() {
+        // Without a result the first process does this part again, and learns why.
+        if dir.starved { Sys.sys_exit(1) }
+        let b = std.bytes.Bytes.new()
+        for p in own_part { b.push_u64_le(p) }
+        w.hand_in(mut b, 0)
+    }
+    let found: Vec<u64> = []
+    let buf = std.bytes.Bytes.new()
+    for k in 0..w.parts {
+        if k == w.home { for p in own_part { found.push(p) }; continue }
+        if w.collect(k, mut buf) is .Some(_) {
+            for i in 0..buf.len() / 8 { found.push(std.bytes.load_u64_le(buf, i * 8)) }
+        } else { dir.search(pids, w.from(k), w.from(k + 1), wanted, false, mut found) }
+    }
+    found
+}
+
+priv fn ProcDir.search(mut dir: ProcDir, pids: Vec<u64>, from: u64, to: u64, wanted: Map<u64, u64>, copy: bool, mut found: Vec<u64>) needs { Sys } {
+    // Copies share the open folder, which is harmless: it is only looked up in, never listed.
+    let path = std.bytes.Bytes.with_capacity(32)
+    let list = std.bytes.Bytes.new()
+    let fds: Vec<u64> = []
+    let link: [u8; 64] = [0; 64]
+    for k in from..to {
+        path.clear()
+        path.push_u64(pids[k])
+        path.push_str("/fd\0")
+        let fd = Sys.sys_openat(dir.fd, path, O_DIR, 0)
+        if fd < 0 { dir.failed(); continue }
+        fds.clear()
+        numbers_in(fd, mut list, mut fds)
+        for n in fds {
+            path.clear()
+            path.push_u64(n)
+            path.push_byte(0)
+            let got = Sys.sys_readlinkat(fd, path, mut link)
+            if got < 10 { continue }
+            let inode = socket_inode(link[0..got.to_u64()])
+            if inode != 0 && wanted.contains(inode) { found.push(pids[k]); break }
+        }
+        let _ = Sys.sys_close(fd)
+    }
+}

@@ -1,0 +1,409 @@
+/// Reading the command line of `ps`, in its three styles: `-ef`, `aux` and `--sort`.
+namespace bproc
+
+@derive(Copy, Eq)
+pub enum Pick { Pid, Ppid, Sid, Pgrp, Euid, Ruid, Egid, Rgid, Tty, Comm }
+
+/// One list of the selection. A process in any list is shown.
+pub struct Chosen { by: Pick, ids: Vec<u64>, names: Vec<std.bytes.Bytes> }
+
+pub struct Col { kind: Kind, left: bool, width: u64, head: std.bytes.Bytes, start: u64 = 0 }
+
+@derive(Copy)
+pub struct SortKey { kind: Kind, down: bool }
+
+pub struct PsAsk {
+    lists: Vec<Chosen>
+    cols: Vec<Col>
+    sort: Vec<SortKey>
+    all: bool = false
+    /// `-a` and `-d`.
+    no_leaders: bool = false
+    with_tty: bool = false
+    any_sysv: bool = false
+    bsd_a: bool = false
+    bsd_x: bool = false
+    bsd_g: bool = false
+    bsd: bool = false
+    running: bool = false
+    negate: bool = false
+    quick: bool = false
+    /// The letters of the SysV and of the BSD formats given.
+    unix: std.bytes.Bytes
+    berk: u8 = 0
+    /// `O`, columns to put among the default ones.
+    preload: bool = false
+    forest: u8 = 0
+    header: bool = true
+    wide: u64 = 0
+    cols_given: u64 = 0
+    true_name: bool = false
+    environ: bool = false
+    numeric: bool = false
+    cumulative: bool = false
+    /// The last word was the value of an option, so a mistake in it is final.
+    apart: bool = false
+}
+
+priv fn PsAsk.new() -> PsAsk { PsAsk { lists: [], cols: [], sort: [], unix: std.bytes.Bytes.new() } }
+
+/// Reads the words. An error means that the original has to answer, with its own message.
+pub fn ps_parse(words: Vec<std.bytes.Bytes>, mut users: Names, mut groups: Names) -> Option<PsAsk> needs { Sys } {
+    let a = PsAsk.new()
+    if a.read(words, false, mut users, mut groups) { return .Some(a) }
+    if a.apart { return .None }
+    // `ps -aux` is wrong as Unix options, and then means `ps aux`.
+    let b = PsAsk.new()
+    // Only when that is how the call begins; anything else is a mistake that the original names.
+    let w: [u8] = if words.len() > 1 { words[1].view_of() } else { b"" }
+    if w.len() > 2 && w[0] == '-' && w[1] != '-' && std.bytes.find_byte(w, 0, w.len(), 'x') < w.len() && b.read(words, true, mut users, mut groups) { return .Some(b) }
+    .None
+}
+
+priv fn PsAsk.read(mut a: PsAsk, words: Vec<std.bytes.Bytes>, loose: bool, mut users: Names, mut groups: Names) -> bool needs { Sys } {
+    let i: u64 = 1
+    // Behind a bare number everything else is taken for more of the list, and is wrong then.
+    let listing = false
+    let closed = false
+    while i < words.len() {
+        let w: [u8] = words[i].view_of()
+        i += 1
+        if w.len() == 0 || same(w, b"-") || (listing && (!is_digit(w[0]) || closed)) { return false }
+        if is_digit(w[0]) || (w[0] is '+' | '-' && w.len() > 1 && is_digit(w[1])) {
+            // Neither a comma nor a blank has a place in it.
+            for c in w[1..] { if !is_digit(c) { return false } }
+            listing = true
+            closed = !is_digit(w[0])
+        }
+        a.apart = false
+        let ok = if starts(w, b"--") { a.gnu(words, w, mut i, mut users, mut groups) } else if w[0] == '-' && w.len() > 1 && !loose {
+            if is_digit(w[1]) { a.bsd = true; a.list(.Pgrp, w[1..], mut users, mut groups, true) } else { a.sysv(words, w, mut i, mut users, mut groups) }
+        } else if w[0] == '+' {
+            a.bsd = true
+            a.list(.Sid, w[1..], mut users, mut groups, true)
+        } else if is_digit(w[0]) {
+            a.bsd = true
+            a.list(.Pid, w, mut users, mut groups, true)
+        } else {
+            a.berkeley(words, if w[0] == '-' { w[1..] } else { w }, mut i, mut users, mut groups)
+        }
+        if !ok { return false }
+    }
+    true
+}
+
+/// The rest of a cluster, or the next word.
+priv fn PsAsk.value(mut a: PsAsk, words: Vec<std.bytes.Bytes>, rest: [u8], mut i: u64) -> Option<std.bytes.Bytes> {
+    if rest.len() > 0 { return .Some(own(rest)) }
+    a.apart = true
+    if i >= words.len() || words[i].len() == 0 { return .None }
+    i += 1
+    .Some(own(words[i - 1]))
+}
+
+priv fn PsAsk.sysv(mut a: PsAsk, words: Vec<std.bytes.Bytes>, w: [u8], mut i: u64, mut users: Names, mut groups: Names) -> bool needs { Sys } {
+    let k: u64 = 1
+    while k < w.len() {
+        let b = w[k]
+        k += 1
+        match b {
+            'A' | 'e' => a.all = true
+            // Which of `-a` and `-d` wins depends on their order.
+            'a' => { if a.any_sysv && !a.with_tty { return false }; a.any_sysv = true; a.no_leaders = true; a.with_tty = true }
+            'd' => { a.any_sysv = true; a.no_leaders = true; if a.with_tty { return false } }
+            'N' => a.negate = true
+            'f' | 'F' | 'l' | 'j' | 'y' | 'c' | 'P' => a.unix.push_byte(b)
+            'H' => a.forest = 'H'
+            'w' => a.wide += 1
+            'p' | 'q' | 'C' | 'u' | 'U' | 'G' | 'g' | 's' | 't' | 'o' | 'O' => {
+                let .Some(v) = a.value(words, w[k..], mut i) else { return false }
+                return match b {
+                    'p' => a.list(.Pid, v, mut users, mut groups, false)
+                    'q' => a.quick_list(v, mut users, mut groups)
+                    'C' => a.names(v)
+                    'u' => a.list(.Euid, v, mut users, mut groups, false)
+                    'U' => a.list(.Ruid, v, mut users, mut groups, false)
+                    'G' => a.list(.Rgid, v, mut users, mut groups, false)
+                    'g' | 's' => a.list(.Sid, v, mut users, mut groups, false)
+                    't' => a.terminals(v)
+                    'O' => false
+                    _ => a.format(v)
+                }
+            }
+            _ => return false
+        }
+    }
+    true
+}
+
+priv fn PsAsk.berkeley(mut a: PsAsk, words: Vec<std.bytes.Bytes>, w: [u8], mut i: u64, mut users: Names, mut groups: Names) -> bool needs { Sys } {
+    a.bsd = true
+    let k: u64 = 0
+    while k < w.len() {
+        let b = w[k]
+        k += 1
+        match b {
+            'a' => a.bsd_a = true
+            'x' => a.bsd_x = true
+            'u' | 'j' | 'l' | 'v' | 's' => { if a.berk != 0 && a.berk != b { return false }; a.berk = b }
+            'f' => a.forest = 'f'
+            'e' => a.environ = true
+            'c' => a.true_name = true
+            'h' => { if !a.header { return false }; a.header = false }
+            'r' => a.running = true
+            'w' => a.wide += 1
+            'S' => a.cumulative = true
+            'n' => a.numeric = true
+            'g' => a.bsd_g = true
+            'k' | 'o' | 'p' | 'U' => {
+                let .Some(v) = a.value(words, w[k..], mut i) else { return false }
+                return match b {
+                    'k' => a.order(v)
+                    'p' => a.list(.Pid, v, mut users, mut groups, false)
+                    'U' => a.list(.Euid, v, mut users, mut groups, false)
+                    _ => a.format(v)
+                }
+            }
+            _ => return false
+        }
+    }
+    true
+}
+
+priv fn PsAsk.gnu(mut a: PsAsk, words: Vec<std.bytes.Bytes>, w: [u8], mut i: u64, mut users: Names, mut groups: Names) -> bool needs { Sys } {
+    let eq = std.bytes.find_byte(w, 2, w.len(), '=')
+    let name = w[2..eq]
+    if eq == w.len() {
+        if same(name, b"forest") { a.forest = 'f'; return true }
+        if same(name, b"no-headers") || same(name, b"no-heading") || same(name, b"no-headings") { if !a.header { return false }; a.header = false; return true }
+        if same(name, b"deselect") { a.negate = true; return true }
+        if same(name, b"cumulative") { a.cumulative = true; return true }
+    }
+    for known in ["sort", "pid", "ppid", "sid", "user", "User", "group", "Group", "tty", "format", "cols", "columns", "width", "quick-pid"] {
+        if !same(name, known) { continue }
+        let rest: std.bytes.Bytes = if eq < w.len() { own(w[eq + 1..]) } else {
+            if i >= words.len() { return false }
+            i += 1
+            own(words[i - 1])
+        }
+        if rest.len() == 0 { return false }
+        if same(name, b"sort") { return a.order(rest) }
+        if same(name, b"pid") { return a.list(.Pid, rest, mut users, mut groups, false) }
+        if same(name, b"quick-pid") { return a.quick_list(rest, mut users, mut groups) }
+        if same(name, b"ppid") { return a.list(.Ppid, rest, mut users, mut groups, false) }
+        if same(name, b"sid") { return a.list(.Sid, rest, mut users, mut groups, false) }
+        if same(name, b"user") { return a.list(.Euid, rest, mut users, mut groups, false) }
+        if same(name, b"User") { return a.list(.Ruid, rest, mut users, mut groups, false) }
+        if same(name, b"group") { return a.list(.Egid, rest, mut users, mut groups, false) }
+        if same(name, b"Group") { return a.list(.Rgid, rest, mut users, mut groups, false) }
+        if same(name, b"tty") { return a.terminals(rest) }
+        if same(name, b"format") { return a.format(rest) }
+        let .Some(n) = given_u64(rest) else { return false }
+        if n == 0 || n > 100000 { return false }
+        a.cols_given = n
+        return true
+    }
+    false
+}
+
+/// Splits at commas and blanks. An empty item is an error.
+priv fn items_of(v: [u8]) -> Option<Vec<std.bytes.Bytes>> {
+    let r: Vec<std.bytes.Bytes> = []
+    let from: u64 = 0
+    for k in 0..v.len() + 1 {
+        if k < v.len() && v[k] != ',' && v[k] != ' ' && v[k] != '\t' { continue }
+        if k == from { return .None }
+        r.push(own(v[from..k]))
+        from = k + 1
+    }
+    .Some(r)
+}
+
+priv fn PsAsk.list(mut a: PsAsk, by: Pick, v: [u8], mut users: Names, mut groups: Names, one: bool) -> bool needs { Sys } {
+    let .Some(items) = items_of(v) else { return false }
+    let ids: Vec<u64> = []
+    let user = by is .Euid | .Ruid
+    let group = by is .Egid | .Rgid
+    for item in items {
+        let n = given_u64(item)
+        if n is .Some(x) {
+            if x > 4294967294 || (!user && !group && x > 4194304) || (!user && !group && x == 0) { return false }
+            ids.push(x)
+            continue
+        }
+        if !user && !group { return false }
+        let found: Option<u32> = if user { users.number(item) } else { groups.number(item) }
+        let .Some(x) = found else { return false }
+        ids.push(x.to_u64())
+    }
+    a.lists.push(Chosen { by, ids: move ids, names: [] })
+    true
+}
+
+priv fn PsAsk.quick_list(mut a: PsAsk, v: [u8], mut users: Names, mut groups: Names) -> bool needs { Sys } {
+    if a.lists.len() > 0 { return false }
+    a.quick = true
+    a.list(.Pid, v, mut users, mut groups, false)
+}
+
+priv fn PsAsk.names(mut a: PsAsk, v: [u8]) -> bool {
+    // The original finds other borders at a new line, and no name with one.
+    for b in v { if b == '\n' { return false } }
+    let .Some(items) = items_of(v) else { return false }
+    a.lists.push(Chosen { by: .Comm, ids: [], names: move items })
+    true
+}
+
+priv fn PsAsk.terminals(mut a: PsAsk, v: [u8]) -> bool needs { Sys } {
+    let .Some(items) = items_of(v) else { return false }
+    let ids: Vec<u64> = []
+    for item in items {
+        if same(item, b"-") { ids.push(0); continue }
+        if !starts(item, b"pts/") && !starts(item, b"tty") && !starts(item, b"/dev/") { return false }
+        let p = std.bytes.Bytes.new()
+        if item.view_of()[0] != '/' { p.push_str("/dev/") }
+        p.push_bytes(item)
+        p.push_byte(0)
+        let st = std.sys.zero_stat()
+        if Sys.sys_statat(AT_CWD, p, mut st, 0) != 0 || std.sys.stat_mode(st).to_u32() & 0xf000 != 0x2000 { return false }
+        ids.push(std.sys.stat_rdev(st))
+    }
+    a.lists.push(Chosen { by: .Tty, ids: move ids, names: [] })
+    true
+}
+
+/// `pid,user:20,comm=NAME`
+priv fn PsAsk.format(mut a: PsAsk, v: [u8]) -> bool {
+    if std.bytes.find_byte(v, 0, v.len(), '%') < v.len() {
+        // `%cpu` is a word, `%p` one of AIX's codes.
+        for k in 0..v.len() { if v[k] == '%' && !starts(v[k..], b"%cpu") && !starts(v[k..], b"%mem") { return false } }
+    }
+    let at: u64 = 0
+    while at <= v.len() {
+        let end = at
+        while end < v.len() && v[end] != ',' && v[end] != ' ' && v[end] != '\t' && v[end] != '=' { end += 1 }
+        let word = v[at..end]
+        let colon = std.bytes.find_byte(word, 0, word.len(), ':')
+        let .Some(k) = word_at(word[0..colon]) else { return false }
+        let given: u64 = 0
+        if colon < word.len() {
+            let .Some(n) = given_u64(word[colon + 1..]) else { return false }
+            if n == 0 || n > 10000 || word_kind(k) is .SigBlk | .SigCgt | .SigIgn | .SigPnd | .Fname | .Pcpu | .Pmem | .C | .Cp { return false }
+            given = n
+        }
+        let head = word_head(k)
+        let renamed = false
+        if end < v.len() && v[end] == '=' {
+            let from = end + 1
+            end = from
+            while end < v.len() && v[end] != ',' && v[end] != ' ' && v[end] != '\t' { end += 1 }
+            for b in v[from..end] { if b < 33 || b > 126 { return false } }
+            head = own(v[from..end])
+            renamed = true
+        }
+        // A blank could belong to a header, or stand at an end. The original knows.
+        if end < v.len() && (v[end] == ' ' || v[end] == '\t') && (renamed || end + 1 == v.len()) { return false }
+        if head.len() > word_width(k) && renamed && word_kind(k) is .Fname | .Pmem | .C | .Cp | .SigBlk | .SigCgt | .SigIgn | .SigPnd { return false }
+        let width = if given > 0 { given } else if renamed && head.len() > word_width(k) { head.len() } else { word_width(k) }
+        a.cols.push(Col { kind: word_kind(k), left: word_left(k), width, head: move head })
+        if end == v.len() { return true }
+        at = end + 1
+    }
+    false
+}
+
+/// `-pcpu,+pid`
+priv fn PsAsk.order(mut a: PsAsk, v: [u8]) -> bool {
+    if a.sort.len() > 0 { return false }
+    let .Some(items) = items_of(v) else { return false }
+    for item in items {
+        let w: [u8] = item.view_of()
+        let signed = w[0] == '-' || w[0] == '+'
+        let .Some(k) = word_at(if signed { w[1..] } else { w }) else { return false }
+        // Sorted by something else than what the column shows.
+        if word_kind(k) is .Fgid | .Size | .Trs | .Drs { return false }
+        // The original takes `vsize` as a key and then leaves the order alone.
+        let kind = if same(if signed { w[1..] } else { w }, b"vsize") { Kind.Addr } else { word_kind(k) }
+        a.sort.push(SortKey { kind, down: w[0] == '-' })
+    }
+    true
+}
+
+priv fn PsAsk.add(mut a: PsAsk, list: str) {
+    let names: [u8] = list
+    let at: u64 = 0
+    while at < names.len() {
+        let end = std.bytes.find_byte(names, at, names.len(), ' ')
+        if word_at(names[at..end]) is .Some(k) {
+            a.cols.push(Col { kind: word_kind(k), left: word_left(k), width: word_width(k), head: word_head(k) })
+        }
+        at = end + 1
+    }
+}
+
+priv fn PsAsk.has(a: PsAsk, letter: u8) -> bool { std.bytes.find_byte(a.unix, 0, a.unix.len(), letter) < a.unix.len() }
+
+/// Turns the format letters into columns. `false` for a mixture the original has to judge.
+pub fn PsAsk.settle(mut a: PsAsk) -> bool {
+    if !a.choose() { return false }
+    if a.numeric {
+        for k in 0..a.cols.len() { if a.cols[k].kind == .Wchan { return false } }
+        // The order of users shown as numbers has rules of its own.
+        for s in a.sort { if s.kind is .Euser | .Ruser | .Suser | .Fuser | .Egroup | .Rgroup | .Sgroup | .Fgroup { return false } }
+        for k in 0..a.cols.len() { if a.cols[k].kind is .Euser | .Ruser | .Suser | .Fuser | .Egroup | .Rgroup | .Sgroup | .Fgroup { a.cols[k].left = false } }
+    }
+    true
+}
+
+priv fn PsAsk.choose(mut a: PsAsk) -> bool {
+    let formats: u64 = (if a.cols.len() > 0 { 1 } else { 0 }) + (if a.berk != 0 { 1 } else { 0 }) + (if a.unix.len() > 0 { 1 } else { 0 })
+    if formats > 1 || (a.forest != 0 && a.sort.len() > 0) { return false }
+    if a.environ { for col in a.cols { if col.kind == .Comm { return false } } }
+    if a.any_sysv && (a.bsd_a || a.bsd_x) { return false }
+    // Beside a selection, `g` adds everything with a terminal, or is an error.
+    if a.bsd_g && (a.lists.len() > 0 || a.any_sysv || a.all || a.negate) { return false }
+    if a.has('y') && !a.has('l') { return false }
+    if a.quick && (a.lists.len() != 1 || a.sort.len() > 0 || a.forest != 0 || a.all || a.any_sysv || a.bsd_a || a.bsd_x || a.negate || a.running) { return false }
+    if a.cols.len() > 0 { return true }
+    match a.berk {
+        'u' => a.add("user pid pcpu pmem vsz rss tname stat start_time bsdtime args")
+        'j' => a.add("ppid pid pgid sid tname tpgid stat uid bsdtime args")
+        'l' => a.add("f uid pid ppid priority ni vsz rss wchan stat tname bsdtime args")
+        'v' => { a.add("pid tname stat bsdtime maj_flt trs drs rss pmem args"); for k in 0..a.cols.len() { if a.cols[k].kind == .Trs { a.cols[k].width = 5 } } }
+        's' => a.add("uid pid pending blocked ignored caught stat tname bsdtime args")
+        _ => {
+            if a.unix.len() == 0 && a.bsd { a.add("pid tname stat bsdtime args"); return true }
+            a.unix_columns()
+        }
+    }
+    true
+}
+
+/// The columns of `-f`, `-l`, `-j` and their mixtures.
+priv fn PsAsk.unix_columns(mut a: PsAsk) {
+    let long = a.has('l')
+    let extra = a.has('F')
+    let full = a.has('f') || extra
+    let short = a.has('y')
+    if long { a.add(if short { "s" } else { "f s" }) }
+    if full { a.add("uid_hack") } else if long { a.add("uid") }
+    a.add("pid")
+    if full || long { a.add("ppid") }
+    if a.has('j') { a.add("pgid sid") }
+    if a.has('P') { a.add("psr") }
+    if a.has('c') { a.add("class pri") } else if full || long { a.add("c") }
+    if long {
+        if !a.has('c') { a.add("opri ni") }
+        if short { a.add("rss") } else { a.cols.push(Col { kind: .Addr, left: true, width: 1, head: own(b"ADDR") }) }
+        a.add("sz wchan")
+    }
+    if extra {
+        if !long { a.add("sz") }
+        if !(long && short) { a.add("rss") }
+        a.add("psr")
+    }
+    if full { a.add("stime") }
+    // A BSD letter anywhere brings the state along, a shorter time and the whole command.
+    a.add(if a.bsd && !long { "tname stat bsdtime" } else if a.bsd { "tname bsdtime" } else { "tname time" })
+    a.add(if full || (long && a.bsd) { "cmd" } else if a.bsd { "args" } else { "ucmd" })
+}

@@ -1,0 +1,167 @@
+/// Properties that hold for every input, checked with generated and damaged data.
+namespace bson.tests
+
+priv fn any_u64(mut random: std.Tape) -> u64 { random.draw<u64>() >> random.pick(64) }
+
+priv fn any_i64(mut random: std.Tape) -> i64 {
+    let n = (any_u64(mut random) >> 1).to_i64()
+    if random.pick(2) == 0 { n } else { -n - 1 }
+}
+
+priv fn any_word(mut random: std.Tape) -> str {
+    let pieces: [str; 12] = ["a", "b", "key", "$$oid", "é", "日本", "😀", "\"", "\\", "\n", " ", "0"]
+    let out = ""
+    for _ in 0..random.pick(5) { out.push(pieces[random.pick(12)]) }
+    out
+}
+
+priv fn any_bytes(mut random: std.Tape, most: u64) -> Vec<u8> {
+    [random.draw<u8>() for _ in 0..random.pick(most)]
+}
+
+priv fn any_object_id(mut random: std.Tape) -> bson.ObjectId {
+    let raw: [u8; 12] = [0u8; 12]
+    for i in 0u64..12 { raw[i] = random.draw<u8>() }
+    bson.ObjectId.from_bytes(raw)
+}
+
+priv fn any_value(mut random: std.Tape, depth: u64) -> bson.Value {
+    match random.pick(if depth == 0 { 18 } else { 22 }) {
+        0 => .Double(std.f64.from_bits(random.draw<u64>())),
+        1 => .Str(any_word(mut random)),
+        2 => .Str("${any_word(mut random)}\0${any_word(mut random)}"),
+        3 => .Binary(bson.Binary { subtype: random.draw<u8>(), bytes: any_bytes(mut random, 9) }),
+        4 => .Undefined,
+        5 => .ObjectId(any_object_id(mut random)),
+        6 => .Bool(random.pick(2) == 0),
+        7 => .DateTime(bson.DateTime.from_millis(any_i64(mut random))),
+        8 => .Null,
+        9 => .Regex(bson.Regex.new(any_word(mut random), "im")),
+        10 => .DbPointer(bson.DbPointer { target: any_word(mut random), id: any_object_id(mut random) }),
+        11 => .JavaScript(any_word(mut random)),
+        12 => .Symbol(any_word(mut random)),
+        13 => .Int32((any_i64(mut random) >> 32).to_i32()),
+        14 => .Timestamp(bson.Timestamp.from_u64(random.draw<u64>())),
+        15 => .Int64(any_i64(mut random)),
+        16 => .Decimal128(bson.Decimal128.from_i64(any_i64(mut random))),
+        17 => if random.pick(2) == 0 { .MinKey } else { .MaxKey },
+        18 | 19 => .Document(any_document(mut random, depth - 1)),
+        20 => .Array([any_value(mut random, depth - 1) for _ in 0..random.pick(4)]),
+        _ => .CodeWithScope(bson.CodeWithScope { code: any_word(mut random), scope: any_document(mut random, depth - 1) }),
+    }
+}
+
+priv fn any_document(mut random: std.Tape, depth: u64) -> bson.Document {
+    let d = bson.doc()
+    for _ in 0..random.pick(5) { d.push_value(any_word(mut random), any_value(mut random, depth)) }
+    d
+}
+
+test "any document reads back from its bytes, owned and raw" (seed: u64, mut random: std.Tape) {
+    let d = any_document(mut random, 3)
+    let bytes = d.to_bytes()?
+    assert bson.Document.from_bytes(bytes)? == d
+    let raw = bson.RawDocument.new(bytes)?
+    raw.validate()?
+    assert raw.to_document()? == d
+}
+
+/// Extended JSON can't tell `{"$oid": 1}` the document from `$oid` the type, so these documents
+/// have plain keys.
+priv fn plain_keys(d: bson.Document) -> bson.Document {
+    let out = bson.doc()
+    for i in 0..d.entries().len() { out.push_value("k$i", plain_value(d.entries()[i].value)) }
+    out
+}
+
+priv fn plain_value(v: bson.Value) -> bson.Value {
+    match v {
+        .Document(d) => .Document(plain_keys(d)),
+        .Array(items) => .Array([plain_value(item) for item in items]),
+        .CodeWithScope(c) => .CodeWithScope(bson.CodeWithScope { code: c.code.clone(), scope: plain_keys(c.scope) }),
+        other => other.clone(),
+    }
+}
+
+test "any document reads back from canonical JSON" (seed: u64, mut random: std.Tape) {
+    let d = plain_keys(any_document(mut random, 3))
+    assert bson.Document.from_json(d.to_canonical_json())? == d
+}
+
+test "relaxed JSON settles after one trip" (seed: u64, mut random: std.Tape) {
+    let once = bson.Document.from_json(plain_keys(any_document(mut random, 3)).to_json())?
+    assert bson.Document.from_json(once.to_json())? == once
+}
+
+/// Whether the owned and raw readers agree on `bytes`, and what they accept can be written again.
+priv fn readers_agree(bytes: Vec<u8>) -> bool {
+    let valid = (try { bson.RawDocument.new(bytes)?.validate()? }) is .Ok(_)
+    match (try bson.Document.from_bytes(bytes)) {
+        .Ok(d) => {
+            let clean = d.to_bytes() ?? []
+            let again = (try { bson.Document.from_bytes(clean)?.to_bytes()? }) is .Ok(twice) && twice == clean
+            valid && !clean.is_empty() && again
+        },
+        .Err(e) => !valid && (e.offset() ?? 0) <= bytes.len(),
+    }
+}
+
+test "damaged bytes never trap, and both readers agree on them" (seed: u64, mut random: std.Tape) {
+    let bytes = any_document(mut random, 3).to_bytes()?
+    for _ in 0..random.pick(4) + 1 {
+        let at = random.pick(bytes.len())
+        bytes[at] = if random.pick(3) == 0 { random.pick(24).to_u8() } else { random.draw<u8>() }
+    }
+    if random.pick(4) == 0 { bytes.truncate(random.pick(bytes.len())) }
+    assert readers_agree(bytes)
+}
+
+test "bytes from nowhere never trap" (seed: u64, mut random: std.Tape) {
+    let body = any_bytes(mut random, 40)
+    let bytes: Vec<u8> = []
+    bytes.push_u32_le((body.len() + 5).to_u32())
+    for b in body { bytes.push(if b > 128 { b % 20 } else { b }) }
+    bytes.push(0u8)
+    assert readers_agree(bytes)
+    assert readers_agree(body)
+}
+
+/// Whether `text` is refused, or read into a document that canonical JSON brings back unchanged.
+priv fn json_settles(text: str) -> bool {
+    match (try bson.Document.from_json(text)) {
+        .Ok(d) => (try bson.Document.from_json(d.to_canonical_json())) == .Ok(d),
+        .Err(_) => true,
+    }
+}
+
+test "text from nowhere never traps the JSON reader" (seed: u64, mut random: std.Tape) {
+    let pieces: [str; 28] = [
+        "{", "}", "[", "]", ":", ",", "\"", "\"a\":", "\"$$oid\":", "\"$$date\":", "\"$$numberLong\":", "\"$$binary\":", "\"base64\":",
+        "\"subType\":", "\"$$uuid\":", "\"$$code\":", "\"$$scope\":", "\"$$timestamp\":", "\"t\":1", "\"i\":2", "\"1\"", "\"\"", "1", "-1.5e9", "true", "null", "\\u0000", "é",
+    ]
+    let text = "{"
+    for _ in 0..random.pick(12) { text.push(pieces[random.pick(28)]) }
+    if random.pick(2) == 0 { text.push("}") }
+    assert json_settles(text)
+}
+
+test "any Decimal128 prints text that reads back the same" (seed: u64, mut random: std.Tape) {
+    let d = bson.Decimal128.from_bits(random.draw<u64>(), random.draw<u64>())
+    let text = "$d"
+    assert "${bson.Decimal128.parse(text)?}" == text
+}
+
+test "decimal text from nowhere never traps" (seed: u64, mut random: std.Tape) {
+    let pieces: [str; 12] = ["0", "1", "9", "00000000000000000", "99999999999999999", ".", "e", "E-", "+", "-", "6111", "inf"]
+    let text = ""
+    for _ in 0..random.pick(9) { text.push(pieces[random.pick(12)]) }
+    // Text that is refused stands in as NaN, which must settle too.
+    let got = bson.Decimal128.parse(text) ?? bson.Decimal128.NAN
+    assert bson.Decimal128.parse("$got")? == got
+}
+
+test "any datetime in range prints text that reads back the same" (seed: u64, mut random: std.Tape) {
+    let ms = (random.draw<u64>() % 315_537_897_600_000).to_i64() - 62_135_596_800_000
+    let d = bson.DateTime.from_millis(ms)
+    assert bson.DateTime.parse_rfc3339(d.to_rfc3339())? == d
+}

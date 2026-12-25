@@ -1,0 +1,973 @@
+/// `ps`: which processes, which columns, in which order.
+namespace bproc
+
+/// What every row needs to know.
+struct Ps {
+    ask: PsAsk
+    users: Names
+    groups: Names
+    dir: ProcDir
+    /// Characters past ASCII count as such. `None` until one turns up and nobody knows the locale.
+    utf8: Option<bool>
+    odd: bool
+    limit: u64
+    now: f64
+    epoch: i64
+    boot: i64
+    today: Tm
+    memory: u64
+    euid: u32
+    my_tty: u32
+    /// The terminals seen so far and their names.
+    ttys: Vec<u32>
+    tty_names: Vec<std.bytes.Bytes>
+    cell: std.bytes.Bytes
+    lost_name: bool = false
+    has_stat: bool = false
+    unsure: bool = false
+}
+
+pub fn ps(mut c: Ctx) -> bool needs { Sys, Kids } {
+    for name in ["PS_FORMAT\0", "PS_PERSONALITY\0", "CMD_ENV\0", "I_WANT_A_BROKEN_PS\0", "POSIXLY_CORRECT\0", "POSIX2\0", "UNIX95\0", "_XPG\0", "LIBPROC_HIDE_KERNEL\0", "PS_COLORS\0"] {
+        if env_get(name) is .Some(_) { return c.pass(b"the environment asks for another kind of ps") }
+    }
+    let users = Names.new(false)
+    let groups = Names.new(true)
+    let .Some(ask) = ps_parse(c.words, mut users, mut groups) else { return c.pass(b"options") }
+    if !ask.settle() { return c.pass(b"this mixture of formats") }
+    // The original counts them in some columns and not in others, and never when it sorts.
+    if ask.cumulative { return c.pass(b"the time of dead children") }
+    let p = Ps {
+        ask: move ask, users: move users, groups: move groups, dir: ProcDir.open(), utf8: utf8_locale(), odd: false, limit: 0,
+        now: uptime_now(), epoch: 0, boot: 0, today: Tm { f: [0, 0, 0, 0, 0, 0, 0, 0, 0], pad: 0, offset: 0, zone: 0 }, memory: 0, euid: Sys.sys_geteuid(), my_tty: 0, ttys: [], tty_names: [], cell: std.bytes.Bytes.new(),
+    }
+    if p.dir.fd < 0 { return c.pass(b"/proc can't be read") }
+    let .Some(limit) = ps_width(p.ask) else { return c.pass(b"a very small or large screen") }
+    p.limit = limit
+    if limit > 0 {
+        for col in p.ask.cols { if col.kind is .SigBlk | .SigCgt | .SigIgn | .SigPnd { return c.pass(b"signals on a narrow screen") } }
+    }
+    let need = p.needs()
+    p.has_stat = need & NEED_STAT != 0
+    let keep = p.ask.sort.len() > 0 || p.ask.forest != 0
+    let pids = p.candidates()
+    let me = Sys.sys_getpid().to_u64()
+    // The helpers begin while this program looks at the machine and prepares the columns.
+    let ahead = pids.len() < CROWD && p.dir.read_ahead(pids, need, me)
+    if !p.facts() { if ahead { p.dir.rest() }; return c.pass(b"/proc lacks something") }
+    p.place()
+    // The last column ends where a line of the screen does, on the second or third if it has to.
+    if p.limit > 0 {
+        let last = p.ask.cols[p.ask.cols.len() - 1]
+        let least: u64 = if last.kind is .Args | .Comm | .Exe { 3 } else { last.width }
+        p.limit = p.limit * ((last.start + least - 1) / p.limit + 1)
+    }
+    p.header(mut c.out)
+    let place: u64 = 0
+    for k in 0..pids.len() { if pids[k] == me { place = k } }
+    let w = if ahead { Crew.alone(pids.len()) } else { Crew.start(pids.len(), place) }
+    let rows = std.bytes.Bytes.with_capacity(if keep { 0 } else { (w.from(w.me + 1) - w.from(w.me)) * 100 })
+    let all: Vec<Proc> = []
+    let text = std.bytes.Bytes.with_capacity(4096)
+    let any = p.part(pids, w.from(w.me), w.from(w.me + 1), need, keep, ahead, mut rows, mut text, mut all)
+    if w.is_copy() {
+        if keep { pack(mut rows, all, text) }
+        w.hand_in(mut rows, (if any { 1 } else { 0 }) | (if p.unsure { 2 } else { 0 }) | (if p.users.missed || p.groups.missed { 4 } else { 0 }) | (if p.users.doubt || p.groups.doubt { 8 } else { 0 }))
+    }
+    if w.parts > 1 {
+        // The other parts, in their order. Nothing is printed before all of them are there.
+        let mine = move rows
+        let my_all = move all
+        let my_text = move text
+        rows = std.bytes.Bytes.with_capacity(pids.len() * 100)
+        all = []
+        text = std.bytes.Bytes.new()
+        let buf = std.bytes.Bytes.new()
+        for k in 0..w.parts {
+            if k == w.home {
+                if keep { join(mut all, mut text, my_all, my_text) } else { rows.push_bytes(mine) }
+                continue
+            }
+            if w.collect(k, mut buf) is .Some(code) {
+                if code & 1 != 0 { any = true }
+                if code & 2 != 0 { p.unsure = true }
+                if code & 4 != 0 { p.users.missed = true }
+                if code & 8 != 0 { p.users.doubt = true }
+                if keep { unpack(buf, mut all, mut text) } else { rows.push_bytes(buf) }
+                continue
+            }
+            if p.part(pids, w.from(k), w.from(k + 1), need, keep, false, mut rows, mut text, mut all) { any = true }
+        }
+    }
+    if ahead { p.dir.rest() }
+    if p.unsure { return ps_give_up(mut c, p) }
+    c.out.push_bytes(rows)
+    if keep {
+        let order = p.sorted(all, text)
+        if p.ask.forest != 0 { p.tree(mut c.out, all, order, text) } else { for k in order { p.row(mut c.out, all[k], text, b"") } }
+        if p.unsure { return ps_give_up(mut c, p) }
+    }
+    if !c.wrote && (p.users.unsure() || p.groups.unsure()) { c.out.clear(); return c.pass(b"a user from outside /etc/passwd, or a line there that isn't plain") }
+    if !any && !p.dir.alive() { c.out.clear(); return c.pass(b"/proc can't be read") }
+    c.status = if any { 0 } else { 1 }
+    true
+}
+
+/// Reads the processes `pids[from..to]` and writes their rows, or keeps them for sorting.
+priv fn Ps.part(mut p: Ps, pids: Vec<u64>, from: u64, to: u64, need: u32, keep: bool, ahead: bool, mut rows: std.bytes.Bytes, mut text: std.bytes.Bytes, mut all: Vec<Proc>) -> bool needs { Sys } {
+    let q = no_proc()
+    let any = false
+    for k in from..to {
+        let pid = pids[k]
+        if !keep { text.clear() }
+        let had = text.len()
+        if ahead { p.dir.row = k }
+        if !p.dir.load(pid, 0, need, mut text, mut q) { if p.dir.starved { p.unsure = true; break }; text.truncate(had); continue }
+        if p.dir.starved { p.unsure = true; break }
+        // A thread has a folder too, but no line of its own.
+        if need & NEED_STATUS != 0 && q.tgid != pid { text.truncate(had); continue }
+        if !p.wanted(q, text) { text.truncate(had); continue }
+        any = true
+        if keep { all.push(q); continue }
+        p.row(mut rows, q, text, b"")
+        if p.unsure { break }
+    }
+    any
+}
+
+priv fn pack(mut out: std.bytes.Bytes, all: Vec<Proc>, text: std.bytes.Bytes) {
+    out.clear()
+    out.push_u64_le(all.len())
+    for q in all { q.push(mut out) }
+    out.push_bytes(text)
+}
+
+priv fn unpack(b: std.bytes.Bytes, mut all: Vec<Proc>, mut text: std.bytes.Bytes) {
+    let d: [u8] = b.view_of()
+    let count = std.bytes.load_u64_le(d, 0)
+    let some: Vec<Proc> = [unpacked(d, 8 + k * PACKED) for k in 0..count]
+    join(mut all, mut text, some, d[8 + count * PACKED..])
+}
+
+/// Adds processes whose texts lie in `more`.
+priv fn join(mut all: Vec<Proc>, mut text: std.bytes.Bytes, some: Vec<Proc>, more: [u8]) {
+    let by = text.len()
+    text.push_bytes(more)
+    for q in some {
+        let r = q
+        r.comm = (q.comm.0 + by, q.comm.1 + by)
+        r.args = (q.args.0 + by, q.args.1 + by)
+        r.env = (q.env.0 + by, q.env.1 + by)
+        all.push(r)
+    }
+}
+
+priv fn ps_give_up(mut c: Ctx, p: Ps) -> bool {
+    c.out.clear()
+    if p.odd { return c.pass(b"characters it can't judge") }
+    c.pass(if p.dir.starved { b"too many open files"[..] } else { b"a terminal without a name, a very long line, or more than one processor's work"[..] })
+}
+
+/// The width of a line, or 0 for no limit.
+priv fn ps_width(a: PsAsk) -> Option<u64> needs { Sys } {
+    let w: u64 = 0
+    let size: [u8; 8] = [0, 0, 0, 0, 0, 0, 0, 0]
+    if Sys.sys_ioctl(1, 0x5413, mut size) == 0 {
+        w = std.bytes.load_u16_le(size, 2).to_u64()
+        // Without rows the original doesn't believe the columns either.
+        if w > 0 && std.bytes.load_u16_le(size, 0) == 0 { return .None }
+        // Without columns it asks the other two streams.
+        if w < 10 { return .None }
+    }
+    // It warns about a screen of one row, also when the environment says so.
+    if env_get("LINES\0") is .Some(v) { if given_u64(v) is .Some(n) && n > 1 {} else { return .None } }
+    // Whichever of the three is one.
+    for fd in 0..3 {
+        let one: [u8; 8] = [0, 0, 0, 0, 0, 0, 0, 0]
+        if Sys.sys_ioctl(fd.to_i32(), 0x5413, mut one) == 0 && std.bytes.load_u16_le(one, 0) == 1 { return .None }
+    }
+    if env_get("COLUMNS\0") is .Some(v) {
+        // The original reads more than plain numbers, such as `0x40`, `+50` and `050`, which is 40.
+        if v.len() == 0 || v.view_of()[0] == '0' { return .None }
+        let .Some(n) = given_u64(v) else { return .None }
+        // The original warns about a screen like that.
+        if n < 10 || n > 9999 { return .None }
+        w = n
+    }
+    if a.wide > 1 { return .Some(0) }
+    if a.cols_given > 0 { w = a.cols_given }
+    if a.wide == 1 && w > 0 && w < 132 { w = 132 }
+    .Some(w)
+}
+
+priv fn kind_needs(k: Kind) -> u32 {
+    match k {
+        .Pid | .Exe | .NsCgroup | .NsIpc | .NsMnt | .NsNet | .NsPid | .NsTime | .NsUser | .NsUts | .Oom | .OomAdj | .Luid | .Wchan | .Addr => 0
+        .Lwp => 0
+        .Args => NEED_ARGS
+        .Comm | .Fname => NEED_COMM
+        .Euid | .Euser | .Egid | .Egroup => NEED_OWNER
+        .Ruid | .Suid | .Fuid | .Ruser | .Suser | .Fuser | .Rgid | .Sgid | .Fgid | .Rgroup | .Sgroup | .Fgroup | .SigBlk | .SigCgt | .SigIgn | .SigPnd | .Size | .Rss | .Pmem => NEED_STATUS
+        .Stat => NEED_STATUS | NEED_STAT
+        _ => NEED_STAT
+    }
+}
+
+priv fn Ps.needs(p: Ps) -> u32 {
+    let n: u32 = 0
+    for col in p.ask.cols { n = n | kind_needs(col.kind) }
+    for s in p.ask.sort { n = n | kind_needs(s.kind) }
+    if p.ask.environ { n = n | NEED_ENV }
+    // `c` shows names, but sorting by command goes by all of its words.
+    let by_words = false
+    for s in p.ask.sort { if s.kind == .Args { by_words = true } }
+    if p.ask.true_name && n & NEED_ARGS != 0 { n = (if by_words { n } else { n & ~NEED_ARGS }) | NEED_STAT }
+    let a = p.ask
+    for l in a.lists {
+        n = n | match l.by {
+            .Pid => 0
+            .Comm => NEED_COMM
+            .Euid | .Egid => NEED_OWNER
+            .Ruid | .Rgid => NEED_STATUS
+            _ => NEED_STAT
+        }
+    }
+    if !a.all && !(a.bsd_a && a.bsd_x) {
+        if a.any_sysv { n = n | NEED_STAT }
+        if a.bsd_a { n = n | NEED_STAT }
+        if a.bsd_x { n = n | NEED_OWNER }
+        if a.lists.len() == 0 { n = n | NEED_STAT | NEED_OWNER }
+    }
+    if a.running { n = n | NEED_STAT }
+    if a.forest != 0 { n = n | NEED_STAT }
+    if a.lists.len() > 0 && a.only_pids() { n = n | NEED_STATUS }
+    if n & NEED_STATUS != 0 { n = n & ~NEED_OWNER }
+    if n & NEED_STAT != 0 { n = n & ~NEED_COMM }
+    // The folder alone can be seen also where nothing in it may be read, and then the original skips it.
+    if n & ~NEED_OWNER == 0 { n = n | NEED_COMM }
+    n
+}
+
+/// Whether the selection is nothing but process numbers, so that nobody else has to be looked at.
+priv fn PsAsk.only_pids(a: PsAsk) -> bool {
+    if a.all || a.any_sysv || a.bsd_a || a.bsd_x || a.negate || a.lists.len() == 0 { return false }
+    for l in a.lists { if l.by != .Pid { return false } }
+    true
+}
+
+priv fn Ps.candidates(mut p: Ps) -> Vec<u64> needs { Sys } {
+    if !p.ask.only_pids() { return p.dir.pids() }
+    let v: Vec<u64> = []
+    for l in p.ask.lists { for id in l.ids { if p.ask.quick || !v.contains(id) { v.push(id) } } }
+    if !p.ask.quick { v.sort() }
+    v
+}
+
+/// The facts about the machine that the columns need.
+priv fn Ps.facts(mut p: Ps) -> bool needs { Sys } {
+    let time = false
+    let mem = false
+    for col in p.ask.cols {
+        if col.kind is .Start | .StartTime | .BsdStart | .Lstart { time = true }
+        if col.kind == .Pmem { mem = true }
+    }
+    for s in p.ask.sort { if s.kind == .Pmem { mem = true } }
+    if time {
+        let .Some(b) = p.dir.booted() else { return false }
+        p.boot = b
+        p.epoch = time_now()
+        p.today = local_time(p.epoch)
+    }
+    if mem {
+        if slurp_short(p.dir.fd, b"meminfo\0", mut p.dir.buf) != 0 { return false }
+        let .Some(m) = value_of(p.dir.buf, b"MemTotal:") else { return false }
+        p.memory = m
+    }
+    let a = p.ask
+    if !a.all && !a.any_sysv && !a.bsd && a.lists.len() == 0 {
+        if slurp_short(p.dir.fd, b"self/stat\0", mut p.dir.buf) != 0 { return false }
+        let q = no_proc()
+        let t = std.bytes.Bytes.new()
+        if parse_stat(p.dir.buf, mut t, mut q) { p.my_tty = q.tty }
+    }
+    true
+}
+
+priv fn Ps.wanted(p: Ps, q: Proc, text: std.bytes.Bytes) -> bool {
+    let a = p.ask
+    let hit = a.picked(q, text, p.euid, p.my_tty)
+    if a.running && q.state != 'R' && q.state != 'D' { hit = false }
+    hit != a.negate
+}
+
+priv fn PsAsk.picked(a: PsAsk, q: Proc, text: std.bytes.Bytes, euid: u32, my_tty: u32) -> bool {
+    if a.all || (a.bsd_a && a.bsd_x) { return true }
+    if a.any_sysv && q.sid != q.pid && (!a.with_tty || q.tty != 0) { return true }
+    if a.bsd_a && q.tty != 0 { return true }
+    if a.bsd_x && q.euid == euid { return true }
+    for l in a.lists {
+        if l.by == .Comm {
+            let name = text.view_range(q.comm.0, q.comm.1)
+            // The kernel keeps fifteen letters of a name, so of a longer one only those count.
+            for n in l.names { if same(n, name) || (n.len() > 15 && name.len() == 15 && starts(n, name)) { return true } }
+            continue
+        }
+        let v: u64 = match l.by {
+            .Pid => q.pid
+            .Ppid => q.ppid
+            .Sid => q.sid
+            .Pgrp => q.pgrp
+            .Euid => q.euid.to_u64()
+            .Ruid => q.ruid.to_u64()
+            .Egid => q.egid.to_u64()
+            .Rgid => q.rgid.to_u64()
+            _ => q.tty.to_u64()
+        }
+        for id in l.ids { if id == v { return true } }
+    }
+    if a.any_sysv || a.bsd_a || a.bsd_x || a.lists.len() > 0 { return false }
+    q.euid == euid && (if a.bsd { q.tty != 0 } else { q.tty == my_tty })
+}
+
+/// Where each column starts when nothing before it is too long.
+priv fn Ps.place(mut p: Ps) {
+    let at: u64 = 0
+    for k in 0..p.ask.cols.len() {
+        p.ask.cols[k].start = at
+        at += p.ask.cols[k].width + 1
+    }
+}
+
+/// Moves to column `k`: a blank, and more where the columns before left room.
+@inline
+priv fn advance(mut out: std.bytes.Bytes, mut cur: u64, start: u64) {
+    out.push_byte(' ')
+    cur += 1
+    if cur < start {
+        put_blanks(mut out, start - cur)
+        cur = start
+    }
+}
+
+priv fn Ps.header(p: Ps, mut out: std.bytes.Bytes) {
+    if !p.ask.header { return }
+    let any = false
+    for col in p.ask.cols { if col.head.len() > 0 { any = true } }
+    if !any { return }
+    let cur: u64 = 0
+    for k in 0..p.ask.cols.len() {
+        let col = p.ask.cols[k]
+        let n = col.head.len()
+        if col.left { if k > 0 { advance(mut out, mut cur, col.start) } } else { right_gap(mut out, mut cur, k, col.start, col.width, n) }
+        out.push_bytes(col.head)
+        cur += n
+    }
+    out.push_byte('\n')
+}
+
+/// Blanks so that `n` cells end where the column does. A longer text begins where the column begins,
+/// or one blank after the last one when even that is taken.
+@inline
+priv fn right_gap(mut out: std.bytes.Bytes, mut cur: u64, k: u64, start: u64, width: u64, n: u64) {
+    let gap: u64 = if k > 0 { 1 } else { 0 }
+    let at = if n < width { start + width - n } else { start }
+    if cur + gap < at { gap = at - cur }
+    put_blanks(mut out, gap)
+    cur += gap
+}
+
+priv fn Ps.row(mut p: Ps, mut out: std.bytes.Bytes, q: Proc, text: std.bytes.Bytes, branch: [u8]) needs { Sys } {
+    let cur: u64 = 0
+    let began = out.len()
+    let count = p.ask.cols.len()
+    for k in 0..count {
+        let kind = p.ask.cols[k].kind
+        let width = p.ask.cols[k].width
+        let start = p.ask.cols[k].start
+        if p.ask.cols[k].left {
+            if k > 0 { advance(mut out, mut cur, start) }
+            // The last column may be as long as it likes, up to the edge of the screen. When the columns
+            // before it went past the edge, there is none.
+            let room: u64 = if k + 1 < count { width } else if p.limit == 0 { std.u64.MAX } else if p.limit > cur { p.limit - cur } else if p.limit == cur { 1 } else { std.u64.MAX }
+            // The lines of the tree lose whole levels where they don't fit.
+            let step: u64 = if p.ask.forest == 'H' { 2 } else { 4 }
+            let lines = branch[0..(if branch.len() <= room { branch.len() } else { room / step * step })]
+            cur += p.left_cell(mut out, kind, q, text, lines, room)
+            continue
+        }
+        p.cell.clear()
+        p.right_cell(kind, q)
+        // These fill their column themselves, so they make up for nothing.
+        if kind is .Pmem | .C | .Cp && p.cell.len() < width {
+            let t = p.cell.clone()
+            p.cell.clear()
+            put_blanks(mut p.cell, width - t.len())
+            p.cell.push_bytes(t)
+        }
+        let n = p.cell.len()
+        right_gap(mut out, mut cur, k, start, width, n)
+        out.push_bytes(p.cell)
+        cur += n
+    }
+    out.push_byte('\n')
+    // The original has room for 128 KiB in a line, and shares it out in ways of its own.
+    if out.len() - began > 130900 { p.unsure = true }
+}
+
+priv fn put_part(mut out: std.bytes.Bytes, d: [u8], room: u64) -> u64 {
+    let n = if d.len() < room { d.len() } else { room }
+    out.push_bytes(d[0..n])
+    n
+}
+
+/// Text of a stranger, in the characters of the locale.
+priv fn Ps.clean(mut p: Ps, mut out: std.bytes.Bytes, d: [u8], room: u64) -> u64 {
+    let utf8 = p.utf8 ?? false
+    if p.utf8 is .None {
+        for b in d { if b < 32 || b > 126 { p.unsure = true; p.odd = true } }
+    }
+    let reached: u64 = 0
+    put_clean(mut out, d, utf8, true, room, mut reached)
+}
+
+priv fn Ps.left_cell(mut p: Ps, mut out: std.bytes.Bytes, kind: Kind, q: Proc, text: std.bytes.Bytes, branch: [u8], room: u64) -> u64 needs { Sys } {
+    match kind {
+        .Args => p.args_cell(mut out, q, text, branch, room)
+        .Comm => {
+            let n = put_part(mut out, branch, room)
+            n + p.clean(mut out, text.view_range(q.comm.0, q.comm.1), room - n)
+        }
+        .Fname => {
+            let n = put_part(mut out, branch, room)
+            n + p.clean(mut out, text.view_range(q.comm.0, q.comm.1), if room - n < 8 { room - n } else { 8 })
+        }
+        .Euser => p.name_cell(mut out, q.euid, false, room)
+        .Ruser => p.name_cell(mut out, q.ruid, false, room)
+        .Suser => p.name_cell(mut out, q.suid, false, room)
+        .Fuser => p.name_cell(mut out, q.fuid, false, room)
+        .Egroup => p.name_cell(mut out, q.egid, true, room)
+        .Rgroup => p.name_cell(mut out, q.rgid, true, room)
+        .Sgroup => p.name_cell(mut out, q.sgid, true, room)
+        .Fgroup => p.name_cell(mut out, q.fgid, true, room)
+        .Tty => {
+            let k = p.tty_name(q.tty)
+            put_part(mut out, p.tty_names[k], 64)
+        }
+        .State => { out.push_byte(q.state); 1 }
+        .Stat => {
+            let had = out.len()
+            out.push_byte(q.state)
+            if q.nice < 0 { out.push_byte('<') }
+            if q.nice > 0 { out.push_byte('N') }
+            if q.locked > 0 { out.push_byte('L') }
+            if q.sid == q.tgid { out.push_byte('s') }
+            if q.threads > 1 { out.push_byte('l') }
+            if q.tpgid > 0 && q.tpgid.to_u64() == q.pgrp { out.push_byte('+') }
+            out.len() - had
+        }
+        .Class => put_part(mut out, class_name(q.policy), 64)
+        .Wchan => {
+            let code = p.dir.read(q.tgid, if q.pid == q.tgid { 0 } else { q.pid }, b"/wchan\0")
+            let d: [u8] = p.dir.buf.view_of()
+            if code != 0 { return put_part(mut out, b"?", room) }
+            if d.len() == 0 || d[0] == '0' { return put_part(mut out, b"-", room) }
+            let k: u64 = 0
+            while k < d.len() && d[k] == '_' { k += 1 }
+            put_part(mut out, d[k..], room)
+        }
+        .Exe => {
+            p.dir.at(q.tgid, b"/exe\0")
+            p.dir.buf.resize(4096, 0)
+            let n = Sys.sys_readlinkat(p.dir.fd, p.dir.path, mut p.dir.buf.slice_mut(0, 4096))
+            p.dir.buf.truncate(if n > 0 { n.to_u64() } else { 0 })
+            if n <= 0 { return put_part(mut out, b"-", room) }
+            let d = p.dir.buf.clone()
+            p.clean(mut out, d, room)
+        }
+        _ => { out.push_byte('-'); 1 }
+    }
+}
+
+pub fn class_name(policy: u64) -> str {
+    match policy {
+        0 => "TS"
+        1 => "FF"
+        2 => "RR"
+        3 => "B"
+        4 => "ISO"
+        5 => "IDL"
+        6 => "DLN"
+        _ => "#$policy"
+    }
+}
+
+/// The command line as one line, or the name in brackets for whoever has none.
+priv fn Ps.args_cell(mut p: Ps, mut out: std.bytes.Bytes, q: Proc, text: std.bytes.Bytes, branch: [u8], room: u64) -> u64 needs { Sys } {
+    let used = put_part(mut out, branch, room)
+    let comm: (u64, u64) = q.comm
+    let dead = q.state == 'Z'
+    let from = q.args.0
+    let to = q.args.1
+    // Programs that rewrite their title leave the rest of its place empty.
+    while to > from && text.view_of()[to - 1] == 0 { to -= 1 }
+    if !p.ask.true_name && to > from {
+        used += p.words_cell(mut out, text.view_range(from, to), room - used)
+    } else if !p.ask.true_name && q.args.1 > from {
+        // It wiped its words, which isn't the same as having none.
+        used += put_part(mut out, b"?", room - used)
+    } else if p.ask.true_name {
+        used += p.clean(mut out, text.view_range(comm.0, comm.1), room - used)
+    } else {
+        let name = own(b"[")
+        // Without `stat` at hand, the name is worth a file of its own.
+        if !p.has_stat {
+            let tid = if q.pid == q.tgid { 0 } else { q.pid }
+            let t = std.bytes.Bytes.new()
+            let r = no_proc()
+            if p.dir.read(q.tgid, tid, b"/stat\0") == 0 && parse_stat(p.dir.buf, mut t, mut r) {
+                name.push_bytes(t)
+                dead = r.state == 'Z'
+            }
+        } else { name.push_bytes(text.view_range(comm.0, comm.1)) }
+        name.push_byte(']')
+        if dead { name.push_str(" <defunct>") }
+        used += p.clean(mut out, name, room - used)
+    }
+    if p.ask.environ && q.env.1 > q.env.0 && room - used > 1 {
+        let end = q.env.1
+        while end > q.env.0 && text.view_of()[end - 1] == 0 { end -= 1 }
+        if end > q.env.0 {
+            out.push_byte(' ')
+            used += 1
+            used += p.words_cell(mut out, text.view_range(q.env.0, end), room - used)
+        }
+    }
+    used
+}
+
+/// Words that end in a NUL each, with blanks between them.
+priv fn Ps.words_cell(mut p: Ps, mut out: std.bytes.Bytes, d: [u8], room: u64) -> u64 {
+    if p.utf8 is .None {
+        for b in d { if (b < 32 && b != 0 && b != '\n') || b > 126 { p.unsure = true; p.odd = true } }
+    }
+    put_words(mut out, d, p.utf8 ?? false, true, room)
+}
+
+/// A name, its number when nobody has it, and a `+` where it was cut.
+priv fn Ps.name_cell(mut p: Ps, mut out: std.bytes.Bytes, id: u32, group: bool, room: u64) -> u64 needs { Sys } {
+    let hit: (u64, u64) = if p.ask.numeric { (0, 0) } else if group { p.groups.find(id) } else { p.users.find(id) }
+    if hit.0 == hit.1 {
+        p.cell.clear()
+        p.cell.push_u64(id.to_u64())
+    }
+    let name: [u8] = if hit.0 == hit.1 { p.cell.view_of() } else if group { p.groups.file.view_range(hit.0, hit.1) } else { p.users.file.view_range(hit.0, hit.1) }
+    if name.len() <= room { return put_part(mut out, name, room) }
+    out.push_bytes(name[0..room - 1])
+    out.push_byte('+')
+    room
+}
+
+/// The place of terminal `dev` in `tty_names`.
+priv fn Ps.tty_name(mut p: Ps, dev: u32) -> u64 needs { Sys } {
+    for k in 0..p.ttys.len() { if p.ttys[k] == dev { return k } }
+    let name = std.bytes.Bytes.new()
+    let major = (dev >> 8 & 0xfff).to_u64()
+    let minor = (dev & 0xff | (dev >> 12 & 0xfff00)).to_u64()
+    if dev == 0 { name.push_byte('?') } else {
+        if major >= 136 && major < 144 { name.push_str("pts/"); name.push_u64((major - 136) * 256 + minor) } else if major == 4 && minor < 64 { name.push_str("tty"); name.push_u64(minor) } else if major == 4 { name.push_str("ttyS"); name.push_u64(minor - 64) }
+        let path = own(b"/dev/")
+        path.push_bytes(name)
+        path.push_byte(0)
+        let st = std.sys.zero_stat()
+        if name.len() == 0 { p.unsure = true } else if Sys.sys_statat(AT_CWD, path, mut st, 0) != 0 || std.sys.stat_rdev(st) != dev.to_u64() {
+            // A terminal of another container has no name here.
+            name.clear()
+            name.push_byte('?')
+        }
+    }
+    p.ttys.push(dev)
+    p.tty_names.push(move name)
+    p.ttys.len() - 1
+}
+
+/// Clock ticks per second. Linux gives every program 100.
+priv const HZ: u64 = 100
+
+priv fn Ps.ticks(p: Ps, q: Proc) -> u64 { q.utime + q.stime }
+
+priv fn Ps.age(p: Ps, q: Proc) -> f64 {
+    let s = p.now - q.start.to_f64() / 100.0
+    if s > 0.0 { s } else { 0.0 }
+}
+
+/// Processor time per time alive, in thousandths.
+priv fn Ps.share(p: Ps, ticks: u64, q: Proc) -> f64 {
+    let age = p.age(q)
+    if age > 0.0 { ticks.to_f64() / 100.0 / age * 1000.0 } else { 0.0 }
+}
+
+/// With three places. Past 100 the original stops counting.
+priv fn Ps.push_share(mut p: Ps, ticks: u64, q: Proc) {
+    let share = p.share(ticks, q)
+    if share > 999.9 { p.unsure = true }
+    push_thousandths(mut p.cell, share)
+}
+
+priv fn push_dots(mut out: std.bytes.Bytes, thousandths: u64, max: u64) {
+    if thousandths > max { out.push_u64(thousandths / 10); return }
+    out.push_u64(thousandths / 10)
+    out.push_byte('.')
+    out.push_u64(thousandths % 10)
+}
+
+priv fn put_date(mut out: std.bytes.Bytes, tm: Tm, gap: bool) {
+    push_month(mut out, tm.f[4])
+    if gap { out.push_byte(' '); put_right(mut out, tm.f[3].to_u64(), 2) } else { put_zeros(mut out, tm.f[3].to_u64(), 2) }
+}
+
+pub fn push_month(mut out: std.bytes.Bytes, m: i32) {
+    let all: [u8] = "JanFebMarAprMayJunJulAugSepOctNovDec"
+    let k = m.to_u64() * 3
+    out.push_bytes(all[k..k + 3])
+}
+
+pub fn put_clock(mut out: std.bytes.Bytes, tm: Tm, seconds: bool) {
+    put_zeros(mut out, tm.f[2].to_u64(), 2)
+    out.push_byte(':')
+    put_zeros(mut out, tm.f[1].to_u64(), 2)
+    if seconds {
+        out.push_byte(':')
+        put_zeros(mut out, tm.f[0].to_u64(), 2)
+    }
+}
+
+/// `[DD-]hh:mm:ss`, or `mm:ss` for a short time where `brief`.
+priv fn put_span(mut out: std.bytes.Bytes, seconds: u64, brief: bool) {
+    let days = seconds / 86400
+    let hours = seconds / 3600 % 24
+    if days > 0 { put_zeros(mut out, days, 2 - (if brief { 1 } else { 0 })); out.push_byte('-') }
+    if days > 0 || hours > 0 || !brief { put_zeros(mut out, hours, 2); out.push_byte(':') }
+    put_zeros(mut out, seconds / 60 % 60, 2)
+    out.push_byte(':')
+    put_zeros(mut out, seconds % 60, 2)
+}
+
+priv fn push_signed(mut out: std.bytes.Bytes, v: i64) { out.push_i64(v) }
+
+priv fn Ps.right_cell(mut p: Ps, kind: Kind, q: Proc) needs { Sys } {
+    match kind {
+        .Pid => p.cell.push_u64(q.tgid)
+        .Lwp => p.cell.push_u64(q.pid)
+        .Ppid => p.cell.push_u64(q.ppid)
+        .Pgrp => push_signed(mut p.cell, q.pgrp.to_i64())
+        .Sid => push_signed(mut p.cell, q.sid.to_i64())
+        .Tpgid => push_signed(mut p.cell, q.tpgid)
+        .Nlwp => p.cell.push_u64(q.threads)
+        .Euid => p.cell.push_u64(q.euid.to_u64())
+        .Ruid => p.cell.push_u64(q.ruid.to_u64())
+        .Suid => p.cell.push_u64(q.suid.to_u64())
+        .Fuid => p.cell.push_u64(q.fuid.to_u64())
+        .Egid => p.cell.push_u64(q.egid.to_u64())
+        .Rgid => p.cell.push_u64(q.rgid.to_u64())
+        .Sgid => p.cell.push_u64(q.sgid.to_u64())
+        .Fgid => p.cell.push_u64(q.fgid.to_u64())
+        .Vsz => p.cell.push_u64(q.vsize / 1024)
+        .Rss => p.cell.push_u64(q.resident)
+        .Sz => p.cell.push_u64(q.vsize / 4096)
+        .Size => p.cell.push_u64(q.data + q.stk)
+        .Trs => p.cell.push_u64(text_size(q) / 1024)
+        .Drs => p.cell.push_u64(if q.vsize > text_size(q) { (q.vsize - text_size(q)) / 1024 } else { 0 })
+        .Minflt => p.cell.push_u64(q.minflt)
+        .Majflt => p.cell.push_u64(q.majflt)
+        .Psr => p.cell.push_u64(q.cpu)
+        .Sched => p.cell.push_u64(q.policy)
+        .Rtprio => if q.policy != 0 { p.cell.push_u64(q.rtprio) } else { p.cell.push_byte('-') }
+        .Class => p.cell.push_str(class_name(q.policy))
+        .Nice => if q.policy != 0 && q.policy != 3 { p.cell.push_byte('-') } else { push_signed(mut p.cell, q.nice) }
+        .Pri => push_signed(mut p.cell, 39 - q.prio)
+        .Opri => push_signed(mut p.cell, 60 + q.prio)
+        .Priority => push_signed(mut p.cell, q.prio)
+        .PriApi => push_signed(mut p.cell, -1 - q.prio)
+        .PriBar => push_signed(mut p.cell, q.prio + 1)
+        .PriBaz => push_signed(mut p.cell, q.prio + 100)
+        .PriFoo => push_signed(mut p.cell, q.prio - 20)
+        .Flags => put_octal(mut p.cell, q.flags >> 6 & 7)
+        .Esp => put_hex(mut p.cell, q.esp, 16)
+        .Eip => put_hex(mut p.cell, q.eip, 16)
+        .Stack => put_hex(mut p.cell, q.stack, 16)
+        .SigPnd => put_hex(mut p.cell, q.shdpnd, 16)
+        .SigBlk => put_hex(mut p.cell, q.sigblk, 16)
+        .SigIgn => put_hex(mut p.cell, q.sigign, 16)
+        .SigCgt => put_hex(mut p.cell, q.sigcgt, 16)
+        .Time => put_span(mut p.cell, p.ticks(q) / HZ, false)
+        .Times => p.cell.push_u64(p.ticks(q) / HZ)
+        .BsdTime => {
+            let s = p.ticks(q) / HZ
+            put_right(mut p.cell, s / 60, 3)
+            p.cell.push_byte(':')
+            put_zeros(mut p.cell, s % 60, 2)
+        }
+        .Etime => put_span(mut p.cell, p.age(q).to_u64(), true)
+        .Etimes => p.cell.push_u64(p.age(q).to_u64())
+        .Pcpu => push_dots(mut p.cell, p.share(p.ticks(q), q).to_u64(), 999)
+        .Cp => { let v = p.share(p.ticks(q), q).to_u64(); p.cell.push_u64(if v > 999 { 999 } else { v }) }
+        .C => { let v = (p.share(p.ticks(q), q) / 10.0).to_u64(); p.cell.push_u64(if v > 99 { 99 } else { v }) }
+        .Cuu => p.push_share(q.utime + q.stime, q)
+        .Cuc => p.push_share(q.utime + q.stime + q.cutime + q.cstime, q)
+        .Pmem => {
+            let v = if p.memory > 0 { q.resident * 1000 / p.memory } else { 0 }
+            push_dots(mut p.cell, if v > 999 { 999 } else { v }, 999)
+        }
+        .Start | .StartTime | .BsdStart | .Lstart => p.start_cell(kind, q)
+        .Euser | .Ruser | .Suser | .Fuser | .Egroup | .Rgroup | .Sgroup | .Fgroup => {
+            let id = match kind {
+                .Euser => q.euid
+                .Ruser => q.ruid
+                .Suser => q.suid
+                .Fuser => q.fuid
+                .Egroup => q.egid
+                .Rgroup => q.rgid
+                .Sgroup => q.sgid
+                _ => q.fgid
+            }
+            p.cell.push_u64(id.to_u64())
+        }
+        _ => p.file_cell(kind, q)
+    }
+}
+
+priv fn push_thousandths(mut out: std.bytes.Bytes, per_mille: f64) {
+    // Rounded as printf does with three places of a percentage.
+    let v = (per_mille * 100.0 + 0.5).to_u64()
+    out.push_u64(v / 1000)
+    out.push_byte('.')
+    put_zeros(mut out, v % 1000, 3)
+}
+
+priv fn text_size(q: Proc) -> u64 { if q.endcode > q.startcode { q.endcode - q.startcode } else { 0 } }
+
+priv fn put_octal(mut out: std.bytes.Bytes, v: u64) {
+    if v >= 8 { put_octal(mut out, v / 8) }
+    out.push_byte('0' + (v % 8).to_u8())
+}
+
+priv fn Ps.start_cell(mut p: Ps, kind: Kind, q: Proc) needs { Sys } {
+    let at = p.boot + (q.start / HZ).to_i64()
+    let tm = local_time(at)
+    let day = p.epoch - at < 86400
+    match kind {
+        .Lstart => {
+            let days: [u8] = "SunMonTueWedThuFriSat"
+            let k = tm.f[6].to_u64() * 3
+            p.cell.push_bytes(days[k..k + 3])
+            p.cell.push_byte(' ')
+            put_date(mut p.cell, tm, true)
+            p.cell.push_byte(' ')
+            put_clock(mut p.cell, tm, true)
+            p.cell.push_byte(' ')
+            push_signed(mut p.cell, tm.f[5].to_i64() + 1900)
+        }
+        .Start => if day { put_clock(mut p.cell, tm, true) } else { p.cell.push_str("  "); put_date(mut p.cell, tm, true) }
+        .BsdStart => if day { p.cell.push_byte(' '); put_clock(mut p.cell, tm, false) } else { put_date(mut p.cell, tm, true) }
+        _ => {
+            if tm.f[5] != p.today.f[5] { p.cell.push_byte(' '); push_signed(mut p.cell, tm.f[5].to_i64() + 1900) } else if tm.f[7] != p.today.f[7] { put_date(mut p.cell, tm, false) } else { put_clock(mut p.cell, tm, false) }
+        }
+    }
+}
+
+/// Columns that have a small file of their own.
+priv fn Ps.file_cell(mut p: Ps, kind: Kind, q: Proc) needs { Sys } {
+    let ns: str = match kind {
+        .NsCgroup => "/ns/cgroup\0"
+        .NsIpc => "/ns/ipc\0"
+        .NsMnt => "/ns/mnt\0"
+        .NsNet => "/ns/net\0"
+        .NsPid => "/ns/pid\0"
+        .NsTime => "/ns/time\0"
+        .NsUser => "/ns/user\0"
+        .NsUts => "/ns/uts\0"
+        _ => ""
+    }
+    if ns.len() > 0 {
+        p.dir.at(q.tgid, ns)
+        let st = std.sys.zero_stat()
+        if Sys.sys_statat(p.dir.fd, p.dir.path, mut st, 0) == 0 { p.cell.push_u64(std.sys.stat_ino(st)) } else { p.cell.push_byte('-') }
+        return
+    }
+    let code = p.dir.read(q.tgid, 0, match kind {
+        .Oom => "/oom_score\0"
+        .OomAdj => "/oom_score_adj\0"
+        _ => "/loginuid\0"
+    })
+    let d: [u8] = p.dir.buf.view_of()
+    let n = if d.len() > 0 && d[d.len() - 1] == '\n' { d.len() - 1 } else { d.len() }
+    if kind == .Luid && (code != 0 || same(d[0..n], b"4294967295")) { p.cell.push_byte('-'); return }
+    if code != 0 { p.cell.push_byte('0'); return }
+    p.cell.push_bytes(d[0..n])
+}
+
+// Order.
+
+priv fn cmp_u64(a: u64, b: u64) -> Ordering { a.cmp(b) }
+
+priv fn Ps.number_of(mut p: Ps, k: Kind, q: Proc) -> f64 needs { Sys } {
+    if k is .NsCgroup | .NsIpc | .NsMnt | .NsNet | .NsPid | .NsTime | .NsUser | .NsUts | .Oom | .OomAdj | .Luid {
+        p.cell.clear()
+        p.file_cell(k, q)
+        let d: [u8] = p.cell.view_of()
+        let minus = d.len() > 0 && d[0] == '-'
+        let v = (all_u64(if minus { d[1..] } else { d }) ?? 0).to_f64()
+        return if minus { -v } else { v }
+    }
+    match k {
+        .Pid => q.tgid.to_f64()
+        .Lwp => q.pid.to_f64()
+        .Ppid => q.ppid.to_f64()
+        .Pgrp => q.pgrp.to_i64().to_f64()
+        .Sid => q.sid.to_i64().to_f64()
+        .Tpgid => q.tpgid.to_f64()
+        .Nlwp => q.threads.to_f64()
+        .Euid => q.euid.to_f64()
+        .Ruid => q.ruid.to_f64()
+        .Suid => q.suid.to_f64()
+        .Fuid => q.fuid.to_f64()
+        .Egid => q.egid.to_f64()
+        .Rgid => q.rgid.to_f64()
+        .Sgid => q.sgid.to_f64()
+        .Fgid => q.fgid.to_f64()
+        .Vsz | .Sz => q.vsize.to_f64()
+        .Rss | .Pmem => q.resident.to_f64()
+        .Size => (q.data + q.stk).to_f64()
+        .Minflt => q.minflt.to_f64()
+        .Majflt => q.majflt.to_f64()
+        .Psr => q.cpu.to_f64()
+        .Nice => q.nice.to_f64()
+        .Addr => 0.0
+        .Cuc => p.share(q.utime + q.stime + q.cutime + q.cstime, q)
+        .Cuu => p.share(q.utime + q.stime, q)
+        .Flags => q.flags.to_f64()
+        .Trs => text_size(q).to_f64()
+        .Drs => (q.vsize - text_size(q)).to_f64()
+        .Stack => q.stack.to_f64()
+        .Esp => q.esp.to_f64()
+        .Eip => q.eip.to_f64()
+        .SigPnd => q.shdpnd.to_f64()
+        .SigBlk => q.sigblk.to_f64()
+        .SigIgn => q.sigign.to_f64()
+        .SigCgt => q.sigcgt.to_f64()
+        .Pri | .PriApi | .Opri | .Priority | .PriBar | .PriBaz | .PriFoo => q.prio.to_f64()
+        .Rtprio => q.rtprio.to_f64()
+        .Class | .Sched => q.policy.to_f64()
+        .State | .Stat => q.state.to_f64()
+        .Time | .Times | .BsdTime => p.ticks(q).to_f64()
+        .Start | .StartTime | .BsdStart | .Lstart => q.start.to_f64()
+        .Etime | .Etimes => -q.start.to_f64()
+        _ => p.share(p.ticks(q), q)
+    }
+}
+
+priv fn Ps.text_of(mut p: Ps, k: Kind, q: Proc, text: std.bytes.Bytes) -> std.bytes.Bytes needs { Sys } {
+    // `fname` shows eight characters and sorts by all of them.
+    let k = if k == .Fname { Kind.Comm } else { k }
+    if k is .Comm | .Args {
+        // Order goes by the bytes as they are, not as they are shown. The original knows that better.
+        for r in [q.comm, q.args] { for b in text.view_range(r.0, r.1) { if (b < 32 && b != 0) || b > 126 { p.unsure = true; p.odd = true } } }
+    }
+    match k {
+        _ => {
+            let o = std.bytes.Bytes.new()
+            let names = p.ask.true_name
+            p.ask.true_name = false
+            let _ = p.left_cell(mut o, k, q, text, b"", std.u64.MAX)
+            p.ask.true_name = names
+            o
+        }
+    }
+}
+
+priv fn is_text(k: Kind) -> bool {
+    // Terminals too: the manual says by number, but the original goes by name.
+    k is .Tty | .Comm | .Fname | .Args | .Euser | .Ruser | .Suser | .Fuser | .Egroup | .Rgroup | .Sgroup | .Fgroup | .Exe | .Wchan
+}
+
+/// The places of `all` in the order asked for. Equal ones stay as they came.
+priv fn Ps.sorted(mut p: Ps, all: Vec<Proc>, text: std.bytes.Bytes) -> Vec<u64> needs { Sys } {
+    let order: Vec<u64> = [k for k in 0..all.len()]
+    let keys: Vec<SortKey> = p.ask.sort.clone()
+    if keys.len() == 0 {
+        // Only trees come here. Their trunks appear in the reverse of this order, their branches in it.
+        order.sort_by { a, b => if all[a].ppid != all[b].ppid { all[a].ppid.cmp(all[b].ppid) } else if all[a].start != all[b].start { all[a].start.cmp(all[b].start) } else { a.cmp(b) } }
+        return order
+    }
+    let at = keys.len()
+    while at > 0 {
+        at -= 1
+        let key = keys[at]
+        let rank: Vec<u64> = [0 for _k in 0..all.len()]
+        for k in 0..order.len() { rank[order[k]] = k }
+        if is_text(key.kind) {
+            let texts: Vec<std.bytes.Bytes> = []
+            for q in all { texts.push(p.text_of(key.kind, q, text)) }
+            order.sort_by { a, b =>
+                let o = if key.down { std.bytes.cmp(texts[b], texts[a]) } else { std.bytes.cmp(texts[a], texts[b]) }
+                if o == .Equal { rank[a].cmp(rank[b]) } else { o }
+            }
+        } else {
+            let nums: Vec<f64> = [p.number_of(key.kind, q) for q in all]
+            order.sort_by { a, b =>
+                if nums[a] == nums[b] { rank[a].cmp(rank[b]) } else if (nums[a] < nums[b]) != key.down { Ordering.Less } else { Ordering.Greater }
+            }
+        }
+    }
+    order
+}
+
+/// Children under their parents. Whoever has no parent in the list starts a tree, last one first.
+priv fn Ps.tree(mut p: Ps, mut out: std.bytes.Bytes, all: Vec<Proc>, order: Vec<u64>, text: std.bytes.Bytes) needs { Sys } {
+    let place: Map<u64, u64> = Map.new()
+    for k in 0..order.len() { place.insert(all[order[k]].tgid, k) }
+    // The first child of each and the next one of the same parent.
+    let none = std.u64.MAX
+    let first: Vec<u64> = [none for _k in 0..order.len()]
+    let next: Vec<u64> = [none for _k in 0..order.len()]
+    let roots: Vec<u64> = []
+    let k = order.len()
+    while k > 0 {
+        k -= 1
+        let q = all[order[k]]
+        let parent = place.get_cloned(q.ppid) ?? none
+        if parent == none || parent == k { roots.push(k); continue }
+        next[k] = first[parent]
+        first[parent] = k
+    }
+    let stack: Vec<(u64, u64)> = []
+    let line = std.bytes.Bytes.new()
+    for r in roots {
+        stack.push((r, 0))
+        while stack.len() > 0 {
+            let top = stack[stack.len() - 1]
+            stack.truncate(stack.len() - 1)
+            let here = top.0
+            let q = all[order[here]]
+            // The children of process 1 stand at the edge, not below it.
+            let depth: u64 = if p.ask.forest != 'H' && q.ppid == 1 { 0 } else { top.1 }
+            line.truncate(if depth < 2 { 0 } else { 1 + (depth - 1) * 4 })
+            if p.ask.forest == 'H' {
+                line.clear()
+                put_blanks(mut line, depth * 2)
+            } else if depth > 0 {
+                if depth == 1 { line.push_byte(' ') }
+                line.push_str("\\_ ")
+            }
+            p.row(mut out, q, text, line)
+            if p.unsure { return }
+            if p.ask.forest != 'H' && depth > 0 {
+                line.truncate(1 + (depth - 1) * 4)
+                line.push_str(if next[here] == none { "    " } else { "|   " })
+            }
+            // The next one of the same parent waits below this one's children.
+            if next[here] != none { stack.push((next[here], top.1)) }
+            if first[here] != none { stack.push((first[here], depth + 1)) }
+        }
+    }
+}

@@ -1,0 +1,351 @@
+/// What is on a disk: the kind of its file system, its label and its number.
+///
+/// From the first and last bytes of the device, by the layouts that the makers of the file systems describe. Only
+/// used where no original is there to ask. A disk that belongs to something larger, such as a RAID, may look like
+/// a plain file system from the start, and mounting it destroys the whole. So everything that isn't certain is in
+/// doubt, and what is in doubt is never mounted.
+namespace bproc
+
+pub struct Disk { kind: std.bytes.Bytes, label: std.bytes.Bytes, uuid: std.bytes.Bytes, size: u64 }
+
+/// `found` is all that shows on a disk, and `doubt` why it can't be mounted by its look alone.
+pub struct Seen { found: Vec<Disk>, doubt: std.bytes.Bytes }
+
+const HEAD: u64 = 69632
+
+priv fn u16_at(d: [u8], at: u64) -> u64 { std.bytes.load_u16_le(d, at).to_u64() }
+priv fn u32_at(d: [u8], at: u64) -> u64 { std.bytes.load_u32_le(d, at).to_u64() }
+
+/// Reads up to `size` bytes from `at` on. Shorter at the end of the device.
+priv fn read_at(fd: i32, at: u64, size: u64) -> std.bytes.Bytes needs { Sys } {
+    let b = std.bytes.Bytes.zeroed(size)
+    let had: u64 = 0
+    while had < size {
+        let n = Sys.sys_pread(fd, mut b.slice_mut(had, size), (at + had).to_i64())
+        if n < 0 && errno() == 4 { continue }
+        if n <= 0 { break }
+        had += n.to_u64()
+    }
+    b.truncate(had)
+    b
+}
+
+priv fn says(d: [u8], at: u64, text: [u8]) -> bool { at + text.len() <= d.len() && same(d[at..at + text.len()], text) }
+
+/// Looks at the device `path`. `code` says when it couldn't be read.
+pub fn look_at_disk(path: [u8], mut code: i32) -> Seen needs { Sys } {
+    code = 0
+    let s = Seen { found: [], doubt: std.bytes.Bytes.new() }
+    let fd = Sys.sys_openat(AT_CWD, c_path(path), O_READ, 0)
+    if fd < 0 { code = errno(); return s }
+    let room: [u8; 8] = [0; 8]
+    let size: u64 = if Sys.sys_ioctl(fd, 0x80081272, mut room) == 0 { std.bytes.load_u64_le(room, 0) } else {
+        // Not every kernel has that question.
+        let end = Sys.sys_seek(fd, 0, 2)
+        if end > 0 { end.to_u64() } else { 0 }
+    }
+    let head = read_at(fd, 0, HEAD)
+    let d: [u8] = head.view_of()
+    if d.len() >= 4096 {
+        if u16_at(d, 1080) == 0xef53 { if ext(d) is .Some(x) { s.found.push(x) } else { s.doubt = own(b"a journal of another disk") } }
+        if says(d, 0, b"XFSB") { s.found.push(Disk { kind: own(b"xfs"), label: text_of(d[108..120]), uuid: uuid_of(d[32..48]), size: 0 }) }
+        if says(d, 0, b"hsqs") { s.found.push(Disk { kind: own(b"squashfs"), label: own(b""), uuid: own(b""), size: 0 }) }
+        if says(d, 3, b"EXFAT   ") { s.found.push(exfat(fd, d)) } else if says(d, 3, b"NTFS    ") { s.found.push(Disk { kind: own(b"ntfs"), label: own(b""), uuid: own(b""), size: 0 }) } else if fat(fd, d) is .Some(x) { s.found.push(x) }
+        if says(d, 32769, b"CD001") { s.found.push(Disk { kind: own(b"iso9660"), label: text_of(d[32808..32840]), uuid: own(b""), size: 0 }) }
+        if says(d, 65600, b"_BHRfS_M") { s.found.push(Disk { kind: own(b"btrfs"), label: text_of(d[65835..66091]), uuid: uuid_of(d[65568..65584]), size: 0 }) }
+        if belongs_elsewhere(fd, d, size) { s.doubt = own(b"a disk that is, or was, a part of something larger, such as RAID, LVM or an encrypted one") }
+    }
+    if s.found.len() > 1 { s.doubt = own(b"a disk that shows more than one file system") }
+    if s.found.len() == 1 && s.doubt.len() == 0 {
+        let x = s.found[0].clone()
+        if !starts(x.kind, b"ext") && !same(x.kind, b"vfat") { s.doubt = own(b"a disk with this file system; name it with -t") } else if !ends_there(fd, x.size, size) { s.doubt = own(b"a disk with something behind its file system, or less than it needs") }
+    }
+    let _ = Sys.sys_close(fd)
+    if s.doubt.len() == 0 && s.found.len() > 0 && in_use(path) { s.doubt = own(b"a disk that another one is built on") }
+    s
+}
+
+/// Signs of everything that is no file system by itself, wherever they may stand.
+priv fn belongs_elsewhere(fd: i32, d: [u8], size: u64) -> bool needs { Sys } {
+    // Linux RAID 1.1 and 1.2 at the start, and 0.90 and 1.0 at the end.
+    let raid: [u8] = b"\xfc\x4e\x2b\xa9"
+    let turned: [u8] = b"\xa9\x2b\x4e\xfc"
+    if says(d, 0, raid) || says(d, 4096, raid) { return true }
+    if size >= 131072 {
+        for at in [(size & ~65535) - 65536, (size / 512 - 16 & ~7) * 512] { let b = read_at(fd, at, 4); if says(b, 0, raid) || says(b, 0, turned) { return true } }
+        // The RAID of mainboards and controllers.
+        let b = read_at(fd, size - 1024, 1024)
+        if says(b, 0, b"Intel Raid ISM") || says(b, 512, b"\xde\x11\xde\x11") || says(b, 512, b"\x11\xde\x11\xde") { return true }
+    }
+    // LVM in one of the first four sectors.
+    for k in 0..4 { if says(d, k * 512, b"LABELONE") { return true } }
+    // LUKS, and its second header. BitLocker, also on sticks. bcache. A partition table.
+    if says(d, 0, b"LUKS") || says(d, 3, b"-FVE-FS-") || says(d, 424, b"\x3b\xd6\x67\x49") || says(d, 4120, b"\xc6\x85\x73\xf6") || says(d, 512, b"EFI PART") { return true }
+    let at: u64 = 16384
+    while at <= 4194304 {
+        let b = read_at(fd, at, 6)
+        if says(b, 0, b"SKUL") { return true }
+        at = at * 2
+    }
+    // Swap space, by the size of a page.
+    at = 4096
+    while at <= 65536 {
+        if says(d, at - 10, b"SWAPSPACE2") || says(d, at - 10, b"SWAP-SPACE") || says(d, at - 10, b"S1SUSPEND") { return true }
+        at = at * 2
+    }
+    // File systems that aren't looked for: UDF, JFS, ReiserFS, F2FS, NILFS.
+    for k in 0..16 { if says(d, 32769 + k * 2048, b"BEA01") || says(d, 32769 + k * 2048, b"NSR0") { return true } }
+    if says(d, 32768, b"JFS1") || says(d, 8244, b"ReIsEr") || says(d, 65588, b"ReIsEr") || says(d, 1024, b"\x10\x20\xf5\xf2") || says(d, 5120, b"\x10\x20\xf5\xf2") || says(d, 1030, b"\x34\x34") { return true }
+    // ZFS keeps a ring of its marks here.
+    let b = read_at(fd, 131072, 131072)
+    at = 0
+    while at + 8 <= b.len() {
+        if says(b, at, b"\x0c\xb1\xba\0\0\0\0\0") || says(b, at, b"\0\0\0\0\0\xba\xb1\x0c") { return true }
+        at += 1024
+    }
+    false
+}
+
+/// Whether a file system of `used` bytes fills the disk, but for zeros. What a RAID or the like keeps for itself
+/// at the end isn't part of the file system it carries, so then there is a gap.
+priv fn ends_there(fd: i32, used: u64, size: u64) -> bool needs { Sys } {
+    if used == 0 || size == 0 || used > size || size - used > 1048576 { return false }
+    let b = read_at(fd, used, size - used)
+    if b.len() != size - used { return false }
+    for x in b.view_of() { if x != 0 { return false } }
+    true
+}
+
+/// Whether the kernel says that another device uses this one.
+priv fn in_use(path: [u8]) -> bool needs { Sys } {
+    let st = std.sys.zero_stat()
+    if Sys.sys_statat(AT_CWD, c_path(path), mut st, 0) != 0 { return true }
+    let dev = std.sys.stat_rdev(st)
+    let p = own(b"/sys/dev/block/")
+    p.push_u64(dev >> 8 & 0xfff | dev >> 32 & 0xfffff000)
+    p.push_byte(':')
+    p.push_u64(dev & 0xff | dev >> 12 & 0xffffff00)
+    p.push_str("/holders\0")
+    let fd = Sys.sys_openat(AT_CWD, p, O_DIR, 0)
+    if fd < 0 { return false }
+    let b: [u8; 4096] = [0; 4096]
+    let n = Sys.sys_getdents(fd, mut b)
+    let _ = Sys.sys_close(fd)
+    let at: u64 = 0
+    while n > 0 && at + 19 < n.to_u64() {
+        if b[at + 19] != '.' { return true }
+        at += std.bytes.load_u16_le(b, at + 16).to_u64()
+    }
+    false
+}
+
+/// ext2, ext3 or ext4, by what the disk says it needs.
+priv fn ext(d: [u8]) -> Option<Disk> {
+    let has = u32_at(d, 1024 + 92)
+    let needs_it = u32_at(d, 1024 + 96)
+    let write_needs = u32_at(d, 1024 + 100)
+    // The journal of another disk.
+    if needs_it & 8 != 0 { return .None }
+    let new = needs_it & ~0x16 != 0 || write_needs & ~7 != 0
+    let kind = if new { "ext4" } else if has & 4 != 0 { "ext3" } else { "ext2" }
+    let block = u32_at(d, 1024 + 24)
+    let blocks = u32_at(d, 1024 + 4) + (if needs_it & 0x80 != 0 { u32_at(d, 1024 + 336) << 32 } else { 0 })
+    // Beyond reason, and then the size stays unknown.
+    let size: u64 = if block <= 6 && blocks < 0x1000000000000 / 65536 { blocks * (1024u64 << block) } else { 0 }
+    .Some(Disk { kind: own(kind), label: text_of(d[1024 + 120..1024 + 136]), uuid: uuid_of(d[1024 + 104..1024 + 120]), size })
+}
+
+/// FAT with 12, 16 or 32 bits. It has no mark of its own, so all of its numbers have to make sense.
+priv fn fat(fd: i32, d: [u8]) -> Option<Disk> needs { Sys } {
+    if d[510] != 0x55 || d[511] != 0xaa || !(d[0] is 0xeb | 0xe9) { return .None }
+    let sector = u16_at(d, 11)
+    let cluster = d[13].to_u64()
+    let kept = u16_at(d, 14)
+    let copies = d[16].to_u64()
+    let roots = u16_at(d, 17)
+    if !(sector is 512 | 1024 | 2048 | 4096) || cluster == 0 || cluster & (cluster - 1) != 0 || kept == 0 || copies == 0 || copies > 2 || !(d[21] == 0xf0 || d[21] >= 0xf8) { return .None }
+    let small = u16_at(d, 22)
+    let wide = small == 0
+    let size = if wide { u32_at(d, 36) } else { small }
+    if size == 0 || (wide && roots != 0) || (!wide && roots == 0) { return .None }
+    let at = if wide { 67u64 } else { 39u64 }
+    // Without this sign there is neither number nor label.
+    let named = d[at - 1] == 0x29
+    let uuid = std.bytes.Bytes.new()
+    if named {
+        let v = u32_at(d, at)
+        put_upper(mut uuid, v >> 16, 4)
+        uuid.push_byte('-')
+        put_upper(mut uuid, v & 0xffff, 4)
+    }
+    // The label is an entry of the first folder; the copy at the start may be older.
+    let first = (kept + copies * size) * sector
+    if wide { let start = u32_at(d, 44); if start < 2 { return .None }; first += (start - 2) * cluster * sector }
+    let folder = read_at(fd, first, 16384)
+    let label = std.bytes.Bytes.new()
+    let k: u64 = 0
+    while k + 32 <= folder.len() {
+        let e = folder.view_range(k, k + 32)
+        if e[0] == 0 { break }
+        if e[0] != 0xe5 && e[11] & 0x3f == 8 { label = blank_cut(e[0..11]); break }
+        k += 32
+    }
+    let sectors = if u16_at(d, 19) != 0 { u16_at(d, 19) } else { u32_at(d, 32) }
+    .Some(Disk { kind: own(b"vfat"), label, uuid, size: sectors * sector })
+}
+
+priv fn exfat(fd: i32, d: [u8]) -> Disk needs { Sys } {
+    let v = u32_at(d, 100)
+    let uuid = std.bytes.Bytes.new()
+    put_upper(mut uuid, v >> 16, 4)
+    uuid.push_byte('-')
+    put_upper(mut uuid, v & 0xffff, 4)
+    let label = std.bytes.Bytes.new()
+    let sector = d[108].to_u32()
+    let cluster = d[109].to_u32()
+    let start = u32_at(d, 96)
+    if sector >= 9 && sector <= 12 && cluster <= 16 && start >= 2 {
+        let folder = read_at(fd, (u32_at(d, 88) << sector) + (start - 2 << cluster << sector), 4096)
+        let k: u64 = 0
+        while k + 32 <= folder.len() {
+            let e = folder.view_range(k, k + 32)
+            if e[0] == 0 { break }
+            if e[0] == 0x83 {
+                for i in 0..(if e[1] > 11 { 11u64 } else { e[1].to_u64() }) { put_char(mut label, u16_at(e, 2 + i * 2).to_u32()) }
+                break
+            }
+            k += 32
+        }
+    }
+    Disk { kind: own(b"exfat"), label, uuid, size: 0 }
+}
+
+/// A character below 65,536 as UTF-8.
+priv fn put_char(mut out: std.bytes.Bytes, u: u32) {
+    if u < 0x80 { out.push_byte(u.to_u8()) } else if u < 0x800 { out.push_byte((0xc0 | u >> 6).to_u8()); out.push_byte((0x80 | u & 0x3f).to_u8()) } else {
+        out.push_byte((0xe0 | u >> 12).to_u8())
+        out.push_byte((0x80 | u >> 6 & 0x3f).to_u8())
+        out.push_byte((0x80 | u & 0x3f).to_u8())
+    }
+}
+
+priv fn put_upper(mut out: std.bytes.Bytes, v: u64, width: u64) {
+    let t = std.bytes.Bytes.new()
+    put_hex(mut t, v, width)
+    for b in t.view_of() { out.push_byte(if b >= 'a' && b <= 'f' { b - 32 } else { b }) }
+}
+
+/// Up to the first NUL.
+priv fn text_of(d: [u8]) -> std.bytes.Bytes { blank_cut(d[0..std.bytes.find_byte(d, 0, d.len(), 0)]) }
+
+priv fn blank_cut(d: [u8]) -> std.bytes.Bytes {
+    let n = d.len()
+    while n > 0 && d[n - 1] == ' ' { n -= 1 }
+    own(d[0..n])
+}
+
+/// 16 bytes as `11111111-2222-3333-4444-555555555555`.
+priv fn uuid_of(d: [u8]) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    for k in 0..16 {
+        if k is 4 | 6 | 8 | 10 { b.push_byte('-') }
+        put_hex(mut b, d[k].to_u64(), 2)
+    }
+    b
+}
+
+/// The device behind `LABEL=...` or `UUID=...`, by looking at every disk in `/dev`. `doubt` is set when there is
+/// more than one, or when it is one that must not be mounted by its look.
+pub fn disk_by_tag(tag: [u8], mut doubt: std.bytes.Bytes) -> Option<std.bytes.Bytes> needs { Sys, Mounts } {
+    let eq = std.bytes.find_byte(tag, 0, tag.len(), '=')
+    let value = tag[eq + 1..]
+    if value.len() >= 2 && value[0] is '"' | '\'' && value[value.len() - 1] == value[0] { value = value[1..value.len() - 1] }
+    let label = same(tag[0..eq], b"LABEL")
+    if (!label && !same(tag[0..eq], b"UUID")) || value.len() == 0 { doubt = own(b"a disk by this kind of name"); return .None }
+    let hit: Option<std.bytes.Bytes> = .None
+    let number: u64 = 0
+    for name in disks_in_dev() {
+        let st = std.sys.zero_stat()
+        if Sys.sys_statat(AT_CWD, c_path(name), mut st, 0) != 0 { continue }
+        let dev = std.sys.stat_rdev(st)
+        // The same disk under another name.
+        if hit is .Some(_) && dev == number { continue }
+        let code: i32 = 0
+        let seen = look_at_disk(name, mut code)
+        // Without a medium, or without a device behind the name, there is nothing to find.
+        if code != 0 { if !(code is 2 | 6 | 19 | 123) { doubt = own(b"a disk that can't be read, and may have this name too") }; continue }
+        for x in seen.found {
+            if !same(if label { x.label } else { x.uuid }, value) { continue }
+            if seen.doubt.len() > 0 { doubt = seen.doubt.clone() }
+            if hit is .Some(_) && dev != number { doubt = own(b"two disks of this name") }
+            hit = .Some(name.clone())
+            number = dev
+        }
+    }
+    // A device manager may know another one, which isn't in `/dev` itself.
+    if std.bytes.find_byte(value, 0, value.len(), '/') == value.len() {
+        let link = own(if label { "/dev/disk/by-label/" } else { "/dev/disk/by-uuid/" })
+        link.push_bytes(value)
+        let st = std.sys.zero_stat()
+        if Sys.sys_statat(AT_CWD, c_path(link), mut st, 0) == 0 && (hit is .None || std.sys.stat_rdev(st) != number) { doubt = own(b"two disks of this name") }
+    }
+    if doubt.len() > 0 { .None } else { hit }
+}
+
+/// All block devices right in `/dev`, by name.
+priv fn disks_in_dev() -> Vec<std.bytes.Bytes> needs { Sys } {
+    let all: Vec<std.bytes.Bytes> = []
+    let fd = Sys.sys_openat(AT_CWD, b"/dev\0", O_DIR, 0)
+    if fd < 0 { return all }
+    let b = std.bytes.Bytes.zeroed(32768)
+    loop {
+        let got = Sys.sys_getdents(fd, mut b.slice_mut(0, 32768))
+        if got <= 0 { break }
+        let d = b.view_range(0, got.to_u64())
+        let at: u64 = 0
+        while at + 19 < d.len() {
+            let len = u16_at(d, at + 16)
+            let name = d[at + 19..std.bytes.find_byte(d, at + 19, at + len, 0)]
+            at += len
+            let p = own(b"/dev/")
+            p.push_bytes(name)
+            let st = std.sys.zero_stat()
+            if Sys.sys_statat(AT_CWD, c_path(p), mut st, 0x100) == 0 && std.sys.stat_mode(st).to_u32() & 0xf000 == 0x6000 { all.push(p) }
+        }
+        continue()
+    }
+    let _ = Sys.sys_close(fd)
+    all.sort_by { a, b => a.view_of().cmp(b.view_of()) }
+    all
+}
+
+/// The name in `/dev` of the disk with these numbers, for the `/dev/root` that the kernel makes up.
+pub fn disk_by_number(numbers: [u8]) -> Option<std.bytes.Bytes> needs { Sys } {
+    let p = own(b"/sys/dev/block/")
+    p.push_bytes(numbers)
+    p.push_str("/uevent\0")
+    let b = std.bytes.Bytes.new()
+    if slurp(AT_CWD, p, mut b) != 0 { return .None }
+    let d: [u8] = b.view_of()
+    let at = std.bytes.find(d, 0, d.len(), b"DEVNAME=")
+    if at >= d.len() { return .None }
+    let name = own(b"/dev/")
+    name.push_bytes(d[at + 8..std.bytes.find_byte(d, at, d.len(), '\n')])
+    .Some(name)
+}
+
+/// The disk behind `/dev/root`: by its numbers, or else what the kernel was told at its start.
+pub fn root_disk(numbers: [u8]) -> Option<std.bytes.Bytes> needs { Sys, Mounts } {
+    if disk_by_number(numbers) is .Some(x) { return .Some(x) }
+    let b = std.bytes.Bytes.new()
+    if slurp(AT_CWD, b"/proc/cmdline\0", mut b) != 0 { return .None }
+    let d: [u8] = b.view_of()
+    let at = if starts(d, b"root=") { 0 } else { std.bytes.find(d, 0, d.len(), b" root=") + 1 }
+    if at + 5 >= d.len() { return .None }
+    let end = at
+    while end < d.len() && !(d[end] is ' ' | '\n') { end += 1 }
+    let said = d[at + 5..end]
+    if starts(said, b"/dev/") { return .Some(own(said)) }
+    let doubt = std.bytes.Bytes.new()
+    disk_by_tag(said, mut doubt)
+}

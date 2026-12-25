@@ -1,0 +1,331 @@
+/// MongoDB Extended JSON v2: BSON as JSON text, and back.
+namespace bson
+
+/// The largest datetime that relaxed JSON writes as text: the last millisecond of the year 9999.
+priv const LAST_TEXT_DATE: i64 = 253_402_300_799_999
+
+@derive(Copy, Eq)
+priv enum Form { Canonical, Relaxed }
+
+/// Relaxed Extended JSON: easy to read, but numbers lose their exact BSON type.
+///
+/// It fails for nothing, but nesting past 128 levels can't be read back.
+pub fn Document.to_json(d: Document) -> str { json_text(d, .Relaxed) }
+
+/// Canonical Extended JSON: every value keeps its exact BSON type.
+pub fn Document.to_canonical_json(d: Document) -> str { json_text(d, .Canonical) }
+
+/// The value as relaxed Extended JSON.
+pub fn Value.to_json(v: Value) -> str { "$v" }
+
+/// Relaxed Extended JSON.
+impl std.Show for Document { fn show(d: Self, mut out: str) { out.push(json_text(d, .Relaxed)) } }
+
+/// Relaxed Extended JSON.
+impl std.Show for Value {
+    fn show(v: Self, mut out: str) {
+        let text = std.bytes.Bytes.new()
+        json_value(mut text, v, .Relaxed)
+        out.push(owned_text(text))
+    }
+}
+
+priv fn json_text(d: Document, form: Form) -> str {
+    let out = std.bytes.Bytes.new()
+    json_document(mut out, d, form)
+    owned_text(out)
+}
+
+priv fn json_document(mut out: std.bytes.Bytes, d: Document, form: Form) {
+    out.push_byte('{')
+    for i in 0..d.fields.len() {
+        if i != 0 { out.push_byte(',') }
+        std.json.push_str(mut out, d.fields[i].key)
+        out.push_byte(':')
+        json_value(mut out, d.fields[i].value, form)
+    }
+    out.push_byte('}')
+}
+
+/// Writes `{"name":"text"}`.
+priv fn json_wrapped(mut out: std.bytes.Bytes, name: str, text: str) {
+    out.push_str("{\"${name}\":")
+    std.json.push_str(mut out, text)
+    out.push_byte('}')
+}
+
+priv fn json_value(mut out: std.bytes.Bytes, v: Value, form: Form) {
+    match v {
+        .Double(x) => {
+            if form is .Relaxed && x.is_finite() { out.push_str(double_text(x)) } else { json_wrapped(mut out, "$$numberDouble", double_text(x)) }
+        },
+        .Str(s) => std.json.push_str(mut out, s),
+        .Document(d) => json_document(mut out, d, form),
+        .Array(items) => {
+            out.push_byte('[')
+            for i in 0..items.len() {
+                if i != 0 { out.push_byte(',') }
+                json_value(mut out, items[i], form)
+            }
+            out.push_byte(']')
+        },
+        .Binary(b) => {
+            out.push_str("{\"$$binary\":{\"base64\":\"")
+            out.push_str(std.enc.base64_str(b.bytes, .Standard))
+            out.push_str("\",\"subType\":\"")
+            out.push_hex(b.subtype.to_u64(), 2, .Lower)
+            out.push_str("\"}}")
+        },
+        .Undefined => out.push_str("{\"$$undefined\":true}"),
+        .ObjectId(id) => json_wrapped(mut out, "$$oid", id.to_hex()),
+        .Bool(b) => out.push_str(if b { "true" } else { "false" }),
+        .DateTime(t) => {
+            let ms = t.millis()
+            if form is .Relaxed && ms >= 0 && ms <= LAST_TEXT_DATE {
+                json_wrapped(mut out, "$$date", t.to_rfc3339())
+            } else {
+                out.push_str("{\"$$date\":{\"$$numberLong\":\"${ms}\"}}")
+            }
+        },
+        .Null => out.push_str("null"),
+        .Regex(r) => {
+            out.push_str("{\"$$regularExpression\":{\"pattern\":")
+            std.json.push_str(mut out, r.pattern)
+            out.push_str(",\"options\":")
+            std.json.push_str(mut out, sorted_options(r.options))
+            out.push_str("}}")
+        },
+        .DbPointer(p) => {
+            out.push_str("{\"$$dbPointer\":{\"$$ref\":")
+            std.json.push_str(mut out, p.target)
+            out.push_str(",\"$$id\":")
+            json_wrapped(mut out, "$$oid", p.id.to_hex())
+            out.push_str("}}")
+        },
+        .JavaScript(code) => json_wrapped(mut out, "$$code", code),
+        .Symbol(s) => json_wrapped(mut out, "$$symbol", s),
+        .CodeWithScope(c) => {
+            out.push_str("{\"$$code\":")
+            std.json.push_str(mut out, c.code)
+            out.push_str(",\"$$scope\":")
+            json_document(mut out, c.scope, form)
+            out.push_byte('}')
+        },
+        .Int32(n) => if form is .Relaxed { out.push_i64(n.to_i64()) } else { json_wrapped(mut out, "$$numberInt", "$n") },
+        .Timestamp(t) => out.push_str("{\"$$timestamp\":{\"t\":${t.time},\"i\":${t.increment}}}"),
+        .Int64(n) => if form is .Relaxed { out.push_i64(n) } else { json_wrapped(mut out, "$$numberLong", "$n") },
+        .Decimal128(d) => json_wrapped(mut out, "$$numberDecimal", "$d"),
+        .MinKey => out.push_str("{\"$$minKey\":1}"),
+        .MaxKey => out.push_str("{\"$$maxKey\":1}"),
+    }
+}
+
+/// The shortest text that reads back as `x`, always with a point or an exponent so it stays a
+/// double.
+priv fn double_text(x: f64) -> str {
+    if x.is_nan() { return "NaN" }
+    if x.is_infinite() { return if x > 0.0 { "Infinity" } else { "-Infinity" } }
+    let out = ""
+    std.text.push_f64_shortest_compact(mut out, x)
+    if !out.contains(".") && !out.contains("e") && !out.contains("E") { out.push(".0") }
+    out
+}
+
+/// Reads a JSON object, taking canonical, relaxed and mixed Extended JSON.
+///
+/// Plain integers become an `Int32` or `Int64`, whichever is the smallest that fits, and other
+/// numbers a `Double`. Type wrappers must be complete and exact. Nesting stops at 128 levels.
+pub fn Document.from_json(text: str) -> Document fails { Error } {
+    Document.from_json_with(text, DecodeOptions {})?
+}
+
+/// Applies the input byte limit before parsing. Each field and array element, including
+/// those inside Extended JSON wrappers, counts towards the value budget.
+pub fn Document.from_json_with(text: str, options: DecodeOptions) -> Document fails { Error } {
+    if text.len() > options.max_bytes { fail .TooLarge { size: text.len(), limit: options.max_bytes } }
+    let budget = Budget { max_depth: std.num.min(options.max_depth, std.json.MAX_DEPTH), max_values: options.max_values, used: 0 }
+    let p = std.json.Pull.with_surrogates(text, .Reject)
+    try {
+        let _ = p.next_doc()?
+        if !(p.peek_kind()? is .Object) { fail json_error(p.offset(), "expected an object") }
+        let d = json_fields(mut p, 1, mut budget)?
+        if !p.at_end() { fail json_error(p.offset(), "text after the document") }
+        d
+    } catch {
+        std.json.Bad { at, .. } => fail json_error(at, "malformed JSON"),
+        e => fail e,
+    }
+}
+
+priv fn json_error(at: u64, reason: str) -> Error { .Json { at, reason: reason.clone() } }
+
+priv fn json_fields(mut p: std.json.Pull, depth: u64, mut budget: Budget) -> Document fails { std.json.Bad, Error } {
+    enter(depth, budget)?
+    p.enter_object()?
+    let d = doc()
+    while p.next_field_key()? is .Some(raw) {
+        spend(mut budget)?
+        let key = std.json.key_str(raw)?
+        if std.bytes.find_byte(key, 0, key.len(), 0) < key.len() { fail .NulByte { what: "key" } }
+        // `$date` takes text or `$numberLong`. A bare number would otherwise read as the latter.
+        if depth > 1 && key == "$$date" && p.peek_kind()? is .Number { fail json_error(p.offset(), "$$date can't be a plain number") }
+        d.fields.push(Entry { key, value: json_read(mut p, depth, mut budget)? })
+    }
+    d
+}
+
+priv fn json_read(mut p: std.json.Pull, depth: u64, mut budget: Budget) -> Value fails { std.json.Bad, Error } {
+    match p.peek_kind()? {
+        .Null => {
+            p.read_null()?
+            .Null
+        },
+        .Bool => .Bool(p.read_bool()?),
+        .Str => .Str(p.read_str()?),
+        .Number => json_number(owned_text(p.read_raw()?)),
+        .Array => {
+            enter(depth + 1, budget)?
+            p.enter_array()?
+            let items: Vec<Value> = []
+            while p.next_elem_kind()? is .Some(_) {
+                spend(mut budget)?
+                items.push(json_read(mut p, depth + 1, mut budget)?)
+            }
+            .Array(items)
+        },
+        .Object => {
+            let at = p.offset()
+            let d = json_fields(mut p, depth + 1, mut budget)?
+            unwrap(move d, at)?
+        },
+    }
+}
+
+/// `text` is a valid JSON number.
+priv fn json_number(text: str) -> Value {
+    if !text.contains(".") && !text.contains("e") && !text.contains("E") {
+        let n: Option<i64> = try { .Some(std.num.parse_i64(text)?) } catch { std.Malformed { .. } | std.Overflow { .. } => .None }
+        if n is .Some(whole) {
+            return if whole >= std.i32.MIN.to_i64() && whole <= std.i32.MAX.to_i64() { .Int32(whole.to_i32()) } else { .Int64(whole) }
+        }
+    }
+    .Double(std.num.parse_f64(text) ?? std.f64.NAN)
+}
+
+/// Turns a type wrapper such as `{"$oid": ".."}` into the value it stands for, and leaves other
+/// documents alone.
+priv fn unwrap(move d: Document, at: u64) -> Value fails { Error } {
+    let special: str = ""
+    for e in d.fields {
+        if is_wrapper_key(e.key) { special = e.key.clone(); break }
+    }
+    if special.is_empty() { return .Document(d) }
+    let bad = json_error(at, "malformed ${special}")
+    if d.fields.len() == 2 && d.contains("$$code") && d.contains("$$scope") {
+        let (.Some(.Str(code)), .Some(.Document(scope))) = (d.get_view("$$code"), d.get_view("$$scope")) else { fail bad }
+        return .CodeWithScope(CodeWithScope { code: code.clone(), scope: scope.clone() })
+    }
+    if d.fields.len() != 1 { fail bad }
+    let unwrapped = try { unwrap_one(special, d.fields[0].value)? } catch {
+        Error.Invalid { .. } | Error.Missing { .. } | Error.WrongType { .. } | Error.OutOfRange { .. } => .None,
+        e => fail e,
+    }
+    let .Some(value) = unwrapped else { fail bad }
+    value
+}
+
+priv fn is_wrapper_key(key: str) -> bool {
+    match key {
+        "$$oid" | "$$symbol" | "$$numberInt" | "$$numberLong" | "$$numberDouble" | "$$numberDecimal" | "$$binary" | "$$uuid"
+        | "$$code" | "$$scope" | "$$timestamp" | "$$regularExpression" | "$$dbPointer" | "$$date" | "$$minKey" | "$$maxKey"
+        | "$$undefined" => true,
+        _ => false,
+    }
+}
+
+/// The value of the wrapper `{key: v}`, or `.None` if `v` has the wrong shape.
+priv fn unwrap_one(key: str, v: Value) -> Option<Value> fails { Error } {
+    if v is .Str(s) {
+        return match key {
+            "$$oid" => .Some(.ObjectId(ObjectId.parse(s)?)),
+            "$$symbol" => .Some(.Symbol(s.clone())),
+            "$$code" => .Some(.JavaScript(s.clone())),
+            "$$numberInt" => {
+                let n = plain_integer(s)?
+                if n < std.i32.MIN.to_i64() || n > std.i32.MAX.to_i64() { .None } else { .Some(.Int32(n.to_i32())) }
+            },
+            "$$numberLong" => .Some(.Int64(plain_integer(s)?)),
+            "$$numberDouble" => .Some(.Double(double_from(s)?)),
+            "$$numberDecimal" => .Some(.Decimal128(Decimal128.parse(s)?)),
+            "$$uuid" => .Some(.Binary(Binary.from_uuid(uuid_from(s)?))),
+            "$$date" => .Some(.DateTime(DateTime.parse_rfc3339(s)?)),
+            _ => .None,
+        }
+    }
+    if v is .Document(inner) {
+        let two = inner.fields.len() == 2
+        return match key {
+            "$$binary" if two => .Some(.Binary(binary_from(inner.get<str>("base64")?, inner.get<str>("subType")?)?)),
+            "$$regularExpression" if two => {
+                let r = Regex { pattern: inner.get<str>("pattern")?, options: inner.get<str>("options")? }
+                if r.pattern.contains("\0") || r.options.contains("\0") { fail .NulByte { what: "regex" } }
+                .Some(.Regex(r))
+            },
+            "$$timestamp" if two => .Some(.Timestamp(Timestamp { time: inner.get<u32>("t")?, increment: inner.get<u32>("i")? })),
+            "$$dbPointer" if two => .Some(.DbPointer(DbPointer { target: inner.get<str>("$$ref")?, id: inner.get<ObjectId>("$$id")? })),
+            _ => .None,
+        }
+    }
+    match key {
+        "$$date" => if v is .Int64(ms) { .Some(.DateTime(DateTime.from_millis(ms))) } else { .None },
+        "$$minKey" => if v is .Int32(1) { .Some(.MinKey) } else { .None },
+        "$$maxKey" => if v is .Int32(1) { .Some(.MaxKey) } else { .None },
+        "$$undefined" => if v is .Bool(true) { .Some(.Undefined) } else { .None },
+        _ => .None,
+    }
+}
+
+priv fn invalid(what: str) -> Error { .Invalid { what: what.clone(), at: 0 } }
+
+/// An integer with an optional minus sign and nothing else around it.
+priv fn plain_integer(s: str) -> i64 fails { Error } {
+    if s.starts_with("+") { fail invalid("integer") }
+    try { std.num.parse_i64(s)? } catch { std.Malformed { .. } | std.Overflow { .. } => fail invalid("integer") }
+}
+
+priv fn double_from(s: str) -> f64 fails { Error } {
+    match s {
+        "NaN" => std.f64.NAN,
+        "Infinity" => std.f64.INFINITY,
+        "-Infinity" => std.f64.NEG_INFINITY,
+        _ => {
+            for b in std.bytes.of_str(s) {
+                if !std.text.is_ascii_digit(b) && b != '.' && b != '-' && b != '+' && b != 'e' && b != 'E' { fail invalid("double") }
+            }
+            try { std.num.parse_f64(s)? } catch { std.Malformed { .. } => fail invalid("double") }
+        },
+    }
+}
+
+/// A UUID with hyphens in the usual places, or none at all.
+priv fn uuid_from(s: str) -> std.Uuid fails { Error } {
+    if s.len() == 36 {
+        return try { std.Uuid.parse(s)? } catch { std.Malformed { .. } => fail invalid("UUID") }
+    }
+    if s.len() != 32 { fail invalid("UUID") }
+    let raw = try { std.enc.hex_decode_vec(s)? } catch { std.Malformed { .. } => fail invalid("UUID") }
+    if raw.len() != 16 { fail invalid("UUID") }
+    std.Uuid { hi: std.bytes.load_u64_be(raw, 0), lo: std.bytes.load_u64_be(raw, 8) }
+}
+
+priv fn binary_from(base64: str, subtype: str) -> Binary fails { Error } {
+    let digits: [u8] = subtype
+    if digits.is_empty() || digits.len() > 2 { fail invalid("binary subtype") }
+    let n: u8 = 0
+    for d in digits {
+        let .Some(value) = std.enc.hex_nibble(d) else { fail invalid("binary subtype") }
+        n = (n & 0x0f) * 16 + value
+    }
+    let bytes = try { std.enc.base64_decode_vec(base64, .Standard)? } catch { std.Malformed { .. } => fail invalid("base64") }
+    Binary { subtype: n, bytes }
+}

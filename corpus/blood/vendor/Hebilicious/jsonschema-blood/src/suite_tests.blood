@@ -1,0 +1,176 @@
+namespace jsonschema
+
+priv struct SuiteStats {
+    files: u64,
+    groups: u64,
+    cases: u64,
+    passed: u64,
+    failures: Vec<str>,
+}
+
+priv fn load_remotes_dir(
+    mut reg: Registry,
+    fs_dir: str,
+    url_prefix: str,
+) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let entries = std.sys.Fs.list(fs_dir)?
+    entries.sort_by { a, b => std.text.cmp(a.name, b.name) }
+    for entry in entries {
+        let child_fs = "${fs_dir}/${entry.name}"
+        let child_url = "${url_prefix}/${entry.name}"
+        match entry.kind {
+            .Dir => load_remotes_dir(mut reg, child_fs, child_url)?,
+            .File => {
+                if entry.name.ends_with(".json") {
+                    let raw = std.sys.Fs.read_text(child_fs)?
+                    let val = std.json.Value.parse(raw)?
+                    reg.add(child_url, val)
+                }
+            },
+            .Symlink | .Other => {},
+        }
+    }
+}
+
+priv fn build_suite_registry() -> Registry needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let reg = Registry.new()
+    load_remotes_dir(mut reg, "testdata/JSON-Schema-Test-Suite/remotes", "http://localhost:1234")?
+    reg
+}
+
+priv fn run_suite_dir(
+    dir_path: str,
+    reg: Registry,
+    format_assertion: bool,
+) -> SuiteStats needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let entries = std.sys.Fs.list(dir_path)?
+    entries.sort_by { a, b => std.text.cmp(a.name, b.name) }
+
+    let stats = SuiteStats {
+        files: 0u64,
+        groups: 0u64,
+        cases: 0u64,
+        passed: 0u64,
+        failures: [],
+    }
+    let opts = CompileOptions {
+        registry: .Some(reg.clone()),
+        format_assertion,
+    }
+
+    for entry in entries {
+        if !(entry.kind is .File) || !entry.name.ends_with(".json") {
+            continue
+        }
+        stats.files = stats.files + 1u64
+        let raw = std.sys.Fs.read_text("${dir_path}/${entry.name}")?
+        let doc = std.json.Value.parse(raw)?
+        let .List { items: groups } = doc else { continue }
+
+        for gi in 0..groups.len() {
+            let group = groups.get(gi)
+            let .Object { .. } = group else { continue }
+            stats.groups = stats.groups + 1u64
+
+            let gmap = obj_to_map(group)
+            let group_desc = match gmap.get_view("description") {
+                .Some(v) => match v.to_owned() {
+                    .Str { value } => value,
+                    _ => "",
+                },
+                .None => "",
+            }
+            let .Some(schema_view) = gmap.get_view("schema") else { continue }
+            let .Some(tests_view) = gmap.get_view("tests") else { continue }
+            let .List { items: cases } = tests_view.to_owned() else { continue }
+
+            let compiled: Option<Schema> = try {
+                .Some(Schema.compile_with(schema_view.to_owned(), opts)?)
+            } catch {
+                e => {
+                    for ci in 0..cases.len() {
+                        stats.cases = stats.cases + 1u64
+                        let case_obj = cases.get(ci)
+                        let case_desc = match case_obj {
+                            .Object { .. } => match obj_to_map(case_obj).get_view("description") {
+                                .Some(v) => match v.to_owned() {
+                                    .Str { value } => value,
+                                    _ => "",
+                                },
+                                .None => "",
+                            },
+                            _ => "",
+                        }
+                        stats.failures.push("${entry.name} | ${group_desc} | ${case_desc}: compile error: ${e.format()}")
+                    }
+                    .None
+                },
+            }
+
+            let .Some(schema) = compiled else { continue }
+
+            for ci in 0..cases.len() {
+                let case_obj = cases.get(ci)
+                let .Object { .. } = case_obj else { continue }
+                let cmap = obj_to_map(case_obj)
+                let case_desc = match cmap.get_view("description") {
+                    .Some(v) => match v.to_owned() {
+                        .Str { value } => value,
+                        _ => "",
+                    },
+                    .None => "",
+                }
+                let .Some(data_view) = cmap.get_view("data") else { continue }
+                let .Some(valid_view) = cmap.get_view("valid") else { continue }
+                let .Bool { value: expected } = valid_view.to_owned() else { continue }
+
+                stats.cases = stats.cases + 1u64
+                let actual = schema.is_valid(data_view.to_owned())
+                if actual == expected {
+                    stats.passed = stats.passed + 1u64
+                } else {
+                    stats.failures.push("${entry.name} | ${group_desc} | ${case_desc}: expected ${expected}, got ${actual}")
+                }
+            }
+        }
+    }
+    stats
+}
+
+test "official JSON Schema Draft 2020-12 required test suite" {
+    provide { std.sys.Host } {
+        let reg = build_suite_registry()?
+        let stats = run_suite_dir("testdata/JSON-Schema-Test-Suite/tests/draft2020-12", reg, false)?
+        if stats.failures.len() > 0u64 {
+            std.sys.Stdio.eprintln("REQUIRED SUITE: ${stats.passed}/${stats.cases} passed (${stats.files} files, ${stats.groups} groups, ${stats.failures.len()} failures)")
+            for i in 0..stats.failures.len() {
+                if stats.failures.get_view(i) is .Some(msg) {
+                    std.sys.Stdio.eprintln("  FAIL: ${msg}")
+                }
+            }
+        }
+        assert stats.files == 46u64
+        assert stats.cases == 1300u64
+        assert stats.passed == 1300u64
+        assert stats.failures.len() == 0u64
+    }
+}
+
+test "official JSON Schema Draft 2020-12 optional format test suite" {
+    provide { std.sys.Host } {
+        let reg = build_suite_registry()?
+        let stats = run_suite_dir("testdata/JSON-Schema-Test-Suite/tests/draft2020-12/optional/format", reg, true)?
+        if stats.failures.len() > 0u64 {
+            std.sys.Stdio.eprintln("FORMAT SUITE: ${stats.passed}/${stats.cases} passed (${stats.files} files, ${stats.groups} groups, ${stats.failures.len()} failures)")
+            for i in 0..stats.failures.len() {
+                if stats.failures.get_view(i) is .Some(msg) {
+                    std.sys.Stdio.eprintln("  FAIL: ${msg}")
+                }
+            }
+        }
+        assert stats.files == 14u64
+        assert stats.cases == 661u64
+        assert stats.passed == 661u64
+        assert stats.failures.len() == 0u64
+    }
+}

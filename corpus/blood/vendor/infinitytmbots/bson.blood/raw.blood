@@ -1,0 +1,238 @@
+/// Reading BSON in place.
+namespace bson
+
+/// A document still in its bytes. Copying it copies a pointer, and nothing here allocates.
+///
+/// Each step checks what it touches: lengths, type bytes, terminators and UTF-8. Fields you don't
+/// reach aren't checked, so call [[RawDocument.validate]] first if that matters.
+@derive(Copy)
+pub struct RawDocument {
+    priv bytes: [u8],
+    /// Offset of `bytes` in the outermost document, for errors.
+    priv base: u64,
+}
+
+/// One field of a [[RawDocument]].
+@derive(Copy)
+pub struct RawEntry {
+    /// The key, as valid UTF-8.
+    pub key: [u8],
+    pub value: RawValue,
+}
+
+/// A value still in its bytes, with its framing already checked.
+@derive(Copy)
+pub struct RawValue {
+    priv tag: Kind,
+    priv data: [u8],
+    priv at: u64,
+}
+
+/// Walks the fields of a [[RawDocument]].
+@derive(Copy)
+pub struct RawIter {
+    priv doc: RawDocument,
+    priv pos: u64,
+}
+
+/// Wraps `bytes`, which must hold exactly one document.
+pub fn RawDocument.new(bytes: [u8]) -> RawDocument fails { Error } { raw_at(bytes, 0)? }
+
+priv fn raw_at(bytes: [u8], base: u64) -> RawDocument fails { Error } {
+    if bytes.len() < 5 { fail malformed(base, "a document is at least 5 bytes") }
+    if std.bytes.load_u32_le(bytes, 0).to_u64() != bytes.len() { fail malformed(base, "the document's length doesn't match its bytes") }
+    if bytes[bytes.len() - 1] != 0 { fail malformed(base + bytes.len() - 1, "the document has no closing NUL") }
+    RawDocument { bytes, base }
+}
+
+/// The whole document, length prefix included.
+pub fn RawDocument.bytes(d: RawDocument) -> [u8] { d.bytes }
+
+pub fn RawDocument.iter(d: RawDocument) -> RawIter { RawIter { doc: d, pos: 4 } }
+
+/// The first field called `key`. Fails if the bytes before it are malformed.
+pub fn RawDocument.get(d: RawDocument, key: str) -> Option<RawValue> fails { Error } {
+    let pos: u64 = 4
+    while entry_at(d, mut pos)? is .Some(e) {
+        if std.bytes.eq(e.key, key) { return .Some(e.value) }
+    }
+    .None
+}
+
+/// The next field, or `.None` at the end.
+pub fn RawIter.next(mut it: RawIter) -> Option<RawEntry> fails { Error } { entry_at(it.doc, mut it.pos)? }
+
+/// The field at `pos`, moving `pos` past it.
+priv fn entry_at(d: RawDocument, mut pos: u64) -> Option<RawEntry> from { d } fails { Error } {
+    let (bytes, base) = (d.bytes, d.base)
+    let end = bytes.len() - 1
+    if pos == end { return .None }
+    let tag = bytes[pos]
+    let key_at = pos + 1
+    if tag == 0 { fail malformed(base + pos, "the document ends before its length says") }
+    let .Some(kind) = Kind.from_tag(tag) else { fail .UnknownType { at: base + pos, tag } }
+    let key_end = std.bytes.find_byte(bytes, key_at, end, 0)
+    if key_end == end { fail malformed(base + key_at, "the key has no closing NUL") }
+    check_utf8(bytes[key_at..key_end], base + key_at)?
+    let from = key_end + 1
+    let size = measure(kind, bytes[from..end], base + from)?
+    pos = from + size
+    .Some(RawEntry { key: bytes[key_at..key_end], value: RawValue { tag: kind, data: bytes[from..from + size], at: base + from } })
+}
+
+priv fn check_utf8(text: [u8], at: u64) fails { Error } {
+    try { std.bytes.validate_utf8(text)? } catch { std.Malformed { at: bad } => fail .InvalidUtf8 { at: at + bad } }
+}
+
+/// How many bytes a value of `kind` takes at the front of `rest`, once its framing holds up.
+priv fn measure(kind: Kind, rest: [u8], at: u64) -> u64 fails { Error } {
+    match kind {
+        .Undefined | .Null | .MinKey | .MaxKey => 0,
+        .Double | .DateTime | .Timestamp | .Int64 => fixed(8, rest, at)?,
+        .Int32 => fixed(4, rest, at)?,
+        .ObjectId => fixed(12, rest, at)?,
+        .Decimal128 => fixed(16, rest, at)?,
+        .Bool => {
+            let size = fixed(1, rest, at)?
+            if rest[0] > 1 { fail malformed(at, "a bool must be 0 or 1") }
+            size
+        },
+        .Str | .JavaScript | .Symbol => string_size(rest, at)?,
+        .DbPointer => {
+            let name = string_size(rest, at)?
+            name + fixed(12, rest[name..], at + name)?
+        },
+        .Regex => {
+            let pattern = cstring_size(rest, at)?
+            pattern + cstring_size(rest[pattern..], at + pattern)?
+        },
+        .Document | .Array => {
+            let size = length(rest, at)?
+            if size > rest.len() { fail malformed(at, "the document runs past the end") }
+            let _ = raw_at(rest[0..size], at)?
+            size
+        },
+        .Binary => binary_size(rest, at)?,
+        .CodeWithScope => {
+            let total = length(rest, at)?
+            if total > rest.len() { fail malformed(at, "the code runs past the end") }
+            if total < 14 { fail malformed(at, "the code's length is too small") }
+            let code = string_size(rest[4..total], at + 4)?
+            let _ = raw_at(rest[4 + code..total], at + 4 + code)?
+            total
+        },
+    }
+}
+
+priv fn fixed(size: u64, rest: [u8], at: u64) -> u64 fails { Error } {
+    if rest.len() < size { fail malformed(at, "the value runs past the end") }
+    size
+}
+
+/// The non-negative 32-bit length at the front of `rest`.
+priv fn length(rest: [u8], at: u64) -> u64 fails { Error } {
+    let _ = fixed(4, rest, at)?
+    let n = std.bytes.load_u32_le(rest, 0)
+    if n > 0x7fff_ffff { fail malformed(at, "the length is negative") }
+    n.to_u64()
+}
+
+priv fn string_size(rest: [u8], at: u64) -> u64 fails { Error } {
+    let n = length(rest, at)?
+    if n == 0 { fail malformed(at, "a string's length counts its closing NUL, so it can't be 0") }
+    if n > rest.len() - 4 { fail malformed(at, "the string runs past the end") }
+    if rest[4 + n - 1] != 0 { fail malformed(at + 4 + n - 1, "the string has no closing NUL") }
+    check_utf8(rest[4..4 + n - 1], at + 4)?
+    4 + n
+}
+
+priv fn cstring_size(rest: [u8], at: u64) -> u64 fails { Error } {
+    let end = std.bytes.find_byte(rest, 0, rest.len(), 0)
+    if end == rest.len() { fail malformed(at, "the text has no closing NUL") }
+    check_utf8(rest[0..end], at)?
+    end + 1
+}
+
+priv fn binary_size(rest: [u8], at: u64) -> u64 fails { Error } {
+    let n = length(rest, at)?
+    if rest.len() < 5 || n > rest.len() - 5 { fail malformed(at, "the binary data runs past the end") }
+    if rest[4] == Binary.OLD {
+        if n < 4 || length(rest[5..], at + 5)? != n - 4 { fail malformed(at + 5, "the inner length of old binary data is wrong") }
+    }
+    5 + n
+}
+
+pub fn RawValue.kind(v: RawValue) -> Kind { v.tag }
+
+/// The value's bytes, exactly as stored.
+pub fn RawValue.bytes(v: RawValue) -> [u8] { v.data }
+
+pub fn RawValue.as_bool(v: RawValue) -> Option<bool> { if v.tag is .Bool { .Some(v.data[0] == 1) } else { .None } }
+
+/// An `Int32` or `Int64`.
+pub fn RawValue.as_i64(v: RawValue) -> Option<i64> {
+    match v.tag {
+        .Int32 => .Some(std.bytes.load_i32_le(v.data, 0).to_i64()),
+        .Int64 => .Some(std.bytes.load_i64_le(v.data, 0)),
+        _ => .None,
+    }
+}
+
+/// A `Double`, or an `Int32`.
+pub fn RawValue.as_f64(v: RawValue) -> Option<f64> {
+    match v.tag {
+        .Double => .Some(std.f64.from_bits(std.bytes.load_u64_le(v.data, 0))),
+        .Int32 => .Some(std.bytes.load_i32_le(v.data, 0).to_f64()),
+        _ => .None,
+    }
+}
+
+/// The text of a `Str`, as valid UTF-8 bytes in place.
+pub fn RawValue.as_str_bytes(v: RawValue) -> Option<[u8]> {
+    if v.tag is .Str { .Some(v.data[4..v.data.len() - 1]) } else { .None }
+}
+
+pub fn RawValue.as_object_id(v: RawValue) -> Option<ObjectId> {
+    if v.tag is .ObjectId { .Some(object_id_at(v.data, 0)) } else { .None }
+}
+
+pub fn RawValue.as_date_time(v: RawValue) -> Option<DateTime> {
+    if v.tag is .DateTime { .Some(DateTime.from_millis(std.bytes.load_i64_le(v.data, 0))) } else { .None }
+}
+
+/// A nested document or array, in place. An array's keys are `0`, `1` and so on.
+pub fn RawValue.as_document(v: RawValue) -> Option<RawDocument> fails { Error } {
+    match v.tag {
+        .Document | .Array => .Some(raw_at(v.data, v.at)?),
+        _ => .None,
+    }
+}
+
+/// Copies the value out, with the default limits on depth and number of values.
+pub fn RawValue.to_value(v: RawValue) -> Value fails { Error } {
+    let budget = Budget { max_depth: MAX_DEPTH, max_values: DecodeOptions {}.max_values, used: 0 }
+    read_value(v, 0, mut budget)?
+}
+
+priv fn object_id_at(data: [u8], at: u64) -> ObjectId {
+    let raw: [u8; 12] = [0u8; 12]
+    for i in 0u64..12 { raw[i] = data[at + i] }
+    ObjectId.from_bytes(raw)
+}
+
+/// Checks the whole document, nested ones included, without allocating.
+pub fn RawDocument.validate(d: RawDocument) fails { Error } { validate_level(d, 1)? }
+
+priv fn validate_level(d: RawDocument, depth: u64) fails { Error } {
+    if depth > MAX_DEPTH { fail .TooDeep { limit: MAX_DEPTH } }
+    let it = d.iter()
+    while it.next()? is .Some(e) {
+        if e.value.as_document()? is .Some(inner) { validate_level(inner, depth + 1)? }
+        if e.value.tag is .CodeWithScope { validate_level(scope_of(e.value)?, depth + 1)? }
+    }
+}
+
+priv fn scope_of(v: RawValue) -> RawDocument fails { Error } {
+    let from = 8 + std.bytes.load_u32_le(v.data, 4).to_u64()
+    raw_at(v.data[from..], v.at + from)?
+}

@@ -1,0 +1,203 @@
+/// `@derive(bson.Model)`: mapping structs and simple enums without writing it by hand.
+namespace bson
+
+/// What `@bson.Model(..)` may set on a field or variant.
+pub struct ModelAttrs {
+    /// The name to use in BSON, such as `_id`.
+    pub rename: str = "",
+    /// On an `Option` field: leave it out instead of writing null.
+    pub skip_none: bool = false,
+}
+
+/// Derives [[Encode]] and [[Decode]].
+///
+/// A struct becomes a document with its fields in order. When reading, unknown fields are ignored,
+/// and a missing one falls back to `.None` for an `Option` or to the field's default if it has
+/// one. An enum without payloads becomes its variant's name.
+///
+/// ```blood
+/// @derive(bson.Model)
+/// struct User {
+///     @bson.Model(rename: "_id")
+///     id: bson.ObjectId,
+///     name: str,
+///     visits: i64 = 0,
+/// }
+/// ```
+@deriver(expand_derives: [bson.Encode, bson.Decode], attrs: bson.ModelAttrs)
+pub trait Model {}
+
+/// Your value as a document. Fails if `T` isn't written as one.
+pub fn to_document<T: Encode>(x: T) -> Document from {} fails { Error } {
+    match Encode.to_bson(x) {
+        .Document(d) => d,
+        other => fail wrong_type("a document", other),
+    }
+}
+
+/// A `T` from a document.
+pub fn from_document<T: Decode>(d: Document) -> T from {} fails { Error } { Decode.from_bson<T>(.Document(d.clone()))? }
+
+priv struct ModelField {
+    priv name: str,
+    priv key: str,
+    priv ty: std.meta.Ty,
+    priv skip_none: bool,
+    priv has_default: bool,
+}
+
+priv fn refuse(field: str, reason: str) -> std.meta.Refused {
+    std.meta.Refused { field: field.clone(), reason: reason.clone() }
+}
+
+priv fn renamed(name: str, attrs: Vec<std.meta.AttrArg>) -> str fails { std.meta.Refused } {
+    let rename = std.meta.attr_str(attrs, "rename", "")?
+    if rename.contains("\0") { fail refuse(name, "`rename` can't contain a NUL byte") }
+    if rename.is_empty() { name.clone() } else { rename }
+}
+
+priv fn check_unique(mut seen: Vec<str>, name: str, key: str) fails { std.meta.Refused } {
+    if seen.contains(key) { fail refuse(name, "two fields would both be called `${key}` in BSON") }
+    seen.push(key.clone())
+}
+
+priv fn model_fields(s: std.meta.Schema, fields: Vec<std.meta.Field>) -> Vec<ModelField> fails { std.meta.Refused } {
+    if std.meta.is_positional(fields) { fail refuse("", "bson.Model needs named fields") }
+    let seen: Vec<str> = []
+    let out: Vec<ModelField> = []
+    for f in fields {
+        if f.refined is .Some(_) { fail refuse(f.name, "bson.Model doesn't support refined types yet") }
+        let key = renamed(f.name, f.attrs)?
+        check_unique(mut seen, f.name, key)?
+        let skip_none = std.meta.attr_bool(f.attrs, "skip_none")?
+        if skip_none && std.meta.instance_item(s, f.ty, "std.Option") is .None {
+            fail refuse(f.name, "`skip_none` only works on an Option field")
+        }
+        out.push(ModelField { name: f.name.clone(), key, ty: f.ty, skip_none, has_default: !(f.default is std.meta.Default.Required) })
+    }
+    out
+}
+
+/// The BSON name of each variant.
+priv fn variant_names(variants: Vec<std.meta.Variant>) -> Vec<str> fails { std.meta.Refused } {
+    let names: Vec<str> = []
+    for v in variants {
+        if v.fields.len() != 0 {
+            fail refuse(v.name, "bson.Model only supports enums without payloads: implement bson.Encode and bson.Decode for this one")
+        }
+        if std.meta.attr_bool(v.attrs, "skip_none")? { fail refuse(v.name, "`skip_none` only works on an Option field") }
+        let name = renamed(v.name, v.attrs)?
+        check_unique(mut names, v.name, name)?
+    }
+    if names.is_empty() { fail refuse("", "bson.Model can't be derived for an enum with no variants") }
+    names
+}
+
+priv fn check_target(s: std.meta.Schema) fails { std.meta.Refused } {
+    std.meta.check_target_non_linear(s)?
+    if std.meta.def_info(s, s.target).type_args.len() != 0 { fail refuse("", "bson.Model doesn't support generic types yet") }
+    if std.meta.def_attrs(s, s.target).len() != 0 { fail refuse("", "`@bson.Model(..)` goes on fields and variants, not on the type") }
+}
+
+priv fn encode_plan(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused } {
+    check_target(s)?
+    let b = std.meta.builder(s)
+    let x = std.meta.param(mut b, 0u32)
+    let body: std.meta.Expr = match std.meta.def_info(s, s.target).shape {
+        std.meta.DefShape.Struct { fields, .. } => {
+            let open = std.meta.declared_use(s, "bson.internal.open")?
+            let put = std.meta.declared_use(s, "bson.internal.put")?
+            let close = std.meta.declared_use(s, "bson.internal.close")?
+            let doc_ty = std.meta.named_ty(mut b, std.meta.declared_use(s, "bson.Document")?)
+            let steps: Vec<std.meta.Step> = [std.meta.Step.Let { name: "bson_doc", ty: doc_ty, value: quote { $open() } }]
+            for f in model_fields(s, fields)? {
+                let d = std.meta.local(mut b, "bson_doc")
+                let (key, skip) = (f.key.clone(), f.skip_none)
+                steps.push(std.meta.Step.Do { expr: quote { $put::<$(f.ty)>(mut $d, $key, $x.$(f.name), $skip) } })
+            }
+            let done = std.meta.local(mut b, "bson_doc")
+            std.meta.seq(mut b, steps, quote { $close(move $done) })
+        },
+        std.meta.DefShape.Enum { variants, .. } => {
+            let text = std.meta.declared_use(s, "bson.internal.text")?
+            let names = variant_names(variants)?
+            let arms: Vec<std.meta.MatchArm> = []
+            for i in 0..variants.len() {
+                let pat = std.meta.variant_bind_pat(mut b, s.target, variants[i].name, "", [])
+                let name = names[i].clone()
+                arms.push(std.meta.arm(mut b, pat, quote { $text($name) }))
+            }
+            quote { match $x { ..$arms } }
+        },
+        _ => fail refuse("", "bson.Model needs a struct or an enum"),
+    }
+    std.meta.emit_one(b, "to_bson", .Default, body)
+}
+
+priv fn decode_plan(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused } {
+    check_target(s)?
+    let b = std.meta.builder(s)
+    let v = std.meta.param(mut b, 0u32)
+    let self_ty = std.meta.push_ty(mut b, std.meta.TyNode.SelfType)
+    let body: std.meta.Expr = match std.meta.def_info(s, s.target).shape {
+        std.meta.DefShape.Struct { fields, .. } => {
+            let check = std.meta.declared_use(s, "bson.internal.check")?
+            let take = std.meta.declared_use(s, "bson.internal.take")?
+            let take_or_keep = std.meta.declared_use(s, "bson.internal.take_or_keep")?
+            let steps: Vec<std.meta.Step> = [std.meta.Step.Do { expr: quote { $check($v)? } }]
+            let plan = model_fields(s, fields)?
+            let inits: Vec<std.meta.FieldInit> = []
+            for i in 0..plan.len() {
+                if plan[i].has_default { continue }
+                let (name, key, ty) = (std.meta.numbered("bson_f_", i), plan[i].key.clone(), plan[i].ty)
+                steps.push(std.meta.Step.Let { name: name.clone(), ty, value: quote { $take::<$ty>($v, $key)? } })
+                inits.push(std.meta.FieldInit { name: plan[i].name.clone(), value: std.meta.local(mut b, name) })
+            }
+            steps.push(std.meta.Step.Let { name: "bson_out", ty: self_ty, value: std.meta.quote_record(mut b, s.target, inits) })
+            for f in plan {
+                if !f.has_default { continue }
+                let (key, ty) = (f.key.clone(), f.ty)
+                let out = std.meta.local(mut b, "bson_out")
+                steps.push(std.meta.Step.Do { expr: quote { $take_or_keep::<$ty>($v, $key, mut $out.$(f.name))? } })
+            }
+            let done = std.meta.local(mut b, "bson_out")
+            std.meta.seq(mut b, steps, done)
+        },
+        std.meta.DefShape.Enum { variants, .. } => {
+            let name_of = std.meta.declared_use(s, "bson.internal.name_of")?
+            let unknown = std.meta.declared_use(s, "bson.internal.unknown")?
+            let names = variant_names(variants)?
+            let all = std.text.join(names, ", ")
+            let arms: Vec<std.meta.MatchArm> = []
+            for i in 0..variants.len() {
+                let pat = std.meta.str_pat(mut b, names[i])
+                arms.push(std.meta.arm(mut b, pat, std.meta.enum_unit(mut b, s.target, variants[i].name)))
+            }
+            quote { match $name_of($v)? { ..$arms, _ => $unknown::<$self_ty>($v, $all)? } }
+        },
+        _ => fail refuse("", "bson.Model needs a struct or an enum"),
+    }
+    // Written out because the compiler can't yet check a derived impl that leaves a default method out.
+    let option = std.meta.declared_use(s, "std.Option")?
+    let required = std.meta.enum_unit(mut b, option, "None")
+    std.meta.emit(b, [
+        std.meta.ImplFn { name: "from_bson", overflow: .Default, body },
+        std.meta.ImplFn { name: "if_missing", overflow: .Default, body: required },
+    ])
+}
+
+/// Compile-time half of `@derive(bson.Model)` for [[Encode]].
+@budget(max_steps: 4000000)
+pub fn derive_encode(s: std.meta.Schema) -> std.meta.DerivePlan {
+    try { encode_plan(s)? } catch {
+        std.meta.Refused { field, reason } => std.meta.DerivePlan.Refuse { field, reason },
+    }
+}
+
+/// Compile-time half of `@derive(bson.Model)` for [[Decode]].
+@budget(max_steps: 4000000)
+pub fn derive_decode(s: std.meta.Schema) -> std.meta.DerivePlan {
+    try { decode_plan(s)? } catch {
+        std.meta.Refused { field, reason } => std.meta.DerivePlan.Refuse { field, reason },
+    }
+}
