@@ -20,16 +20,7 @@ Transfusion campaign backlog (macOS arm64 pass, 2026-12-22). Tickets mirror docs
 - **Recommendation:** Run the unchanged Buildlib CI-filter operation from BPOZ's pinned zxsh-fleet.py contract with the same consumer revision and input fixture, locked consumer commit and tool digests, exact args/expected streams/status, no production writes, no modified XSH source and no interpreter fallback. Compare output/effects and record a scoped qualification receipt for macOS arm64 only. Then inventory the next unchanged Repomod workflow operations.
 - **Fix with:** reference-parity
 - **Effort:** L
-- **Blocked by:** TRF-23, TRF-27
-
-### TRF-13 · P2 · L13a JSON/INI/regex subset required for the early fleet consumer
-
-- **Area:** Campaign L13a
-- **Where:** libs/, apps/bxsh/, tests/
-- **Problem:** The early fleet consumer's JSON, INI and regex subset is unimplemented.
-- **Recommendation:** Implement only the contract surface the early fleet consumer (Buildlib CI-filter operation) requires, with exact parsing/default/error rules and paired tests.
-- **Fix with:** reference-parity
-- **Effort:** M
+- **Blocked by:** TRF-23
 
 ### TRF-14 · P2 · L13b remaining JSON/YAML/TOML/INI/CSV, regex/diff/patch
 
@@ -39,7 +30,6 @@ Transfusion campaign backlog (macOS arm64 pass, 2026-12-22). Tickets mirror docs
 - **Recommendation:** Fill the remaining exact format and regex/diff/patch contracts after L13a, without bespoke reimplementations where a Blood donor meets the contract.
 - **Fix with:** reference-parity
 - **Effort:** L
-- **Blocked by:** TRF-13
 
 ### TRF-15 · P2 · L14 compression/archive and verified extraction
 
@@ -116,7 +106,7 @@ Transfusion campaign backlog (macOS arm64 pass, 2026-12-22). Tickets mirror docs
 - **Recommendation:** Implement the minimal surface needed for the unchanged Buildlib CI-filter operation, with exact behavior against pinned Rust XSH and no special-cased script implementation.
 - **Fix with:** reference-parity
 - **Effort:** L
-- **Blocked by:** TRF-21, TRF-13
+- **Blocked by:** TRF-21
 
 ### TRF-24 · P2 · X12b complete fs/process/effects and core shell forms
 
@@ -148,15 +138,6 @@ Transfusion campaign backlog (macOS arm64 pass, 2026-12-22). Tickets mirror docs
 - **Effort:** L
 - **Blocked by:** TRF-24, TRF-17, TRF-18, TRF-19, TRF-20
 
-### TRF-27 · P2 · X15a target-pinned xsht check/test/api discovery basics
-
-- **Area:** Campaign X15a
-- **Where:** apps/bxsh/, scripts/
-- **Problem:** Target-pinned xsht check/test/api discovery basics are unimplemented.
-- **Recommendation:** Implement xsht check/test/api discovery basics pinned to the frozen target, matching Rust xsht observable streams and status.
-- **Fix with:** reference-parity
-- **Effort:** L
-
 ### TRF-28 · P2 · X15b all remaining target-pinned tool/embedding contracts
 
 - **Area:** Campaign X15b
@@ -165,7 +146,7 @@ Transfusion campaign backlog (macOS arm64 pass, 2026-12-22). Tickets mirror docs
 - **Recommendation:** Implement the rest of the xsht tool and embedding contracts; never claim parity for CLI features absent at the frozen target.
 - **Fix with:** reference-parity
 - **Effort:** L
-- **Blocked by:** TRF-27, TRF-22, TRF-24, TRF-25, TRF-26
+- **Blocked by:** TRF-22, TRF-24, TRF-25, TRF-26
 
 ### TRF-31 · P2 · X17 complete required parity, unchanged Buildlib/Repomod, full exact-revision qualification
 
