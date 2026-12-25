@@ -1,0 +1,466 @@
+/// `ss`: TCP and UDP sockets, and whose they are.
+namespace bproc
+
+/// One comparison of a filter, or a joint of two.
+@derive(Copy)
+enum Test {
+    Port { mine: bool, op: u8, port: u32 }
+    Host { mine: bool, ip: [u8; 4], port: u32 }
+    And { a: u64, b: u64 }
+    Or { a: u64, b: u64 }
+    Not { a: u64 }
+}
+
+struct Filter { words: Vec<std.bytes.Bytes>, at: u64, tests: Vec<Test> }
+
+/// One process that holds a socket.
+@derive(Copy)
+struct Holder { sock: u64, pid: u64, fd: u64, name: (u64, u64) }
+
+/// Also sockets that are bound but neither listen nor talk, which newer kernels list as a state of their
+/// own (0x2000), and a bit that stands for none.
+const ALL_STATES: u32 = 0x3fff
+
+pub fn ss(mut c: Ctx) -> bool needs { Sys, Kids } {
+    let tcp = false
+    let udp = false
+    let v4 = false
+    let v6 = false
+    let numeric = false
+    let header = true
+    let owners = false
+    let states: u32 = 0
+    let i: u64 = 1
+    while i < c.words.len() {
+        let w: std.bytes.Bytes = own(c.words[i])
+        let d: [u8] = w.view_of()
+        if d.len() < 2 || d[0] != '-' { break }
+        i += 1
+        let letters = own(d[1..])
+        if d[1] == '-' {
+            let one: u8 = if same(d, b"--tcp") { 't' } else if same(d, b"--udp") { 'u' } else if same(d, b"--listening") { 'l' } else if same(d, b"--all") { 'a' } else if same(d, b"--numeric") { 'n' } else if same(d, b"--processes") { 'p' } else if same(d, b"--no-header") { 'H' } else if same(d, b"--ipv4") { '4' } else if same(d, b"--ipv6") { '6' } else { return c.pass(b"options") }
+            letters.clear()
+            letters.push_byte(one)
+        }
+        for b in letters.view_of() {
+            match b {
+                't' => tcp = true
+                'u' => udp = true
+                '4' => v4 = true
+                '6' => v6 = true
+                'n' => numeric = true
+                'H' => header = false
+                'p' => owners = true
+                'l' => states = 0x480
+                'a' => states = ALL_STATES
+                _ => return c.pass(b"options")
+            }
+        }
+    }
+    if !numeric || !(tcp || udp) || (v4 && v6) { return c.pass(b"other sockets, or names of services") }
+    let f = Filter { words: [], at: 0, tests: [] }
+    let chosen: u32 = 0
+    while i + 1 < c.words.len() && same(c.words[i], b"state") {
+        let s = state_bits(c.words[i + 1])
+        if s == 0 || states != 0 { return c.pass(b"this state") }
+        chosen = chosen | s
+        i += 2
+    }
+    if chosen != 0 { states = chosen }
+    // Without a word on it: neither listening nor closed nor half open ones.
+    if states == 0 { states = if tcp || v4 || v6 { ALL_STATES & ~0x4c8 } else { 0x2 } }
+    while i < c.words.len() {
+        // Options after a filter, and words that are glued together in odd ways.
+        if !f.split(c.words[i]) { return c.pass(b"this filter") }
+        i += 1
+    }
+    let root: Option<u64> = .None
+    if f.words.len() > 0 {
+        root = f.either()
+        if root is .None || f.at != f.words.len() || (v6 && f.by_host()) { return c.pass(b"this filter") }
+    }
+    let size: [u8; 8] = [0, 0, 0, 0, 0, 0, 0, 0]
+    if Sys.sys_ioctl(1, 0x5413, mut size) == 0 { return c.pass(b"output to a terminal") }
+    let screen: u64 = 0
+    if env_get("COLUMNS\0") is .Some(v) && v.len() > 0 {
+        let .Some(n) = given_u64(v) else { return c.pass(b"an odd number in COLUMNS") }
+        // `050` may count by eights there.
+        if n > 9999 || v.view_of()[0] == '0' { return c.pass(b"an odd number in COLUMNS") }
+        screen = n
+    }
+
+    let fd = Sys.sys_socket(16, 0x80003, 4)
+    if fd < 0 { return c.pass(b"the kernel has no socket list") }
+    let buf = std.bytes.Bytes.new()
+    let all: Vec<Sock> = []
+    let ok = true
+    if udp && !v6 { ok = ask_sockets(fd, false, false, states, mut buf, mut all) }
+    if ok && udp && !v4 { ok = ask_sockets(fd, true, false, states, mut buf, mut all) }
+    if ok && tcp {
+        // A closed TCP socket is in none of the kernel's tables, but asking for them costs a walk
+        // through the connections.
+        let wanted = if states & ~0x480 == 0 { states & 0x400 } else { states }
+        if wanted != 0 { ok = if v4 || v6 { ask_sockets(fd, v6, true, wanted, mut buf, mut all) } else { ask_tcp(fd, wanted, mut buf, mut all) } }
+    }
+    if !ok { return c.pass(b"the kernel has no socket list") }
+    let _ = Sys.sys_close(fd)
+    if root is .Some(r) {
+        let kept: Vec<Sock> = []
+        for s in all {
+            // An IPv4 address inside an IPv6 one can match in ways of its own.
+            if f.by_host() && s.v6 && !is_zero(s.src[0..12]) && is_zero(s.src[0..10]) { return c.pass(b"IPv4 addresses inside IPv6") }
+            if f.holds(r, s) { kept.push(s) }
+        }
+        all = move kept
+    }
+    let holders: Vec<Holder> = []
+    let names = std.bytes.Bytes.new()
+    if owners && all.len() > 0 && !find_holders(all, mut holders, mut names) { return c.pass(b"too many open files") }
+    if !put_table(mut c, all, holders, names, tcp && udp, states.popcount() != 1, header, owners, screen) { return c.pass(b"a very narrow screen") }
+    true
+}
+
+priv fn state_bits(w: [u8]) -> u32 {
+    for (name, bits) in [("established", 0x2u32), ("syn-sent", 0x4u32), ("syn-recv", 0x8u32), ("fin-wait-1", 0x10u32), ("fin-wait-2", 0x20u32), ("time-wait", 0x40u32), ("closed", 0x80u32), ("close-wait", 0x100u32), ("last-ack", 0x200u32), ("listening", 0x400u32), ("closing", 0x800u32), ("all", 0x3fffu32), ("connected", 0x3b7fu32), ("synchronized", 0x3b7bu32), ("bucket", 0x48u32), ("big", 0x3fb7u32), ("bound-inactive", 0x2000u32)] {
+        if same(w, name) { return bits }
+    }
+    0
+}
+
+// Filters.
+
+/// Splits a word at blanks. The original finds other borders in `sport=:22`, so that goes to it.
+priv fn Filter.split(mut f: Filter, w: [u8]) -> bool {
+    let k: u64 = 0
+    while k < w.len() {
+        if w[k] == ' ' || w[k] == '\t' { k += 1; continue }
+        let from = k
+        let signs: u64 = 0
+        while k < w.len() && w[k] != ' ' && w[k] != '\t' {
+            if w[k] is '(' | ')' | '=' | '!' | '<' | '>' | '&' | '|' { signs += 1 }
+            k += 1
+        }
+        if signs != 0 && signs != k - from { return false }
+        f.words.push(own(w[from..k]))
+    }
+    w.len() > 0 && w[0] != '-'
+}
+
+priv fn Filter.next_is(f: Filter, a: str, b: str, d: str) -> bool {
+    if f.at >= f.words.len() { return false }
+    let w: [u8] = f.words[f.at].view_of()
+    same(w, a) || same(w, b) || same(w, d)
+}
+
+priv fn Filter.push(mut f: Filter, t: Test) -> Option<u64> {
+    f.tests.push(t)
+    .Some(f.tests.len() - 1)
+}
+
+/// Tests with `and`, `or` or nothing between them, which is `and`. Both count the same, so they are taken
+/// from left to right: `a or b and c` is `(a or b) and c`.
+priv fn Filter.either(mut f: Filter) -> Option<u64> {
+    let .Some(a) = f.one() else { return .None }
+    while f.at < f.words.len() && !f.next_is(")", ")", ")") {
+        let any = f.next_is("or", "|", "||")
+        if any || f.next_is("and", "&", "&&") { f.at += 1 }
+        let .Some(b) = f.one() else { return .None }
+        a = f.push(if any { .Or { a, b } } else { .And { a, b } }) ?? 0
+    }
+    .Some(a)
+}
+
+priv fn Filter.one(mut f: Filter) -> Option<u64> {
+    if f.at >= f.words.len() { return .None }
+    if f.next_is("(", "(", "(") {
+        f.at += 1
+        let .Some(a) = f.either() else { return .None }
+        if !f.next_is(")", ")", ")") { return .None }
+        f.at += 1
+        return .Some(a)
+    }
+    if f.next_is("not", "!", "not") {
+        f.at += 1
+        let .Some(a) = f.one() else { return .None }
+        return f.push(.Not(a))
+    }
+    let what = f.words[f.at].clone()
+    f.at += 1
+    if same(what, b"sport") || same(what, b"dport") {
+        let op: u8 = if f.next_is("=", "==", "eq") { '=' } else if f.next_is("!=", "ne", "neq") { '!' } else if f.next_is(">", "gt", "gt") { '>' } else if f.next_is("<", "lt", "lt") { '<' } else if f.next_is(">=", "ge", "geq") { 'g' } else if f.next_is("<=", "le", "leq") { 'l' } else { 0 }
+        if op != 0 { f.at += 1 } else { op = '=' }
+        if f.at >= f.words.len() { return .None }
+        let w: [u8] = f.words[f.at].view_of()
+        if w.len() < 2 || w[0] != ':' { return .None }
+        let .Some(n) = given_u64(w[1..]) else { return .None }
+        if n > 65535 || n == 0 { return .None }
+        f.at += 1
+        return f.push(.Port { mine: same(what, b"sport"), op, port: n.to_u32() })
+    }
+    if same(what, b"src") || same(what, b"dst") {
+        if f.next_is("=", "==", "eq") { f.at += 1 }
+        if f.at >= f.words.len() { return .None }
+        let w: [u8] = f.words[f.at].view_of()
+        let ip: [u8; 4] = [0, 0, 0, 0]
+        let k: u64 = 0
+        for n in 0..4 {
+            if n > 0 { if k >= w.len() || w[k] != '.' { return .None }; k += 1 }
+            let from = k
+            let .Some(v) = take_given(w, mut k) else { return .None }
+            if v > 255 { return .None }
+            ip[n] = v.to_u8()
+        }
+        let port: u32 = 0
+        if k < w.len() {
+            if w[k] != ':' { return .None }
+            let .Some(n) = given_u64(w[k + 1..]) else { return .None }
+            if n > 65535 || n == 0 { return .None }
+            port = n.to_u32()
+        }
+        f.at += 1
+        // This one stands for every address, of both kinds.
+        if ip[0] | ip[1] | ip[2] | ip[3] == 0 { return .None }
+        return f.push(.Host { mine: same(what, b"src"), ip, port })
+    }
+    .None
+}
+
+priv fn Filter.by_host(f: Filter) -> bool {
+    for t in f.tests { if t is .Host { .. } { return true } }
+    false
+}
+
+priv fn Filter.holds(f: Filter, k: u64, s: Sock) -> bool {
+    match f.tests[k] {
+        .And { a, b } => f.holds(a, s) && f.holds(b, s)
+        .Or { a, b } => f.holds(a, s) || f.holds(b, s)
+        .Not(a) => !f.holds(a, s)
+        .Port { mine, op, port } => {
+            let p = if mine { s.sport } else { s.dport }
+            match op {
+                '=' => p == port
+                '!' => p != port
+                '>' => p > port
+                '<' => p < port
+                'g' => p >= port
+                _ => p <= port
+            }
+        }
+        .Host { mine, ip, port } => {
+            let a: [u8; 16] = if mine { s.src } else { s.dst }
+            let p = if mine { s.sport } else { s.dport }
+            !s.v6 && (port == 0 || p == port) && a[0] == ip[0] && a[1] == ip[1] && a[2] == ip[2] && a[3] == ip[3]
+        }
+    }
+}
+
+// Owners.
+
+/// The number in `socket:[123]`.
+pub fn socket_inode(d: [u8]) -> u64 {
+    if d.len() < 10 || !starts(d, b"socket:[") { return 0 }
+    let k: u64 = 8
+    take_u64(d, mut k)
+}
+
+/// Looks through the open files of every process this user may see.
+priv fn find_holders(all: Vec<Sock>, mut holders: Vec<Holder>, mut names: std.bytes.Bytes) -> bool needs { Sys, Kids } {
+    let wanted: Map<u64, u64> = Map.new()
+    for k in 0..all.len() { if all[k].inode != 0 { wanted.insert(all[k].inode.to_u64(), k) } }
+    let dir = ProcDir.open()
+    if dir.fd < 0 { dir.failed(); return !dir.starved }
+    let list = std.bytes.Bytes.new()
+    let fds: Vec<u64> = []
+    let link: [u8; 64] = [0; 64]
+    let path = std.bytes.Bytes.with_capacity(32)
+    let pids = dir.pids()
+    for pid in holders_among(mut dir, pids, wanted) {
+        dir.at(pid, b"/fd\0")
+        let fd = Sys.sys_openat(dir.fd, dir.path, O_DIR, 0)
+        if fd < 0 { dir.failed(); continue }
+        fds.clear()
+        numbers_in(fd, mut list, mut fds)
+        let name: (u64, u64) = (0, 0)
+        let known = false
+        for n in fds {
+            path.clear()
+            path.push_u64(n)
+            path.push_byte(0)
+            let got = Sys.sys_readlinkat(fd, path, mut link)
+            if got < 10 { continue }
+            let inode = socket_inode(link[0..got.to_u64()])
+            if inode == 0 { continue }
+            let .Some(sock) = wanted.get_cloned(inode) else { continue }
+            if !known {
+                known = true
+                let q = no_proc()
+                if dir.load(pid, 0, NEED_COMM, mut names, mut q) {
+                    // The original reads the name up to the first bracket.
+                    name = (q.comm.0, std.bytes.find_byte(names, q.comm.0, q.comm.1, ')'))
+                }
+            }
+            holders.push(Holder { sock, pid, fd: n, name })
+        }
+        let _ = Sys.sys_close(fd)
+    }
+    !dir.starved
+}
+
+// The table.
+
+priv fn state_name(s: u8) -> str {
+    match s {
+        1 => "ESTAB"
+        2 => "SYN-SENT"
+        3 => "SYN-RECV"
+        4 => "FIN-WAIT-1"
+        5 => "FIN-WAIT-2"
+        6 => "TIME-WAIT"
+        7 => "UNCONN"
+        8 => "CLOSE-WAIT"
+        9 => "LAST-ACK"
+        10 => "LISTEN"
+        11 => "CLOSING"
+        _ => "UNKNOWN"
+    }
+}
+
+/// `ADDRESS:`, with the device a socket is bound to.
+priv fn put_host(mut out: std.bytes.Bytes, s: Sock, a: [u8; 16], mine: bool) needs { Sys } {
+    if !s.v6 { put_ip4(mut out, a) } else if is_zero(a) && !s.only6 && s.state is 7 | 10 { out.push_byte('*') } else {
+        out.push_byte('[')
+        put_ip6(mut out, a)
+        out.push_byte(']')
+    }
+    if mine && s.device != 0 {
+        // SIOCGIFNAME: the number at 16 goes in, the name at 0 comes out.
+        let r: [u8; 40] = [0; 40]
+        for k in 0..4 { r[16 + k] = (s.device >> (k.to_u32() * 8) & 0xff).to_u8() }
+        let fd = Sys.sys_socket(2, 0x80002, 0)
+        let ok = Sys.sys_ioctl(fd, 0x8910, mut r) == 0
+        let _ = Sys.sys_close(fd)
+        out.push_byte('%')
+        if ok { out.push_bytes(r[0..std.bytes.find_byte(r, 0, 16, 0)]) } else { out.push_str("if"); out.push_u64(s.device.to_u64()) }
+    }
+    out.push_byte(':')
+}
+
+priv fn put_port(mut out: std.bytes.Bytes, port: u32) { if port == 0 { out.push_byte('*') } else { out.push_u64(port.to_u64()) } }
+
+/// The cells of all rows, one after the other, and where each ends.
+struct Cells { text: std.bytes.Bytes, ends: Vec<u64>, width: [u64; 9], col: u64 }
+
+priv fn Cells.end(mut t: Cells) {
+    let from: u64 = if t.ends.len() > 0 { t.ends[t.ends.len() - 1] } else { 0 }
+    let n = t.text.len() - from
+    if n > t.width[t.col] { t.width[t.col] = n }
+    t.ends.push(t.text.len())
+    t.col = (t.col + 1) % 9
+}
+
+/// A blank between two columns, but none inside an address, before the owners, or for a column that
+/// isn't shown.
+priv fn has_gap(col: u64, kinds: bool, states: bool) -> bool {
+    (col != 1 || states) && col > 0 && col != 5 && col != 7 && col != 8 && (col > 1 || kinds) && (col > 2 || kinds || states)
+}
+
+/// Makes the columns fill lines of `screen` cells. What is left of a line is dealt out from the first
+/// column to the last, each time in equal parts among those still to come. The owners may be longer than
+/// a line; `false` when another column is.
+priv fn Cells.spread(mut t: Cells, screen: u64, kinds: bool, states: bool, owners: bool) -> bool {
+    let shown: Vec<u64> = []
+    for k in 0..9u64 { if (k > 0 || kinds) && (k != 1 || states) && (k != 8 || owners) { shown.push(k) } }
+    let from: u64 = 0
+    while from < shown.len() {
+        let used: u64 = 0
+        let to = from
+        while to < shown.len() {
+            let need = t.width[shown[to]] + (if has_gap(shown[to], kinds, states) { 1u64 } else { 0 })
+            if to > from && used + need > screen { break }
+            if need > screen {
+                if shown[to] != 8 { return false }
+                t.width[8] = screen
+                need = screen
+            }
+            used += need
+            to += 1
+        }
+        let left = if used < screen { screen - used } else { 0 }
+        for k in from..to {
+            let part = left / (to - k)
+            t.width[shown[k]] = t.width[shown[k]] + part
+            left -= part
+        }
+        from = to
+    }
+    true
+}
+
+priv const SS_HEAD: [str; 9] = ["Netid", "State", "Recv-Q", "Send-Q", "Local Address:", "Port", "Peer Address:", "Port", "Process"]
+
+priv fn put_table(mut c: Ctx, all: Vec<Sock>, holders: Vec<Holder>, names: std.bytes.Bytes, kinds: bool, states: bool, header: bool, owners: bool, screen: u64) -> bool needs { Sys } {
+    let t = Cells { text: std.bytes.Bytes.with_capacity(all.len() * 80 + 256), ends: Vec.with_capacity<u64>(all.len() * 9 + 9), width: [0, 0, 6, 6, 0, 0, 0, 0, 0], col: 0 }
+    if header {
+        for k in 0..9 {
+            if (k > 0 || kinds) && (k != 1 || states) && (k < 8 || owners) { t.text.push_str(SS_HEAD[k]) }
+            t.end()
+        }
+    }
+    // The holders of each socket, the last one found first.
+    let first: Vec<u64> = [std.u64.MAX for _k in 0..(if owners { all.len() } else { 0 })]
+    let next: Vec<u64> = [std.u64.MAX for _k in 0..holders.len()]
+    for h in 0..holders.len() {
+        next[h] = first[holders[h].sock]
+        first[holders[h].sock] = h
+    }
+    for k in 0..all.len() {
+        let s = all[k]
+        if kinds { t.text.push_str(if s.tcp { "tcp" } else { "udp" }) }
+        t.end()
+        if states { t.text.push_str(state_name(s.state)) }
+        t.end()
+        t.text.push_u64(s.rqueue.to_u64())
+        t.end()
+        t.text.push_u64(s.wqueue.to_u64())
+        t.end()
+        put_host(mut t.text, s, s.src, true)
+        t.end()
+        put_port(mut t.text, s.sport)
+        t.end()
+        put_host(mut t.text, s, s.dst, false)
+        t.end()
+        put_port(mut t.text, s.dport)
+        t.end()
+        if owners && first[k] != std.u64.MAX {
+            t.text.push_str(" users:(")
+            let i = first[k]
+            while i != std.u64.MAX {
+                let o = holders[i]
+                t.text.push_str(if i == first[k] { "(\"" } else { ",(\"" })
+                t.text.push_bytes(names.view_range(o.name.0, o.name.1))
+                t.text.push_str("\",pid=")
+                t.text.push_u64(o.pid)
+                t.text.push_str(",fd=")
+                t.text.push_u64(o.fd)
+                t.text.push_byte(')')
+                i = next[i]
+            }
+            t.text.push_byte(')')
+        }
+        t.end()
+    }
+    if screen > 0 && !t.spread(screen, kinds, states, owners) { return false }
+    let from: u64 = 0
+    for k in 0..t.ends.len() {
+        let col = k % 9
+        let n = t.ends[k] - from
+        let pad = if t.width[col] > n { t.width[col] - n } else { 0 }
+        if has_gap(col, kinds, states) { c.out.push_byte(' ') }
+        if col == 4 || col == 6 { put_blanks(mut c.out, pad) }
+        c.out.push_bytes(t.text.view_range(from, t.ends[k]))
+        if col != 4 && col != 6 { put_blanks(mut c.out, pad) }
+        if col == 8 { c.out.push_byte('\n'); c.room() }
+        from = t.ends[k]
+    }
+    true
+}

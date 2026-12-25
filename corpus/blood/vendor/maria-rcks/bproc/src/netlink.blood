@@ -1,0 +1,147 @@
+/// Asking the kernel for sockets, as sock_diag(7) and `linux/inet_diag.h` describe.
+namespace bproc
+
+/// One TCP or UDP socket.
+@derive(Copy)
+pub struct Sock {
+    v6: bool
+    tcp: bool
+    state: u8
+    sport: u32
+    dport: u32
+    src: [u8; 16]
+    dst: [u8; 16]
+    device: u32
+    rqueue: u32
+    wqueue: u32
+    uid: u32
+    inode: u32
+    only6: bool
+}
+
+/// Appends the TCP sockets of both families in `states`, IPv4 first. Each question makes the kernel walk
+/// through its whole table of connections, and only the older form of it asks about both at once.
+pub fn ask_tcp(fd: i32, states: u32, mut buf: std.bytes.Bytes, mut out: Vec<Sock>) -> bool needs { Sys } {
+    let from = out.len()
+    let six: Vec<Sock> = []
+    if !ask(fd, 0, true, states, mut buf, mut out) { return false }
+    let kept = from
+    for k in from..out.len() { if out[k].v6 { six.push(out[k]) } else { out[kept] = out[k]; kept += 1 } }
+    out.truncate(kept)
+    for s in six { out.push(s) }
+    true
+}
+
+/// Appends the sockets of one family and protocol in `states`, a bit for each. `false` when the
+/// kernel doesn't answer such questions.
+pub fn ask_sockets(fd: i32, v6: bool, tcp: bool, states: u32, mut buf: std.bytes.Bytes, mut out: Vec<Sock>) -> bool needs { Sys } { ask(fd, if v6 { 10 } else { 2 }, tcp, states, mut buf, mut out) }
+
+/// `family` 0 is both, in the form that `struct inet_diag_req` had first.
+priv fn ask(fd: i32, family: u8, tcp: bool, states: u32, mut buf: std.bytes.Bytes, mut out: Vec<Sock>) -> bool needs { Sys } {
+    let old = family == 0
+    let q = std.bytes.Bytes.with_capacity(72)
+    q.push_u32_le(72)
+    // TCPDIAG_GETSOCK or SOCK_DIAG_BY_FAMILY, as a request for a dump.
+    q.push_u16_le(if old { 18 } else { 20 })
+    q.push_u16_le(0x301)
+    q.push_u32_le(1)
+    q.push_u32_le(0)
+    if old {
+        // Family, lengths of addresses and what to add; the socket; the states.
+        q.resize(68, 0)
+        q.push_u32_le(states)
+        q.push_u32_le(0)
+        q.put_u32_le(0, 76)
+    } else {
+        q.push_byte(family)
+        q.push_byte(if tcp { 6 } else { 17 })
+        q.push_u16_le(0)
+        q.push_u32_le(states)
+        q.resize(72, 0)
+    }
+    // To the kernel: an address of family 16 and nothing else.
+    let to: [u8; 12] = [16, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    if Sys.sys_sendto(fd, q, 0, to, 12) != q.len().to_i64() { return false }
+    if buf.len() < 262144 { buf.resize(262144, 0) }
+    loop {
+        let n = Sys.sys_recv(fd, mut buf.slice_mut(0, 262144), 0)
+        if n < 0 {
+            if errno() == 4 { continue() }
+            return false
+        }
+        if n == 0 { return false }
+        let d = buf.view_range(0, n.to_u64())
+        let at: u64 = 0
+        while at + 16 <= d.len() {
+            let len = std.bytes.load_u32_le(d, at).to_u64()
+            let kind = std.bytes.load_u16_le(d, at + 4)
+            if len < 16 || at + len > d.len() { return false }
+            // The end of the dump, and an error.
+            if kind == 3 { return true }
+            if kind == 2 { return false }
+            if (kind == 20 || kind == 18) && len >= 88 { out.push(sock_of(d[at + 16..at + len], d[at + 16] == 10, tcp)) }
+            at += (len + 3) & ~3
+        }
+        continue()
+    }
+}
+
+/// `struct inet_diag_msg` and the attributes behind it.
+priv fn sock_of(d: [u8], v6: bool, tcp: bool) -> Sock {
+    let src: [u8; 16] = [0; 16]
+    let dst: [u8; 16] = [0; 16]
+    for k in 0..16 { src[k] = d[8 + k]; dst[k] = d[24 + k] }
+    let only6 = false
+    let at: u64 = 72
+    while at + 4 < d.len() {
+        let len = std.bytes.load_u16_le(d, at).to_u64()
+        // INET_DIAG_SKV6ONLY
+        if std.bytes.load_u16_le(d, at + 2) == 11 { only6 = d[at + 4] != 0 }
+        if len < 4 { break }
+        at += (len + 3) & ~3
+    }
+    Sock {
+        v6, tcp, state: d[1], sport: d[4].to_u32() << 8 | d[5].to_u32(), dport: d[6].to_u32() << 8 | d[7].to_u32(), src, dst,
+        device: std.bytes.load_u32_le(d, 40), rqueue: std.bytes.load_u32_le(d, 56), wqueue: std.bytes.load_u32_le(d, 60),
+        uid: std.bytes.load_u32_le(d, 64), inode: std.bytes.load_u32_le(d, 68), only6,
+    }
+}
+
+pub fn put_ip4(mut out: std.bytes.Bytes, a: [u8]) {
+    for k in 0..4 {
+        if k > 0 { out.push_byte('.') }
+        out.push_u64(a[k].to_u64())
+    }
+}
+
+/// An IPv6 address in the usual short form: the longest run of zeros left out, and an IPv4 address
+/// inside it written as one.
+pub fn put_ip6(mut out: std.bytes.Bytes, a: [u8]) {
+    let best: u64 = 8
+    let run: u64 = 1
+    let k: u64 = 0
+    while k < 8 {
+        let e = k
+        while e < 8 && a[e * 2] == 0 && a[e * 2 + 1] == 0 { e += 1 }
+        if e - k > run { best = k; run = e - k }
+        k = if e > k { e } else { k + 1 }
+    }
+    let mapped = best == 0 && (run == 6 || (run == 5 && a[10] == 0xff && a[11] == 0xff) || (run == 7 && a[14] == 0 && a[15] != 1 && false))
+    k = 0
+    while k < 8 {
+        if best < 8 && k == best {
+            out.push_str("::")
+            k += run
+            continue
+        }
+        if k > 0 && !(best < 8 && k == best + run) { out.push_byte(':') }
+        if mapped && k == 6 { put_ip4(mut out, a[12..]); return }
+        put_hex(mut out, a[k * 2].to_u64() << 8 | a[k * 2 + 1].to_u64(), 1)
+        k += 1
+    }
+}
+
+pub fn is_zero(a: [u8]) -> bool {
+    for b in a { if b != 0 { return false } }
+    true
+}

@@ -1,0 +1,153 @@
+/// Names of users and groups, from `/etc/passwd` and `/etc/group`.
+namespace bproc
+
+/// One of the two files, and the answers given so far. `missed` when a name or number wasn't found, `doubt` when
+/// the C library may find something else than this program.
+pub struct Names { file: std.bytes.Bytes, loaded: bool, group: bool, ids: Vec<u32>, from: Vec<u64>, to: Vec<u64>, missed: bool, doubt: bool, only: bool }
+
+pub fn Names.new(group: bool) -> Names { Names { file: std.bytes.Bytes.new(), loaded: false, group, ids: [], from: [], to: [], missed: false, doubt: false, only: true } }
+
+priv fn Names.load(mut n: Names) needs { Sys } {
+    if n.loaded { return }
+    n.loaded = true
+    let _ = slurp_short(AT_CWD, if n.group { "/etc/group\0" } else { "/etc/passwd\0" }, mut n.file)
+    let from = sources(n.group)
+    n.only = from == 0
+    if from == 2 { n.doubt = true }
+}
+
+/// Where the system looks for users or groups: 0 in the file alone, 1 there first, 2 elsewhere first, or it asks a
+/// server that keeps answers.
+priv fn sources(group: bool) -> u8 needs { Sys } {
+    if Sys.sys_access(b"/var/run/nscd/socket\0", 0) == 0 { return 2 }
+    let b = std.bytes.Bytes.new()
+    if slurp_short(AT_CWD, b"/etc/nsswitch.conf\0", mut b) != 0 { return 0 }
+    let found: u8 = 0
+    let at: u64 = 0
+    let d: [u8] = b.view_of()
+    while at < d.len() {
+        let end = std.bytes.find_byte(d, at, d.len(), '\n')
+        let line = d[at..std.bytes.find_byte(d, at, end, '#')]
+        at = end + 1
+        while line.len() > 0 && (line[0] == ' ' || line[0] == '\t') { line = line[1..] }
+        if !starts(line, if group { b"group"[..] } else { b"passwd"[..] }) { continue }
+        let i = std.bytes.find_byte(line, 0, line.len(), ':') + 1
+        let first = true
+        while i < line.len() {
+            while i < line.len() && (line[i] <= ' ') { i += 1 }
+            let from = i
+            while i < line.len() && line[i] > ' ' { i += 1 }
+            if i == from { break }
+            if !same(line[from..i], b"files") { found = if first || found == 2 { 2 } else { 1 } }
+            first = false
+        }
+        // a line that names nothing: then nobody is known
+        if first { found = 2 }
+    }
+    found
+}
+
+/// A number as the two files have it: digits, no zero in front, and none of the two that stand for nobody.
+priv fn plain_number(d: [u8]) -> Option<u32> {
+    if d.len() > 1 && d[0] == '0' { return .None }
+    if all_u64(d) is .Some(v) && v < 0xffff_ffff { .Some(v.to_u32()) } else { .None }
+}
+
+/// The number in a line of which nobody can doubt what it says: seven fields for a user and four for a group, a
+/// plain name, and plain numbers.
+priv fn plain_line(d: [u8], group: bool) -> Option<u32> {
+    let fields: u64 = 1
+    let name: u64 = 0
+    let second: u64 = 0
+    let third: u64 = 0
+    let fourth: u64 = 0
+    for k in 0..d.len() {
+        if d[k] < 32 || d[k] == 127 { return .None }
+        if d[k] != ':' { continue }
+        if fields == 1 { name = k } else if fields == 2 { second = k } else if fields == 3 { third = k } else if fields == 4 { fourth = k }
+        fields += 1
+    }
+    if fields != (if group { 4 } else { 7 }) || name == 0 || d[0] == '-' { return .None }
+    for b in d[0..name] { if !((b >= '0' && b <= '9') || (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b is '_' | '-' | '.' | '$') { return .None } }
+    if !group && plain_number(d[third + 1..fourth]) is .None { return .None }
+    plain_number(d[second + 1..third])
+}
+
+/// Whether the C library passes over a line without a look: an empty one, or a remark.
+priv fn is_remark(d: [u8]) -> bool {
+    for b in d { if b != ' ' && b != '\t' && b != '\r' { return b == '#' } }
+    true
+}
+
+priv fn holds(d: [u8], part: [u8]) -> bool { std.bytes.find(d, 0, d.len(), part) < d.len() }
+
+/// Whether the answers may be others than the system's, so that only the original can give them.
+pub fn Names.unsure(n: Names) -> bool needs { Sys } { n.doubt || (n.missed && foreign_names()) }
+
+/// The name of `id` as a range of `n.file`, or an empty range when nobody has it. A line that isn't plain and
+/// might be the one leaves a doubt.
+pub fn Names.find(mut n: Names, id: u32) -> (u64, u64) needs { Sys } {
+    for k in 0..n.ids.len() { if n.ids[k] == id { return (n.from[k], n.to[k]) } }
+    n.load()
+    let digits = std.bytes.Bytes.new()
+    digits.push_u64(id.to_u64())
+    let hit: (u64, u64) = (0, 0)
+    let at: u64 = 0
+    let d: [u8] = n.file.view_of()
+    while at < d.len() {
+        let end = std.bytes.find_byte(d, at, d.len(), '\n')
+        let line = d[at..end]
+        if plain_line(line, n.group) is .Some(v) {
+            if v == id { hit = (at, std.bytes.find_byte(d, at, end, ':')); break }
+        } else if !is_remark(line) && holds(line, digits) { n.doubt = true; break }
+        at = end + 1
+    }
+    if hit.0 == hit.1 { n.missed = true }
+    n.ids.push(id)
+    n.from.push(hit.0)
+    n.to.push(hit.1)
+    hit
+}
+
+/// The number of the user or group called `name`. `None` also where only the original can say it: when names come
+/// from more than the file, or a line that isn't plain has this name anywhere before one that is.
+pub fn Names.number(mut n: Names, name: [u8]) -> Option<u32> needs { Sys } {
+    n.load()
+    if !n.only || name.len() == 0 { n.doubt = true }
+    let at: u64 = 0
+    let d: [u8] = n.file.view_of()
+    while at < d.len() && !n.doubt {
+        let end = std.bytes.find_byte(d, at, d.len(), '\n')
+        let line = d[at..end]
+        if plain_line(line, n.group) is .Some(v) {
+            if same(line[0..std.bytes.find_byte(line, 0, line.len(), ':')], name) { return .Some(v) }
+        } else if !is_remark(line) && holds(line, name) { n.doubt = true }
+        at = end + 1
+    }
+    n.missed = true
+    .None
+}
+
+/// Whether the system also knows users from elsewhere, such as a directory server. Then a number
+/// without a name here may have one, and only the original can find it.
+pub fn foreign_names() -> bool needs { Sys } {
+    let b = std.bytes.Bytes.new()
+    if slurp_short(AT_CWD, b"/etc/nsswitch.conf\0", mut b) != 0 { return false }
+    let at: u64 = 0
+    let d: [u8] = b.view_of()
+    while at < d.len() {
+        let end = std.bytes.find_byte(d, at, d.len(), '\n')
+        let line = d[at..std.bytes.find_byte(d, at, end, '#')]
+        at = end + 1
+        if !starts(line, b"passwd:") && !starts(line, b"group:") { continue }
+        let i = std.bytes.find_byte(line, 0, line.len(), ':') + 1
+        while i < line.len() {
+            while i < line.len() && (line[i] == ' ' || line[i] == '\t') { i += 1 }
+            let from = i
+            while i < line.len() && line[i] != ' ' && line[i] != '\t' { i += 1 }
+            let word = line[from..i]
+            if word.len() > 0 && !same(word, b"files") && !starts(word, b"[") { return true }
+        }
+    }
+    false
+}

@@ -1,0 +1,441 @@
+/// `mount` and `umount`.
+///
+/// They work with nothing else on the machine: no `/proc`, no fstab, no helper programs. Where an
+/// original is installed, it gets what needs one of those, and every mount that failed: nothing has
+/// changed then, and its own words are the right ones.
+namespace bproc
+
+pub struct Ask { kinds: std.bytes.Bytes, wish: Wish, options: bool, places: Vec<std.bytes.Bytes>, from: Option<std.bytes.Bytes>, to: Option<std.bytes.Bytes>, loud: bool, every: bool, tagged: bool, alone: bool }
+
+priv const MOUNT_LONG: [str; 10] = ["types", "options", "read-only", "rw", "read-write", "verbose", "no-mtab", "all", "label", "uuid"]
+priv const MOUNT_SHORT: [u8; 10] = [116, 111, 114, 119, 119, 118, 110, 97, 76, 85]
+
+pub fn mount(mut c: Ctx) -> bool needs { Sys, Mounts } {
+    if libmount_settings() { return c.pass(b"settings for libmount") }
+    let a = Ask { kinds: std.bytes.Bytes.new(), wish: Wish.new(), options: false, places: [], from: .None, to: .None, loud: false, every: false, tagged: false, alone: c.words.len() > 1 && !has_original(c.tool) }
+    if !a.read(c.words) { return c.pass(b"options") }
+    // What follows from fstab, a label or the look of a disk is only done here where nobody else can.
+    let alone = a.alone
+    if (a.every || a.tagged) && !alone { return c.pass(b"options") }
+    if a.every { return mount_every(mut c, a) }
+    let n = a.places.len()
+    if n == 0 && !a.options && a.from is .None && a.to is .None { return list_mounts(mut c, a.kinds) }
+    if a.from is .Some(f) { a.places.push(f.clone()) }
+    if a.to is .Some(t) { a.places.push(t.clone()) }
+    if (a.from is .Some(_)) != (a.to is .Some(_)) || (a.from is .Some(_) && n > 0) || a.places.len() > 2 || a.places.len() == 0 { return c.pass(b"options") }
+    if !alone && user_table() { return c.pass(b"mounts with notes in /run/mount/utab") }
+    if Sys.sys_geteuid() != 0 { return mount_failed(mut c, a, 1, 0, b"", b"") }
+    let w = a.wish.clone()
+    let one = a.places.len() == 1
+    let to = real_path(a.places[a.places.len() - 1])
+    let kinds = (if w.move_it { 1u64 } else { 0 }) + (if w.remount { 1 } else if w.bind { 1 } else { 0 })
+    if kinds > 1 || (w.recursive && (w.set | w.clear != 0 || w.remount)) { return c.pass(b"this mixture of operations") }
+
+    if one {
+        if w.spread != 0 && kinds == 0 {
+            if w.own.len() > 0 || w.set | w.clear | w.flags != 0 { return c.pass(b"this mixture of operations") }
+            let old = false
+            let e = make_spread(to, w, mut old)
+            if e != 0 { return mount_failed(mut c, a, e, 't', b"", to) }
+            // On an old kernel the original keeps silent here.
+            if a.loud && !old { c.out.push_str("mount: "); c.out.push_bytes(to); c.out.push_str(" propagation flags changed.\n") }
+            return true
+        }
+        if w.remount && (w.spread != 0 || a.kinds.len() > 0) { return c.pass(b"this mixture of operations") }
+        if !w.remount { return if alone { mount_named(mut c, a) } else { c.pass(b"a mount from /etc/fstab; name source, place and -t") } }
+        return remount(mut c, a, to)
+    }
+    let from = a.places[0].clone()
+    if alone && !w.remount && w.spread == 0 && !w.move_it && !w.recursive {
+        let .Some(p) = plan(mut c, from, to, a.kinds, w) else { return false }
+        let _ = attach(mut c, p, a.loud, true)
+        return true
+    }
+    if w.remount {
+        if w.spread != 0 || a.kinds.len() > 0 { return c.pass(b"this mixture of operations") }
+        if !w.bind { w.writable() }
+        let e = make_remount(from, to, b"", w)
+        if e != 0 { return mount_failed(mut c, a, e, 'r', from, to) }
+        return say_mounted(mut c, a, from, to)
+    }
+    if w.bind || w.move_it {
+        if w.own_words() || (w.move_it && (w.spread != 0 || w.set | w.clear != 0)) { return c.pass(b"this mixture of operations") }
+        from = real_path(from)
+        let e = if w.bind { make_bind(from, to, w) } else { make_move(from, to) }
+        if e != 0 { return mount_failed(mut c, a, e, 'b', from, to) }
+        if a.loud {
+            c.out.push_str("mount: ")
+            c.out.push_bytes(from)
+            c.out.push_str(if w.bind { " bound on " } else { " moved to " })
+            c.out.push_bytes(to)
+            c.out.push_str(".\n")
+        }
+        return true
+    }
+    let kind: [u8] = a.kinds.view_of()
+    if kind.len() == 0 || same(kind, b"auto") { return c.pass(b"a file system to be recognised; name it with -t") }
+    if starts(kind, b"no") || std.bytes.find_byte(kind, 0, kind.len(), ',') < kind.len() { return c.pass(b"a choice of file systems; name one with -t") }
+    if helper(b"mount.", kind) { return c.pass(b"a file system with a helper program") }
+    if !source_is_plain(kind) {
+        // A device, by its real name. A file would need a loop device, and `UUID=` a search.
+        let seen = real_path(from)
+        let st = std.sys.zero_stat()
+        if Sys.sys_statat(AT_CWD, c_path(seen), mut st, 0) == 0 {
+            if std.sys.stat_mode(st).to_u32() & 0xf000 == 0x8000 { return c.pass(b"a file as a device") }
+            if starts(seen, b"/dev/dm-") || starts(seen, b"/dev/loop") { return c.pass(b"this kind of device") }
+            if from.view_of()[0] == '/' { from = move seen }
+        }
+        if std.bytes.find_byte(from, 0, from.len(), '=') < from.len() { return c.pass(b"a device by its label or number") }
+    }
+    let step: u8 = 0
+    let e = make_mount(from, to, kind, w, mut step)
+    if e != 0 { return mount_failed(mut c, a, e, step, from, to) }
+    say_mounted(mut c, a, from, to)
+}
+
+priv fn say_mounted(mut c: Ctx, a: Ask, from: [u8], to: [u8]) -> bool {
+    if a.loud {
+        c.out.push_str("mount: ")
+        c.out.push_bytes(from)
+        c.out.push_str(" mounted on ")
+        c.out.push_bytes(to)
+        c.out.push_str(".\n")
+    }
+    true
+}
+
+/// A remount named by its place alone keeps what the table says and changes only what is asked for.
+priv fn remount(mut c: Ctx, a: Ask, to: std.bytes.Bytes) -> bool needs { Sys, Mounts } {
+    let b = std.bytes.Bytes.new()
+    if slurp_short(AT_CWD, b"/etc/fstab\0", mut b) == 0 && b.len() > 0 && in_fstab(b, a.places[0], to) { return c.pass(b"a mount that /etc/fstab may know") }
+    let from = std.bytes.Bytes.new()
+    let kind = std.bytes.Bytes.new()
+    let w = Wish.new()
+    if mounted() is .Some(all) {
+        let k = all.len()
+        while k > 0 {
+            k -= 1
+            if !same(all[k].to, to) { continue }
+            from = all[k].from.clone()
+            kind = all[k].kind.clone()
+            if !w.add(all[k].options) { return c.pass(b"options of the mount") }
+            break
+        }
+    }
+    let again: Vec<std.bytes.Bytes> = c.words.clone()
+    // The words of the call, once more, on top of those of the table.
+    let over = Ask { kinds: std.bytes.Bytes.new(), wish: move w, options: false, places: [], from: .None, to: .None, loud: a.loud, every: false, tagged: false, alone: a.alone }
+    if !over.read(again) { return c.pass(b"options") }
+    let e = make_remount(from, to, kind, over.wish)
+    if e != 0 { return mount_failed(mut c, a, e, 'r', from, to) }
+    say_mounted(mut c, a, from, to)
+}
+
+/// Whether a line of fstab may be about the place `to`, which was given as `said`.
+priv fn in_fstab(b: std.bytes.Bytes, said: [u8], to: [u8]) -> bool needs { Sys, Mounts } {
+    let d: [u8] = b.view_of()
+    let at: u64 = 0
+    while at < d.len() {
+        let end = std.bytes.find_byte(d, at, d.len(), '\n')
+        let k = at
+        let first = true
+        while k < end {
+            while k < end && d[k] is ' ' | '\t' { k += 1 }
+            if k >= end || (first && d[k] == '#') { break }
+            first = false
+            let from = k
+            while k < end && d[k] != ' ' && d[k] != '\t' { k += 1 }
+            let word = d[from..k]
+            // A source counts as well, and `\\040` is a blank.
+            if same(word, said) || same(word, to) || std.bytes.find_byte(word, 0, word.len(), '\\') < word.len() { return true }
+            if same(real_path(word), to) { return true }
+        }
+        at = end + 1
+    }
+    false
+}
+
+priv fn Wish.own_words(w: Wish) -> bool {
+    for o in w.own { if !same(o, b"ro") && !same(o, b"rw") { return true } }
+    false
+}
+
+/// Whether the source is only a name to these, and no path.
+pub fn source_is_plain(kind: [u8]) -> bool {
+    for k in ["proc", "sysfs", "tmpfs", "devtmpfs", "devpts", "ramfs", "cgroup", "cgroup2", "overlay", "mqueue", "hugetlbfs", "debugfs", "tracefs", "securityfs", "configfs", "bpf", "pstore", "efivarfs", "fusectl", "binfmt_misc", "selinuxfs", "rootfs"] { if same(kind, k) { return true } }
+    false
+}
+
+/// Whether `/sbin/mount.KIND` or its like is there.
+pub fn helper(what: [u8], kind: [u8]) -> bool needs { Sys } {
+    for dir in ["/sbin/", "/sbin/fs.d/", "/sbin/fs/", "/usr/sbin/"] {
+        let p = own(dir)
+        p.push_bytes(what)
+        p.push_bytes(kind)
+        p.push_byte(0)
+        if Sys.sys_access(p, 0) == 0 { return true }
+    }
+    let dot = std.bytes.find_byte(kind, 0, kind.len(), '.')
+    dot < kind.len() && helper(what, kind[0..dot])
+}
+
+priv fn libmount_settings() -> bool needs { Sys } {
+    for name in ["LIBMOUNT_FSTAB\0", "LIBMOUNT_MTAB\0", "LIBMOUNT_DEBUG\0", "LIBMOUNT_FORCE_MOUNT2\0"] { if env_get(name) is .Some(_) { return true } }
+    false
+}
+
+/// Whether libmount keeps notes about mounts, which would have to be read and changed too.
+priv fn user_table() -> bool needs { Sys } {
+    let st = std.sys.zero_stat()
+    Sys.sys_statat(AT_CWD, b"/run/mount/utab\0", mut st, 0) == 0 && std.sys.stat_size(st) > 0
+}
+
+pub fn Ask.read(mut a: Ask, words: Vec<std.bytes.Bytes>) -> bool {
+    let i: u64 = 1
+    let ended = false
+    while i < words.len() {
+        let word = words[i].clone()
+        let d: [u8] = word.view_of()
+        i += 1
+        if ended || d.len() < 2 || d[0] != '-' { a.places.push(own(d)); continue }
+        if same(d, b"--") { ended = true; continue }
+        let letters = std.bytes.Bytes.new()
+        let value: Option<std.bytes.Bytes> = .None
+        if d[1] == '-' {
+            let eq = std.bytes.find_byte(d, 2, d.len(), '=')
+            let name = d[2..eq]
+            if eq < d.len() { value = .Some(own(d[eq + 1..])) }
+            if same(name, b"source") || same(name, b"target") {
+                if value is .None { if i >= words.len() { return false }; value = .Some(words[i].clone()); i += 1 }
+                if same(name, b"source") { a.from = value.clone() } else { a.to = value.clone() }
+                continue
+            }
+            if starts(name, b"make-") && value is .None {
+                a.options = true
+                if !a.wish.propagation(name[5..]) { return false }
+                continue
+            }
+            if value is .None && (same(name, b"bind") || same(name, b"rbind") || same(name, b"move")) { a.options = true; let _ = a.wish.add(name); continue }
+            for k in 0..MOUNT_LONG.len() { if same(name, MOUNT_LONG[k]) { letters.push_byte(MOUNT_SHORT[k]) } }
+            if letters.len() == 0 || (value is .Some(_) && !(letters.view_of()[0] is 't' | 'o' | 'L' | 'U')) { return false }
+        } else { letters.push_bytes(d[1..]) }
+        let k: u64 = 0
+        while k < letters.len() {
+            let b = letters.view_of()[k]
+            k += 1
+            match b {
+                'n' => {}
+                'v' => a.loud = true
+                'a' => a.every = true
+                'r' => { a.options = true; let _ = a.wish.add(b"ro") }
+                'w' => { a.options = true; let _ = a.wish.add(b"rw"); a.wish.firm = true }
+                'B' => { a.options = true; let _ = a.wish.add(b"bind") }
+                'R' => { a.options = true; let _ = a.wish.add(b"rbind") }
+                'M' => { a.options = true; let _ = a.wish.add(b"move") }
+                't' | 'o' | 'L' | 'U' => {
+                    let v = if value is .Some(x) { x.clone() } else if k < letters.len() && d[1] != '-' { own(letters.view_of()[k..]) } else { if i >= words.len() { return false }; i += 1; words[i - 1].clone() }
+                    k = letters.len()
+                    if b == 'L' || b == 'U' {
+                        a.tagged = true
+                        let tag = own(if b == 'L' { "LABEL=" } else { "UUID=" })
+                        tag.push_bytes(v)
+                        // Before the place, wherever the option stands.
+                        let places: Vec<std.bytes.Bytes> = [tag]
+                        for p in a.places { places.push(p.clone()) }
+                        a.places = move places
+                    } else if b == 't' { if a.kinds.len() > 0 || v.len() == 0 { return false }; a.kinds = move v } else { a.options = true; if !(if a.alone { a.wish.add_line(v) } else { a.wish.add(v) }) { return false } }
+                }
+                _ => return false
+            }
+        }
+    }
+    true
+}
+
+/// The table, as `SOURCE on PLACE type KIND (OPTIONS)`.
+priv fn list_mounts(mut c: Ctx, kinds: std.bytes.Bytes) -> bool needs { Sys, Mounts } {
+    if user_table() && has_original(c.tool) { return c.pass(b"mounts with notes in /run/mount/utab") }
+    let .Some(all) = mounted() else { return c.pass(b"/proc/self/mountinfo can't be read") }
+    let k: [u8] = kinds.view_of()
+    // `no` in front turns the whole list around.
+    let not = starts(k, b"no")
+    let names = if not { k[2..] } else { k }
+    for m in all {
+        if k.len() > 0 {
+            let hit = false
+            let at: u64 = 0
+            while at < names.len() {
+                let e = std.bytes.find_byte(names, at, names.len(), ',')
+                if same(names[at..e], m.kind) { hit = true }
+                at = e + 1
+            }
+            if hit == not { continue }
+        }
+        if plain_end(m.to, 0, m.to.len()) < m.to.len() || plain_end(m.from, 0, m.from.len()) < m.from.len() || starts(m.from, b"/dev/loop") || same(m.from, b"/dev/root") || std.bytes.find(m.to, 0, m.to.len(), b"deleted") < m.to.len() { if has_original(c.tool) { return c.pass(b"an unusual mount") } }
+        // The kernel made this name up, and knows the real one elsewhere.
+        if same(m.from, b"/dev/root") && root_disk(m.number) is .Some(real) { c.out.push_bytes(real) } else { c.out.push_bytes(m.from) }
+        c.out.push_str(" on ")
+        c.out.push_bytes(m.to)
+        c.out.push_str(" type ")
+        c.out.push_bytes(m.kind)
+        c.out.push_str(" (")
+        c.out.push_bytes(m.options)
+        c.out.push_str(")\n")
+    }
+    true
+}
+
+/// Nothing was mounted. The original says why where there is one, and bproc does otherwise.
+priv fn mount_failed(mut c: Ctx, a: Ask, code: i32, step: u8, from: [u8], to: [u8]) -> bool needs { Sys } {
+    let done = code & DONE != 0
+    if !done && has_original(c.tool) { return c.pass(b"a mount that failed") }
+    say_failed(mut c, a.kinds, code & 0xffff, step, from, if to.len() > 0 { to } else { a.places[a.places.len() - 1].view_of() }, to.len() == 0)
+    true
+}
+
+/// Says why `to` wasn't mounted. `blind` when it wasn't even looked at.
+pub fn say_failed(mut c: Ctx, kinds: [u8], code: i32, step: u8, from: [u8], to: [u8], blind: bool) needs { Sys } {
+    let m = own(b"mount: ")
+    m.push_bytes(to)
+    m.push_str(": ")
+    let st = std.sys.zero_stat()
+    let there = blind || Sys.sys_statat(AT_CWD, c_path(to), mut st, 0) == 0
+    if code == 1 {
+        m.push_str(if step == 0 { "must be superuser to use mount." } else { "permission denied." })
+    } else if !there { m.push_str("mount point does not exist.") } else if code == 2 {
+        m.push_str("special device ")
+        m.push_bytes(from)
+        m.push_str(" does not exist.")
+    } else if code == 19 {
+        m.push_str("unknown filesystem type '")
+        m.push_bytes(kinds)
+        m.push_str("'.")
+    } else if code == 20 { m.push_str("mount point is not a directory.") } else if code == 15 {
+        m.push_bytes(from)
+        m.push_str(" is not a block device.")
+    } else if code == 16 {
+        m.push_bytes(from)
+        m.push_str(" already mounted or mount point busy.")
+    } else if code == 22 && step == 'r' { m.push_str("mount point not mounted or bad option.") } else if code == 22 && step == 't' && from.len() == 0 { m.push_str("not mount point or bad option.") } else if code == 22 {
+        m.push_str("wrong fs type, bad option, bad superblock on ")
+        m.push_bytes(from)
+        m.push_str(", missing codepage or helper program, or other error.")
+    } else {
+        m.push_str(reason(code))
+        m.push_byte('.')
+    }
+    m.push_byte('\n')
+    c.err(m)
+    c.status = 32
+}
+
+pub fn umount(mut c: Ctx) -> bool needs { Sys, Mounts } {
+    if libmount_settings() { return c.pass(b"settings for libmount") }
+    let flags: i32 = 0
+    let every = false
+    let deep = false
+    let places: Vec<std.bytes.Bytes> = []
+    let ended = false
+    for k in 1..c.words.len() {
+        let d: [u8] = c.words[k].view_of()
+        if ended || d.len() < 2 || d[0] != '-' { places.push(own(d)); continue }
+        if same(d, b"--") { ended = true; continue }
+        if d[1] == '-' {
+            if same(d, b"--lazy") { flags = flags | 2 } else if same(d, b"--force") { flags = flags | 1 } else if same(d, b"--all") { every = true } else if same(d, b"--recursive") { deep = true } else if !same(d, b"--no-mtab") { return c.pass(b"options") }
+            continue
+        }
+        for b in d[1..] {
+            match b {
+                'l' => flags = flags | 2
+                'f' => flags = flags | 1
+                'n' => {}
+                'a' => every = true
+                'R' => deep = true
+                _ => return c.pass(b"options")
+            }
+        }
+    }
+    let alone = !has_original(c.tool)
+    if (every || deep) && (!alone || (every && (deep || places.len() > 0))) { return c.pass(b"options") }
+    if every { return umount_every(mut c, flags) }
+    if places.len() == 0 { return c.pass(b"nothing to unmount") }
+    if !alone && user_table() { return c.pass(b"mounts with notes in /run/mount/utab") }
+    let root = Sys.sys_geteuid() == 0
+    if !root && has_original(c.tool) { return c.pass(b"an ordinary user") }
+    if alone { for p in places { if is_tag(p) { return c.pass(b"a disk by its label or number") } } }
+    if deep { return umount_deep(mut c, places, flags) }
+    // Before anything is done: is there a device, or a file system with a helper program?
+    let table = mounted()
+    // Without the table the original doesn't find a place that isn't written out.
+    if table is .None && has_original(c.tool) { for p in places { if !starts(p, b"/") { return c.pass(b"a relative path, and no mount table") } } }
+    for p in places {
+        let r = real_path(p)
+        if starts(r, b"/dev/") {
+            let st = std.sys.zero_stat()
+            if Sys.sys_statat(AT_CWD, c_path(r), mut st, 0) == 0 && std.sys.stat_mode(st).to_u32() & 0xf000 == 0x6000 && !alone { return c.pass(b"a device; name the folder") }
+        }
+        if table is .Some(all) {
+            let place = false
+            let source = false
+            for m in all { if same(m.to, r) { place = true }; if same(m.from, p) { source = true } }
+            if source && !place && !alone { return c.pass(b"a mount by its source; name the folder") }
+            for m in all { if same(m.to, r) && helper(b"umount.", m.kind) { return c.pass(b"a file system with a helper program") } }
+        }
+    }
+    let done: u64 = 0
+    let covered: u64 = 0
+    for p in places {
+        // A whole path is taken as given. Any other goes by its real name while that is in the table, which
+        // the one before may have changed.
+        let r = p.clone()
+        if !starts(p, b"/") {
+            let real = real_path(p)
+            if mounted() is .Some(all) { for m in all { if same(m.to, real) { r = real.clone() } } }
+        }
+        if alone && mounted() is .Some(all) {
+            // By what is mounted there: the last one of that name.
+            let place = false
+            let last: Option<std.bytes.Bytes> = .None
+            let real = real_path(p)
+            for m in all { if same(m.to, r) || same(m.to, real) { place = true }; if same(m.from, p) || (starts(real, b"/dev/") && same(m.from, real)) { last = .Some(m.to.clone()) } }
+            if !place && last is .Some(to) {
+                // Something else may stand on top of it by now, and that must stay.
+                let top = own(b"")
+                for m in all { if same(m.to, to) { top = m.from.clone() } }
+                if !same(top, p) && !same(top, real) {
+                    let m = own(b"umount: ")
+                    m.push_bytes(p)
+                    m.push_str(": umount failed: Invalid argument.\n")
+                    c.err(m)
+                    covered += 1
+                    continue
+                }
+                r = to.clone()
+            }
+        }
+        if Mounts.old_umount(c_path(r), flags) == 0 { done += 1; continue }
+        umount_failed(mut c, r, errno())
+    }
+    // The original adds 32 for each, up to 255.
+    let failed = (places.len() - done - covered) * 32 + covered
+    c.status = (if failed > 255 { 255 } else { failed }).to_u8()
+    true
+}
+
+pub fn umount_failed(mut c: Ctx, to: [u8], e: i32) needs { Sys } {
+    let m = own(b"umount: ")
+    m.push_bytes(to)
+    m.push_str(match e {
+        1 => ": must be superuser to unmount."
+        2 => ": no mount point specified."
+        16 => ": target is busy."
+        22 => ": not mounted."
+        _ => ": "
+    })
+    if !(e is 1 | 2 | 16 | 22) { m.push_str(reason(e)); m.push_byte('.') }
+    m.push_byte('\n')
+    c.err(m)
+}
+
+/// A second look at the words of the call, on top of what `w` holds already.
+pub fn again(move w: Wish, a: Ask) -> Ask { Ask { kinds: std.bytes.Bytes.new(), wish: move w, options: false, places: [], from: .None, to: .None, loud: a.loud, every: false, tagged: false, alone: a.alone } }

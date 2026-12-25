@@ -1,0 +1,353 @@
+/// `pgrep` and `pkill`: processes by name, words, user, parent and so on.
+namespace bproc
+
+struct Grep {
+    full: bool
+    exact: bool
+    fold: bool
+    names: bool
+    lines: bool
+    count: bool
+    newest: bool
+    oldest: bool
+    not: bool
+    echo: bool
+    signal: i32
+    comma: std.bytes.Bytes
+    lists: Vec<Chosen>
+    states: std.bytes.Bytes
+    pattern: Option<std.bytes.Bytes>
+}
+
+priv const PGREP_LONG: [str; 18] = ["full", "exact", "ignore-case", "list-name", "list-full", "count", "newest", "oldest", "inverse", "echo", "delimiter", "parent", "euid", "uid", "group", "pgroup", "session", "signal"]
+priv const PGREP_SHORT: [u8; 18] = [102, 120, 105, 108, 97, 99, 110, 111, 118, 101, 100, 80, 117, 85, 71, 103, 115, 1]
+
+pub fn pgrep(mut c: Ctx, sends: bool) -> bool needs { Sys, Kids } {
+    let g = Grep { full: false, exact: false, fold: false, names: false, lines: false, count: false, newest: false, oldest: false, not: false, echo: false, signal: 15, comma: own(b"\n"), lists: [], states: std.bytes.Bytes.new(), pattern: .None }
+    let users = Names.new(false)
+    let groups = Names.new(true)
+    if !g.read(c.words, sends, mut users, mut groups) { return c.pass(b"options") }
+    let locale = utf8_locale()
+    let utf8 = locale ?? false
+    let look = false
+    let pattern = Pattern.empty()
+    if g.pattern is .Some(w) {
+        if sends && !is_plain_form(w) { return c.pass(b"a pattern that only the original may read for a signal") }
+        // The original warns about names that can't be that long.
+        if !g.full && w.len() > 15 { return c.pass(b"a pattern longer than a name") }
+        if locale is .None { for b in w.view_of() { if b > 126 { return c.pass(b"characters it can't judge") } } }
+        let .Some(p) = Pattern.new(w, utf8, g.fold, g.exact) else { return c.pass(b"this regular expression") }
+        pattern = move p
+        look = true
+    } else if g.lists.len() == 0 && g.states.len() == 0 { return c.pass(b"nothing to look for") }
+
+    let dir = ProcDir.open()
+    if dir.fd < 0 { return c.pass(b"/proc can't be read") }
+    if !dir.own_numbers() { return c.pass(b"/proc of another process space") }
+    let need: u32 = 0
+    if look { need = need | (if g.full { NEED_ARGS } else { NEED_COMM }) }
+    for l in g.lists {
+        need = need | match l.by {
+            .Euid => NEED_OWNER
+            .Ruid | .Rgid => NEED_STATUS
+            _ => NEED_STAT
+        }
+    }
+    if g.newest || g.oldest || g.states.len() > 0 { need = need | NEED_STAT }
+    if need & NEED_STAT != 0 { need = need & ~NEED_COMM }
+    if need & NEED_STATUS != 0 { need = need & ~NEED_OWNER }
+    // See `Ps.needs`.
+    if need & ~NEED_OWNER == 0 { need = need | NEED_COMM }
+    // Taken before there are copies, which have numbers of their own.
+    let me = Sys.sys_getpid().to_u64()
+    let pids = dir.pids()
+    let w = Crew.start(pids.len(), 0)
+    let found: Vec<(u64, u64)> = []
+    let odd = false
+    for k in 0..w.parts {
+        // The others' parts come from the copies, or from here when there was no copy.
+        if w.parts > 1 && !w.is_copy() && k != w.home {
+            let buf = std.bytes.Bytes.new()
+            if w.collect(k, mut buf) is .Some(code) {
+                if code != 0 { odd = true }
+                for i in 0..buf.len() / 16 { found.push((std.bytes.load_u64_le(buf, i * 16), std.bytes.load_u64_le(buf, i * 16 + 8))) }
+                continue
+            }
+        } else if w.is_copy() && k != w.me { continue }
+        if !g.look_at(mut dir, me, pids, w.from(k), w.from(k + 1), need, look, mut pattern, utf8, locale is .None, mut found) { odd = true }
+        if w.is_copy() {
+            let b = std.bytes.Bytes.new()
+            for f in found { b.push_u64_le(f.0); b.push_u64_le(f.1) }
+            w.hand_in(mut b, if odd { 1 } else { 0 })
+        }
+    }
+    if dir.starved { return c.pass(b"too many open files") }
+    if odd { return c.pass(b"characters it can't judge, or too many open files") }
+    if (g.newest || g.oldest) && found.len() > 0 {
+        // Of two that started together, the later one is the newest and the first the oldest.
+        let best = found[0]
+        for f in found { if g.newest && f.1 >= best.1 { best = f } else if g.oldest && f.1 < best.1 { best = f } }
+        found = [best]
+    }
+    let q = no_proc()
+    let text = std.bytes.Bytes.new()
+    let line = std.bytes.Bytes.new()
+    if found.len() == 0 && !dir.alive() { return c.pass(b"/proc can't be read") }
+    let first = true
+    let sent: u64 = 0
+    for hit in found {
+        let pid = hit.0
+        if sends {
+            text.clear()
+            // Without a pattern the original never learns the name, and prints none.
+            q = no_proc()
+            if g.echo && look && !dir.load(pid, 0, NEED_COMM, mut text, mut q) { q.comm = (0, 0) }
+            if Sys.sys_kill(pid.to_i32(), g.signal) == 0 {
+                sent += 1
+                if g.echo {
+                    clean_all(mut c.out, text.view_range(q.comm.0, q.comm.1), utf8, false)
+                    c.out.push_str(" killed (pid ")
+                    c.out.push_u64(pid)
+                    c.out.push_str(")\n")
+                }
+                continue
+            }
+            let e = errno()
+            // Whoever ended meanwhile needs no signal any more.
+            if e == 3 { continue }
+            let m = own(b"pkill: killing pid ")
+            m.push_u64(pid)
+            m.push_str(" failed: ")
+            m.push_str(reason(e))
+            m.push_byte('\n')
+            c.err(m)
+            continue
+        }
+        if g.count { continue }
+        if !first { c.out.push_bytes(g.comma) }
+        first = false
+        c.out.push_u64(pid)
+        if g.names || g.lines {
+            text.clear()
+            line.clear()
+            if dir.load(pid, 0, if g.lines { NEED_ARGS } else { NEED_COMM }, mut text, mut q) {
+                if g.lines { let _ = dir.whole_line(q, false, text, utf8, mut line) } else { clean_all(mut line, text.view_range(q.comm.0, q.comm.1), utf8, false) }
+                if locale is .None && odd_in(text) { c.out.clear(); return c.pass(b"characters it can't judge") }
+                if g.lines && cut_at_blank(q, text) { c.out.clear(); return c.pass(b"a command line cut at a blank") }
+            }
+            c.out.push_byte(' ')
+            c.out.push_bytes(line)
+        }
+    }
+    if g.count { c.out.push_u64(found.len()); c.out.push_byte('\n') } else if !first { c.out.push_byte('\n') }
+    c.status = if (if sends { sent } else { found.len() }) > 0 { 0 } else { 1 }
+    true
+}
+
+/// Looks at `pids[from..to]`, and notes those that fit with the time they started. `false` when a
+/// name has characters that only the original can judge. `me` is this program, which never fits.
+priv fn Grep.look_at(g: Grep, mut dir: ProcDir, me: u64, pids: Vec<u64>, from: u64, to: u64, need: u32, look: bool, mut pattern: Pattern, utf8: bool, unknown: bool, mut found: Vec<(u64, u64)>) -> bool needs { Sys } {
+    let text = std.bytes.Bytes.with_capacity(4096)
+    let line = std.bytes.Bytes.with_capacity(4096)
+    let q = no_proc()
+    for k in from..to {
+        let pid = pids[k]
+        if pid == me { continue }
+        text.clear()
+        if !dir.load(pid, 0, need, mut text, mut q) { if dir.starved { return false }; continue }
+        let hit = g.fits(q)
+        if hit && look {
+            line.clear()
+            if g.full {
+                if !dir.whole_line(q, need & NEED_STAT != 0, text, utf8, mut line) { continue }
+            } else { clean_all(mut line, text.view_range(q.comm.0, q.comm.1), utf8, false) }
+            // Cut off right behind a word, a line ends in ways of its own.
+            if g.full && cut_at_blank(q, text) { return false }
+            if (unknown && odd_in(text)) || (utf8 && has_broken(text)) { return false }
+            if utf8 && pattern.unsure(line) { return false }
+            hit = pattern.matches(line, utf8)
+        }
+        if hit != g.not { found.push((pid, q.start)) }
+    }
+    true
+}
+
+/// Whether the command line was cut off, at the 128 KiB the original has room for, right behind a blank.
+priv fn cut_at_blank(q: Proc, text: std.bytes.Bytes) -> bool { q.args.1 - q.args.0 == 131071 && text.view_of()[q.args.1 - 1] is 0 | 9 | 10 | 32 }
+
+/// Whether `d` holds anything but printable ASCII and the NUL between words.
+priv fn odd_in(d: std.bytes.Bytes) -> bool {
+    for b in d.view_of() { if (b < 32 && b != 0) || b > 126 { return true } }
+    false
+}
+
+/// The command line in one piece, or the name in brackets of a process that has none.
+priv fn ProcDir.whole_line(mut dir: ProcDir, q: Proc, has_stat: bool, text: std.bytes.Bytes, utf8: bool, mut line: std.bytes.Bytes) -> bool needs { Sys } {
+    let to = q.args.1
+    while to > q.args.0 && text.view_of()[to - 1] == 0 { to -= 1 }
+    if to > q.args.0 {
+        let _ = put_words(mut line, text.view_range(q.args.0, to), utf8, false, std.u64.MAX)
+        return true
+    }
+    // A program that wiped its words still has some. Its name isn't what a pattern is compared with.
+    if q.args.1 > q.args.0 { line.push_byte('?'); return true }
+    let t = std.bytes.Bytes.new()
+    let r = no_proc()
+    if dir.read(q.tgid, 0, b"/stat\0") != 0 || !parse_stat(dir.buf, mut t, mut r) { return false }
+    line.push_byte('[')
+    clean_all(mut line, t, utf8, false)
+    line.push_byte(']')
+    if r.state == 'Z' { line.push_str(" <defunct>") }
+    true
+}
+
+/// Everything but the pattern. Each list has to agree.
+priv fn Grep.fits(g: Grep, q: Proc) -> bool {
+    if g.states.len() > 0 && std.bytes.find_byte(g.states, 0, g.states.len(), q.state) == g.states.len() { return false }
+    for l in g.lists {
+        let v: u64 = match l.by {
+            .Ppid => q.ppid
+            .Sid => q.sid
+            .Pgrp => q.pgrp
+            .Euid => q.euid.to_u64()
+            .Ruid => q.ruid.to_u64()
+            _ => q.rgid.to_u64()
+        }
+        if !l.ids.contains(v) { return false }
+    }
+    true
+}
+
+priv fn Grep.read(mut g: Grep, given: Vec<std.bytes.Bytes>, sends: bool, mut users: Names, mut groups: Names) -> bool needs { Sys } {
+    let taken: u64 = 0
+    if sends {
+        // The first word that is a signal is taken out before any option is read, wherever it stands:
+        // also after `--` and in the place of an option's value. A second one is an option like others,
+        // and `--signal` counts for more.
+        for k in 1..given.len() {
+            let w: [u8] = given[k].view_of()
+            if w.len() < 2 || w[0] != '-' || !maybe_signal(w[1..]) { continue }
+            let .Some(n) = signal_of(w[1..]) else { return false }
+            g.signal = n
+            taken = k
+            break
+        }
+    }
+    let words: Vec<std.bytes.Bytes> = []
+    for k in 0..given.len() { if k == 0 || k != taken { words.push(given[k].clone()) } }
+    // An option given twice is an error for some and the last one or both for others: the original knows.
+    let seen: Vec<u8> = []
+    let i: u64 = 1
+    let ended = false
+    while i < words.len() {
+        let w: [u8] = words[i].view_of()
+        i += 1
+        if ended || w.len() < 2 || w[0] != '-' {
+            if g.pattern is .Some(_) { return false }
+            g.pattern = .Some(own(w))
+            continue
+        }
+        if same(w, b"--") { ended = true; continue }
+        if w[1] == '-' {
+            let eq = std.bytes.find_byte(w, 2, w.len(), '=')
+            let id: u8 = 0
+            for k in 0..PGREP_LONG.len() { if same(w[2..eq], PGREP_LONG[k]) { id = PGREP_SHORT[k] } }
+            if id == 0 || seen.contains(id) { return false }
+            seen.push(id)
+            let takes = id is 'd' | 'P' | 'u' | 'U' | 'G' | 'g' | 's' | 1
+            if !takes {
+                if eq < w.len() || !g.flag(id, sends) { return false }
+                continue
+            }
+            if eq == w.len() && i >= words.len() { return false }
+            let v = if eq < w.len() { own(w[eq + 1..]) } else { i += 1; own(words[i - 1]) }
+            if !g.value(id, v, sends, mut users, mut groups) { return false }
+            continue
+        }
+        let k: u64 = 1
+        while k < w.len() {
+            let b = w[k]
+            k += 1
+            if seen.contains(b) { return false }
+            seen.push(b)
+            if b is 'd' | 'P' | 'u' | 'U' | 'G' | 'g' | 's' | 'r' {
+                if k == w.len() && i >= words.len() { return false }
+                let v = if k < w.len() { own(w[k..]) } else { i += 1; own(words[i - 1]) }
+                if !g.value(b, v, sends, mut users, mut groups) { return false }
+                break
+            }
+            if !g.flag(b, sends) { return false }
+        }
+    }
+    !(g.newest && g.oldest) && !(g.not && (g.newest || g.oldest))
+}
+
+priv fn Grep.flag(mut g: Grep, b: u8, sends: bool) -> bool {
+    match b {
+        'f' => g.full = true
+        'x' => g.exact = true
+        'i' => g.fold = true
+        'c' => g.count = true
+        'n' => g.newest = true
+        'o' => g.oldest = true
+        'l' => { if sends { return false }; g.names = true }
+        'a' => { if sends { return false }; g.lines = true }
+        'v' => { if sends { return false }; g.not = true }
+        'e' => { if !sends { return false }; g.echo = true }
+        _ => return false
+    }
+    true
+}
+
+priv fn Grep.value(mut g: Grep, b: u8, v: std.bytes.Bytes, sends: bool, mut users: Names, mut groups: Names) -> bool needs { Sys } {
+    if b == 1 {
+        let .Some(n) = signal_of(v) else { return false }
+        g.signal = n
+        return true
+    }
+    if b == 'd' {
+        if sends { return false }
+        g.comma = own(v)
+        return true
+    }
+    let ids: Vec<u64> = []
+    let from: u64 = 0
+    let d: [u8] = v.view_of()
+    for k in 0..d.len() + 1 {
+        if k < d.len() && d[k] != ',' { continue }
+        let item = d[from..k]
+        from = k + 1
+        if item.len() == 0 { return false }
+        if b == 'r' {
+            if item.len() != 1 { return false }
+            g.states.push_byte(item[0])
+            continue
+        }
+        let n = given_u64(item)
+        if n is .None {
+            let id: Option<u32> = if b is 'u' | 'U' { users.number(item) } else if b == 'G' { groups.number(item) } else { .None }
+            let .Some(x) = id else { return false }
+            ids.push(x.to_u64())
+            continue
+        }
+        let x = n ?? 0
+        if x > 4294967294 { return false }
+        // Group and session 0 mean this program's own.
+        if x == 0 && b == 'g' { x = Sys.sys_getpgid(0).to_u64() }
+        if x == 0 && b == 's' { x = Sys.sys_getsid(0).to_u64() }
+        ids.push(x)
+    }
+    if b == 'r' { return true }
+    let by: Pick = match b {
+        'P' => .Ppid
+        'u' => .Euid
+        'U' => .Ruid
+        'G' => .Rgid
+        'g' => .Pgrp
+        _ => .Sid
+    }
+    // A second list of the same kind replaces the first in one version and adds to it in another.
+    for l in g.lists { if l.by == by { return false } }
+    g.lists.push(Chosen { by, ids: move ids, names: [] })
+    true
+}

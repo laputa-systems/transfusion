@@ -1,0 +1,509 @@
+/// `lsof` for files of every kind: of some processes, by name, or by descriptor.
+namespace bproc
+
+/// What sockets are, looked up once the first one turns up.
+struct Nets { known: bool, socks: Vec<Sock>, by_inode: Map<u64, u64>, unix: std.bytes.Bytes, unix_at: Map<u64, (u64, u64)>, hosts: std.bytes.Bytes, services: std.bytes.Bytes }
+
+/// A file to look for.
+@derive(Copy)
+struct Sought { dev: u64, ino: u64, found: bool }
+
+/// A lock that a process holds: `W` or `w` for writing on all or part of a file, `R` or `r` for reading.
+@derive(Copy)
+struct Held { pid: u64, major: u64, minor: u64, ino: u64, mark: u8 }
+
+/// Everything that a walk through the processes needs. `held` are the locks of the process it is at.
+struct Walk { dir: ProcDir, nets: Nets, locks: Vec<Held>, held: Vec<Held>, sought: Vec<Sought>, some_fd: bool, why: str }
+
+pub fn Lsof.general(mut a: Lsof, mut c: Ctx, some_fd: bool, mut logins: Names) -> bool needs { Sys, Kids, Mounts } {
+    let w = Walk {
+        dir: ProcDir.open(), locks: [], held: [], sought: [], some_fd, why: "",
+        nets: Nets { known: false, socks: [], by_inode: Map.new(), unix: std.bytes.Bytes.new(), unix_at: Map.new(), hosts: std.bytes.Bytes.new(), services: std.bytes.Bytes.new() },
+    }
+    if !w.dir.alive() { return c.pass(b"/proc can't be read") }
+    let complaints = std.bytes.Bytes.new()
+    for name in a.named {
+        if !tidy(name) { return c.pass(b"a path that isn't written out") }
+        let real = real_path(name)
+        let st = std.sys.zero_stat()
+        if Sys.sys_statat(AT_CWD, c_path(real), mut st, 0) != 0 {
+            let e = errno()
+            if plain_end(name, 0, name.len()) < name.len() { return c.pass(b"unusual characters in a name") }
+            complaints.push_str("lsof: status error on ")
+            complaints.push_bytes(name)
+            complaints.push_str(": ")
+            complaints.push_str(reason(e))
+            complaints.push_byte('\n')
+            continue
+        }
+        let kind = std.sys.stat_mode(st).to_u32() & 0xf000
+        // A disk or a folder it is mounted on stand for everything on it, a socket for its address.
+        if kind == 0x6000 || kind == 0xc000 { return c.pass(b"a disk or a socket by its name") }
+        if kind == 0x4000 {
+            let .Some(all) = mounted() else { return c.pass(b"the mount table can't be read") }
+            for m in all { if same(m.to, real) { return c.pass(b"a whole file system") } }
+        }
+        w.sought.push(Sought { dev: std.sys.stat_dev(st), ino: std.sys.stat_ino(st), found: false })
+    }
+    let list = std.bytes.Bytes.new()
+    let _ = w.dir.whole(b"locks\0", mut list)
+    w.locks = held_in(list)
+
+    let text = std.bytes.Bytes.with_capacity(16384)
+    let files: Vec<Open> = []
+    let owners: Vec<Owner> = []
+    let q = no_proc()
+    if a.named.len() == 0 || w.sought.len() > 0 {
+        for pid in (if a.pids.len() > 0 { a.sorted_pids() } else { w.dir.pids() }) {
+            let had = text.len()
+            let first = files.len()
+            // A thread has a folder of its own, but only processes are listed.
+            let need = NEED_COMM | NEED_OWNER | (if a.pids.len() > 0 { NEED_STATUS } else { 0 })
+            let read = w.dir.load(pid, 0, need, mut text, mut q)
+            if w.dir.starved { return c.pass(b"too many open files") }
+            if !read || q.tgid != pid { text.truncate(had); continue }
+            if !a.fits(w.dir, q, text) { text.truncate(had); continue }
+            let name = q.comm
+            let .Some(end) = name_end(text, name) else { return c.pass(b"a name with odd brackets") }
+            w.process(mut a, pid, owners.len(), mut text, mut files)
+            if w.dir.starved { return c.pass(b"too many open files") }
+            if w.why.len() > 0 { return c.pass(w.why) }
+            if files.len() == first { text.truncate(had); continue }
+            owners.push(Owner { pid, uid: q.euid, name: (name.0, end) })
+        }
+    }
+    // Beside `-d`, a file counts as found when anybody has it open in any way.
+    if some_fd { for x in w.sought { if !x.found { return c.pass(b"a file that isn't open as `-d` asks") } } }
+    if a.mixed() && !a.all_found() { return c.pass(b"conditions on processes that nobody meets together") }
+    if !a.show(mut c, mut files, mut owners, mut text, mut logins) { return false }
+    if complaints.len() > 0 {
+        // Said before the list, whose lines are still waiting.
+        let list = std.mem.take(mut c.out)
+        c.err(complaints)
+        c.out = move list
+    }
+    // Without any condition on processes there has to be a line at all.
+    c.status = if complaints.len() == 0 { 0 } else { 1 }
+    for x in w.sought { if !x.found { c.status = 1 } }
+    if !a.all_found() { c.status = 1 }
+    true
+}
+
+/// Whether a path is whole and has no `.`, `..` or empty part. The original prints others as given.
+priv fn tidy(d: [u8]) -> bool {
+    if d.len() == 0 || d[0] != '/' { return false }
+    if d.len() == 1 { return true }
+    for bad in ["//", "/./", "/../"] { if std.bytes.find(d, 0, d.len(), bad) < d.len() { return false } }
+    d[d.len() - 1] != '/' && !std.bytes.ends_with(d, b"/.") && !std.bytes.ends_with(d, b"/..")
+}
+
+/// Whether `st` is one of the files looked for, or none is.
+priv fn Walk.wants(mut w: Walk, st: std.sys.CStat) -> bool {
+    if w.sought.len() == 0 { return true }
+    let hit = false
+    for k in 0..w.sought.len() {
+        if w.sought[k].ino == std.sys.stat_ino(st) && w.sought[k].dev == std.sys.stat_dev(st) { w.sought[k].found = true; hit = true }
+    }
+    hit
+}
+
+priv fn push_device(mut text: std.bytes.Bytes, dev: u64) -> (u64, u64) {
+    let at = text.len()
+    text.push_u64(dev >> 8 & 0xfff | dev >> 32 & 0xfffff000)
+    text.push_byte(',')
+    text.push_u64(dev & 0xff | dev >> 12 & 0xffffff00)
+    (at, text.len())
+}
+
+priv fn push_number(mut text: std.bytes.Bytes, n: u64) -> (u64, u64) {
+    let at = text.len()
+    text.push_u64(n)
+    (at, text.len())
+}
+
+/// The files of one process, in the order of the original: folders, program, mapped files, descriptors.
+priv fn Walk.process(mut w: Walk, mut a: Lsof, pid: u64, owner: u64, mut text: std.bytes.Bytes, mut files: Vec<Open>) needs { Sys } {
+    let search = w.sought.len() > 0
+    w.held.clear()
+    for k in 0..w.locks.len() { if w.locks[k].pid == pid { w.held.push(w.locks[k]) } }
+    let exe = std.sys.zero_stat()
+    let has_exe = false
+    let link: [u8; 4096] = [0; 4096]
+    for k in 0..3 {
+        // The program is needed for the maps too, where it doesn't appear again.
+        let shown = !w.some_fd || a.places[k]
+        if !shown && !(k == 2 && a.maps) { continue }
+        w.dir.at(pid, match k { 0 => "/cwd\0", 1 => "/root\0", _ => "/exe\0" })
+        let n = Sys.sys_readlinkat(w.dir.fd, w.dir.path, mut link)
+        if n <= 0 {
+            let e = errno()
+            // Whoever is dead has none of them, and the kernel's own no program.
+            if e is 2 | 3 && k == 2 && !search && shown && pid_lives(w.dir, pid) {
+                let o = no_file(owner)
+                o.fd = noted(mut text, b"txt")
+                o.kind = noted(mut text, b"unknown")
+                let at = text.len()
+                text.push_str("/proc/")
+                text.push_u64(pid)
+                text.push_str("/exe")
+                o.name = (at, text.len())
+                files.push(o)
+            } else if !(e is 2 | 3) && !search { w.why = "a process that may not be looked at"; return }
+            continue
+        }
+        let st = std.sys.zero_stat()
+        if Sys.sys_statat(w.dir.fd, w.dir.path, mut st, 0) != 0 {
+            if !search { w.why = "a process that may not be looked at"; return }
+            continue
+        }
+        if k == 2 { exe = st; has_exe = true }
+        if !shown || !w.wants(st) { continue }
+        let o = no_file(owner)
+        o.fd = noted(mut text, match k { 0 => "cwd", 1 => "rtd", _ => "txt" })
+        o.lock = w.lock_of(std.sys.stat_dev(st), std.sys.stat_ino(st))
+        o.kind = noted(mut text, if k < 2 { "DIR" } else { "REG" })
+        o.device = push_device(mut text, std.sys.stat_dev(st))
+        o.size = push_number(mut text, std.sys.stat_size(st).to_u64())
+        o.node = push_number(mut text, std.sys.stat_ino(st))
+        o.name = noted(mut text, link[0..n.to_u64()])
+        files.push(o)
+    }
+    if !w.some_fd || a.maps { w.mapped(pid, owner, has_exe, exe, mut text, mut files) }
+    if w.why.len() > 0 { return }
+    if w.some_fd && a.numbers.len() == 0 { return }
+    w.dir.at(pid, b"/fd\0")
+    let dir = Sys.sys_openat(w.dir.fd, w.dir.path, O_DIR, 0)
+    if dir < 0 {
+        w.dir.failed()
+        if !search && !(errno() is 2 | 3) { w.why = "a process that may not be looked at" }
+        return
+    }
+    let list = std.bytes.Bytes.new()
+    let fds: Vec<u64> = []
+    numbers_in(dir, mut list, mut fds)
+    for fd in fds {
+        if w.some_fd {
+            let hit = false
+            for r in a.numbers { if fd >= r.0 && fd <= r.1 { hit = true } }
+            if !hit { continue }
+        }
+        w.descriptor(mut a, pid, dir, fd, owner, mut text, mut files)
+        if w.why.len() > 0 { break }
+        if a.terse && files.len() > 0 && files[files.len() - 1].proc == owner && !search { break }
+    }
+    let _ = Sys.sys_close(dir)
+}
+
+/// Whether the process is there and no zombie: a zombie has no root folder.
+pub fn pid_lives(dir: ProcDir, pid: u64) -> bool needs { Sys } {
+    let p = std.bytes.Bytes.new()
+    p.push_u64(pid)
+    p.push_str("/root\0")
+    let link: [u8; 64] = [0; 64]
+    Sys.sys_readlinkat(dir.fd, p, mut link) > 0
+}
+
+/// The files in the memory of a process, each once.
+priv fn Walk.mapped(mut w: Walk, pid: u64, owner: u64, has_exe: bool, exe: std.sys.CStat, mut text: std.bytes.Bytes, mut files: Vec<Open>) needs { Sys } {
+    let search = w.sought.len() > 0
+    w.dir.at(pid, b"/maps\0")
+    let code = w.dir.here()
+    if code != 0 { if !search && !(code is 2 | 3) { w.why = "a process that may not be looked at" }; return }
+    let maps = std.mem.take(mut w.dir.buf)
+    let d: [u8] = maps.view_of()
+    let seen: Vec<(u64, u64)> = []
+    if has_exe { seen.push((std.sys.stat_dev(exe), std.sys.stat_ino(exe))) }
+    let last: (u64, u64) = (0, 0)
+    let at: u64 = 0
+    while at < d.len() {
+        let end = std.bytes.find_byte(d, at, d.len(), '\n')
+        // RANGE RIGHTS OFFSET DEVICE NUMBER PATH
+        let k = at
+        let disk: u64 = 0
+        for n in 0..4 { if n == 3 { disk = k }; k = std.bytes.find_byte(d, k, end, ' ') + 1; if k > end { k = end } }
+        let colon = std.bytes.find_byte(d, disk, end, ':')
+        let major = hex_of(d[disk..colon])
+        let minor = hex_of(d[colon + 1..std.bytes.find_byte(d, colon, end, ' ')])
+        at = end + 1
+        let ino = take_u64(d, mut k)
+        while k < end && d[k] == ' ' { k += 1 }
+        if ino == 0 || k >= end { continue }
+        let path = d[k..end]
+        if last.1 > last.0 && same(path, d[last.0..last.1]) { continue }
+        last = (k, end)
+        if search {
+            let hit = false
+            for s in w.sought { if s.ino == ino { hit = true } }
+            if !hit { continue }
+        }
+        let st = std.sys.zero_stat()
+        if path[0] != '/' || Sys.sys_statat(AT_CWD, c_path(path), mut st, 0) != 0 || std.sys.stat_ino(st) != ino {
+            // Deleted, in another mount space, or no file at all.
+            w.why = "a mapped file that isn't at its place"
+            return
+        }
+        // Another device means another file, however alike path and number are: the process has mounts of its
+        // own, or something was mounted over the file since. Some file systems also give their files another
+        // device here than in `maps`. Which of these it is, only the original decides.
+        let dev = std.sys.stat_dev(st)
+        if (dev >> 8 & 0xfff | dev >> 32 & 0xfffff000) != major || (dev & 0xff | dev >> 12 & 0xffffff00) != minor { w.why = "a mapped file that may be another one"; return }
+        let id = (std.sys.stat_dev(st), ino)
+        if seen.contains(id) { continue }
+        seen.push(id)
+        if !w.wants(st) { continue }
+        let kind = std.sys.stat_mode(st).to_u32() & 0xf000
+        if kind != 0x8000 { w.why = "a mapped device"; return }
+        let o = no_file(owner)
+        o.fd = noted(mut text, b"mem")
+        o.lock = w.lock_of(dev, ino)
+        o.kind = noted(mut text, b"REG")
+        o.device = push_device(mut text, std.sys.stat_dev(st))
+        o.size = push_number(mut text, std.sys.stat_size(st).to_u64())
+        o.node = push_number(mut text, ino)
+        o.name = noted(mut text, path)
+        files.push(o)
+    }
+}
+
+/// One line of `/proc/PID/fdinfo/N`, without its name.
+priv fn Walk.info(mut w: Walk, pid: u64, fd: u64) needs { Sys } {
+    w.dir.path.clear()
+    w.dir.path.push_u64(pid)
+    w.dir.path.push_str("/fdinfo/")
+    w.dir.path.push_u64(fd)
+    w.dir.path.push_byte(0)
+    let _ = w.dir.here()
+}
+
+priv fn Walk.descriptor(mut w: Walk, mut a: Lsof, pid: u64, dir: i32, fd: u64, owner: u64, mut text: std.bytes.Bytes, mut files: Vec<Open>) needs { Sys } {
+    let path = std.bytes.Bytes.with_capacity(24)
+    path.push_u64(fd)
+    path.push_byte(0)
+    let st = std.sys.zero_stat()
+    if Sys.sys_statat(dir, path, mut st, 0) != 0 { return }
+    if !w.wants(st) { return }
+    let link: [u8; 4096] = [0; 4096]
+    let n = Sys.sys_readlinkat(dir, path, mut link)
+    if n <= 0 { return }
+    let target = link[0..n.to_u64()]
+    let me = std.sys.zero_stat()
+    if Sys.sys_statat(dir, path, mut me, 0x100) != 0 { return }
+    let rights = std.sys.stat_mode(me).to_u32() >> 6 & 6
+    let o = no_file(owner)
+    let at = text.len()
+    if fd > 9999 { text.push_byte('*'); put_zeros(mut text, fd % 1000, 3) } else { text.push_u64(fd) }
+    o.fd = (at, text.len())
+    // Neither is what O_PATH gives, and the original says `u`.
+    o.mode = if rights == 4 { 'r' } else if rights == 2 { 'w' } else { 'u' }
+    let dev = std.sys.stat_dev(st)
+    let ino = std.sys.stat_ino(st)
+    let kind = std.sys.stat_mode(st).to_u32() & 0xf000
+    if kind == 0xc000 {
+        if !w.socket(mut a, pid, fd, ino, dev, mut o, mut text, mut files) { return }
+        files.push(o)
+        return
+    }
+    // The original marks everything but sockets.
+    o.lock = w.lock_of(dev, ino)
+    o.node = push_number(mut text, ino)
+    if starts(target, b"anon_inode:") {
+        o.kind = noted(mut text, b"a_inode")
+        o.device = push_device(mut text, dev)
+        o.size = push_number(mut text, 0)
+        let name = target[11..]
+        let from = text.len()
+        if same(name, b"[eventfd]") || same(name, b"[eventpoll]") || same(name, b"[pidfd]") {
+            w.info(pid, fd)
+            let d: [u8] = w.dir.buf.view_of()
+            text.push_bytes(name[0..name.len() - 1])
+            if name[1] == 'p' { text.push_byte(':'); text.push_u64(value_of(d, b"Pid:") ?? 0) } else if same(name, b"[eventfd]") { text.push_byte(':'); text.push_u64(value_of(d, b"eventfd-id:") ?? 0) } else {
+                let k: u64 = 0
+                let watched: Vec<u64> = []
+                while k < d.len() {
+                    let end = std.bytes.find_byte(d, k, d.len(), '\n')
+                    if starts(d[k..end], b"tfd:") { watched.push(value_of(d[k..end], b"tfd:") ?? 0) }
+                    k = end + 1
+                }
+                // It has room for 32, and says so from there on.
+                let more = watched.len() >= 32
+                if more { watched.truncate(32) }
+                watched.sort()
+                for i in 0..watched.len() { text.push_byte(if i == 0 { ':' } else { ',' }); text.push_u64(watched[i]) }
+                if more { text.push_str("...") }
+            }
+            text.push_byte(']')
+        } else if same(name, b"inotify") || same(name, b"[timerfd]") { text.push_bytes(name) } else { w.why = "a rare kind of descriptor"; return }
+        o.name = (from, text.len())
+        files.push(o)
+        return
+    }
+    match kind {
+        0x8000 | 0x4000 => {
+            o.kind = noted(mut text, if kind == 0x8000 { "REG" } else { "DIR" })
+            o.device = push_device(mut text, dev)
+            o.size = push_number(mut text, std.sys.stat_size(st).to_u64())
+        }
+        0x2000 | 0x1000 => {
+            o.kind = noted(mut text, if kind == 0x2000 { "CHR" } else { "FIFO" })
+            o.device = push_device(mut text, if kind == 0x2000 { std.sys.stat_rdev(st) } else { dev })
+            w.info(pid, fd)
+            let pos = value_of(w.dir.buf, b"pos:") ?? 0
+            let from = text.len()
+            if pos < 100000000 { text.push_str("0t"); text.push_u64(pos) } else { text.push_str("0x"); put_hex(mut text, pos, 1) }
+            o.size = (from, text.len())
+        }
+        _ => { w.why = "a rare kind of descriptor"; return }
+    }
+    o.name = noted(mut text, if starts(target, b"pipe:[") { b"pipe"[..] } else if target[0] != '/' && std.bytes.find(target, 0, target.len(), b":[") < target.len() { target[0..std.bytes.find(target, 0, target.len(), b":[")] } else { target })
+    files.push(o)
+}
+
+/// The locks in `/proc/locks` that somebody holds.
+priv fn held_in(list: std.bytes.Bytes) -> Vec<Held> {
+    let d: [u8] = list.view_of()
+    let all: Vec<Held> = []
+    let at: u64 = 0
+    while at < d.len() {
+        // NUMBER: [->] KIND STATE RIGHT PROCESS MAJOR:MINOR:FILE FROM TO
+        let end = std.bytes.find_byte(d, at, d.len(), '\n')
+        let words: [(u64, u64); 8] = [(0, 0), (0, 0), (0, 0), (0, 0), (0, 0), (0, 0), (0, 0), (0, 0)]
+        let k = at
+        let n: u64 = 0
+        while k < end && n < 8 {
+            while k < end && d[k] == ' ' { k += 1 }
+            let e = std.bytes.find_byte(d, k, end, ' ')
+            words[n] = (k, e)
+            n += 1
+            k = e
+        }
+        at = end + 1
+        // An arrow stands before whoever only waits.
+        if n < 8 || same(d[words[1].0..words[1].1], b"->") { continue }
+        let .Some(pid) = all_u64(d[words[4].0..words[4].1]) else { continue }
+        let file = words[5]
+        let one = std.bytes.find_byte(d, file.0, file.1, ':')
+        if one >= file.1 { continue }
+        let two = std.bytes.find_byte(d, one + 1, file.1, ':')
+        if two >= file.1 { continue }
+        // It may have all twenty digits.
+        let from = two + 1
+        let ino = take_u64(d, mut from)
+        let whole = same(d[words[6].0..words[7].1], b"0 EOF")
+        let write = same(d[words[3].0..words[3].1], b"WRITE")
+        // A lease that is being taken back is for neither.
+        if !write && !same(d[words[3].0..words[3].1], b"READ") { continue }
+        all.push(Held { pid, major: hex_of(d[file.0..one]), minor: hex_of(d[one + 1..two]), ino, mark: if write { if whole { 'W' } else { 'w' } } else if whole { 'R' } else { 'r' } })
+    }
+    all
+}
+
+/// The mark of a file for the process at hand. With locks of several kinds, the original shows the kind that
+/// turns up last in the list, and one that it has seen already doesn't count again.
+priv fn Walk.lock_of(w: Walk, dev: u64, ino: u64) -> u8 {
+    let mark: u8 = ' '
+    let seen: u32 = 0
+    for h in w.held {
+        if h.ino != ino || h.major != (dev >> 8 & 0xfff | dev >> 32 & 0xfffff000) || h.minor != (dev & 0xff | dev >> 12 & 0xffffff00) { continue }
+        let bit: u32 = match h.mark { 'W' => 1, 'w' => 2, 'R' => 4, _ => 8 }
+        if seen & bit == 0 { mark = h.mark }
+        seen = seen | bit
+    }
+    mark
+}
+
+/// Fills in what a socket is. `false` when the line is there already, or `w.why` says why not.
+priv fn Walk.socket(mut w: Walk, mut a: Lsof, pid: u64, fd: u64, ino: u64, dev: u64, mut o: Open, mut text: std.bytes.Bytes, mut files: Vec<Open>) -> bool needs { Sys } {
+    if !w.nets.known {
+        w.nets.known = true
+        a.addresses.push(Address { v4: true, v6: true, tcp: true, udp: true, ip: .None, ports: [], found: false })
+        let why = a.sockets(mut w.nets.socks)
+        a.addresses.clear()
+        if why.len() > 0 { w.why = why; return false }
+        for k in 0..w.nets.socks.len() { w.nets.by_inode.insert(w.nets.socks[k].inode.to_u64(), k) }
+        if !a.terse && !a.numeric_hosts { let _ = slurp(AT_CWD, b"/etc/hosts\0", mut w.nets.hosts) }
+        if !a.terse && !a.numeric_ports { let _ = slurp(AT_CWD, b"/etc/services\0", mut w.nets.services) }
+        let _ = w.dir.whole(b"net/unix\0", mut w.nets.unix)
+        let d: [u8] = w.nets.unix.view_of()
+        let at = std.bytes.find_byte(d, 0, d.len(), '\n') + 1
+        while at < d.len() {
+            let end = std.bytes.find_byte(d, at, d.len(), '\n')
+            let k = at
+            for _n in 0..6 {
+                k = std.bytes.find_byte(d, k, end, ' ')
+                while k < end && d[k] == ' ' { k += 1 }
+            }
+            let n = take_u64(d, mut k)
+            w.nets.unix_at.insert(n, (at, end))
+            at = end + 1
+        }
+    }
+    if w.nets.by_inode.get_cloned(ino) is .Some(k) {
+        if !a.note(w.nets.socks[k], o.proc, fd, w.nets.hosts, w.nets.services, mut text, mut files) { w.why = "names of hosts" }
+        return false
+    }
+    o.size = noted(mut text, b"0t0")
+    o.node = push_number(mut text, ino)
+    if w.nets.unix_at.get_cloned(ino) is .Some(line) {
+        // ADDRESS: USES PROTOCOL FLAGS TYPE STATE NUMBER [PATH]
+        let d: [u8] = w.nets.unix.view_of()
+        let words: [(u64, u64); 8] = [(0, 0), (0, 0), (0, 0), (0, 0), (0, 0), (0, 0), (0, 0), (0, 0)]
+        let k = line.0
+        let n: u64 = 0
+        while k < line.1 && n < 8 {
+            while k < line.1 && d[k] == ' ' { k += 1 }
+            let e = std.bytes.find_byte(d, k, line.1, ' ')
+            words[n] = (k, e)
+            n += 1
+            k = e
+        }
+        o.kind = noted(mut text, b"unix")
+        let at = text.len()
+        text.push_str("0x")
+        text.push_bytes(d[words[0].0..words[0].1 - 1])
+        o.device = (at, text.len())
+        let from = text.len()
+        if words[7].1 > words[7].0 { text.push_bytes(d[words[7].0..words[7].1]); text.push_byte(' ') }
+        text.push_str("type=")
+        text.push_str(match hex_of(d[words[4].0..words[4].1]) { 1 => "STREAM", 2 => "DGRAM", 5 => "SEQPACKET", _ => "?" })
+        o.name = (from, text.len())
+        let listens = hex_of(d[words[3].0..words[3].1]) & 0x10000 != 0
+        o.note = noted(mut text, if listens { " (LISTEN)" } else { match hex_of(d[words[5].0..words[5].1]) { 1 => " (UNCONNECTED)", 2 => " (CONNECTING)", 3 => " (CONNECTED)", 4 => " (DISCONNECTING)", _ => "" } })
+        return true
+    }
+    // The kernel names the protocol of any other socket.
+    let p = std.bytes.Bytes.new()
+    p.push_str("/proc/")
+    p.push_u64(pid)
+    p.push_str("/fd/")
+    p.push_u64(fd)
+    p.push_byte(0)
+    let name: [u8; 64] = [0; 64]
+    let n = Sys.sys_getxattr(p, b"system.sockprotoname\0", mut name)
+    if n < 2 { w.why = "a rare kind of socket"; return false }
+    let proto = name[0..n.to_u64() - 1]
+    if same(proto, b"RAW") || same(proto, b"RAWv6") || same(proto, b"PACKET") || same(proto, b"PING") || same(proto, b"PINGv6") || starts(proto, b"SCTP") { w.why = "a rare kind of socket"; return false }
+    if same(proto, b"NETLINK") {
+        // One with an address is listed by the kernel, and the original says what it listens to.
+        let list = std.bytes.Bytes.new()
+        if w.dir.whole(b"net/netlink\0", mut list) != 0 { w.why = "/proc/net/netlink can't be read"; return false }
+        let d: [u8] = list.view_of()
+        let at: u64 = 0
+        while at < d.len() {
+            // Its number is the last word. Blanks follow it only when it is short.
+            let end = std.bytes.find_byte(d, at, d.len(), '\n')
+            let e = end
+            while e > at && d[e - 1] == ' ' { e -= 1 }
+            let k = e
+            while k > at && is_digit(d[k - 1]) { k -= 1 }
+            if all_u64(d[k..e]) is .Some(n) && n == ino { w.why = "a netlink socket with an address"; return false }
+            at = end + 1
+        }
+    }
+    o.kind = noted(mut text, b"sock")
+    o.device = push_device(mut text, dev)
+    let from = text.len()
+    text.push_str("protocol: ")
+    text.push_bytes(proto)
+    o.name = (from, text.len())
+    true
+}

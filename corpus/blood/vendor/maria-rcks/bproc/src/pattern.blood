@@ -1,0 +1,347 @@
+/// Extended regular expressions, as far as they mean the same to everybody.
+///
+/// Whatever has an unusual reading, such as a repeat of nothing or a letter behind a backslash, is
+/// refused, and then the original has to answer: a pattern may never match more here than there.
+namespace bproc
+
+@derive(Copy)
+enum Step {
+    Char { u: u32 }
+    Any
+    Set { at: u64 }
+    /// Goes on at `a` and at `b`.
+    Fork { a: u64, b: u64 }
+    Begin
+    End
+    Done
+}
+
+/// Ranges of characters, `not` for all others.
+struct CharSet { from: Vec<u32>, to: Vec<u32>, not: bool }
+
+pub struct Pattern { steps: Vec<Step>, sets: Vec<CharSet>, plain: Option<std.bytes.Bytes>, fold: bool, named: bool, now: Vec<u64>, next: Vec<u64>, seen: Vec<u64>, round: u64 }
+
+pub fn Pattern.empty() -> Pattern { Pattern { steps: [], sets: [], plain: .None, fold: false, named: false, now: [], next: [], seen: [], round: 0 } }
+
+struct Reading { chars: Vec<u32>, at: u64, depth: u64 }
+
+/// Whether only the C library knows what this pattern makes of a line with characters past ASCII: which
+/// of them are spaces or letters, and which are the same but for their case (`k` and the Kelvin sign).
+pub fn Pattern.unsure(p: Pattern, line: [u8]) -> bool {
+    if !p.named && !p.fold { return false }
+    for b in line { if b > 127 { return true } }
+    false
+}
+
+priv fn is_word(b: u8) -> bool { (b >= '0' && b <= '9') || (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') }
+
+/// Whether `d` is one of the few forms that `pkill` answers itself: letters, digits, `-`, `_`, `/`, a blank and
+/// `.`, each alone or with one `*` behind it, `^` at the beginning, `$` at the end, and brackets with nothing but letters, digits and
+/// ranges of them. A pattern that is read in another way than the original's sends signals to the wrong
+/// processes, so everything else is the original's, also what looks harmless.
+pub fn is_plain_form(d: [u8]) -> bool {
+    let at: u64 = 0
+    let end = d.len()
+    if end > 0 && d[0] == '^' { at = 1 }
+    if end > at && d[end - 1] == '$' { end -= 1 }
+    if at == end { return false }
+    while at < end {
+        if d[at] == '[' {
+            at += 1
+            if at < end && d[at] == '^' { at += 1 }
+            let items: u64 = 0
+            while at < end && d[at] != ']' {
+                if !is_word(d[at]) { return false }
+                if at + 1 < end && d[at + 1] == '-' {
+                    if at + 2 >= end || !is_word(d[at + 2]) || !one_kind(d[at].to_u32(), d[at + 2].to_u32()) { return false }
+                    at += 2
+                }
+                at += 1
+                items += 1
+            }
+            if at >= end || items == 0 { return false }
+        } else if !is_word(d[at]) && !(d[at] is '.' | '-' | '_' | '/' | ' ') { return false }
+        at += 1
+        if at < end && d[at] == '*' { at += 1 }
+    }
+    true
+}
+
+/// Whether `a-b` is a range within the digits or one case of letters. Others follow the locale's order, and one
+/// that runs backwards is an error.
+priv fn one_kind(a: u32, b: u32) -> bool { a <= b && ((a >= '0' && b <= '9') || (a >= 'a' && b <= 'z') || (a >= 'A' && b <= 'Z')) }
+
+/// Compiles `text`. `fold` ignores case, `whole` asks for a match of the whole line.
+pub fn Pattern.new(text: [u8], utf8: bool, fold: bool, whole: bool) -> Option<Pattern> {
+    let p = Pattern.empty()
+    p.fold = fold
+    let plain = true
+    let high = false
+    for b in text {
+        if b < 32 || b == 127 { return .None }
+        if b > 127 { high = true }
+        if std.bytes.find_byte(b"\\.[]{}()*+?^$|", 0, 14, b) < 14 { plain = false }
+    }
+    if high && fold { return .None }
+    if text.len() > 2000 { return .None }
+    if plain && !fold && !whole { p.plain = .Some(own(text)); return .Some(p) }
+    let r = Reading { chars: [], at: 0, depth: 0 }
+    let at: u64 = 0
+    while at < text.len() {
+        let u: u32 = text[at].to_u32()
+        let n: u64 = if utf8 { char_at(text, at, mut u) } else { 1 }
+        if n == 0 { return .None }
+        r.chars.push(u)
+        at += n
+    }
+    if whole { p.steps.push(.Begin) }
+    if !p.choice(mut r) || r.at != r.chars.len() { return .None }
+    if whole { p.steps.push(.End) }
+    p.steps.push(.Done)
+    p.seen = [0 for _k in 0..p.steps.len()]
+    .Some(p)
+}
+
+/// `a|b|c`. Nothing on either side of a bar is refused.
+priv fn Pattern.choice(mut p: Pattern, mut r: Reading) -> bool {
+    let start = p.steps.len()
+    if !p.row(mut r) { return false }
+    let ends: Vec<u64> = []
+    while r.at < r.chars.len() && r.chars[r.at] == '|' {
+        r.at += 1
+        // The first branch moves one place on, behind a fork.
+        p.insert(start, .Fork { a: start + 1, b: 0 })
+        ends.push(p.steps.len())
+        p.steps.push(.Fork { a: 0, b: 0 })
+        p.steps[start] = .Fork { a: start + 1, b: p.steps.len() }
+        start = p.steps.len()
+        if !p.row(mut r) { return false }
+    }
+    let here = p.steps.len()
+    for e in ends { p.steps[e] = .Fork { a: here, b: here } }
+    p.steps.len() < 3000
+}
+
+/// Puts a step in at `at`. The steps behind it move on, with the places they name. Whoever leads to
+/// `at` from before leads to the new step.
+priv fn Pattern.insert(mut p: Pattern, at: u64, s: Step) {
+    p.steps.push(.Done)
+    let k = p.steps.len() - 1
+    while k > at {
+        p.steps[k] = p.steps[k - 1]
+        k -= 1
+    }
+    for i in 0..p.steps.len() {
+        if p.steps[i] is .Fork { a, b } {
+            let least = if i > at { at } else { at + 1 }
+            p.steps[i] = .Fork { a: if a >= least { a + 1 } else { a }, b: if b >= least { b + 1 } else { b } }
+        }
+    }
+    p.steps[at] = s
+}
+
+priv fn Pattern.row(mut p: Pattern, mut r: Reading) -> bool {
+    let first = true
+    while r.at < r.chars.len() {
+        let c = r.chars[r.at]
+        if c == '|' { return !first }
+        if c == ')' { return !first && r.depth > 0 }
+        let start = p.steps.len()
+        r.at += 1
+        if c == '^' {
+            if !first { return false }
+            p.steps.push(.Begin)
+            first = false
+            // A repeat of the edge, and nothing but the edge before a bar, are left to the original.
+            if r.at < r.chars.len() && r.chars[r.at] is '*' | '+' | '?' | '{' | '^' { return false }
+            continue
+        }
+        first = false
+        if c == '$' {
+            if r.at < r.chars.len() && r.chars[r.at] != '|' && r.chars[r.at] != ')' { return false }
+            p.steps.push(.End)
+            continue
+        }
+        if c is '*' | '+' | '?' | '{' { return false }
+        if c == '(' {
+            r.depth += 1
+            if !p.choice(mut r) || r.at >= r.chars.len() || r.chars[r.at] != ')' { return false }
+            r.at += 1
+            r.depth -= 1
+        } else if c == '.' { p.steps.push(.Any) } else if c == '[' { if !p.bracket(mut r) { return false } } else if c == '\\' {
+            if r.at >= r.chars.len() { return false }
+            let e = r.chars[r.at]
+            r.at += 1
+            let sign = e > 32 && e < 127 && !(e >= '0' && e <= '9') && !(e >= 'a' && e <= 'z') && !(e >= 'A' && e <= 'Z')
+            // GNU gives `\<`, `\>`, `\`` and `\'` a meaning of their own.
+            if !sign || e is '<' | '>' | '`' | '\'' { return false }
+            p.steps.push(.Char(e))
+        } else { p.steps.push(.Char(c)) }
+        if r.at < r.chars.len() && r.chars[r.at] is '*' | '+' | '?' | '{' {
+            if !p.repeat(mut r, start) { return false }
+            if r.at < r.chars.len() && r.chars[r.at] is '*' | '+' | '?' | '{' { return false }
+        }
+    }
+    !first
+}
+
+priv fn Pattern.repeat(mut p: Pattern, mut r: Reading, start: u64) -> bool {
+    // The original loses track of an edge inside something repeated.
+    for k in start..p.steps.len() { if p.steps[k] is .Begin | .End { return false } }
+    let c = r.chars[r.at]
+    r.at += 1
+    if c == '*' || c == '?' {
+        p.insert(start, .Fork { a: 0, b: 0 })
+        if c == '*' { p.steps.push(.Fork { a: start, b: start }) }
+        p.steps[start] = .Fork { a: start + 1, b: p.steps.len() }
+        return true
+    }
+    if c == '+' {
+        p.steps.push(.Fork { a: start, b: p.steps.len() + 1 })
+        return true
+    }
+    // `{n}`, `{n,}` and `{n,m}` as so many copies.
+    let least = r.number()
+    let most = least
+    if r.at < r.chars.len() && r.chars[r.at] == ',' {
+        r.at += 1
+        most = if r.at < r.chars.len() && r.chars[r.at] == '}' { .Some(999) } else { r.number() }
+    }
+    if r.at >= r.chars.len() || r.chars[r.at] != '}' { return false }
+    r.at += 1
+    let .Some(lo) = least else { return false }
+    let .Some(hi) = most else { return false }
+    let open = hi == 999
+    if lo == 0 || lo > 250 || (!open && (hi < lo || hi > 250)) { return false }
+    let size = p.steps.len() - start
+    if size * (if open { lo + 1 } else { hi }) > 2500 { return false }
+    for k in 1..(if open { lo + 1 } else { hi }) {
+        let at = p.steps.len()
+        let maybe = k >= lo
+        let skip = at
+        if maybe { p.steps.push(.Done) }
+        let to = p.steps.len()
+        for i in 0..size {
+            let s = p.steps[start + i]
+            p.steps.push(if s is .Fork { a, b } { Step.Fork { a: a - start + to, b: b - start + to } } else { s })
+        }
+        if maybe {
+            if open { p.steps.push(.Fork { a: skip, b: skip }) }
+            p.steps[skip] = .Fork { a: skip + 1, b: p.steps.len() }
+        }
+    }
+    true
+}
+
+priv fn Reading.number(mut r: Reading) -> Option<u64> {
+    let v: u64 = 0
+    let any = false
+    while r.at < r.chars.len() && r.chars[r.at] >= '0' && r.chars[r.at] <= '9' {
+        v = v * 10 + (r.chars[r.at] - '0').to_u64()
+        if v > 900 { return .None }
+        any = true
+        r.at += 1
+    }
+    if any { .Some(v) } else { .None }
+}
+
+/// `[a-z_]`, `[^/]` and `[[:digit:]]`.
+priv fn Pattern.bracket(mut p: Pattern, mut r: Reading) -> bool {
+    let s = CharSet { from: [], to: [], not: false }
+    if r.at < r.chars.len() && r.chars[r.at] == '^' { s.not = true; r.at += 1 }
+    let first = true
+    loop {
+        if r.at >= r.chars.len() { return false }
+        let c = r.chars[r.at]
+        r.at += 1
+        if c == ']' && !first { break }
+        let opening = first
+        first = false
+        if c == '[' && r.at < r.chars.len() && r.chars[r.at] is ':' | '.' | '=' {
+            p.named = true
+            if r.chars[r.at] != ':' { return false }
+            let name = std.bytes.Bytes.new()
+            r.at += 1
+            while r.at < r.chars.len() && r.chars[r.at] >= 'a' && r.chars[r.at] <= 'z' { name.push_byte(r.chars[r.at].to_u8()); r.at += 1 }
+            if r.at + 1 >= r.chars.len() || r.chars[r.at] != ':' || r.chars[r.at + 1] != ']' { return false }
+            r.at += 2
+            let ranges: [u8] = if same(name, b"digit") { "09" } else if same(name, b"space") { "\t\r  " } else if same(name, b"blank") { "\t\t  " } else { "" }
+            if ranges.len() == 0 { return false }
+            for k in 0..ranges.len() / 2 { s.from.push(ranges[k * 2].to_u32()); s.to.push(ranges[k * 2 + 1].to_u32()) }
+            continue()
+        }
+        let to = c
+        // `-` stands for itself only at the very beginning or the very end. Anywhere else, as behind a range or a
+        // class, it is an error or something that only the original knows.
+        if c == '-' && !opening && (r.at >= r.chars.len() || r.chars[r.at] != ']') { return false }
+        if r.at + 1 < r.chars.len() && r.chars[r.at] == '-' && r.chars[r.at + 1] != ']' {
+            to = r.chars[r.at + 1]
+            if !one_kind(c, to) { return false }
+            r.at += 2
+        }
+        s.from.push(c)
+        s.to.push(to)
+        continue()
+    }
+    p.steps.push(.Set(p.sets.len()))
+    p.sets.push(move s)
+    true
+}
+
+priv fn other_case(u: u32) -> u32 { if u >= 'a' && u <= 'z' { u - 32 } else if u >= 'A' && u <= 'Z' { u + 32 } else { u } }
+
+priv fn CharSet.has(s: CharSet, u: u32, fold: bool) -> bool {
+    let o = if fold { other_case(u) } else { u }
+    for k in 0..s.from.len() { if (u >= s.from[k] && u <= s.to[k]) || (o >= s.from[k] && o <= s.to[k]) { return !s.not } }
+    s.not
+}
+
+/// Puts step `k` on the list, and whatever follows it without reading a character.
+priv fn Pattern.add(mut p: Pattern, k: u64, begin: bool, end: bool) -> bool {
+    let todo: Vec<u64> = [k]
+    while todo.len() > 0 {
+        let i = todo[todo.len() - 1]
+        todo.truncate(todo.len() - 1)
+        if p.seen[i] == p.round { continue }
+        p.seen[i] = p.round
+        match p.steps[i] {
+            .Fork { a, b } => { todo.push(b); todo.push(a) }
+            .Begin => if begin { todo.push(i + 1) }
+            .End => if end { todo.push(i + 1) }
+            .Done => return true
+            _ => p.next.push(i)
+        }
+    }
+    false
+}
+
+/// Whether the pattern matches somewhere in `d`.
+pub fn Pattern.matches(mut p: Pattern, d: [u8], utf8: bool) -> bool {
+    if p.plain is .Some(w) { return w.len() == 0 || std.bytes.find(d, 0, d.len(), w) < d.len() }
+    p.now.clear()
+    let at: u64 = 0
+    loop {
+        // Everything that waited for the last character has moved to `next`; a match may begin here too.
+        if at == 0 { p.next.clear(); p.round += 1 }
+        if p.add(0, at == 0, at == d.len()) { return true }
+        let t = std.mem.take(mut p.now)
+        p.now = std.mem.replace(mut p.next, move t)
+        p.next.clear()
+        if at >= d.len() { return false }
+        let u: u32 = d[at].to_u32()
+        let n: u64 = if utf8 && u > 127 { char_at(d, at, mut u) } else { 1 }
+        at += if n == 0 { 1 } else { n }
+        p.round += 1
+        for k in 0..p.now.len() {
+            let i = p.now[k]
+            let hit = match p.steps[i] {
+                .Char(c) => c == u || (p.fold && other_case(c) == u)
+                .Any => true
+                .Set(s) => p.sets[s].has(u, p.fold)
+                _ => false
+            }
+            if hit && p.add(i + 1, false, at == d.len()) { return true }
+        }
+        continue()
+    }
+}

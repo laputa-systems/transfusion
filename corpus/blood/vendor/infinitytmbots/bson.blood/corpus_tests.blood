@@ -1,0 +1,122 @@
+/// MongoDB's official BSON corpus.
+///
+/// The corpus has its own license, so it isn't part of this package. To run it, clone
+/// https://github.com/mongodb/specifications and set `MONGODB_SPECS` to the clone's path. Without
+/// that, this test does nothing.
+namespace bson.tests
+
+priv struct Tally {
+    priv valid: u64 = 0,
+    priv decode_errors: u64 = 0,
+    priv parse_errors: u64 = 0,
+    priv failures: Vec<str> = [],
+}
+
+priv fn check(mut t: Tally, name: str, what: str, ok: bool) {
+    if !ok { t.failures.push("${name}: ${what}") }
+}
+
+priv fn text_of(case: std.json.Value, key: str) -> Option<str> {
+    let v = case.get_view(key)?
+    v.as_str()
+}
+
+/// JSON with the whitespace taken out, so only the content is compared.
+priv fn compact(text: str) -> str {
+    try { std.json.Value.parse(text)?.encode() } catch { std.json.Bad { .. } => "not JSON" }
+}
+
+priv fn from_hex(text: str) -> Result<bson.Document, bson.Error> { try bson.Document.from_bytes(hex(text)) }
+
+priv fn to_hex(d: bson.Document) -> str { std.text.upper(std.enc.hex_str(d.to_bytes() ?? [])) }
+
+/// Doubles may be spelled differently (`1E+18`, `1e18`), so they are compared by value.
+priv fn same_json(got: str, want: str, doubles: bool) -> bool {
+    if compact(got) == compact(want) { return true }
+    if !doubles { return false }
+    let (.Ok(a), .Ok(b)) = (try bson.Document.from_json(got), try bson.Document.from_json(want)) else { return false }
+    a == b
+}
+
+priv fn check_valid(mut t: Tally, name: str, case: std.json.Value, doubles: bool) {
+    t.valid += 1
+    let lossy = case.get_view("lossy") is .Some(_)
+    let cb = text_of(case, "canonical_bson") ?? ""
+    let cj = text_of(case, "canonical_extjson") ?? ""
+    let .Ok(d) = from_hex(cb) else { check(mut t, name, "canonical BSON is refused", false); return }
+    if !lossy { check(mut t, name, "BSON to BSON", to_hex(d) == std.text.upper(cb)) }
+    check(mut t, name, "BSON to canonical JSON: ${d.to_canonical_json()}", same_json(d.to_canonical_json(), cj, doubles))
+    check(mut t, name, "raw validate", (try { bson.RawDocument.new(hex(cb))?.validate()? }) is .Ok(_))
+    let .Ok(from_json) = (try bson.Document.from_json(cj)) else { check(mut t, name, "canonical JSON is refused", false); return }
+    if !lossy { check(mut t, name, "canonical JSON to BSON", to_hex(from_json) == std.text.upper(cb)) }
+    check(mut t, name, "canonical JSON to itself", same_json(from_json.to_canonical_json(), cj, doubles))
+    if text_of(case, "relaxed_extjson") is .Some(rj) {
+        check(mut t, name, "BSON to relaxed JSON: ${d.to_json()}", same_json(d.to_json(), rj, doubles))
+        match (try bson.Document.from_json(rj)) {
+            .Ok(relaxed) => check(mut t, name, "relaxed JSON to itself", same_json(relaxed.to_json(), rj, doubles)),
+            .Err(_) => check(mut t, name, "relaxed JSON is refused", false),
+        }
+    }
+    if text_of(case, "degenerate_bson") is .Some(db) {
+        match (from_hex(db)) {
+            .Ok(fixed) => check(mut t, name, "degenerate BSON to BSON", to_hex(fixed) == std.text.upper(cb)),
+            .Err(_) => check(mut t, name, "degenerate BSON is refused", false),
+        }
+    }
+    if text_of(case, "degenerate_extjson") is .Some(dj) {
+        match (try bson.Document.from_json(dj)) {
+            .Ok(fixed) => {
+                check(mut t, name, "degenerate JSON to canonical JSON", same_json(fixed.to_canonical_json(), cj, doubles))
+                if !lossy { check(mut t, name, "degenerate JSON to BSON", to_hex(fixed) == std.text.upper(cb)) }
+            },
+            .Err(_) => check(mut t, name, "degenerate JSON is refused", false),
+        }
+    }
+}
+
+priv fn cases(file: std.json.Value, key: str) -> Vec<std.json.Value> {
+    let .Some(list) = file.get_view(key) else { return [] }
+    [item.to_owned() for i in 0..list.len() if list.at_view(i) is .Some(item)]
+}
+
+priv fn check_file(mut t: Tally, name: str, file: std.json.Value) {
+    let kind = text_of(file, "bson_type") ?? ""
+    for case in cases(file, "valid") {
+        check_valid(mut t, "${name} / ${text_of(case, "description") ?? ""}", case, kind == "0x01")
+    }
+    for case in cases(file, "decodeErrors") {
+        t.decode_errors += 1
+        let label = "${name} / ${text_of(case, "description") ?? ""}"
+        let bytes = hex(text_of(case, "bson") ?? "")
+        check(mut t, label, "should not decode", (try bson.Document.from_bytes(bytes)) is .Err(_))
+        check(mut t, label, "should not validate", (try { bson.RawDocument.new(bytes)?.validate()? }) is .Err(_))
+    }
+    for case in cases(file, "parseErrors") {
+        t.parse_errors += 1
+        let text = text_of(case, "string") ?? ""
+        let refused = if kind == "0x13" { (try bson.Decimal128.parse(text)) is .Err(_) } else { (try bson.Document.from_json(text)) is .Err(_) }
+        check(mut t, "${name} / ${text_of(case, "description") ?? ""}", "should not parse: ${text}", refused)
+    }
+}
+
+priv fn run_corpus(root: str) -> Tally needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let dir = "${root}/source/bson-corpus/tests"
+    let t = Tally {}
+    for entry in std.sys.Fs.list(dir)? {
+        if entry.name.ends_with(".json") {
+            check_file(mut t, entry.name, std.json.Value.parse(std.sys.Fs.read_text("${dir}/${entry.name}")?)?)
+        }
+    }
+    for line in t.failures { let _ = dbg(line.clone()) }
+    let _ = dbg("corpus: ${t.valid} valid, ${t.decode_errors} decode errors, ${t.parse_errors} parse errors")
+    t
+}
+
+test "official BSON corpus (set MONGODB_SPECS to run)" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let root = std.sys.Env.var("MONGODB_SPECS")
+        let t = if root is .Some(path) { run_corpus(path)? } else { Tally {} }
+        assert t.failures.is_empty()
+        assert root is .None || (t.valid >= 700 && t.decode_errors >= 70 && t.parse_errors >= 170)
+    }
+}
