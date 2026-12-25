@@ -1,7 +1,7 @@
 # Blood notice and license inventory
 
-Scope: pristine `upstream/blood/` snapshot of `anomalyco/blood@06a10fe07f89afd88bc2e7619cfab16b74f80ce7`
-(Git tree `daf01859ab6254bdf7c78f3d1af015a462da1a2e`). macOS arm64 campaign pass.
+Scope: pristine `upstream/blood/` snapshot of `anomalyco/blood@8b39d92952b9cbf980d6fa9e0684d8e3df0d76fe`
+(Git tree `e433279a5724ed89b2e9dec4590b3aa63919412c`). macOS arm64 campaign pass.
 Every file tracked by the pinned commit is preserved byte-for-byte; no notice text is edited,
 regenerated or stripped. Digests below are SHA-256 of the committed snapshot files.
 

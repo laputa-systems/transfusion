@@ -1,0 +1,81 @@
+Prefix: BLIB
+Next: 28
+### BLIB-11 · P2 · Move the container-job consumers to a released setup action
+
+- **Area:** setup
+- **Where:** joshuarli/github-actions-report .github/workflows/lint.yml and test.yml (bleep test.yml/lint.yml and laputa-ui-dashboard ci.yml already use the setup action at v0.15.0)
+- **Problem:** The setup action runs in container jobs since v0.13.0 (PR #91): its steps call "$GITHUB_ACTION_PATH/run" and take the cache directory and receipt from $RUNNER_TEMP, and setup.yml runs the install and cached legs in an alpine:3.24.2 container on ubuntu-26.04. bleep and laputa-ui-dashboard now use laputa-systems/buildlib/setup@v0.15.0 for their Alpine pnpm jobs. joshuarli/github-actions-report still checks out buildlib v0.9.0 in lint.yml and test.yml and runs setup/buildlib tools install instead of the action, without the tool cache or the selection receipt.
+- **Recommendation:** Replace github-actions-report's "Check out buildlib" and "Install owned tools" steps in lint.yml and test.yml with laputa-systems/buildlib/setup at a release that contains the container fix (v0.13.0 or later; bleep and laputa-ui-dashboard use v0.15.0) with tools node and lock .github/tools.lock.json, keeping the apk step for bash curl tar xz before the first checkout.
+- **Fix with:** do
+- **Effort:** S
+
+### BLIB-23 · P2 · git-build still builds curl and Git with configure and make from shell
+
+- **Area:** Build graphs
+- **Where:** git-build scripts/build-tls.sh, Dockerfile; src/buildlib/xsh/c_build.xsh
+- **Problem:** The owner approved one shared C build engine on 2026-12-22 (docs/roadmap.md, One C build engine). The module moved here from Laputa as `c_build.xsh`, and Laputa's branch `refactor/buildlib-make` consumes it; that branch needs a Buildlib release with the module before it can merge. git-build still builds curl and Git by running upstream configure and make from shell.
+- **Recommendation:** Release Buildlib with the module and move Laputa's pin to that release. Then port libcurl's build in git-build, comparing the archive's symbols, the linked git-remote-http and the existing tests with the make build, and only then Git itself. A change to the module that can alter generated commands or outputs raises its `BUILD_EPOCH`, which Laputa puts in the artifact key of every package whose recipe imports the module; `c_build_test.xsh` fails when the recorded build changes under the same epoch. `check_graph` keeps its own ordering: it reports cycles before running anything and orders by height, while the module keeps input order and runs ready work first. Accept when both repositories build through the module and the replaced code is gone. Stop and report if git-build does not get simpler.
+- **Fix with:** reference-parity
+- **Effort:** L
+
+### BLIB-26 · P2 · An interrupted step can leave a background child that ignores INT or QUIT
+
+- **Area:** Task runner, XSH runtime
+- **Where:** `execute` in `src/buildlib/xsh/task_runner.xsh`; `test_an_interrupt_stops_the_running_step_starts_no_other_and_is_reported` in `tests/xsh/tasks_test.xsh`
+- **Problem:** A shell without job control starts background commands that ignore INT and QUIT. When the runner forwards one of them, the shell exits and its child can stay: 1 to 3 of 10 interrupts on macOS arm64 with release 88bad0d5. HUP and TERM left none. The defect is in XSH's `wait_managed`; XSH branch `fix/interrupted-run-descendants` (63ed0d193) fixes it. Running the step with `spawn` and `wait` does not help and loses status 127 for a program that cannot start.
+- **Recommendation:** Pin the first XSH release with the fix, then drop `ends_group` from the test so all four signals must leave no child.
+- **Effort:** S
+
+### BLIB-17 · P3 · An archive can redirect a symlink that was already in the destination
+
+- **Area:** archive extraction, XSH safe_extract
+- **Where:** `remove_escaping` in `src/buildlib/xsh/safe_extract.xsh`, which judges only the links the archive wrote
+- **Problem:** Extracting into a non-empty destination can change where an existing link leads. With `keep -> q/..` already there and dangling, an archive that adds `q -> .` makes `keep` resolve to the destination's parent. `extract` succeeds, and every link the archive wrote is inside the destination.
+- **Recommendation:** Decide whether `extract` promises anything about existing links. Either require an empty or new destination, or judge existing links that resolve through a written one, and test the chosen rule in `safe_extract_test.xsh`.
+- **Fix with:** none
+- **Effort:** M
+
+### BLIB-21 · P3 · The task runner keeps running independent steps after a failure
+
+- **Area:** tasks
+- **Where:** `src/buildlib/xsh/task_runner.xsh`; stuff fleet/tasks.xsh lint graph (stuff #473 recorded the difference from Make)
+- **Problem:** When one step of a task graph fails, the runner still runs the remaining independent steps, where Make stops scheduling. Local lint runs take longer after a failure and print errors past the first.
+- **Recommendation:** Add a fail-fast option (default for interactive runs) that stops scheduling new steps after the first failure while letting running ones finish, with a test in `task_runner_test.xsh`.
+- **Fix with:** none
+- **Effort:** S
+
+### BLIB-22 · P3 · `vm.watch` reports only the first occurrence of a marker
+
+- **Area:** vm.xsh
+- **Where:** `vm.watch`; consumer Laputa `xinit/tests/fixtures/dhcp_vm_host.xsh` (`wait_for_count`)
+- **Problem:** `vm.watch` returns on the first match of a marker in the console log. A harness that waits for a marker's second occurrence, such as Laputa's DHCP `nic` scenario waiting for the second `VMMARK state bound` after a carrier flap, keeps a private polling loop (about 12 lines, laputa #86).
+- **Recommendation:** Add an occurrence count or a console byte offset to start from, and delete the consumer's loop.
+- **Fix with:** none
+- **Effort:** S
+
+### BLIB-24 · P3 · The setup workflow still runs two Python smoke scripts
+
+- **Area:** CI
+- **Where:** tests/fixtures/kache_smoke.py, tests/fixtures/selection_smoke.py; .github/workflows/setup.yml (six `python3` steps)
+- **Problem:** These are the last Python files in the repository. They check the published setup action from the consumer's side, so they were kept when the implementation was deleted.
+- **Recommendation:** Port both to XSH run by the runtime the action installs, keep every check, and delete the `python3` steps.
+- **Fix with:** none
+- **Effort:** S
+
+### BLIB-25 · P3 · The bootstrap launcher has three untested failure paths
+
+- **Area:** Bootstrap
+- **Where:** bootstrap/; tests/xsh/bootstrap_test.xsh
+- **Problem:** The audit before the Python removal found no native test for a cold download whose runtime digest does not match, two launchers publishing the runtime at the same time, or an unsupported host. The Python suite covered them for the retired launcher only.
+- **Recommendation:** Add one test for each: nothing is published and the exit is non-zero on a wrong digest; two concurrent cold starts both succeed with one published runtime; an unsupported host is refused before any download.
+- **Fix with:** none
+- **Effort:** S
+
+### BLIB-27 · P3 · Four tool_install tests cannot pass on macOS
+
+- **Area:** Tests
+- **Where:** `src/buildlib/xsh/tool_install_test.xsh`
+- **Problem:** On a Mac, both before and after #153, `test_install_refuses_a_manifest_over_the_size_limit` fails because it creates 4,000-character symlink targets and macOS allows 1,023 ("File name too long"). `test_cache_stage_listing_truncation_leaves_stale_stages`, `test_cache_stage_enumeration_truncation_is_reported` and `test_install_refuses_a_payload_with_truncated_enumeration` hit the 2-minute limit on a loaded host. Hosted CI does not run them on macOS.
+- **Recommendation:** Use symlink targets of at most 1,000 bytes and more links, and make the enumeration limit injectable so the tests need few files.
+- **Fix with:** none
+- **Effort:** S

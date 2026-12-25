@@ -469,11 +469,13 @@ pub service Tasks {
     fn is_cancelled(token: CancelToken) -> bool
     fn yield_now(frame: ScopeFrame) -> u64
     /// How many tasks may run Blood code at once. Use this to size CPU-bound work.
-    /// Native [[PoolTasks]] starts from the available CPU count. `BLOOD_THREADS` can cap it;
-    /// Linux CPU quotas and thread creation failures can also reduce it. A parked task lends
-    /// its token to another worker, provided a carrier slot is available.
-    /// [[Tasks.Deterministic]], VM fibers and Wasm return `1`. Native [[std.rt.OffPoolTasks]]
-    /// returns [[std.rt.blocking_width]].
+    /// Native [[PoolTasks]] defaults to the available CPU count; `BLOOD_THREADS` (a decimal in
+    /// `1..=std.rt.POOL_MAX_SLOTS`, 4096) sets it directly, clamped by [[Tasks.carrier_limit]]
+    /// (and thread creation failures). `0`, invalid, and `> std.rt.POOL_MAX_SLOTS` values are
+    /// ignored and fall back to the CPU count. When `BLOOD_THREADS` is unset or ignored, Linux
+    /// CPU quotas can also reduce it. A parked task lends its token to another worker while a
+    /// carrier slot is available. [[Tasks.Deterministic]], VM fibers and Wasm return `1`. Native
+    /// [[std.rt.OffPoolTasks]] returns [[std.rt.blocking_width]].
     fn width() -> u64
     /// Maximum number of jobs that can hold a carrier thread at once, including blocked jobs
     /// and the caller. Busy threads count toward this ceiling.
@@ -507,8 +509,10 @@ pub fn std.rt.exchange_scope(next: Option<CancelToken>) -> CancelToken {
 /// Returns the innermost enclosing `scope { ... }`'s cancellation token; lowered by the compiler frontend.
 pub fn scope_token() -> CancelToken needs { Tasks } { task_box_check(false); make_cancel_token(0u64, 0u64) }
 /// A cancel cell's value once its scope is cancelled or has exited. Before that it holds the
-/// parent's cancel address, which is a cell address or 0 and never 1.
-priv const SCOPE_CANCELLED: u64 = 1u64
+/// parent's cancel address, which is a cell address or 0 and never 1. A failing arm of an `all`
+/// compares the two itself (`c_mark_error` in `compiler/check/conc.blood`).
+pub const std.rt.SCOPE_CANCELLED: u64 = 1u64
+priv const SCOPE_CANCELLED: u64 = std.rt.SCOPE_CANCELLED
 /// The deepest scope chain a cancel check walks: a longer one is a corrupt frame, read as cancelled.
 priv const SCOPE_MAX_DEPTH: u64 = 4096u64
 @overflow(wrap)
@@ -771,7 +775,7 @@ priv fn cancel_hub_detach_tree(hub_a: u64, recovering_tid: u64, acc: u64, keep_p
     std.rt.atomic_store_at<u32>(ha.fired_a, 1u32, std.sync.Ordering.Release)
     let head = std.rt.atomic_load_at<u64>(ha.waiters_a, std.sync.Ordering.Relaxed)
     std.rt.atomic_store_at<u64>(ha.waiters_a, 0u64, std.sync.Ordering.Relaxed)
-    // Detach, pin, and fire the cooperative B-ext wait line inside one step-uncounted boundary so
+    // Detach, pin, and fire the cooperative WaitLine inside one step-uncounted boundary so
     // a recoverable step trap cannot split detach from fire (ha.fired_a is already 1 and every
     // detached arm carries WAIT_ARM_DETACHED_BIT, so unregister skips the hub lock).
     if std.rt.atomic_load_at<u64>(ha.coop_waiters_a, std.sync.Ordering.Relaxed) != 0u64 {
@@ -1676,7 +1680,7 @@ priv fn det_fork_id(frame: ScopeFrame, job: || -> ()) -> u64 {
     // pre-defer low 32 bits of `TLS_MASK_DEPTH` and would clobber `prev_mask`), matching
     // `pool_run_on_exec` and `pool_run_inline`. `TLS_JOB_ID` (the caller's id and
     // `JOB_INLINE_BIT`) is also saved and restored, on normal return and on that unwind.
-    let fiber = if std.perf.steps() == 0u64 && std.rt.rt_tls_has_ext512() {
+    let fiber = if std.perf.steps() == 0 {
         let prev_mask = std.rt.tls_get(std.rt.TLS_MASK_DEPTH)
         let prev_cont = std.rt.tls_get(std.rt.TLS_CONT_STATE)
         let prev_job_id = std.rt.tls_get(std.rt.TLS_JOB_ID)
@@ -1800,6 +1804,8 @@ priv const VM_TIMER_FIRED: u32 = 2u32
 priv const VM_TIMER_FIRING: u32 = 3u32
 priv const VM_TIMER_REFS_OFF: u64 = 4u64
 priv const VM_TIMER_BYTES: u64 = 8u64
+/// Opaque handle for a saturated (non-expiring) VM wait; disjoint from 0 and aligned or VM cell addresses.
+priv const VM_TIMER_UNTIMED: u64 = std.u64.MAX
 
 priv fn vm_timer_drop(cell: u64) {
     if std.rt.atomic_fetch_sub_at<u32>(cell + VM_TIMER_REFS_OFF, 1u32, std.sync.Ordering.AcqRel) == 1u32 {
@@ -1807,8 +1813,13 @@ priv fn vm_timer_drop(cell: u64) {
     }
 }
 
-priv fn vm_timer_run(cell: u64, wake_a: u64, timeout_ns: u64) {
-    fiber_sleep(timeout_ns)
+priv fn vm_timer_run(cell: u64, wake_a: u64, deadline_ns: u64) {
+    if std.rt.atomic_load_at<u32>(cell, .Acquire) != VM_TIMER_ARMED {
+        vm_timer_drop(cell)
+        return
+    }
+    let now = fiber_now()
+    if deadline_ns > now { fiber_sleep(deadline_ns - now) }
     let (_, won) = std.rt.atomic_cas_at<u32>(cell, VM_TIMER_ARMED, VM_TIMER_FIRING, std.sync.Ordering.SeqCst, std.sync.Ordering.Acquire)
     if won {
         std.rt.wake_all_u32(wake_a)
@@ -1820,13 +1831,17 @@ priv fn vm_timer_run(cell: u64, wake_a: u64, timeout_ns: u64) {
 /// Arms a virtual-clock timer fiber that wakes `wake_a` after `timeout_ns` nanoseconds unless
 /// disarmed first via [[std.rt.vm_wait_disarm]]. Caller must have verified
 /// `std.rt.fibers_active()` and must keep `wake_a` live until `vm_wait_disarm` returns.
+/// When `fiber_now() + timeout_ns >= std.u64.MAX`, returns an opaque untimed handle without allocating a cell or spawning a timer fiber.
 pub fn std.rt.vm_wait_arm(wake_a: u64, timeout_ns: u64) -> u64 {
     if timeout_ns == 0u64 { return 0u64 }
+    let now = fiber_now()
+    if timeout_ns >= std.u64.MAX - now { return VM_TIMER_UNTIMED }
+    let deadline_ns = now + timeout_ns
     let cell: u64 = std.rt.cell_alloc(VM_TIMER_BYTES)
     if cell == 0u64 { return 0u64 }
     std.rt.atomic_store_at<u32>(cell, VM_TIMER_ARMED, std.sync.Ordering.Relaxed)
     std.rt.atomic_store_at<u32>(cell + VM_TIMER_REFS_OFF, 2u32, std.sync.Ordering.Release)
-    let _ = fiber_spawn(|| -> () { vm_timer_run(cell, wake_a, timeout_ns) })
+    let _ = fiber_spawn({ => vm_timer_run(cell, wake_a, deadline_ns) })
     cell
 }
 
@@ -1834,6 +1849,10 @@ pub fn std.rt.vm_wait_arm(wake_a: u64, timeout_ns: u64) -> u64 {
 /// without parking once the armed timer has started firing or expired.
 pub fn std.rt.vm_wait_park(cell: u64, wake_a: u64, expected: u32) -> bool {
     if cell == 0u64 { return false }
+    if cell == VM_TIMER_UNTIMED {
+        std.rt.park_u32(wake_a, expected)
+        return true
+    }
     let st: u32 = std.rt.atomic_load_at<u32>(cell, std.sync.Ordering.Acquire)
     if st == VM_TIMER_FIRED || st == VM_TIMER_FIRING { return false }
     std.rt.park_u32(wake_a, expected)
@@ -1843,7 +1862,7 @@ pub fn std.rt.vm_wait_park(cell: u64, wake_a: u64, expected: u32) -> bool {
 /// Disarms a timer from [[std.rt.vm_wait_arm]] and drops the waiter's reference. Once this
 /// returns, the timer fiber will never read or wake `wake_a`.
 pub fn std.rt.vm_wait_disarm(cell: u64) {
-    if cell == 0u64 { return }
+    if cell == 0 || cell == VM_TIMER_UNTIMED { return }
     loop {
         let (cur, won) = std.rt.atomic_cas_at<u32>(cell, VM_TIMER_ARMED, VM_TIMER_DISARMED, std.sync.Ordering.SeqCst, std.sync.Ordering.Acquire)
         if won || cur == VM_TIMER_FIRED || cur == VM_TIMER_DISARMED { break }
@@ -1854,7 +1873,9 @@ pub fn std.rt.vm_wait_disarm(cell: u64) {
 /// Waits until fiber `id` has run to the end.
 pub fn fiber_join(id: u64) { let _ = id }
 pub fn fiber_yield() {}
-/// Parks this fiber for `ns` of virtual time; the VM's clock jumps to the earliest sleeper once no fiber can run.
+/// Parks this fiber for `ns` of virtual time (`0` yields while staying ready); the VM's clock jumps
+/// to the earliest finite sleeper (`< std.u64.MAX`) once no fiber can run, and deadlines reaching
+/// `std.u64.MAX` never expire.
 pub fn fiber_sleep(ns: u64) { let _ = ns }
 /// The VM's virtual clock in nanoseconds; 0 natively.
 pub fn fiber_now() -> u64 { 0u64 }
@@ -1899,7 +1920,9 @@ pub layer std.tasks.Tasks.Deterministic: Tasks {
 /// A fork never runs on its producer, even at `width() == 1`: a full deque spills to a FIFO queue.
 /// It runs inline only when no carrier thread can start, memory runs out, or
 /// [[std.rt.QUEUE_SOFT_CAP]] jobs already wait in that queue.
-/// Under the VM's fibers it runs as [[Tasks.Deterministic]] does. A program asks for it by name:
+/// Under the VM's fibers it runs as [[Tasks.Deterministic]] does. On single-threaded `wasm32`
+/// targets (`wasm32-unknown-unknown` and `wasm32-wasip1`) it runs inline with `width() == 1` and
+/// no OS threads. A program asks for it by name:
 /// `provide { std.tasks.PoolTasks } { ... }` (gated by `.Scheduler` on external `Dep` edges and explicit `caps` ceilings).
 pub layer PoolTasks: Tasks {
     fn scope_enter(parent: CancelToken, max_concurrency: std.Option<u64>) -> ScopeFrame { det_scope_enter(parent, max_concurrency, 0x9e3779b97f4a7c15u64) }
