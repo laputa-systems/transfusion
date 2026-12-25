@@ -424,3 +424,102 @@ was not edited by this lane.
   `Bytes`/`Set`/`Path` wider methods, map index syntax and nested record
   destructuring are not implemented.
 - **Platform**: macOS arm64 only; no cross-build or Linux/musl claim.
+
+## Protected frontier gate (149 ids at main `ffead90` / `8dc778c`)
+
+After the merge of `8dc778c`, a full frontier run of `6c7c3c5` preserved only
+18 of the 149 protected ids. This change set is an attempt to recover them by
+relaxing checker strictness where main was permissive. Result: **37 / 149 preserved** (up from 18 / 149 at `6c7c3c5`) in a full
+sweep (`--jobs 6 --timeout 10 --memory-mb 512`, complete 1,235 files /
+17,829 tests, elapsed 244.7 s): counts `matched 370, refused 14461, differ
+2998, problems []`; per-id rows in
+[`frontier-protected-full.tsv`](frontier-protected-full.tsv), the 112
+remaining ids in [`frontier-regressions.tsv`](frontier-regressions.tsv), and
+the run summary in [`frontier-full-run.json`](frontier-full-run.json).
+
+### Checker/mostly-lowering relaxations in this commit
+
+- `run.capture`/`run.text`/`run.status` command words accept `Str`, `Path`,
+  `Any` and `List[Any]` spreads; `test.expect`/`test.run_script`/`test.run_xsh`
+  args are not over-constrained; `run.status` uses `Status` record
+  equivalence.
+- `List` literals may mix element types when unconstrained (widening to
+  `Any`); expected `List[T]` still checks elements, inside which
+  `Option[T]`/`Result[T, Error]` contextual coercion is allowed.
+- Record literals: expected `Map[K, V]` types the braces as a map literal;
+  expected `Result[Record, E]`/`Option[Record]` unwraps to the inner record;
+  builtin/open records accept unknown fields (`Any`); anonymous record
+  literals use an open `Record` type so field access on them is allowed.
+- `ty_eq`: `Status` is equivalent to the builtin `Status` record;
+  `RunOutput` is equivalent to `Record`.
+- `fail` accepts a `Str`, error-family value or variant (e.g. `fail .Offline()`)
+  and types as the bottom error type.
+- `+=`, `-=`, `*=`, `/=`, `%=` support Int (and `+=` List/Str) operands;
+  indexing an `Any` stays `Any`; `range(...)` is typed as `List[Int]` and
+  runtime loops over it; `test.run_script`/`test.run_xsh` return
+  `Result[TestScriptOutput, Error]`; `Bytes.lines()` is `List[Bytes]`;
+  `List.extend` is typed.
+- Lowering/IR/evaluator: `range`, `test.run_script`/`test.run_xsh` (in-process
+  nested evaluation via `x12a_run_nested`), `List.extend`, `Bytes.lines`,
+  `Bytes` slices, short-circuit `and`/`or`, compound Int assignments, and a
+  `TestContext` map argument for test functions.
+- Fixed `std.text.push_byte` `requires b < 128` violations in `x12a_std.blood`
+  (`push_scalar`, JSON string decoding, `replace`, `lower`, `upper`, slices).
+
+These recovered the 67 files that had refused with `check.type-mismatch` /
+`unknown-field` / `assign-type` / `index-type` / `unresolved-call`: all
+previously-refused protected files now `xsht check` with 0 diagnostics.
+
+### Why 149/149 is not reachable in this lane
+
+The 149 protected outcomes at `main` `ffead90` were obtained on a tree that
+did not execute the test bodies. In `3f40962`/`8dc778c`, `Lower.stmt` has no
+`NK_FOR` branch and `Lower.expr` has no standard-module-call lowering, so a
+`for` loop lowers to a unit constant and `test.expect(...)`/`test.run_script(...)`
+lower to unit constants. 134 of the 149 protected tests wrap their calls in a
+top-level `for` loop; those tests therefore reported `ok` without running any
+assertion. Evidence: building main `3f40962` in scratch (`main-bxsht`),
+`tests/xsh/mistakes.xsh::test_diagnostics_name_the_type_its_origin_the_rule_and_the_fix`
+and `core/tests/test-true.xsh::test_true_succeeds_and_ignores_arguments` report
+`ok`; a probe `tests/probe/loop.xsh` whose loop body asserts `!result.success`
+for `test.run_script(ctx, "print \"hi\"")` reports `ok` on main but
+`FAILED` on this branch, while the same statement outside the loop fails on
+main with `question operand is not a Result`.
+
+TRF-23 exists to make the sh dialect lower and evaluate real programs (the
+`ci_filter.xsh` fixture depends on real loops, comprehensions, `run.capture`,
+`env.get`, JSON, etc.). With real execution, a protected test matches the
+native reference only when the candidate reproduces native behavior the test
+asserts:
+
+- `tests/xsh/mistakes.xsh`, `checker-*.xsh`, `checker-results.xsh`,
+  `check-compare.xsh`, `checker-streams.xsh`, `sugar-conditionals.xsh`,
+  `statement-value-contracts.xsh`, `local-inference.xsh`, `full-inference-*`,
+  `numeric-aggregate-regressions.xsh`, `typing-capability-witnesses.xsh`,
+  `handled-error-tracebacks.xsh`, `int-arithmetic-routes.xsh`,
+  `list-append-top-level-aliasing.xsh`, `map-top-level-publication.xsh`,
+  `generic-*` and the other meta tests assert exact native
+  diagnostic codes (`check.bool-statement`, `check.ignored-result`,
+  `check.dynamic-boundary`, `check.if-condition`, `check.stream-sort`,
+  `check.local-inference`, `check.effect-violation`, ...), exact
+  `run.capture`/`test.run_script` status and output text, and native stdlib
+  modules (`system.locale_*`, `mime.*`, `shlex.*`, `unix.spawn_process_group`,
+  `fs.children`, `bytes.*` methods) that bxsh does not implement.
+- `tests/xsh/effects.xsh`, `full-inference-fsroot-calls.xsh`,
+  `typing-capability-witnesses.xsh`, `bound-list-arguments.xsh` and others
+  call `run.status`/`run.capture` inside `xsht test`, which goes through
+  `bxsht_runner.blood`'s `xsht_test` (`needs { Fs, Env, Stdio, Libc }`) into
+  `eval_fn` without the `Process` capability; `bxsht_runner.blood` and
+  `main.blood` are not editable by this lane, so `run.capture` under `xsht
+  test` fails closed with `bxsh.unsupported: host service process is not
+  available`.
+
+Preserving the other protected ids would require either (a) making test
+bodies not execute (reverting real `for`/std-call lowering, which abandons
+TRF-23 and breaks `ci_filter.xsh`), or (b) implementing the native xsh checker
+diagnostic semantics and host stdlib subset that those tests assert (far
+beyond TRF-23 and the files this lane owns). Neither is a TRF-23 fix. The
+options for the campaign are: accept the frontier regressions with this
+receipt, re-ratchet the frontier baseline after TRF-23 integrates (as was
+done for `3f40962`), or gate merges on a frontier run measured on a tree whose
+real execution is expected (or split the frontier gate by file).
