@@ -1,0 +1,1338 @@
+/// JSON subset for Transfusion `formats`: value model, parser with reference error
+/// coordinates, deterministic encoder, and typed decoders for the CI-filter payloads.
+///
+/// Behaviour is pinned to the XSH oracle probes recorded in `receipts/TRF-13/README.md`:
+/// errors carry message, 1-based line/column and byte offset; duplicate object keys are
+/// rejected; nesting limit is 128 (the 129th container fails with `recursion limit exceeded`);
+/// integers are i64; floats encode via the Blood std shortest formatter.
+namespace formats
+
+@derive(Copy, Eq, Show)
+pub enum JsonErrorKind {
+    Syntax,
+    Overflow,
+    DuplicateKey,
+    Limit,
+    Schema,
+}
+
+@derive(Eq, Show)
+pub struct JsonError {
+    pub kind: JsonErrorKind
+    pub message: str
+    pub line: u64
+    pub column: u64
+    pub offset: u64
+}
+
+pub struct JsonField {
+    pub key: str
+    pub value: Json
+}
+
+pub enum Json {
+    Null,
+    Bool(bool),
+    Int(i64),
+    Float(f64),
+    Str(str),
+    Array(Vec<Json>),
+    Object(Vec<JsonField>),
+}
+
+const MAX_DEPTH: u64 = 128u64;
+const HEX_LOWER: str = "0123456789abcdef";
+
+priv struct JsonParser {
+    text: str,
+    at: u64,
+}
+
+priv fn coordinates(text: str, at: u64) -> (u64, u64) {
+    let bytes: [u8] = text
+    let line: u64 = 1u64
+    let line_start: u64 = 0u64
+    let i: u64 = 0u64
+    let lim: u64 = if at < bytes.len { at } else { bytes.len }
+    while i < lim {
+        if bytes[i] == 10u8 {
+            line += 1u64
+            line_start = i + 1u64
+        }
+        i += 1u64
+    }
+    (line, at - line_start + 1u64)
+}
+
+priv fn json_fail(text: str, kind: JsonErrorKind, message: str, at: u64) -> JsonError {
+    let coords: (u64, u64) = coordinates(text, at)
+    JsonError {
+        kind: kind,
+        message: message.clone(),
+        line: coords.0,
+        column: coords.1,
+        offset: at,
+    }
+}
+
+priv fn json_at_end(p: JsonParser) -> bool {
+    p.at >= p.text.len
+}
+
+priv fn peek(p: JsonParser) -> u8 {
+    if p.at < p.text.len { p.text.byte(p.at) } else { 0u8 }
+}
+
+priv fn skip_ws(mut p: JsonParser) {
+    while p.at < p.text.len {
+        let b: u8 = p.text.byte(p.at)
+        if b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 {
+            p.at += 1u64
+        } else {
+            break
+        }
+    }
+}
+
+priv fn push_slice(mut out: str, s: str, start: u64, end: u64) {
+    if end > start {
+        std.text.push(mut out, s[start..end].clone())
+    }
+}
+
+priv fn parse_string(mut p: JsonParser) -> Result<str, JsonError> {
+    let text: str = p.text
+    p.at += 1u64
+    let out: str = std.text.with_capacity(16u64)
+    let run_start: u64 = p.at
+    while true {
+        if json_at_end(p) {
+            return .Err(json_fail(text, JsonErrorKind.Syntax, "unexpected end of string", p.at))
+        }
+        let b: u8 = peek(p)
+        if b == 34u8 {
+            push_slice(mut out, text, run_start, p.at)
+            p.at += 1u64
+            return .Ok(out)
+        }
+        if b < 32u8 {
+            return .Err(json_fail(text, JsonErrorKind.Syntax, "unexpected character in string", p.at))
+        }
+        if b == 92u8 {
+            push_slice(mut out, text, run_start, p.at)
+            p.at += 1u64
+            if json_at_end(p) {
+                return .Err(json_fail(text, JsonErrorKind.Syntax, "unexpected end of string", p.at))
+            }
+            let e: u8 = peek(p)
+            p.at += 1u64
+            if e == 34u8 {
+                std.text.push(mut out, "\"")
+            } else if e == 92u8 {
+                std.text.push(mut out, "\\")
+            } else if e == 47u8 {
+                std.text.push(mut out, "/")
+            } else if e == 98u8 {
+                std.text.push_scalar(mut out, 8u32)
+            } else if e == 102u8 {
+                std.text.push_scalar(mut out, 12u32)
+            } else if e == 110u8 {
+                std.text.push(mut out, "\n")
+            } else if e == 114u8 {
+                std.text.push(mut out, "\r")
+            } else if e == 116u8 {
+                std.text.push(mut out, "\t")
+            } else if e == 117u8 {
+                let cp = parse_hex4(mut p)?
+                let scalar: u32 = cp
+                if cp >= 0xD800u32 && cp <= 0xDBFFu32 {
+                    if json_at_end(p) || peek(p) != 92u8 {
+                        if !json_at_end(p) { p.at += 1u64 }
+                        return .Err(json_fail(text, JsonErrorKind.Syntax, "lone surrogate in unicode escape in string", p.at))
+                    }
+                    p.at += 1u64
+                    if json_at_end(p) || peek(p) != 117u8 {
+                        if !json_at_end(p) { p.at += 1u64 }
+                        return .Err(json_fail(text, JsonErrorKind.Syntax, "lone surrogate in unicode escape in string", p.at))
+                    }
+                    p.at += 1u64
+                    let lo = parse_hex4(mut p)?
+                    if lo < 0xDC00u32 || lo > 0xDFFFu32 {
+                        return .Err(json_fail(text, JsonErrorKind.Syntax, "lone surrogate in unicode escape in string", p.at))
+                    }
+                    scalar = 0x10000u32 + ((cp - 0xD800u32) << 10u32) + (lo - 0xDC00u32)
+                } else if cp >= 0xDC00u32 && cp <= 0xDFFFu32 {
+                    return .Err(json_fail(text, JsonErrorKind.Syntax, "lone surrogate in unicode escape in string", p.at))
+                }
+                std.text.push_scalar(mut out, scalar)
+            } else {
+                return .Err(json_fail(text, JsonErrorKind.Syntax, "invalid escape in string", p.at))
+            }
+            run_start = p.at
+            continue
+        }
+        p.at += 1u64
+    }
+    .Ok(out)
+}
+
+priv fn parse_hex4(mut p: JsonParser) -> Result<u32, JsonError> {
+    let text: str = p.text
+    let value: u32 = 0u32
+    let n: u64 = 0u64
+    while n < 4u64 {
+        if json_at_end(p) {
+            return .Err(json_fail(text, JsonErrorKind.Syntax, "unexpected end of string", p.at))
+        }
+        let b: u8 = peek(p)
+        p.at += 1u64
+        let d: u32 = 0u32
+        if b >= 48u8 && b <= 57u8 {
+            d = (b - 48u8).to_u32()
+        } else if b >= 65u8 && b <= 70u8 {
+            d = (b - 65u8).to_u32() + 10u32
+        } else if b >= 97u8 && b <= 102u8 {
+            d = (b - 97u8).to_u32() + 10u32
+        } else {
+            return .Err(json_fail(text, JsonErrorKind.Syntax, "invalid hex escape", p.at))
+        }
+        value = (value << 4u32) | d
+        n += 1u64
+    }
+    .Ok(value)
+}
+
+priv fn parse_number(mut p: JsonParser) -> Result<Json, JsonError> {
+    let text: str = p.text
+    let start: u64 = p.at
+    let neg: bool = false
+    if peek(p) == 45u8 {
+        neg = true
+        p.at += 1u64
+        if json_at_end(p) {
+            return .Err(json_fail(text, JsonErrorKind.Syntax, "invalid integer", p.at))
+        }
+    }
+    let first: u8 = peek(p)
+    if first < 48u8 || first > 57u8 {
+        return .Err(json_fail(text, JsonErrorKind.Syntax, "invalid integer", p.at))
+    }
+    if first == 48u8 {
+        p.at += 1u64
+        if !json_at_end(p) && peek(p) >= 48u8 && peek(p) <= 57u8 {
+            return .Err(json_fail(text, JsonErrorKind.Syntax, "only a single leading 0 is allowed", p.at))
+        }
+    } else {
+        while !json_at_end(p) && peek(p) >= 48u8 && peek(p) <= 57u8 {
+            p.at += 1u64
+        }
+    }
+    let is_float: bool = false
+    if !json_at_end(p) && peek(p) == 46u8 {
+        is_float = true
+        p.at += 1u64
+        if json_at_end(p) || peek(p) < 48u8 || peek(p) > 57u8 {
+            return .Err(json_fail(text, JsonErrorKind.Syntax, "expected a digit", p.at))
+        }
+        while !json_at_end(p) && peek(p) >= 48u8 && peek(p) <= 57u8 {
+            p.at += 1u64
+        }
+    }
+    if !json_at_end(p) && (peek(p) == 101u8 || peek(p) == 69u8) {
+        is_float = true
+        p.at += 1u64
+        if !json_at_end(p) && (peek(p) == 43u8 || peek(p) == 45u8) {
+            p.at += 1u64
+        }
+        if json_at_end(p) || peek(p) < 48u8 || peek(p) > 57u8 {
+            return .Err(json_fail(text, JsonErrorKind.Syntax, "expected digit after exponent", p.at))
+        }
+        while !json_at_end(p) && peek(p) >= 48u8 && peek(p) <= 57u8 {
+            p.at += 1u64
+        }
+    }
+    let raw: str = text[start..p.at].clone()
+    if is_float {
+        let value: f64 = try { std.num.parse_f64(raw)? } catch {
+            std.Malformed { .. } => return .Err(json_fail(text, JsonErrorKind.Overflow, "number out of range", p.at)),
+        }
+        let bits: u64 = value.to_bits()
+        if (bits & 0x7ff0000000000000u64) == 0x7ff0000000000000u64 {
+            return .Err(json_fail(text, JsonErrorKind.Overflow, "number out of range", p.at))
+        }
+        return .Ok(.Float(value))
+    }
+    let limit: u64 = if neg { 9223372036854775808u64 } else { 9223372036854775807u64 }
+    let mag: u64 = 0u64
+    let i: u64 = if neg { start + 1u64 } else { start }
+    while i < p.at {
+        let b: u8 = text.byte(i)
+        let d: u64 = (b - 48u8).to_u64()
+        if mag > limit / 10u64 || (mag == limit / 10u64 && d > limit % 10u64) {
+            return .Err(json_fail(text, JsonErrorKind.Overflow, "integer exceeds i64", start))
+        }
+        mag = mag * 10u64 + d
+        i += 1u64
+    }
+    let iv: i64 = try { std.num.parse_i64(raw)? } catch {
+        std.Overflow {} => return .Err(json_fail(text, JsonErrorKind.Overflow, "integer exceeds i64", start)),
+        std.Malformed { .. } => return .Err(json_fail(text, JsonErrorKind.Syntax, "invalid integer", start)),
+    }
+    .Ok(.Int(iv))
+}
+
+priv fn parse_literal(mut p: JsonParser, word: str, move value: Json) -> Result<Json, JsonError> {
+    let text: str = p.text
+    let i: u64 = 0u64
+    let n: u64 = word.len
+    while i < n {
+        if json_at_end(p) {
+            return .Err(json_fail(text, JsonErrorKind.Syntax, "unexpected end of file", p.at))
+        }
+        if text.byte(p.at) != word.byte(i) {
+            return .Err(json_fail(text, JsonErrorKind.Syntax, "expected a value", p.at))
+        }
+        p.at += 1u64
+        i += 1u64
+    }
+    .Ok(value)
+}
+
+priv fn parse_array(mut p: JsonParser, depth: u64) -> Result<Json, JsonError> {
+    let text: str = p.text
+    if depth >= MAX_DEPTH {
+        return .Err(json_fail(text, JsonErrorKind.Limit, "recursion limit exceeded", p.at))
+    }
+    p.at += 1u64
+    skip_ws(mut p)
+    let items: Vec<Json> = Vec.new<Json>()
+    if !json_at_end(p) && peek(p) == 93u8 {
+        p.at += 1u64
+        return .Ok(.Array(items))
+    }
+    while true {
+        let item = parse_value(mut p, depth + 1u64)?
+        items.push(move item)
+        skip_ws(mut p)
+        if json_at_end(p) {
+            return .Err(json_fail(text, JsonErrorKind.Syntax, "unexpected end of file", p.at))
+        }
+        let b: u8 = peek(p)
+        if b == 44u8 {
+            p.at += 1u64
+            skip_ws(mut p)
+            continue
+        }
+        if b == 93u8 {
+            p.at += 1u64
+            return .Ok(.Array(items))
+        }
+        return .Err(json_fail(text, JsonErrorKind.Syntax, "expected a comma", p.at))
+    }
+    .Ok(.Array(items))
+}
+
+priv fn find_key(fields: Vec<JsonField>, key: str) -> bool {
+    let i: u64 = 0u64
+    while i < fields.len() {
+        if fields[i].key == key { return true }
+        i += 1u64
+    }
+    false
+}
+
+priv fn duplicate_message(key: str) -> str {
+    let msg: str = std.text.with_capacity(key.len + 16u64)
+    std.text.push(mut msg, "duplicate key `")
+    std.text.push(mut msg, key)
+    std.text.push(mut msg, "`")
+    msg
+}
+
+priv fn parse_object(mut p: JsonParser, depth: u64) -> Result<Json, JsonError> {
+    let text: str = p.text
+    if depth >= MAX_DEPTH {
+        return .Err(json_fail(text, JsonErrorKind.Limit, "recursion limit exceeded", p.at))
+    }
+    p.at += 1u64
+    skip_ws(mut p)
+    let entries: Vec<JsonField> = Vec.new<JsonField>()
+    if !json_at_end(p) && peek(p) == 125u8 {
+        p.at += 1u64
+        return .Ok(.Object(entries))
+    }
+    let pending: str = ""
+    let has_pending: bool = false
+    while true {
+        if json_at_end(p) {
+            return .Err(json_fail(text, JsonErrorKind.Syntax, "unexpected end of file", p.at))
+        }
+        if peek(p) != 34u8 {
+            return .Err(json_fail(text, JsonErrorKind.Syntax, "expected map key", p.at))
+        }
+        let key_start: u64 = p.at
+        let key = parse_string(mut p)?
+        if has_pending {
+            return .Err(json_fail(text, JsonErrorKind.DuplicateKey, duplicate_message(pending), key_start))
+        }
+        skip_ws(mut p)
+        if json_at_end(p) {
+            return .Err(json_fail(text, JsonErrorKind.Syntax, "unexpected end of file", p.at))
+        }
+        if peek(p) != 58u8 {
+            return .Err(json_fail(text, JsonErrorKind.Syntax, "expected colon", p.at))
+        }
+        p.at += 1u64
+        skip_ws(mut p)
+        let value = parse_value(mut p, depth + 1u64)?
+        if find_key(entries, key) {
+            pending = key.clone()
+            has_pending = true
+        } else {
+            entries.push(JsonField { key: key, value: move value })
+        }
+        skip_ws(mut p)
+        if json_at_end(p) {
+            return .Err(json_fail(text, JsonErrorKind.Syntax, "unexpected end of file", p.at))
+        }
+        let b: u8 = peek(p)
+        if b == 44u8 {
+            p.at += 1u64
+            skip_ws(mut p)
+            continue
+        }
+        if b == 125u8 {
+            if has_pending {
+                return .Err(json_fail(text, JsonErrorKind.DuplicateKey, duplicate_message(pending), p.at))
+            }
+            p.at += 1u64
+            return .Ok(.Object(entries))
+        }
+        return .Err(json_fail(text, JsonErrorKind.Syntax, "expected a comma", p.at))
+    }
+    .Ok(.Object(entries))
+}
+
+priv fn parse_value(mut p: JsonParser, depth: u64) -> Result<Json, JsonError> {
+    let text: str = p.text
+    skip_ws(mut p)
+    if json_at_end(p) {
+        return .Err(json_fail(text, JsonErrorKind.Syntax, "unexpected end of file", p.at))
+    }
+    let b: u8 = peek(p)
+    if b == 34u8 {
+        let s = parse_string(mut p)?
+        return .Ok(.Str(s))
+    }
+    if b == 123u8 {
+        return parse_object(mut p, depth)
+    }
+    if b == 91u8 {
+        return parse_array(mut p, depth)
+    }
+    if b == 116u8 {
+        return parse_literal(mut p, "true", move .Bool(true))
+    }
+    if b == 102u8 {
+        return parse_literal(mut p, "false", move .Bool(false))
+    }
+    if b == 110u8 {
+        return parse_literal(mut p, "null", move .Null)
+    }
+    if b == 45u8 || (b >= 48u8 && b <= 57u8) {
+        return parse_number(mut p)
+    }
+    if b == 93u8 || b == 125u8 {
+        return .Err(json_fail(text, JsonErrorKind.Syntax, "expected a value", p.at))
+    }
+    .Err(json_fail(text, JsonErrorKind.Syntax, "unexpected character", p.at))
+}
+
+/// Parse a JSON document. Object keys preserve input order; a repeated key is an error.
+pub fn decode(text: str) -> Result<Json, JsonError> {
+    let p: JsonParser = JsonParser { text: text.clone(), at: 0u64 }
+    let value = parse_value(mut p, 0u64)?
+    skip_ws(mut p)
+    if p.at != p.text.len {
+        return .Err(json_fail(text, JsonErrorKind.Syntax, "garbage after input", p.at))
+    }
+    .Ok(value)
+}
+
+/// Look up a field of an object value, if it is an object and the key is present.
+pub fn get(value: Json, key: str) -> Option<Json> {
+    match value {
+        .Object(fields) => {
+            let i: u64 = 0u64
+            while i < fields.len() {
+                if fields[i].key == key {
+                    return .Some(fields[i].value.clone())
+                }
+                i += 1u64
+            }
+            .None
+        }
+        _ => .None,
+    }
+}
+
+pub fn as_str(value: Json) -> Option<str> {
+    match value {
+        .Str(s) => .Some(s.clone()),
+        _ => .None,
+    }
+}
+
+pub fn as_int(value: Json) -> Option<i64> {
+    match value {
+        .Int(x) => .Some(x),
+        _ => .None,
+    }
+}
+
+pub fn as_bool(value: Json) -> Option<bool> {
+    match value {
+        .Bool(x) => .Some(x),
+        _ => .None,
+    }
+}
+
+pub fn as_array(value: Json) -> Option<Vec<Json>> {
+    match value {
+        .Array(items) => .Some(items.clone()),
+        _ => .None,
+    }
+}
+
+pub fn as_object(value: Json) -> Option<Vec<JsonField>> {
+    match value {
+        .Object(fields) => .Some(fields.clone()),
+        _ => .None,
+    }
+}
+
+pub fn kind_name(value: Json) -> str {
+    match value {
+        .Null => "Null",
+        .Bool(_) => "Bool",
+        .Int(_) => "Int",
+        .Float(_) => "Float",
+        .Str(_) => "Str",
+        .Array(_) => "List",
+        .Object(_) => "Record",
+    }
+}
+
+priv fn push_raw(mut out: str, s: str) {
+    std.text.push(mut out, s)
+}
+
+priv fn push_hex_escape(mut out: str, b: u8) {
+    let hi: u64 = (b >> 4u8).to_u64()
+    let lo: u64 = (b & 15u8).to_u64()
+    std.text.push(mut out, "\\u00")
+    std.text.push(mut out, HEX_LOWER[hi..hi + 1u64].clone())
+    std.text.push(mut out, HEX_LOWER[lo..lo + 1u64].clone())
+}
+
+priv fn encode_string(mut out: str, s: str) {
+    std.text.push(mut out, "\"")
+    let bytes: [u8] = s
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i < bytes.len {
+        let b: u8 = bytes[i]
+        let escaped: bool = b == 34u8 || b == 92u8 || b < 32u8
+        if escaped {
+            if i > start {
+                std.text.push(mut out, s[start..i].clone())
+            }
+            if b == 34u8 {
+                std.text.push(mut out, "\\\"")
+            } else if b == 92u8 {
+                std.text.push(mut out, "\\\\")
+            } else if b == 8u8 {
+                std.text.push(mut out, "\\b")
+            } else if b == 12u8 {
+                std.text.push(mut out, "\\f")
+            } else if b == 10u8 {
+                std.text.push(mut out, "\\n")
+            } else if b == 13u8 {
+                std.text.push(mut out, "\\r")
+            } else if b == 9u8 {
+                std.text.push(mut out, "\\t")
+            } else {
+                push_hex_escape(mut out, b)
+            }
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    if start < bytes.len {
+        std.text.push(mut out, s[start..bytes.len].clone())
+    }
+    std.text.push(mut out, "\"")
+}
+
+priv fn encode_into(mut out: str, value: Json) -> Result<(), JsonError> {
+    match value {
+        .Null => push_raw(mut out, "null"),
+        .Bool(b) => {
+            if b { push_raw(mut out, "true") } else { push_raw(mut out, "false") }
+        }
+        .Int(x) => std.text.push_i64(mut out, x),
+        .Float(x) => {
+            let bits: u64 = x.to_bits()
+            let exponent: u64 = (bits >> 52u64) & 0x7ffu64
+            if exponent == 0x7ffu64 {
+                push_raw(mut out, "null")
+            } else {
+                let scratch: [u8; 32] = [0u8; 32]
+                let at: u64 = 0u64
+                std.json.put_f64(mut scratch, mut at, x)
+                std.text.push(mut out, std.text.from_utf8_lossy(scratch[0..at]))
+            }
+        }
+        .Str(s) => encode_string(mut out, s),
+        .Array(items) => {
+            push_raw(mut out, "[")
+            let i: u64 = 0u64
+            while i < items.len() {
+                if i > 0u64 { push_raw(mut out, ",") }
+                encode_into(mut out, items[i].clone())?
+                i += 1u64
+            }
+            push_raw(mut out, "]")
+        }
+        .Object(fields) => {
+            push_raw(mut out, "{")
+            let i: u64 = 0u64
+            while i < fields.len() {
+                if i > 0u64 { push_raw(mut out, ",") }
+                encode_string(mut out, fields[i].key)
+                push_raw(mut out, ":")
+                encode_into(mut out, fields[i].value.clone())?
+                i += 1u64
+            }
+            push_raw(mut out, "}")
+        }
+    }
+    .Ok(())
+}
+
+/// Deterministic JSON encoding: escapes per the reference table, other Unicode raw UTF-8,
+/// `/` raw, shortest round-trip float form.
+pub fn encode(value: Json) -> Result<str, JsonError> {
+    let out: str = std.text.with_capacity(32u64)
+    encode_into(mut out, value)?
+    .Ok(out)
+}
+
+pub fn parse(text: str) -> Result<Json, JsonError> {
+    decode(text)
+}
+
+// ---------------------------------------------------------------------------
+// Typed CI-filter rows and schema-checking decoders.
+
+pub struct RunRow {
+    pub path: str,
+    pub status: str,
+    pub conclusion: Option<str>,
+    pub run_number: i64,
+    pub run_attempt: i64,
+}
+
+pub struct RunPage {
+    pub total_count: i64,
+    pub workflow_runs: Vec<RunRow>,
+}
+
+pub struct ReleaseRow {
+    pub tagName: str,
+    pub isDraft: bool,
+    pub publishedAt: Option<str>,
+}
+
+pub struct Need {
+    pub result: str,
+}
+
+pub struct NeedEntry {
+    pub key: str,
+    pub value: Need,
+}
+
+priv fn schema_error(path: str, detail: str) -> JsonError {
+    let msg: str = std.text.with_capacity(48u64 + path.len + detail.len)
+    std.text.push(mut msg, "schema check failed at ")
+    std.text.push(mut msg, path)
+    std.text.push(mut msg, ": ")
+    std.text.push(mut msg, detail)
+    JsonError { kind: .Schema, message: msg, line: 0u64, column: 0u64, offset: 0u64 }
+}
+
+priv fn push_field_path(base: str, field: str) -> str {
+    if base == "$" {
+        return field.clone()
+    }
+    let out: str = std.text.with_capacity(base.len + field.len + 1u64)
+    std.text.push(mut out, base)
+    std.text.push(mut out, ".")
+    std.text.push(mut out, field)
+    out
+}
+
+priv fn push_index_path(base: str, index: u64) -> str {
+    let out: str = std.text.with_capacity(base.len + 16u64)
+    std.text.push(mut out, base)
+    std.text.push(mut out, "[")
+    std.text.push_u64(mut out, index)
+    std.text.push(mut out, "]")
+    out
+}
+
+priv fn push_map_path(base: str, key: str) -> str {
+    let out: str = std.text.with_capacity(base.len + key.len + 5u64)
+    std.text.push(mut out, base)
+    std.text.push(mut out, "[\"")
+    std.text.push(mut out, key)
+    std.text.push(mut out, "\"]")
+    out
+}
+
+priv fn type_error(path: str, expected: str, value: Json) -> JsonError {
+    let detail: str = std.text.with_capacity(expected.len + 32u64)
+    std.text.push(mut detail, "expected ")
+    std.text.push(mut detail, expected)
+    std.text.push(mut detail, ", found ")
+    std.text.push(mut detail, kind_name(value))
+    schema_error(path, detail)
+}
+
+priv fn missing_error(path: str, field: str) -> JsonError {
+    let detail: str = std.text.with_capacity(24u64 + field.len)
+    std.text.push(mut detail, "missing required field ")
+    std.text.push(mut detail, field)
+    schema_error(path, detail)
+}
+
+priv fn record_object(value: Json, path: str) -> Result<Vec<JsonField>, JsonError> {
+    match value {
+        .Object(fields) => .Ok(fields.clone()),
+        _ => .Err(type_error(path, "Record", value)),
+    }
+}
+
+priv fn required(fields: Vec<JsonField>, path: str, name: str) -> Result<Json, JsonError> {
+    let i: u64 = 0u64
+    while i < fields.len() {
+        if fields[i].key == name {
+            return .Ok(fields[i].value.clone())
+        }
+        i += 1u64
+    }
+    .Err(missing_error(path, name))
+}
+
+priv fn expect_str(value: Json, path: str) -> Result<str, JsonError> {
+    match value {
+        .Str(s) => .Ok(s.clone()),
+        _ => .Err(type_error(path, "Str", value)),
+    }
+}
+
+priv fn expect_int(value: Json, path: str) -> Result<i64, JsonError> {
+    match value {
+        .Int(x) => .Ok(x),
+        _ => .Err(type_error(path, "Int", value)),
+    }
+}
+
+priv fn expect_bool(value: Json, path: str) -> Result<bool, JsonError> {
+    match value {
+        .Bool(b) => .Ok(b),
+        _ => .Err(type_error(path, "Bool", value)),
+    }
+}
+
+priv fn expect_list(value: Json, path: str) -> Result<Vec<Json>, JsonError> {
+    match value {
+        .Array(items) => .Ok(items.clone()),
+        _ => .Err(type_error(path, "List", value)),
+    }
+}
+
+priv fn optional_str(value: Json, path: str) -> Result<Option<str>, JsonError> {
+    match value {
+        .Null => .Ok(.None),
+        .Str(s) => .Ok(.Some(s.clone())),
+        _ => .Err(type_error(path, "Str", value)),
+    }
+}
+
+priv fn decode_run_row(value: Json, path: str) -> Result<RunRow, JsonError> {
+    let fields = record_object(value, path)?
+    let ppath: str = push_field_path(path, "path")
+    let path_v = required(fields, path, "path")?
+    let row_path = expect_str(path_v, ppath)?
+    let spath: str = push_field_path(path, "status")
+    let status_v = required(fields, path, "status")?
+    let row_status = expect_str(status_v, spath)?
+    let cpath: str = push_field_path(path, "conclusion")
+    let conclusion_v = required(fields, path, "conclusion")?
+    let row_conclusion = optional_str(conclusion_v, cpath)?
+    let npath: str = push_field_path(path, "run_number")
+    let number_v = required(fields, path, "run_number")?
+    let row_number = expect_int(number_v, npath)?
+    let apath: str = push_field_path(path, "run_attempt")
+    let attempt_v = required(fields, path, "run_attempt")?
+    let row_attempt = expect_int(attempt_v, apath)?
+    .Ok(RunRow {
+        path: row_path,
+        status: row_status,
+        conclusion: row_conclusion,
+        run_number: row_number,
+        run_attempt: row_attempt,
+    })
+}
+
+pub fn decode_run_page(text: str) -> Result<RunPage, JsonError> {
+    let root = decode(text)?
+    let fields = record_object(root, "$")?
+    let tpath: str = push_field_path("$", "total_count")
+    let total_v = required(fields, "$", "total_count")?
+    let total_count = expect_int(total_v, tpath)?
+    let wpath: str = push_field_path("$", "workflow_runs")
+    let runs_v = required(fields, "$", "workflow_runs")?
+    let raw_runs = expect_list(runs_v, wpath)?
+    let runs: Vec<RunRow> = Vec.new<RunRow>()
+    let i: u64 = 0u64
+    while i < raw_runs.len() {
+        let ipath: str = push_index_path(wpath, i)
+        let row = decode_run_row(raw_runs[i].clone(), ipath)?
+        runs.push(move row)
+        i += 1u64
+    }
+    .Ok(RunPage { total_count: total_count, workflow_runs: runs })
+}
+
+pub fn decode_release_rows(text: str) -> Result<Vec<ReleaseRow>, JsonError> {
+    let root = decode(text)?
+    let raw = expect_list(root, "$")?
+    let rows: Vec<ReleaseRow> = Vec.new<ReleaseRow>()
+    let i: u64 = 0u64
+    while i < raw.len() {
+        let path: str = push_index_path("$", i)
+        let fields = record_object(raw[i].clone(), path)?
+        let tpath: str = push_field_path(path, "tagName")
+        let tag_v = required(fields, path, "tagName")?
+        let tag = expect_str(tag_v, tpath)?
+        let dpath: str = push_field_path(path, "isDraft")
+        let draft_v = required(fields, path, "isDraft")?
+        let is_draft = expect_bool(draft_v, dpath)?
+        let ppath: str = push_field_path(path, "publishedAt")
+        let published_v = required(fields, path, "publishedAt")?
+        let published = optional_str(published_v, ppath)?
+        rows.push(ReleaseRow { tagName: tag, isDraft: is_draft, publishedAt: published })
+        i += 1u64
+    }
+    .Ok(rows)
+}
+
+pub fn decode_needs(text: str) -> Result<Vec<NeedEntry>, JsonError> {
+    let root = decode(text)?
+    let fields = match root {
+        .Object(object) => object,
+        _ => return .Err(type_error("$", "Map", root)),
+    }
+    let out: Vec<NeedEntry> = Vec.new<NeedEntry>()
+    let i: u64 = 0u64
+    while i < fields.len() {
+        let path: str = push_map_path("$", fields[i].key)
+        let row_fields = record_object(fields[i].value.clone(), path)?
+        let rpath: str = push_field_path(path, "result")
+        let result_v = required(row_fields, path, "result")?
+        let result = expect_str(result_v, rpath)?
+        out.push(NeedEntry { key: fields[i].key.clone(), value: Need { result: result } })
+        i += 1u64
+    }
+    .Ok(out)
+}
+
+test "json decodes and encodes the reference value subset" {
+    match decode("null") {
+        .Ok(v) => match encode(v) {
+            .Ok(s) => assert s == "null",
+            .Err(_) => assert false,
+        }
+        .Err(_) => assert false,
+    }
+    match decode(" true ") {
+        .Ok(v) => match encode(v) {
+            .Ok(s) => assert s == "true",
+            .Err(_) => assert false,
+        }
+        .Err(_) => assert false,
+    }
+    match decode("{\"b\":1,\"a\":2,\"c\":3}") {
+        .Ok(v) => match encode(v) {
+            .Ok(s) => assert s == "{\"b\":1,\"a\":2,\"c\":3}",
+            .Err(_) => assert false,
+        }
+        .Err(_) => assert false,
+    }
+    match decode("[1,-2,3]") {
+        .Ok(v) => match encode(v) {
+            .Ok(s) => assert s == "[1,-2,3]",
+            .Err(_) => assert false,
+        }
+        .Err(_) => assert false,
+    }
+    match decode("9223372036854775807") {
+        .Ok(v) => assert as_int(v) == .Some(9223372036854775807i64),
+        .Err(_) => assert false,
+    }
+    match decode("-9223372036854775808") {
+        .Ok(v) => assert as_int(v) == .Some(-9223372036854775808i64),
+        .Err(_) => assert false,
+    }
+    match decode("-0") {
+        .Ok(v) => match encode(v) {
+            .Ok(s) => assert s == "0",
+            .Err(_) => assert false,
+        }
+        .Err(_) => assert false,
+    }
+}
+
+test "json string escapes and unicode roundtrip" {
+    match decode("\"\\u0000\"") {
+        .Ok(v) => assert as_str(v) == .Some("\u{0}"),
+        .Err(_) => assert false,
+    }
+    match decode("\"\\uD834\\uDD1E\"") {
+        .Ok(v) => assert as_str(v) == .Some("𝄞"),
+        .Err(_) => assert false,
+    }
+    match decode("\"\\b\\f\\n\\r\\t\\\"\\\\/é\"") {
+        .Ok(v) => match encode(v) {
+            .Ok(s) => assert s == "\"\\b\\f\\n\\r\\t\\\"\\\\/é\"",
+            .Err(_) => assert false,
+        }
+        .Err(_) => assert false,
+    }
+    match decode("\"a\\u0001b\"") {
+        .Ok(v) => match encode(v) {
+            .Ok(s) => assert s == "\"a\\u0001b\"",
+            .Err(_) => assert false,
+        }
+        .Err(_) => assert false,
+    }
+    let raw: Json = .Str("\u{1}\u{1f}\u{7f}é😀/\\\"")
+    match encode(raw) {
+        .Ok(s) => assert s == "\"\\u0001\\u001f\u{7f}é😀/\\\\\\\"\"",
+        .Err(_) => assert false,
+    }
+    match decode("\"\\u00e9\"") {
+        .Ok(v) => assert as_str(v) == .Some("é"),
+        .Err(_) => assert false,
+    }
+    match decode("\"\\u00E9\"") {
+        .Ok(v) => assert as_str(v) == .Some("é"),
+        .Err(_) => assert false,
+    }
+}
+
+test "json floats encode with shortest roundtrip forms" {
+    match decode("1.25") {
+        .Ok(v) => match encode(v) { .Ok(s) => assert s == "1.25", .Err(_) => assert false },
+        .Err(_) => assert false,
+    }
+    match decode("1e2") {
+        .Ok(v) => match encode(v) { .Ok(s) => assert s == "100.0", .Err(_) => assert false },
+        .Err(_) => assert false,
+    }
+    match decode("1e-5") {
+        .Ok(v) => match encode(v) { .Ok(s) => assert s == "0.00001", .Err(_) => assert false },
+        .Err(_) => assert false,
+    }
+    match decode("1e16") {
+        .Ok(v) => match encode(v) { .Ok(s) => assert s == "1e+16", .Err(_) => assert false },
+        .Err(_) => assert false,
+    }
+    match decode("0.0") {
+        .Ok(v) => match encode(v) { .Ok(s) => assert s == "0.0", .Err(_) => assert false },
+        .Err(_) => assert false,
+    }
+    match decode("-0.0") {
+        .Ok(v) => match encode(v) { .Ok(s) => assert s == "-0.0", .Err(_) => assert false },
+        .Err(_) => assert false,
+    }
+}
+
+test "json malformed inputs are typed syntax errors with coordinates" {
+    match decode("{") {
+        .Err(e) => {
+            assert e.kind == .Syntax
+            assert e.message == "unexpected end of file"
+            assert e.line == 1u64 && e.column == 2u64 && e.offset == 1u64
+        }
+        .Ok(_) => assert false,
+    }
+    match decode("[1,") {
+        .Err(e) => {
+            assert e.message == "unexpected end of file"
+            assert e.line == 1u64 && e.column == 4u64 && e.offset == 3u64
+        }
+        .Ok(_) => assert false,
+    }
+    match decode("\"abc") {
+        .Err(e) => {
+            assert e.message == "unexpected end of string"
+            assert e.offset == 4u64
+        }
+        .Ok(_) => assert false,
+    }
+    match decode("\"\\q\"") {
+        .Err(e) => {
+            assert e.message == "invalid escape in string"
+            assert e.offset == 3u64
+        }
+        .Ok(_) => assert false,
+    }
+    match decode("\"\\uD800\"") {
+        .Err(e) => {
+            assert e.message == "lone surrogate in unicode escape in string"
+            assert e.offset == 8u64
+        }
+        .Ok(_) => assert false,
+    }
+    match decode("\"\\uDC00\"") {
+        .Err(e) => {
+            assert e.message == "lone surrogate in unicode escape in string"
+            assert e.offset == 7u64
+        }
+        .Ok(_) => assert false,
+    }
+    match decode("\"a\nb\"") {
+        .Err(e) => {
+            assert e.message == "unexpected character in string"
+            assert e.offset == 2u64
+        }
+        .Ok(_) => assert false,
+    }
+    match decode("\"a\tb\"") {
+        .Err(e) => {
+            assert e.message == "unexpected character in string"
+            assert e.offset == 2u64
+        }
+        .Ok(_) => assert false,
+    }
+    match decode("") {
+        .Err(e) => {
+            assert e.message == "unexpected end of file"
+            assert e.offset == 0u64
+        }
+        .Ok(_) => assert false,
+    }
+    match decode("  ") {
+        .Err(e) => {
+            assert e.message == "unexpected end of file"
+            assert e.offset == 2u64
+        }
+        .Ok(_) => assert false,
+    }
+    match decode("01") {
+        .Err(e) => {
+            assert e.message == "only a single leading 0 is allowed"
+            assert e.offset == 1u64
+        }
+        .Ok(_) => assert false,
+    }
+    match decode("1.") {
+        .Err(e) => {
+            assert e.message == "expected a digit"
+            assert e.offset == 2u64
+        }
+        .Ok(_) => assert false,
+    }
+    match decode("-") {
+        .Err(e) => {
+            assert e.message == "invalid integer"
+            assert e.offset == 1u64
+        }
+        .Ok(_) => assert false,
+    }
+    match decode("+1") {
+        .Err(e) => {
+            assert e.message == "unexpected character"
+            assert e.offset == 0u64
+        }
+        .Ok(_) => assert false,
+    }
+    match decode("1e") {
+        .Err(e) => {
+            assert e.message == "expected digit after exponent"
+            assert e.offset == 2u64
+        }
+        .Ok(_) => assert false,
+    }
+    match decode("1e+") {
+        .Err(e) => {
+            assert e.message == "expected digit after exponent"
+            assert e.offset == 3u64
+        }
+        .Ok(_) => assert false,
+    }
+    match decode("1e400") {
+        .Err(e) => {
+            assert e.kind == .Overflow
+            assert e.message == "number out of range"
+            assert e.offset == 5u64
+        }
+        .Ok(_) => assert false,
+    }
+    match decode("9223372036854775808") {
+        .Err(e) => {
+            assert e.kind == .Overflow
+            assert e.message == "integer exceeds i64"
+            assert e.offset == 0u64
+        }
+        .Ok(_) => assert false,
+    }
+    match decode("-9223372036854775809") {
+        .Err(e) => {
+            assert e.kind == .Overflow
+            assert e.message == "integer exceeds i64"
+        }
+        .Ok(_) => assert false,
+    }
+    match decode("1 2") {
+        .Err(e) => {
+            assert e.message == "garbage after input"
+            assert e.offset == 2u64
+        }
+        .Ok(_) => assert false,
+    }
+    match decode("[1,]") {
+        .Err(e) => {
+            assert e.message == "expected a value"
+            assert e.offset == 3u64
+        }
+        .Ok(_) => assert false,
+    }
+    match decode("{\"a\":1,}") {
+        .Err(e) => {
+            assert e.message == "expected map key"
+            assert e.offset == 7u64
+        }
+        .Ok(_) => assert false,
+    }
+    match decode("{\"a\"}") {
+        .Err(e) => {
+            assert e.message == "expected colon"
+            assert e.offset == 4u64
+        }
+        .Ok(_) => assert false,
+    }
+    match decode("{\"a\":1 \"b\":2}") {
+        .Err(e) => {
+            assert e.message == "expected a comma"
+            assert e.offset == 7u64
+        }
+        .Ok(_) => assert false,
+    }
+    match decode("\"\\u12g4\"") {
+        .Err(e) => {
+            assert e.message == "invalid hex escape"
+            assert e.offset == 6u64
+        }
+        .Ok(_) => assert false,
+    }
+    match decode("\"\\uD834\\u0041\"") {
+        .Err(e) => {
+            assert e.message == "lone surrogate in unicode escape in string"
+            assert e.offset == 13u64
+        }
+        .Ok(_) => assert false,
+    }
+}
+
+test "json duplicate keys and the depth limit are rejected" {
+    match decode("{\"a\":1,\"a\":2}") {
+        .Err(e) => {
+            assert e.kind == .DuplicateKey
+            assert e.message == "duplicate key `a`"
+            assert e.offset == 12u64
+        }
+        .Ok(_) => assert false,
+    }
+    match decode("{\"a\":1,\"a\":2,") {
+        .Err(e) => {
+            assert e.kind == .Syntax
+            assert e.message == "unexpected end of file"
+            assert e.offset == 13u64 && e.column == 14u64
+        }
+        .Ok(_) => assert false,
+    }
+    match decode("{\"a\":1,\"a\":2,}") {
+        .Err(e) => {
+            assert e.kind == .Syntax
+            assert e.message == "expected map key"
+            assert e.offset == 13u64
+        }
+        .Ok(_) => assert false,
+    }
+    match decode("{\"a\":1,\"a\":2") {
+        .Err(e) => {
+            assert e.kind == .Syntax
+            assert e.message == "unexpected end of file"
+            assert e.offset == 12u64
+        }
+        .Ok(_) => assert false,
+    }
+    match decode("{\"a\":1,\"b\":{\"c\":1,\"c\":2}}") {
+        .Err(e) => {
+            assert e.kind == .DuplicateKey
+            assert e.message == "duplicate key `c`"
+            assert e.offset == 23u64
+        }
+        .Ok(_) => assert false,
+    }
+    let d128: str = std.text.with_capacity(256u64)
+    let i: u64 = 0u64
+    while i < 128u64 {
+        std.text.push(mut d128, "[")
+        i += 1u64
+    }
+    while i > 0u64 {
+        std.text.push(mut d128, "]")
+        i -= 1u64
+    }
+    assert decode(d128).is_ok()
+    let d129: str = std.text.with_capacity(258u64)
+    let j: u64 = 0u64
+    while j < 129u64 {
+        std.text.push(mut d129, "[")
+        j += 1u64
+    }
+    while j > 0u64 {
+        std.text.push(mut d129, "]")
+        j -= 1u64
+    }
+    match decode(d129) {
+        .Err(e) => {
+            assert e.kind == .Limit
+            assert e.message == "recursion limit exceeded"
+            assert e.offset == 128u64 && e.column == 129u64
+        }
+        .Ok(_) => assert false,
+    }
+}
+
+test "json typed RunPage decoder follows the reference schema rules" {
+    let good = "{\"total_count\":1,\"workflow_runs\":[{\"path\":\"ci.yml\",\"status\":\"completed\",\"conclusion\":\"success\",\"run_number\":5,\"run_attempt\":1}]}"
+    match decode_run_page(good) {
+        .Ok(p) => {
+            assert p.total_count == 1i64
+            assert p.workflow_runs.len() == 1u64
+            assert p.workflow_runs[0].path == "ci.yml"
+            assert p.workflow_runs[0].conclusion == .Some("success")
+            assert p.workflow_runs[0].run_number == 5i64
+        }
+        .Err(_) => assert false,
+    }
+    let null_opt = "{\"total_count\":1,\"workflow_runs\":[{\"path\":\"ci.yml\",\"status\":\"completed\",\"conclusion\":null,\"run_number\":5,\"run_attempt\":1}]}"
+    match decode_run_page(null_opt) {
+        .Ok(p) => assert p.workflow_runs[0].conclusion == .None,
+        .Err(_) => assert false,
+    }
+    let missing_opt = "{\"total_count\":1,\"workflow_runs\":[{\"path\":\"ci.yml\",\"status\":\"completed\",\"run_number\":5,\"run_attempt\":1}]}"
+    match decode_run_page(missing_opt) {
+        .Err(e) => {
+            assert e.kind == .Schema
+            assert e.message == "schema check failed at workflow_runs[0]: missing required field conclusion"
+        }
+        .Ok(_) => assert false,
+    }
+    let extra = "{\"total_count\":1,\"workflow_runs\":[{\"path\":\"ci.yml\",\"status\":\"completed\",\"conclusion\":\"success\",\"run_number\":5,\"run_attempt\":1,\"extra\":99}]}"
+    assert decode_run_page(extra).is_ok()
+    match decode_run_page("{\"total_count\":1}") {
+        .Err(e) => assert e.message == "schema check failed at $: missing required field workflow_runs",
+        .Ok(_) => assert false,
+    }
+    match decode_run_page("{\"total_count\":\"1\",\"workflow_runs\":[]}") {
+        .Err(e) => assert e.message == "schema check failed at total_count: expected Int, found Str",
+        .Ok(_) => assert false,
+    }
+    match decode_run_page("{\"total_count\":1,\"workflow_runs\":{}}") {
+        .Err(e) => assert e.message == "schema check failed at workflow_runs: expected List, found Record",
+        .Ok(_) => assert false,
+    }
+    match decode_run_page("[]") {
+        .Err(e) => assert e.message == "schema check failed at $: expected Record, found List",
+        .Ok(_) => assert false,
+    }
+    match decode_run_page("null") {
+        .Err(e) => assert e.message == "schema check failed at $: expected Record, found Null",
+        .Ok(_) => assert false,
+    }
+    let wrong_nested = "{\"total_count\":1,\"workflow_runs\":[{\"path\":\"ci.yml\",\"status\":\"completed\",\"conclusion\":\"success\",\"run_number\":1,\"run_attempt\":true}]}"
+    match decode_run_page(wrong_nested) {
+        .Err(e) => assert e.message == "schema check failed at workflow_runs[0].run_attempt: expected Int, found Bool",
+        .Ok(_) => assert false,
+    }
+}
+
+test "json typed needs and release decoders match reference paths" {
+    match decode_needs("{\"build\":{\"result\":\"success\",\"other\":1},\"test\":{\"result\":\"skipped\"}}") {
+        .Ok(entries) => {
+            assert entries.len() == 2u64
+            assert entries[0].key == "build" && entries[0].value.result == "success"
+            assert entries[1].key == "test" && entries[1].value.result == "skipped"
+        }
+        .Err(_) => assert false,
+    }
+    match decode_needs("{}") {
+        .Ok(entries) => assert entries.len() == 0u64,
+        .Err(_) => assert false,
+    }
+    match decode_needs("{\"build\":{}}") {
+        .Err(e) => assert e.message == "schema check failed at $[\"build\"]: missing required field result",
+        .Ok(_) => assert false,
+    }
+    match decode_needs("{\"build\":{\"result\":1}}") {
+        .Err(e) => assert e.message == "schema check failed at $[\"build\"].result: expected Str, found Int",
+        .Ok(_) => assert false,
+    }
+    match decode_needs("{\"build\":\"success\"}") {
+        .Err(e) => assert e.message == "schema check failed at $[\"build\"]: expected Record, found Str",
+        .Ok(_) => assert false,
+    }
+    match decode_needs("[]") {
+        .Err(e) => assert e.message == "schema check failed at $: expected Map, found List",
+        .Ok(_) => assert false,
+    }
+    match decode_release_rows("[{\"tagName\":\"release-abc\",\"isDraft\":false,\"publishedAt\":\"2026-01-01T00:00:00Z\"}]") {
+        .Ok(rows) => {
+            assert rows.len() == 1u64
+            assert rows[0].tagName == "release-abc"
+            assert !rows[0].isDraft
+            assert rows[0].publishedAt == .Some("2026-01-01T00:00:00Z")
+        }
+        .Err(_) => assert false,
+    }
+    match decode_release_rows("[{\"tagName\":\"release-abc\",\"isDraft\":false,\"publishedAt\":null}]") {
+        .Ok(rows) => assert rows[0].publishedAt == .None,
+        .Err(_) => assert false,
+    }
+    match decode_release_rows("[{\"tagName\":\"release-abc\",\"isDraft\":false}]") {
+        .Err(e) => assert e.message == "schema check failed at $[0]: missing required field publishedAt",
+        .Ok(_) => assert false,
+    }
+    match decode_release_rows("[{\"tagName\":\"release-abc\",\"isDraft\":\"false\",\"publishedAt\":null}]") {
+        .Err(e) => assert e.message == "schema check failed at $[0].isDraft: expected Bool, found Str",
+        .Ok(_) => assert false,
+    }
+}
