@@ -11,7 +11,6 @@ Transfusion campaign backlog (macOS arm64 pass, 2026-12-22). Tickets mirror docs
 - **Recommendation:** Run the unchanged Buildlib CI-filter operation from BPOZ's pinned zxsh-fleet.py contract with the same consumer revision and input fixture, locked consumer commit and tool digests, exact args/expected streams/status, no production writes, no modified XSH source and no interpreter fallback. Compare output/effects and record a scoped qualification receipt for macOS arm64 only. Then inventory the next unchanged Repomod workflow operations.
 - **Fix with:** reference-parity
 - **Effort:** L
-- **Blocked by:** TRF-23
 
 ### TRF-14 · P2 · L13b remaining JSON/YAML/TOML/INI/CSV, regex/diff/patch
 
@@ -89,16 +88,6 @@ Transfusion campaign backlog (macOS arm64 pass, 2026-12-22). Tickets mirror docs
 - **Effort:** L
 - **Blocked by:** TRF-21
 
-### TRF-23 · P2 · X12a minimal shell/fs/process/stdlib surface for the early consumer
-
-- **Area:** Campaign X12a
-- **Where:** apps/bxsh/src/, apps/bxsh/parity/
-- **Problem:** The early fleet consumer's minimal shell, filesystem, process and stdlib surface is unimplemented.
-- **Recommendation:** Implement the minimal surface needed for the unchanged Buildlib CI-filter operation, with exact behavior against pinned Rust XSH and no special-cased script implementation.
-- **Fix with:** reference-parity
-- **Effort:** L
-- **Blocked by:** TRF-21
-
 ### TRF-24 · P2 · X12b complete fs/process/effects and core shell forms
 
 - **Area:** Campaign X12b
@@ -107,7 +96,7 @@ Transfusion campaign backlog (macOS arm64 pass, 2026-12-22). Tickets mirror docs
 - **Recommendation:** Implement the remaining fs/process/effects and shell forms on top of the shared contracts, with paired tests and liveness/cleanup checks.
 - **Fix with:** reference-parity
 - **Effort:** L
-- **Blocked by:** TRF-22, TRF-23
+- **Blocked by:** TRF-22
 
 ### TRF-25 · P2 · X13 codecs/regex/archive/SQLite registration and unchanged native suites
 
@@ -148,15 +137,6 @@ Transfusion campaign backlog (macOS arm64 pass, 2026-12-22). Tickets mirror docs
 - **Fix with:** reference-parity
 - **Effort:** L
 - **Blocked by:** TRF-22, TRF-24, TRF-25, TRF-26, TRF-28, TRF-29, TRF-30
-
-### TRF-39 · P2 · X10 CLI: xsh top-level option and script-argument surface parity
-
-- **Area:** Campaign X10
-- **Where:** apps/bxsh/src/main.blood, apps/bxsh/tests/, apps/bxsh/parity/
-- **Problem:** The candidate xsh CLI treats its first argument as a script path with a main.xsh default and has no option parsing, so reference top-level behavior is missing: `xsh --help` is misread as a filename and fails with err[load.file-not-found] exit 2 where the pinned Rust xsh prints the help text exit 0; no-argument help, `-h`, `-V/--version`, `--startup`, `-- SCRIPT`, `SCRIPT -- ARGS...`, unknown-option diagnostics and missing-script refusal are all unimplemented. P10 recorded the `xsh --help` cell as a gap.
-- **Recommendation:** Match the pinned Rust xsh top-level argument contract exactly on stdout, stderr and status: no arguments and `-h/--help` print the reference help text and exit 0; `-V/--version` prints the reference version text and exits 0, rejecting extra arguments; `--startup` boots and exits 0 without running a program; `--` may precede an ambiguous script path or first script argument and `SCRIPT -- ARGS...` passes trailing arguments; unknown options print the reference diagnostic and exit 2; a script argument is required (no default). Add paired parity cases and negative controls against the pinned reference binary; leave evaluator semantics untouched.
-- **Fix with:** reference-parity
-- **Effort:** M
 
 ### TRF-19 · P3 · L17a terminal/PTY and identity contracts (Linux/ELF parts deferred)
 
