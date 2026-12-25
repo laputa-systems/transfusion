@@ -59,6 +59,11 @@ main `7f77f86` (170 files, `current-apps-source-sha256.tsv`; `diff -rq` vs main 
   and `chain/std-store-stage3` (std-store manifest `345972e6...`):
   `dev-store-check: OK identity=6b2ddd24...` (`../logs/candidate-dev-store-check.log`). Not
   sealed into the shared cache yet (Phase 3).
+- Re-ran the 10 scratch store controls (`../logs/candidate-dev-store-controls-reverify.log`):
+  assembled entry accepted; writable `intern.pack` mode tamper, one-byte content tamper,
+  manifest tamper, writable entry directory, symlinked entry and missing entry all rejected;
+  every restore accepted. The earlier detailed control log remains at
+  `../logs/candidate-dev-store-controls.log`.
 
 ## Oracle on candidate binaries (`oracle2/`)
 
