@@ -76,10 +76,12 @@ toolchain lock file, and `bootstrap/buildlib-tasks.lock` is hashed too), `proven
 `scripts/bootstrap-macho.sh`, the host CLI identity (`Darwin/arm64`, `/usr/bin/clang --version`)
 and the pinned expected stage3/stage4/std-store digests from `receipts/T06/README.md`.
 
-Before every use the stored `stage4` (41742035 bytes, SHA-256 `fc7812ca…`), the sealed
-`std-store` tree manifest (SHA-256 `f644ab0b…`, `sysroot.k2` 9049 bytes, SHA-256 `406c1d60…`),
+Before every use the stored `stage4` (45679059 bytes, SHA-256 `c3ee21e9…`), the sealed
+`std-store` tree manifest (SHA-256 `345972e6…`, `sysroot.k2` 9295 bytes, SHA-256 `76653b87…`),
 the entry manifest and the read-only mode bits are re-verified against those pinned constants; a
-manifest alone is never trusted. A missing entry, digest mismatch, writable/extra entry, changed
+manifest alone is never trusted. The shared store holds the v0.0.22 promotion entry
+`6b2ddd24…`, the pre-promotion rollback entry `c580e06d…` and the entry for the current wired
+`build.xsh` identity recorded in [receipts/TRF-41/README.md](../receipts/TRF-41/README.md). A missing entry, digest mismatch, writable/extra entry, changed
 identity input or symlink falls back to the full chain in the per-worktree `.work/chain`, verifies
 the newly built artifacts against the same pinned digests, and seals the verified stage4 and
 std-store into the store with read-only permissions and an identity record.
@@ -131,7 +133,9 @@ sh bootstrap/buildlib-tasks build.xsh run check
 `bootstrap/acquire`, `bootstrap/build`, `apps/build`, `apps/dev-store`, `check`, `lint`,
 `test-unit`, `graph`, `export-check`, `parity`, `progress`, `frontier`, `qualify`, `bench`,
 `refresh-plan`, `refresh-verify`, `dist`. `bootstrap/acquire`, `bootstrap/build`, `apps/build`,
-`apps/dev-store` and `check` have real implementations; every other task runs
+`apps/dev-store`, `check`, `refresh-plan` and `refresh-verify` have real implementations (`refresh-plan`
+and `refresh-verify` run [scripts/refresh.py](../scripts/refresh.py) for the R10 refresh planner —
+see [receipts/TRF-41/README.md](../receipts/TRF-41/README.md)); every other task runs
 `scripts/bootstrap-unimplemented.sh` and exits 78, never a fake pass.
 
 `bootstrap/build` builds the B1 compiler chain from the locked seed through the Stage-2 gate
