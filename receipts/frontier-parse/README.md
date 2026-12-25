@@ -130,7 +130,7 @@ S1 oracle (reference dir is the shared main checkout's `.work/ref`):
 
 ```
 python3 scripts/oracle.py verify \
-  --reference-dir /Users/josh/repos/laputa-systems/transfusion/.work/ref \
+  --reference-dir <MAIN>/.work/ref \
   --candidate-dir .work/chain/out \
   --reference-record apps/bxsh/compat/reference/reference-set.json \
   --build-record receipts/oracle/build/reference-build.json \
