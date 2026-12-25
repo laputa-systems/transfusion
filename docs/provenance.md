@@ -9,11 +9,11 @@ work and are not changed by feature lanes.
 | Property | Value |
 | --- | --- |
 | Upstream repository | `anomalyco/blood` (`https://github.com/anomalyco/blood`) |
-| Commit | `06a10fe07f89afd88bc2e7619cfab16b74f80ce7` |
-| Git tree | `daf01859ab6254bdf7c78f3d1af015a462da1a2e` |
+| Commit | `8b39d92952b9cbf980d6fa9e0684d8e3df0d76fe` |
+| Git tree | `e433279a5724ed89b2e9dec4590b3aa63919412c` |
 | Snapshot path | `upstream/blood/` |
-| Files | 6994 regular files, 203764895 bytes |
-| Modes | 6898 `100644`, 96 `100755` |
+| Files | 7441 regular files, 226720957 bytes |
+| Modes | 7337 `100644`, 104 `100755` |
 | Symlinks / submodules / special files | 0 / 0 / 0 |
 | Matched pinned Git tree | yes (mode, blob SHA-1 and content re-derived from the fetched commit) |
 
@@ -54,7 +54,7 @@ The pristine snapshot contains the tracked tree only. Nothing else is committed 
 | --- | --- | --- |
 | `.git` | VCS metadata | Not part of the tracked tree; the pinned commit and tree SHA-1 are recorded instead |
 | `.work/` | generated stores, caches, scratch | Disposable per-worktree build state; never committed |
-| `blood-0.0.19-macos-arm64.tar.gz` (and the deferred Linux seed) | release seed archives | Acquired into the isolated `.work/cache/seed` store and verified by byte size and SHA-256; never committed |
+| `blood-0.0.22-macos-arm64.tar.gz` (and the deferred Linux seed) | release seed archives | Acquired into the isolated `.work/cache/seed` store and verified by byte size and SHA-256; never committed |
 | seed XSH runtime, compiler binaries and other tool binaries | tool binaries | Packaged release artifacts, verified by digest at acquisition; only source and notices are committed |
 
 No patch is applied to `upstream/blood/`; integration patches, when they appear, live separately

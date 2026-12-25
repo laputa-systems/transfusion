@@ -148,14 +148,14 @@ Transfusion campaign backlog (macOS arm64 pass, 2026-12-22). Tickets mirror docs
 - **Effort:** L
 - **Blocked by:** TRF-24, TRF-19
 
-### TRF-33 · P1 · R10 rolling Blood refresh: planner, isolated upgrade and rollback
+### TRF-41 · P2 · R10 refresh planner automation: refresh-plan/refresh-verify scripts and candidate cadence
 
-- **Area:** Campaign R10 (active independent lane)
-- **Where:** scripts/, build.xsh, locks/, provenance/, docs/blood-corpus.md
-- **Problem:** Qualified Blood source 06a10fe / v0.0.19 is 1,573 commits behind observed dev 8b39d92 with seed v0.0.22; no rolling refresh qualification exists.
-- **Recommendation:** Implement refresh-plan/refresh-verify per docs/blood-corpus.md, daily metadata scan and 48–72h candidate cadence. Start exact 8b39d92952b9cbf980d6fa9e0684d8e3df0d76fe with its verified release metadata/seed digest; acquire bytes and validate before use. Separate pristine snapshot, integration patches, locks and evidence. Replay full native B1, own/donor tests, relocated artifacts, S1 and current paired/native ratchet, qualified consumer and admitted corpus gates; preserve old pin until reviewed upgrade and rollback. No full XSH parity prerequisite and no Linux scope change.
+- **Area:** Campaign R10
+- **Where:** scripts/, build.xsh, docs/blood-corpus.md
+- **Problem:** The v0.0.22 refresh and promotion (receipts/TRF-33/promotion/) ran through manual, receipted steps; there are no refresh-plan/refresh-verify scripts that record the full Git diff inventory, drift classes, locks and changed-test inventory, or a durable candidate cadence beyond corpus discovery.
+- **Recommendation:** Implement the refresh-plan/refresh-verify procedure described in docs/blood-corpus.md on top of the proven TRF-33 manual steps, keeping the promotion gates and rollback proof unchanged.
 - **Fix with:** architect
-- **Effort:** L
+- **Effort:** M
 
 
 ### TRF-34 · P3 · R11 XSH drift review and separately qualified target update
