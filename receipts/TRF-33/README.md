@@ -10,6 +10,21 @@ Rollback: revert the promotion commit restores v0.0.19 `locks/`, `provenance/`, 
 
 The sections below are the PR #34 qualification receipt retained for history.
 
+## Re-verification and conditional promotion (2026-12-25, worktree `.work/wt/toolchain2`, branch `lane/blood-promote`)
+
+The qualification below was re-verified from scratch after PR #34 deleted the old scratch, per
+Chief of Staff decision 152d0d18 (hold promotion until the frontier baseline is re-anchored on
+real-execution main, then re-verify the candidate against the corrected baseline).
+
+- **Re-acquisition + chain rebuild (Phase 1)**: source `anomalyco/blood` @ `8b39d92952b9cbf980d6fa9e0684d8e3df0d76fe` (tree `e433279a5724ed89b2e9dec4590b3aa63919412c`, 7441 files); seed `v0.0.22` 128252662 B sha256 `c25990ef...`; rebuilt chain digests all match: stage1 `61171b71...`, stage2 `f53a3c60...`, stage3 `0436d962...`, stage4 `c3ee21e9...`, std-store-stage3 `76653b87...`; dev identity `6b2ddd24...`; scratch entry `dev-store-check: OK`; 10 store controls pass. Evidence: `logs/chain2/`, `logs/candidate-dev-store-check.log`, `logs/candidate-dev-store-controls-reverify.log`, `logs/dev-identity.tsv`, `apps-refreshed2/`.
+- **Phase 1 apps + oracle on main `7f77f86`**: apps 170 files, binaries `de22ff6f...`/`b00f6fab...`; S1 7/7, X10 14/14, CPU 4/4 (`oracle2/`).
+- **Note on promotion patch**: the stored `promotion-proposed-2.diff` does not update the seven candidate `dev_expected_*` digest lines in `scripts/bootstrap-chain.sh`; applying only the stored diffs yields dev identity `6df5444c...`. The promotion change must also set those values (stage3 45679059/`0436d962...`, stage4 45679059/`c3ee21e9...`, std-store manifest `345972e6...`, sysroot 9295/`76653b87...`) so `bootstrap-chain.sh` sha256 is `6532ce0d...` and identity `6b2ddd24...`.
+- **Phase 2 (re-anchored main `bddb9eab0ac6ef7358bf18446dcfd839ffa56817`, PR #37; docs-only `41319c2` identical for apps/scripts/locks/provenance/bootstrap)**: apps/libs refreshed (177 files, baseline sha256 `cd3f245b...` protected 486 = 469 passed + 17 failed); candidate stage4 rebuilt binaries `xsh` `7d3027a0...` (931792 B), `xsht` `078ba10d...` (1431809 B); oracle S1 7/7, X10 14/14, CPU 4/4 (`oracle-final/`); two complete frontier runs against the corrected baseline both complete and agreeing (matched 486 = 469 passed + 17 failed, refused 14266, differ 3077, unmatched 17343, `problems: []`, protected 486/486, `regressed: []`, `matched_sha256` `9d10d125...` equal to baseline; first 7 TSV columns identical to baseline rows; rows sha differs only via per-run scratch path embedded in the `detail` column). Evidence: `apps-refreshed3/`, `frontier-final/`. **Decision: GREEN — proceed to promotion on `lane/blood-promote-final`.**
+- **Phase 2b (latest main `083608bc7b33a3f7ea0d0aa65960576e72dc32aa`, PR #38 app change; `41319c2` docs; later `6d53445` docs-only)**: re-refreshed apps/libs (178 files; `apps/bxsh/src/main.blood` etc.), rebuilt candidate binaries `xsh` `1116cc31...` (1167088 B) / `xsht` `d4dd0727...` (1431809 B), oracle S1 7/7, X10 14/14, CPU 4/4 (`oracle-final2/`), two complete agreeing frontier runs against the 486 baseline (matched 486 = 469 passed + 17 failed, refused 14266, differ 3077, problems `[]`, protected 486/486, `regressed: []`, `matched_sha256` `9d10d125...` equal to baseline; columns 1-7 identical to baseline rows). Evidence: `apps-refreshed4/`, `frontier-final2/`. Promotion branch base: `083608b`.
+- **Rollback**: v0.0.19 pin/seed/provenance stay in git history and the old shared dev-store entry `c580e06d...` remains in `<MAIN>/.work/cache/devbuild`; revert the promotion commit restores `locks/`, `provenance/`, `scripts/` and the v0.0.19 `upstream/blood` snapshot, then `sh bootstrap/buildlib-tasks build.xsh run apps/build` HITs the preserved `c580e06d...` entry.
+
+The sections below are the original PR #34 qualification receipt retained for history.
+
 ---
 
 Scope: macOS arm64 (`aarch64-apple-darwin`) only. No Linux/musl/ELF claim. All candidate acquisition, builds, stores, tests and relocation checks ran offline in isolated scratch (`<WT>/.work/candidate/`); no shared pin, lock, provenance, upstream snapshot, bootstrap, script or build file was modified in this lane. Qualified pin remains `locks/blood.json` commit `06a10fe07f89afd88bc2e7619cfab16b74f80ce7` / seed `v0.0.19`.
