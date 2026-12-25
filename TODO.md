@@ -3,15 +3,6 @@ Next: 45
 
 Transfusion campaign backlog (macOS arm64 pass, 2026-12-22). Tickets mirror docs/roadmap.md; the roadmap owns gate definitions. Every gate claim is scoped to macOS arm64; Linux qualification is deferred.
 
-### TRF-44 · P2 · C10 recurring ecosystem discovery and corpus differential tracking
-
-- **Area:** Blood ecosystem corpus
-- **Where:** corpus/blood/, scripts/, build.xsh, receipts/corpus/
-- **Problem:** Public Blood ecosystem expands rapidly; no durable acquisition queue or compiler-versus-corpus regression matrix.
-- **Recommendation:** Implement explicit network corpus/discover, daily metadata scans and weekly admission review, deduplicated canonical sources and pins, structured per-project results and old/new compiler comparison on unchanged fixtures. Permanent discovery methodology: combine README references, .blood extensions verified from the Git tree, package.blood/workspace.blood manifests, ecosystem topics, recent activity and the awesome-blood catalogue; never rely on GitHub's language:Blood classifier alone. Registry tracks tier (P0 BXSH donors, P1 compiler regression and fleet research, P2 broader), license_status/review flags, package manifests, compiler constraints and reuse policy. Feed useful verified language examples and actual donor opportunities into BXSH work without expanding D10 scope. Keep external source refresh independent of compiler updates.
-- **Fix with:** architect
-- **Effort:** M
-
 ### TRF-30 · P1 · D10/S2 first unchanged Buildlib CI-filter operation on macOS arm64
 
 - **Area:** Campaign D10 S2

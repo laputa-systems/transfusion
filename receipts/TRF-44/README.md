@@ -119,7 +119,7 @@ Procedure documented in `docs/blood-corpus.md` and above:
 - Durable queue: `receipts/TRF-44/discovery/queue.md`; dated scan JSON beside it. Historical initial queue: `receipts/TRF-43/discovery/queue.md`.
 - Weekly admission review: review verified new candidates/license status/component audit from the queue, pick a bounded batch of exact pins, then use explicit `corpus.py acquire --project owner/repo`, vendor a manifest-verified slice where cleared, and regenerate `receipts/TRF-43/progress.json`. Pins are never advanced by a scan; any pin change is a separate reviewed registry edit.
 - Differential receipts: per-date `receipts/TRF-44/differential/<date>.json`; tracked separately from the XSH semantic frontier.
-- **Daily network scan status: deferred.** The lane runs with isolated `HOME=<WT>/.work/home` and no authenticated `gh`; a full `discover` scan performs many read-only GitHub API calls (topics, catalogues, bounded candidate verification, 31-repo drift) that exceed unauthenticated rate limits. No scan JSON/queue was fabricated; run the exact command above in an authenticated operator environment with explicit network approval.
+- **Daily network scan status: first scan run 2026-12-25 from the main checkout:** `python3 scripts/corpus/corpus.py discover --out receipts/TRF-44/discovery/2026-12-25.json --queue-out receipts/TRF-44/discovery/queue.md` (exit 0; 243 discovered candidates, 24 verified this scan, 15 new candidates, 18 registry drift repos; read-only, pins unchanged). Scan receipts are committed under `receipts/TRF-44/discovery/`. The lane's isolated HOME had no authenticated `gh`, which is why the lane recorded the command as deferred; the operator checkout ran it.
 
 ## Files changed
 
@@ -133,7 +133,7 @@ Procedure documented in `docs/blood-corpus.md` and above:
 
 ## Gaps and deferred work
 
-- Daily metadata scan: deferred as above (exact command recorded; no fake queue/scan).
+- Daily metadata scan: first scan ran 2026-12-25 from the main checkout (receipts committed under `receipts/TRF-44/discovery/`); subsequent daily scans run the recorded command.
 - Shared verified corpus store was absent; marrow was re-acquired explicitly into `<CACHE>/corpus/store` with verified archive/tree/manifest digests matching TRF-43. The historical TRF-43 manifest timestamp and other projects' receipts were not rewritten.
 - Marrow slice is `packages/core` only, not the full 67-package compiler workspace: other packages, `tests/`, `cli/`, `host/`, `kits/`, `examples/` and `site/`/`assets/` are excluded; `workspace.blood` is slice-local (declared in the manifest), and only the selected pure image-quality test ran (1/1 in this slice versus 2/2 in the TRF-43 full-workspace run; the extra `gpu.static proof` case lives outside the slice). No host/GPU/media tests are claimed.
 - The TRF-33 smoke row set predates the marrow slice, so it contains the 6 prior vendored slices, not marrow. Marrow's old-vs-candidate differential row is deferred to the next candidate run; this lane did not run the unqualified candidate. The candidate stage4 binary was no longer present in the retired toolchain worktree, so its recorded identity is `compilers.tsv` only.
