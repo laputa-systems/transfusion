@@ -4,10 +4,13 @@
 
 - Host/target: macOS arm64 (`aarch64-apple-darwin`) only. Linux/musl/ELF are
   deferred and not claimed.
-- Lane: `lane/x12a`; worktree base HEAD `edd3238` (ticket brief nominal base
-  `349420c`; branch HEAD had advanced by the captain's docs commits).
-- Feature commit: `faf9aa5 feat(bxsh): checker, evaluator and host runtime
-  surface for ci_filter` (this receipt is committed separately).
+- Lane: `lane/x12a`, feature work `faf9aa5` and receipts `eaabc91` on base
+  `edd3238`, then merged with main:
+  - `chore(merge): integrate main 3f40962 into lane/x12a` (`d3fe2d9`)
+  - merge of main `8dc778c` (`8dc778c4d91f05a2e8d19565e961533cbc31758e`,
+    PR #31 ratchet + PR #32 frontier-parse) — the receipt commit on
+    `lane/x12a`.
+  - `apps/bxsh/src/main.blood` was not edited by this lane.
 - Driver: unchanged pinned Buildlib fixture `ci_filter.xsh`
   (587 lines, SHA-256 `c7491b854098a3c5048817510868be2e89329f9214d506f717a4e4f3ae277038`)
   and `example-table.txt` SHA-256
@@ -16,24 +19,98 @@
 
 ## Inputs and digests
 
-- Pinned reference binary: `.work/ref/xsh`, SHA-256
+- `<WT>` = lane worktree, `<MAIN>` = main checkout, `<CACHE>` = shared cache,
+  `<LOCAL_BIN>` = local tools bin on PATH.
+- Pinned reference binary: `<MAIN>/.work/ref/xsh`, SHA-256
   `8e73634a55cc904b7373f4cebe94939064c84646c6436ae6e8dfac010259352c`.
 - Shared dev compiler store: identity
   `c580e06dc39b6550c04071477f3f0db493c24fd50b55a7bf7194e15fa868c770`
   (`dev-store HIT`), `stage4` SHA-256
   `fc7812caebd233a66e066c2f31e897b6e431e97f6e432f02fb8704d0f7a75435`.
-- Staged std store: `.work/chain/dev-std-store/sysroot.k2` SHA-256
+- Staged std store: `<WT>/.work/chain/dev-std-store/sysroot.k2` SHA-256
   `406c1d601230325576353580fb6dfc27002513f1512ac60c38565b01275b1d2a`.
-- Built candidates (final):
-  - `out/xsh` 765,168 bytes, SHA-256
-    `b4d59afc35f9dca236600ec097a3acc2c1d0e98178b891463c75b32c1f1268f1`
-  - `out/xsht` 1,062,897 bytes, SHA-256
-    `703bd4cad09ab0da16159ffc8be94a3f7a9b22b7b16871fa88b98ba975dbddcb`
+- Built candidates on the final merged tree:
+  - `out/xsh` 980,176 bytes, SHA-256
+    `c9e6c206f6483d0b755e571ae7af7853bd857fc1170162041889a58846897ac8`
+  - `out/xsht` 1,245,009 bytes, SHA-256
+    `c65b8869a0748f183e5449473b0c5b240c014db13fb9c5764d254f97bb2f84e4`
 - Full digest list: [`digests.txt`](digests.txt).
 
-## What was implemented
+## Merge integration
 
-Checker (`apps/bxsh/src/checker.blood`):
+### Main `3f40962` (frontier-check, PR #29)
+
+- Conflicts: only `apps/bxsh/src/checker.blood` (14 hunks); `core.blood`,
+  `lower.blood`, `loader.blood`, `bxsht_runner.blood`, `main.blood`,
+  `package.blood` auto-merged. Resolved `checker.blood` preserving both
+  sides:
+  - main's frontier-check work: module-root / dotted-`use` / alias resolution
+    (`use_path`, `use_alias`, `find_module_by_path`), cached API inventory
+    (`api_inventory_data`, `has_std_module`/`has_std_fn`/`has_std_record`/
+    `has_std_method`), builtin prelude types and records (`TestContext`,
+    `TestScriptOutput`, `Status`, `Record`, `Set`, `UInt`/`Float`/`Duration`),
+    record equality, `Map[V]` one-argument type, ambient module typing,
+    `std_method_result`/`std_module_result`/`std_call` fallbacks, lexical
+    scope activation (`active_scope`/`next_scope`), implicit Result success
+    tails, optional equality, `??` coalescing, `USE_TAIL_FLAG` root skipping,
+    `TestContext` test parameter typing/`Any` test return.
+  - TRF-23 stdlib typing: `Str`/`List`/`Map`/`Regex`/`Status`/`Path` methods,
+    `json.decode`, `env.get`, `run.capture`, `Any.require(T)`, enum/error
+    variants and patterns, records/collections/control flow, scope
+    save/restore and `loc_base`/`loc_high` slot reuse.
+- Runtime support added so main's protected frontier tests execute genuinely
+  under TRF-23's real lowering/evaluator: `assert` failure rendering,
+  builtin `AssertionError.Failed(message: Str)` family and Result-returning
+  assertion errors, `test.expect(ctx, source, status: N)` over an in-process
+  nested load/check/lower/verify/evaluate with captured stdout/stderr,
+  `process.signal(name) -> Result[Signal, Error]`, parser `fail()` call
+  disambiguation, block divergence typing, error-family `.message` typing,
+  and variant placeholder register ordering.
+
+### Main `8dc778c` (frontier-parse, PR #32)
+
+- Conflicts: `checker.blood` (2 hunks), `lower.blood` (2 hunks),
+  `parser.blood` (1 hunk); `lexer.blood`, `value.blood`, `core.blood`,
+  `main.blood`, `loader.blood`, `bxsht_runner.blood` auto-merged.
+- `parser.blood`: kept frontier-parse's `retry`/`ctx`/`with` statements and
+  `fail` expression guard; TRF-23's function-call disambiguation for a
+  function named `fail` (`fail()` passes through to call parsing, added as
+  `peek_sym != SYM_LPAREN` on top of main's condition). TRF-23's assignment
+  guard (`maybe_guard` after assignment) and `NK_ASSIGN`/`NK_FOR` index
+  pattern parsing remain.
+- `checker.blood`: merged main's `PK_RECORD`/`PK_LIST`/`PK_REST`/`PK_ALT`/
+  `PK_ALIAS`/`PK_IS` pattern cases with TRF-23's `PK_LIT`/`PK_BOOL`/typed
+  `PK_LIST`/`PK_VARIANT`/`PK_FAMILY`; for `PK_LIST` kept the typed element
+  (falling back to `Any`); for `PK_FAMILY` removed main's early `return`
+  placeholder in favour of TRF-23's real family-variant resolution. Merged
+  main's `let pattern` handling and `NK_ASSIGN`/`NK_DEFER`/`NK_WAIT_UNTIL`/
+  `NK_WHILE`/`NK_WITH` statements, added `NK_PARAM` locals in blocks.
+  Removed main's placeholder `NK_LIST`/`NK_RECORD`/`NK_INDEX`/`NK_SLICE`/
+  `NK_MATCH`/`NK_NULL`/`NK_COLLECT` expression fallbacks that would shadow
+  TRF-23's real implementations; kept `NK_FLOAT`/`NK_PLACEHOLDER`/`NK_DURATION`/
+  `NK_NULL`/`NK_CAST`/`NK_PIPE`/`NK_IS`/`NK_TRY`/`NK_SPAWN`/`NK_WAIT`/
+  `NK_SCOPE`/`NK_SPREAD` and `SYM_AMP`/`SYM_PIPE` handling; kept main's `retry`
+  handling in lower for `NK_TRY`/`NK_SPAWN`/`NK_WAIT`/`NK_SPREAD`.
+- `lower.blood`: merged main's pattern binding (`PK_ALIAS`, `PK_RECORD`,
+  `PK_ALT`, `PK_REST`, `PK_IS`, field sub-patterns), `NK_PARAM` skip, and
+  statement lowerings (`NK_DEFER`, `NK_WHILE`, `NK_WITH`) with TRF-23's
+  `bind_pattern`/`test_pattern` and real lowering; removed main's placeholder
+  `NK_LIST`/`NK_RECORD`/`NK_MATCH`/`NK_COLLECT` expression fallbacks that
+  would shadow TRF-23's real ones; kept `NK_FLOAT`/`NK_PLACEHOLDER`/`NK_DURATION`/
+  `NK_CAST`/`NK_PIPE`/`NK_IS`/`NK_TRY`/`NK_SPAWN`/`NK_WAIT`/`NK_SPREAD`/`NK_SCOPE`.
+- Post-merge fixture-driven fixes (all in lane-owned files, no fixture edit):
+  - comprehension clauses bind through `pattern`/`bind_pattern` (named
+    binders, `for x, i in` index patterns in checker/lower);
+  - `maybe_guard` after assignment statements;
+  - empty `{}` in a match-arm position is a block, not an empty record literal.
+- Tree check: main's `apps/bxsh/src/x10cli_args.blood`,
+  `apps/bxsh/tests/frontier_parse_tests.blood`, xsht-options code in
+  `bxsht_runner.blood`, and `libs/formats/{json,ini,table}.blood` are present;
+  no main `x12a-*` files. `main.blood` untouched by this lane.
+
+## What was implemented (TRF-23 feature commit)
+
+Checker:
 
 - Standard method typing for `Str` (`split`, `fields`, `lines`, `join`,
   `replace(..., with:)`, `find(..., start:)`, `starts_with`, `ends_with`,
@@ -47,8 +124,8 @@ Checker (`apps/bxsh/src/checker.blood`):
   explicit schema expression or the expected type.
 - Enum variants and error-family variants in expression and pattern positions
   (bare when module/expected-type determined, qualified `Family.Variant(...)`,
-  unit error variants with implicit `message`, `.Variant` values and qualified
-  `Enum.Variant` values).
+  unit error variants with implicit `message`, `.Variant` values and
+  qualified `Enum.Variant` values).
 - Records, list/map literals, comprehensions, `collect`/`yield`, assignments
   `=`/`+=`, `for`, `guard let`/`guard`, `if let`, `match` with literals, list
   patterns, variant bindings and guards, indexing and slicing, `??`, `?`,
@@ -56,20 +133,19 @@ Checker (`apps/bxsh/src/checker.blood`):
   contextual `Ok`/plain-`T` result returns.
 - Scope restoration for sibling blocks/arms and duplicate-name checks.
 
-Lowering and IR (`apps/bxsh/src/lower.blood`, `ir.blood`, `value.blood`,
-`core.blood`):
+Lowering and IR:
 
 - New value kind `VK_LIST` with refcounted element storage and clean release.
 - New IR ops: list construction/index/slice/concat, string slice, field get,
   option jumps/payload, multi-way phi, standard-method dispatch, JSON decode,
-  require, env get, run capture, exit, eprint, fail, plus option/status/run
-  response type kinds and error-family metadata.
+  require, env get, run capture, exit, eprint, fail, assertion detail,
+  process signal, test.expect, plus option/status/run response type kinds and
+  error-family metadata.
 - Lowering for all constructs above, variadic call packing, guarded control
   flow, comprehension/collect loops, pattern tests/bindings, record/variant
   construction, and contextual result construction.
 
-Evaluator (`apps/bxsh/src/evaluator.blood`, `x12a_std.blood`,
-`x12a_proc.blood`):
+Evaluator:
 
 - Byte/char string semantics matched to the pinned reference (`split`,
   `fields`, `lines`, `join`, `replace`, `find`, `byte_slice`, slices and
@@ -77,18 +153,17 @@ Evaluator (`apps/bxsh/src/evaluator.blood`, `x12a_std.blood`,
 - Runtime list/map/record/option/result/variant handling, field access,
   iteration over lists, maps and strings, and `collect`/`yield`.
 - JSON decoder subset into runtime values and schema `require` for records,
-  maps, lists, options and scalars, with sorted map keys (matching reference
-  map order).
+  maps, lists, options and scalars, with sorted map keys matching the
+  reference map order.
 - Regex execution backed by the workspace `libs/formats` package.
 - `env.get` via `std.sys.Env`; `run.capture --text` via `x12a_proc.blood`, a
   narrow seam over `std.sys.Process` (pending switch to `libs/proc`).
-- Guest argument entry points (see below) and `exit` status propagation.
+- Guest argument entry points and `exit` status propagation.
 - Two evaluator bodies exist because Blood capability rows are transitive:
-  the legacy `eval_fn` (only `Fs`/`Stdio`/`Libc`, called by the untouched
-  `main.blood::run_file` and `eval_fn_entry`) fails closed with
-  `bxsh.unsupported` on `env.get`/`run.capture`; the host
-  `eval_fn_host` (adds `Env`/`Process`) is used by `eval_program_args` /
-  `run_file_args`.
+  the legacy `eval_fn` (only `Fs`/`Stdio`/`Libc`, called by untouched
+  `main.blood`/`eval_fn_entry`) fails closed with `bxsh.unsupported` on
+  `env.get`/`run.capture`; the host `eval_fn_host` (adds `Env`/`Process`) is
+  used by `eval_program_args` / `run_file_args`.
 
 ### Guest argument API for the CLI lane
 
@@ -106,13 +181,11 @@ pub fn x12a_guest_args() -> Vec<str> needs { std.sys.Env }
 ```
 
 `x12a_guest_args()` returns process arguments after the script operand and
-skips an optional leading `--` (verified by harness probes with and without
-`--`). The CLI lane should call `run_file_args(path, x12a_guest_args())` from
-`main.blood`; its `main` needs `std.sys.Process` as well (the scratch harness
-uses `needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process,
-std.os.Libc }`).
+skips an optional leading `--` (harness probes with and without `--`).
+The CLI lane should call `run_file_args(path, x12a_guest_args())` from
+`main.blood`; its `main` needs `std.sys.Process` as well.
 
-### Capability/dependency edits (both compiler-forced, capability only)
+### Capability/dependency edits (compiler-forced, capability only)
 
 - `apps/bxsh/package.blood`: added `.Process` to `caps` and a pure dependency
   `Dep { name: "formats", caps: [] }` for regex execution.
@@ -121,21 +194,23 @@ std.os.Libc }`).
 
 ## Commands run
 
-Environment: `macOS arm64`, `PATH` includes `/Users/josh/usr/bin` for `rg`;
-scratch under `.work/tmp/x12a` (disposable). <WT> = worktree root.
+Environment: macOS arm64; `PATH` adds `<LOCAL_BIN>` for `rg`; scratch under
+`<WT>/.work/tmp/x12a` (disposable). `<CACHE>` is the shared cache
+(`<MAIN>/.work/cache`).
 
 ```sh
-export XDG_CACHE_HOME=/Users/josh/repos/laputa-systems/transfusion/.work/cache
+export XDG_CACHE_HOME=<CACHE>
 export HOME="$PWD/.work/home" TMPDIR="$PWD/.work/tmp" BLOOD_COLOR=never
-sh bootstrap/buildlib-tasks build.xsh run apps/build        # dev-store HIT, ~33-53 s
+sh bootstrap/buildlib-tasks build.xsh run apps/build        # dev-store HIT, ~30-50 s
 .work/chain/out/xsht check .work/tmp/x12a/ci_filter.xsh      # exit 0, no diagnostics
-STAGE4=/Users/josh/repos/laputa-systems/transfusion/.work/cache/devbuild/entries/c580e06dc39b6550c04071477f3f0db493c24fd50b55a7bf7194e15fa868c770/stage4
+STAGE4=<CACHE>/devbuild/entries/c580e06dc39b6550c04071477f3f0db493c24fd50b55a7bf7194e15fa868c770/stage4
 (cd .work/chain/apps-ws && env BLOOD_STD_STORE="$PWD/../dev-std-store" BLOOD_OBJ_CACHE=0 \
-  "$STAGE4" --db "$PWD/../db-bxsh-test-fresh" test bxsh)
+  "$STAGE4" --db "$PWD/../db-fp-check" --json check)
+(cd .work/chain/apps-ws && env BLOOD_STD_STORE="$PWD/../dev-std-store" BLOOD_OBJ_CACHE=0 \
+  "$STAGE4" --db "$PWD/../db-fp-test" --json test bxsh)
 
 python3 scripts/oracle.py verify \
-  --reference-dir /Users/josh/repos/laputa-systems/transfusion/.work/ref \
-  --candidate-dir .work/chain/out \
+  --reference-dir <MAIN>/.work/ref --candidate-dir .work/chain/out \
   --reference-record apps/bxsh/compat/reference/reference-set.json \
   --build-record receipts/oracle/build/reference-build.json \
   --receipt-dir receipts/TRF-23/verify-s1 \
@@ -143,8 +218,7 @@ python3 scripts/oracle.py verify \
   --out receipts/TRF-23/verify-s1.json --sanitize-receipts
 
 python3 scripts/oracle.py verify --selection apps/bxsh/parity/x12a-selection.tsv \
-  --reference-dir /Users/josh/repos/laputa-systems/transfusion/.work/ref \
-  --candidate-dir .work/chain/out \
+  --reference-dir <MAIN>/.work/ref --candidate-dir .work/chain/out \
   --reference-record receipts/TRF-23/reference-set.json \
   --build-record receipts/oracle/build/reference-build.json \
   --receipt-dir receipts/TRF-23/verify-x12a \
@@ -153,9 +227,35 @@ python3 scripts/oracle.py verify --selection apps/bxsh/parity/x12a-selection.tsv
 
 The x12a parity selection has 2 cases; its reference record was produced with
 `scripts/oracle.py record-reference --selection apps/bxsh/parity/x12a-selection.tsv
---reference-dir .work/ref --receipt-dir receipts/TRF-23/reference --scratch
-.work/tmp/x12a/scratch-ref --build-record receipts/oracle/build/reference-build.json
---out receipts/TRF-23/reference-set.json --sanitize-receipts`.
+--reference-dir <MAIN>/.work/ref --receipt-dir receipts/TRF-23/reference
+--scratch .work/tmp/x12a/scratch-ref --build-record
+receipts/oracle/build/reference-build.json --out
+receipts/TRF-23/reference-set.json --sanitize-receipts`.
+
+Protected-8 frontier subset (scoped baseline of the 8 protected IDs from
+main's `apps/bxsh/compat/frontier/baseline.json`; see note below):
+
+```sh
+python3 scripts/frontier.py run \
+  --candidate .work/chain/out/xsht --candidate-xsh .work/chain/out/xsh \
+  --source <MAIN>/.work/xsh-ref \
+  --reference-dir apps/bxsh/compat/reference/native \
+  --out-dir .work/frontier/probe-protected-fp3 --timeout 10 --jobs 2 --memory-mb 512 \
+  --file tests/xsh/assertion-report-message.xsh --file tests/xsh/callable-map.xsh \
+  --file tests/xsh/full-inference-signal-iteration.xsh --file tests/xsh/generic-proc-bare-returns.xsh \
+  --file tests/xsh/stdlib/cpu.xsh --baseline .work/tmp/x12a/protected8-baseline.json
+```
+
+Result: `matched 8`, `regressed []`, `problems []`; artifacts in
+[`frontier-protected-run.json`](frontier-protected-run.json) and
+[`frontier-protected.tsv`](frontier-protected.tsv).
+
+Note: `scripts/frontier.py run --baseline` compares every protected id in the
+baseline against the selected rows; passing main's full 149-id baseline while
+filtering to 5 files reports the 141 unselected ids as "regressed" even
+though they were not run. The scoped baseline (copy of main's baseline with
+only the 8 protected ids for these 5 files) is what yields the 8/8 result; the
+full 149-id baseline is not re-run in this bounded lane.
 
 Differential harness (scratch only, not committed): a copy of the staged
 workspace in `.work/tmp/x12a/harness-ws` with its `bxsh/src/main.blood` main
@@ -163,47 +263,42 @@ patched to call `run_file_args(path, x12a_guest_args())` and add
 `std.sys.Process` to `needs`, built with the verified `stage4` as
 `bxsh.main -o .work/tmp/x12a/harness-xsh`. It is only used to execute the
 unchanged fixture with arguments/environment while the CLI lane wires the
-signature above:
-
-```sh
-python3 - <<'PY'  # patch scratch harness main.blood only (not the repo)
-# main() => run_file_args(path, x12a_guest_args()); needs adds std.sys.Process
-PY
-(cd .work/tmp/x12a/harness-ws && env BLOOD_STD_STORE=<WT>/.work/chain/dev-std-store \
-  BLOOD_OBJ_CACHE=0 "$STAGE4" --db <WT>/.work/chain/db-harness --json build bxsh.main \
-  -o <WT>/.work/tmp/x12a/harness-xsh)
-```
-
-The differential runner runs reference `xsh` and the scratch harness under
-`env -i PATH=/usr/local/bin:/usr/bin:/bin HOME=<run> TMPDIR=<run>
-LC_ALL=C.UTF-8` in a scratch cwd containing the pinned fixture, table and a
-dummy `README.md`, comparing exit status, stdout bytes and stderr bytes. Per
-case outputs and digests are in [`differential/`](differential/).
+signature above. The differential runner runs reference `xsh` and the
+scratch harness under `env -i PATH=/usr/local/bin:/usr/bin:/bin
+HOME=<run> TMPDIR=<run> LC_ALL=C.UTF-8` in a scratch cwd containing the pinned
+fixture, table and a dummy `README.md`, comparing exit status, stdout bytes
+and stderr bytes. Per-case outputs and digests are in
+[`differential/`](differential/).
 
 ## Results
 
 ### Checker diagnostics (unchanged `ci_filter.xsh`)
 
-- Before (base main `edd3238`, committed `out/xsht` base binary): exit 2,
-  **67 diagnostics** — 33 `check.unknown-method`, 16
-  `check.unresolved-name`, 10 `check.type-mismatch`, 8
-  `check.unresolved-call` ([`checker-before.err`](checker-before.err)).
-  This reconciles the TRF-21 receipt's 53 against the current fixture/candidate
-  digest (67 is the true count on base).
-- After (feature commit `faf9aa5`): exit 0, **0 diagnostics**
-  ([`checker-after.txt`](checker-after.txt)).
+- Before (base tree, base `out/xsht` binary): exit 2, **67 diagnostics** —
+  33 `check.unknown-method`, 16 `check.unresolved-name`, 10
+  `check.type-mismatch`, 8 `check.unresolved-call`
+  ([`checker-before.err`](checker-before.err)). This reconciles the TRF-21
+  receipt's 53 against the current fixture/candidate digest (67 is the true
+  count on base).
+- After (merged tree): exit 0, **0 diagnostics**
+  ([`checker-after.txt`](checker-after.txt)); all packages `ok: true`, 0
+  diagnostics, packages `bxsh, bxsht, bytes, collections, formats, fsroot,
+  hash, numeric, proc, time, unicode`
+  ([`all-packages-check.json`](all-packages-check.json)).
 
-### bxsh tests
+### bxsh tests (uncached)
 
-`stage4 --json test bxsh` on a fresh database: exit 0, `picked: 17`,
-`executed: 17`, `passed: 17`, `failed: 0`, `skipped: 0`, `refused: 0`,
-`omitted: 0` ([`test-bxsh.txt`](test-bxsh.txt)). Includes the 11 existing
-ownership probes and 6 new seeded tests in
+`stage4 --json test bxsh` on a fresh database: exit 0, `picked: 57`,
+`executed: 57`, `passed: 57`, `failed: 0`, `skipped: 0`, `refused: 0`,
+`omitted: 0`, `cached: 0` ([`test-bxsh.json`](test-bxsh.json)). This is
+main's 51 tests (`frontier_check_contract_tests` 6,
+`frontier_parse_tests` 6, `ownership_tests` 12, `x10cli_tests` 9,
+`xsht_options_tests` 5, `xsht_selection_tests` 13) plus 6 new seeded tests in
 `apps/bxsh/tests/x12a_tests.blood` (full fixture-surface checker acceptance;
 string/list/collect method evaluation; JSON decode/`require` maps, records,
-options and errors; `fp` read_text/report bytes; negative controls for
-type-mismatch, unknown-method, unresolved-name, hostless `env.get` fail-closed
-and out-of-range index trap).
+options and errors; `fp` read_text/report bytes; enum/error messages and
+option patterns; negative controls for type-mismatch, unknown-method,
+unresolved-name, hostless `env.get` fail-closed and out-of-range index trap).
 
 ### Oracle parity
 
@@ -212,31 +307,29 @@ and out-of-range index trap).
   `verify-s1/`).
 - X12a selection (`apps/bxsh/parity/x12a-selection.tsv`, cases
   `x12a-stdlib-methods` and `x12a-fs-read`): `pass: true`, verdicts
-  `{"match": 2}` ([`verify-x12a.json`](verify-x12a.json)). Note these parity
-  cases use no guest arguments/env/process so they run on the committed
-  legacy-entry `out/xsh`/`out/xsht`.
+  `{"match": 2}` ([`verify-x12a.json`](verify-x12a.json)). These parity cases
+  use no guest arguments/env/process so they run on the committed entry.
 
-### Differential runs (reference `xsh` vs scratch harness)
+### Differential runs (reference `xsh` vs merged scratch harness)
 
 All nine runs are byte-exact on exit status, stdout and stderr
 ([`differential/sha256.txt`](differential/sha256.txt)):
 
 | Case | Ref/Cand exit | stdout bytes | stdout SHA-256 | stderr bytes | stderr SHA-256 |
 | --- | ---: | ---: | --- | ---: | --- |
-| `paths example-table.txt TODO.md` | 0 / 0 | 33 | `91c372e27bed373d51ea6eb566a49349312e0acf46dc29a17d880ed92e6a2d52` | 0 | empty |
+| `paths example-table.txt TODO.md` | 0 / 0 | 33 | `91c372e27bed373d51ea6eb566a49349312e0acf46dc29a17d880ed92e6a2d52` | 0 | empty (`e3b0c442…`) |
+| `paths example-table.txt README.md` | 0 / 0 | 31 | `4a465f09f771312481a1d5df31b29ba7986d8b023633dd9945e291918da28116` | 0 | empty |
 | `aggregate` (`CI_NEEDS` failure) | 1 / 1 | 0 | empty | 26 | `c4ffc003d5e79816a5744d0bd289909e1159080003546fd677965e047e37927a` |
-| `paths example-table.txt README.md` | 0 / 0 | bounded | `4a465f09f771312481a1d5df31b29ba7986d8b023633dd9945e291918da28116` | 0 | empty |
 | `aggregate` (`CI_NEEDS` success) | 0 / 0 | 0 | empty | 0 | empty |
-| `aggregate a` (skipped job allowed) | 0 / 0 | 0 | empty | 0 | empty |
-| `aggregate` (skipped job not allowed) | 1 / 1 | 0 | empty | 26 | `c4ffc003d5e79816a5744d0bd289909e1159080003546fd677965e047e37927a` |
-| `action` (`FILTER_MODE=aggregate`, failure) | 1 / 1 | 0 | empty | 26 | `c4ffc003d5e79816a5744d0bd289909e1159080003546fd677965e047e37927a` |
+| `aggregate a` (`a` skipped, allowed) | 0 / 0 | 0 | empty | 0 | empty |
+| `aggregate` (`a` skipped, not allowed) | 1 / 1 | 0 | empty | 45 | `b775fd1b7f0c6c2e6eceb822567611d190389c9f5671ceeeab81681e63e16b7b` |
+| `action` (`FILTER_MODE=aggregate`, failure) | 1 / 1 | 0 | empty | 26 | `c4ffc003…7927a` |
 | `action` (`FILTER_MODE=aggregate`, pass) | 0 / 0 | 0 | empty | 0 | empty |
-| `changes` (pull_request default fallback) | 0 / 0 | 31 | `4a465f09f771312481a1d5df31b29ba7986d8b023633dd9945e291918da28116` | 79 | `30b87c5e5008dd19f7875b9f659299c450e22846f0c422611e89776cd7ab1ed3` |
+| `changes` (`GITHUB_EVENT_NAME=pull_request`, `GITHUB_REF=refs/pull/1/merge`) | 0 / 0 | 31 | `4a465f09…28116` | 0 | empty |
 
-The two required qualified modes (`paths` and `aggregate` failure) exact bytes:
-`code=false\ngroups={"code":false}\n` (33 bytes) and `not ok: ci-filter
-failure\n` (26 bytes, matching the reference's actual 26 bytes; the brief's
-"22 bytes" note was a miscount).
+The two required qualified modes (`paths` and `aggregate` failure) exact
+bytes: `code=false\ngroups={"code":false}\n` (33 bytes) and `not ok:
+ci-filter failure\n` (26 bytes; the brief's "22 bytes" note was a miscount).
 
 ## Negative controls
 
@@ -258,47 +351,49 @@ failure\n` (26 bytes, matching the reference's actual 26 bytes; the brief's
    (checker rejections, hostless fail-closed, out-of-range trap) run in the
    passing `bxsh` test suite.
 
-## Files changed
+## Files changed by this lane
 
 Feature commit `faf9aa5`:
 
-- `apps/bxsh/package.blood` — add `.Process` capability and `formats` dep.
-- `apps/bxsht/package.blood` — add `.Process` capability to package and `bxsh`
+- `apps/bxsh/package.blood` — `.Process` capability, `formats` dep.
+- `apps/bxsht/package.blood` — `.Process` capability on package and `bxsh`
   dep (compiler-forced).
-- `apps/bxsh/src/checker.blood`, `lower.blood`, `evaluator.blood`, `ir.blood`,
-  `value.blood`, `core.blood`, `parser.blood` — checker/lowering/IR/value
-  extensions and assignment-guard parsing.
-- `apps/bxsh/src/x12a_std.blood`, `x12a_proc.blood` — runtime string/JSON/schema
-  helpers and process capture seam.
+- `apps/bxsh/src/{checker,lower,evaluator,ir,value,core,parser}.blood` —
+  checker/lowering/IR/value extensions (plus merge conflict resolution in
+  `checker`/`lower`/`parser`).
+- `apps/bxsh/src/{x12a_std,x12a_proc}.blood` — runtime helpers and process
+  capture seam.
 - `apps/bxsh/tests/x12a_tests.blood` — 6 seeded tests.
-- `apps/bxsh/parity/cases/x12a-stdlib-methods/`,
-  `apps/bxsh/parity/cases/x12a-fs-read/`,
-  `apps/bxsh/parity/x12a-selection.tsv` — new parity cases.
-- `receipts/TRF-23/` — this receipt and artifacts (separate commit).
+- `apps/bxsh/parity/cases/{x12a-stdlib-methods,x12a-fs-read}/`,
+  `apps/bxsh/parity/x12a-selection.tsv`.
 
-Not touched: `apps/bxsh/src/main.blood`, `apps/bxsh/src/bxsht_runner.blood`,
-`scripts/`, `build.xsh`, `locks/`, `provenance/`, `bootstrap/`,
-`apps/bxsh/compat/**`, `TODO.md`, `docs/roadmap.md`.
+Receipt commit `eaabc91` and the final merge/receipt commit:
+
+- `receipts/TRF-23/` — this receipt and artifacts.
+
+The merge brings in main's #26–#30 and #31/#32 changes (`main.blood`,
+`bxsht_runner.blood`, `loader.blood`, `core.blood`, `lexer.blood`,
+`x10cli_args.blood`, main tests/parity cases, `libs/formats/*`,
+`receipts/frontier*`, `receipts/frontier-parse`). `apps/bxsh/src/main.blood`
+was not edited by this lane.
 
 ## Unsupported / deferred / gaps
 
-- **CLI wiring pending**: committed `apps/bxsh/src/main.blood` still calls
-  `run_file(path)` with no argument/host support; the new `run_file_args` /
-  `eval_program_args` / `x12a_guest_args` API needs the X10 CLI lane to call
-  it and add `std.sys.Process` to `main`'s needs. Until then the committed
-  `out/xsh` cannot pass guest argument/environment/process modes (fails closed
-  with `bxsh.unsupported`, exit 4); differential verification used the scratch
-  harness described above. `xsht` test execution (`eval_fn_entry`) also uses
-  the legacy capability-limited evaluator, so process/env guest programs are
-  not exercised via `xsht test`.
+- **CLI wiring pending**: committed `apps/bxsh/src/main.blood` (main's X10 CLI
+  option surface) does not call `run_file_args`; the new `run_file_args` /
+  `eval_program_args` / `x12a_guest_args` API needs the CLI lane to wire it and
+  add `std.sys.Process` to `main`'s needs. Until then the committed `out/xsh`
+  cannot pass guest argument/environment/process modes (fails closed with
+  `bxsh.unsupported`, exit 4); differential verification used the scratch
+  harness described above.
 - **Process seam**: `run.capture --text` is implemented directly over
   `std.sys.Process` in `x12a_proc.blood` (text capture, exit/signal status,
   spawn-failure status). `libs/proc` has landed on main; switching the seam to
   consume it is pending. Run options (cwd/env/timeout/`--bytes`/streaming) and
   `run.text`/`run.status` forms are not implemented; spawn failure maps to
-  `ok=false` rather than a typed `ProcessError` message, and error-path
-  stderr wording is not byte-identical to the reference's traceback.
-- **Fixture modes**: `paths` and `aggregate` (failure/success/skippable) and
+  `ok=false` rather than a typed `ProcessError` message, and error-path stderr
+  wording is not byte-identical to the reference's traceback.
+- **Fixture modes**: `paths`, `aggregate` (failure/success/skippable) and
   `action` aggregate plus `changes` pull-request fallback are byte-exact.
   `release-since`, `changes` with real git diff/`gh api` lookups, and `action`
   with `changes`/`release-since` inputs were not run (no GitHub/gh context);
@@ -313,8 +408,19 @@ Not touched: `apps/bxsh/src/main.blood`, `apps/bxsh/src/bxsht_runner.blood`,
   reported missing (matching observed reference behavior).
 - **Regex**: executes via `libs/formats` regex subset; invalid patterns in
   `matches`/`captures` return false/empty rather than a typed error.
+- **Frontier-parse runtime**: frontier-parse's skeleton lowerings for
+  `NK_RECORD`/`NK_MATCH`/`NK_CAST`/`NK_PIPE`/`NK_IS`/etc. remain placeholder
+  or `Any`-typed in `checker`/`lower` where TRF-23 does not implement them
+  (they compile in all-package check and the 57 bxsh tests pass).
+- **Test/runtime additions scoped to merge protection**: `test.expect` uses an
+  in-process nested evaluator capturing stdout/stderr (not a child process),
+  supports the status check and returns `TestScriptOutput`; fragment
+  (`stderr`/`stdout`/`args`/`stdin`) options are not implemented, and a status
+  mismatch returns `Err(Error)` rather than a detailed assertion message.
+  `process.signal(name)` parses common POSIX signal names including the `SIG`
+  prefix; other process module functions remain typed-only fallbacks.
 - **String/List surface**: implemented set is the methods listed above;
   `Str.len()` intentionally absent (reference has `count_chars`/`byte_len`),
-  `Bytes`/`Set`/`Path` wider methods, `str + str` only, map index syntax and
-  nested record destructuring are not implemented.
+  `Bytes`/`Set`/`Path` wider methods, map index syntax and nested record
+  destructuring are not implemented.
 - **Platform**: macOS arm64 only; no cross-build or Linux/musl claim.

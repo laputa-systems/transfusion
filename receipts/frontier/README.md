@@ -1,11 +1,12 @@
 # Compatibility frontier — measured baselines (macOS arm64)
 
-This directory holds four ratcheted baselines over the same frozen native
+This directory holds five ratcheted baselines over the same frozen native
 reference (1,235 files, 17,829 test bodies): the initial baseline at `main`
 `5a64d1b` (runs 1–2), the refreshed baseline at `main` `016a178` after X10
 slice 1 (runs 3–4), the first nonzero protected baseline at `main` `ec9f20c`
-after the ambient `cpu.count()` vertical slice (runs 5–6), and the X10
-integration baseline at `main` `81908d8` (runs 7–8, protected 8).
+after the ambient `cpu.count()` vertical slice (runs 5–6), the X10
+integration baseline at `main` `81908d8` (runs 7–8, protected 8), and the
+post-merge baseline at `main` `3f40962` (runs 9–10, protected 149).
 
 Ticket: TRF-42 (P1). Harness: [`scripts/frontier.py`](../../scripts/frontier.py)
 (merged in `ce1984b`). Frozen reference: `apps/bxsh/compat/reference/native`
@@ -268,6 +269,98 @@ By reference root (matched 8, all in `tests/xsh`):
 | `bench/codemode/harness_xsh/tests` | 74 | 0 | 74 | 0 |
 | `formal/tests/scripts` | 45 | 0 | 45 | 0 |
 
+## Post-merge baseline — `main` `3f40962` (runs 9–10)
+
+After PR #20 (`xsht check/test/api` discovery) and the six-merge sequence
+#26–#30 (X10 CLI option surface, `xsht test --exact-id` module resolution and
+`xsht-config.ini` `test_roots`, `libs/formats` JSON/table/INI, module roots and
+checker prelude, `xsht test` option contract), the candidate pair rebuilt from
+`3f40962` is:
+
+- `xsh`  `f0f1ddbd51dab30533e6bae7ccc5663348c038e11d678dc834ae03b3b6838092` (632,592 B)
+- `xsht` `e9fa0f7f3c73a5c036d950e8065c7e397d577e1aafe4b73ec082cd8e7129fe62` (897,393 B)
+
+Both runs are complete bounded sweeps (`--jobs 2 --timeout 10 --memory-mb 512`):
+
+| run | elapsed s | scope | matched | refused | differ | problems | run.json |
+|---|---|---|---|---|---|---|---|
+| 9 | 521.8 | 1,235 files / 17,829 tests (complete, full scope) | 149 | 16,200 | 1,480 | none | [`run-9/run.json`](run-9/run.json) |
+| 10 | 473.2 | 1,235 files / 17,829 tests (complete, full scope) | 149 | 16,200 | 1,480 | none | [`run-10/run.json`](run-10/run.json) |
+
+Runs 9 and 10 agree on `counts`, `first_cause`, and `matched_sha256`
+(`20b7c538…`), and wrote the identical `frontier.tsv`
+(`sha256 393e779506f16752c0ae9b98be59202012a95dc48652a3519544eb02e6a2e15a`,
+3,880,044 B — committed as `apps/bxsh/compat/frontier/frontier.tsv.gz`,
+`sha256 b71b0bc29fb0e13b3f2735b974c39f0f3e08e2a29411368a19d2082910b81080`,
+284,081 B). `python3 scripts/frontier.py ratchet --run receipts/frontier/run-9/run.json --run receipts/frontier/run-10/run.json`
+updated `apps/bxsh/compat/frontier/{baseline.json,passing.txt,frontier.tsv.gz,summary.json}`:
+
+- **matched 149 / 17,829, protected outcomes: 149** (all `passed`; the run-7/8
+  protected 8 are all preserved; `added_this_confirm` = 141 new ids in
+  `tests/xsh` and `core/tests`)
+- refused 16,200, differ 1,480
+- `python3 scripts/frontier.py verify` → `verify: ok`
+
+What moved since runs 7–8 (the honest explanation of each direction):
+
+- **matched 8 → 149.** The `xsht test --exact-id` module-resolution fix (#27)
+  stops collapsing modules outside `tests/` into `xsht: missing exact test ID`,
+  and the module-root/checker-prelude slice (#29) resolves dotted `use`,
+  project `module_path` roots, standard record/type names and ambient module
+  members. 141 tests that previously refused at load/check now pass and are
+  protected (10 in `core/tests`, 139 in `tests/xsh` minus the 8 already
+  protected).
+- **`refused/load.file-not-found` 2,675 → 0 and `refused/check.unknown-type`
+  1,918 → 0.** Both were consequences of module loading and the stdlib type
+  prelude, now implemented (#27/#29).
+- **`refused/parse.unexpected-token` 11,798 → 14,453.** Under the #20
+  regression, tests in modules outside `tests/` were refused before parsing;
+  they now load and parse, so their genuine parse errors get a first cause.
+  This is the dominant remaining bucket (81.1%).
+- **`differ` 5 → 1,480 (1,457 `passed-to-failed`, 20 `skipped-to-failed`, 3
+  `skipped-to-passed`).** More tests pass the checker and reach evaluation;
+  the evaluator is still a small subset, so they fail at runtime instead of
+  refusing. The five `showcase/tests` `run.text` differs from runs 7–8 remain.
+- **`refused/check.type-mismatch` 18 → 244, `check.unresolved-name` 1,303 →
+  831, `check.unknown-method` 84 → 25, plus new fine-grained buckets**
+  (`check.argument-name` 37, `check.display-conversion` 144,
+  `check.membership-type` 81, `check.unknown-module-api` 14,
+  `check.unknown-variant` 44, `check.unresolved-call` 276,
+  `check.duplicate-name` 40). The checker now types these constructs, so tests
+  that used to refuse on a missing name reach a real type error.
+
+First-cause distribution (non-matching rows):
+
+| first cause | tests | share |
+|---|---|---|
+| `refused/parse.unexpected-token` | 14,453 | 81.1% |
+| `outcome/passed-to-failed` | 1,457 | 8.2% |
+| `refused/check.unresolved-name` | 831 | 4.7% |
+| `refused/check.unresolved-call` | 276 | 1.5% |
+| `refused/check.type-mismatch` | 244 | 1.4% |
+| `refused/check.display-conversion` | 144 | 0.8% |
+| `refused/check.membership-type` | 81 | 0.5% |
+| `refused/check.unknown-variant` | 44 | 0.2% |
+| `refused/check.duplicate-name` | 40 | 0.2% |
+| `refused/check.argument-name` | 37 | 0.2% |
+| `refused/check.unknown-method` | 25 | 0.1% |
+| `outcome/skipped-to-failed` | 20 | 0.1% |
+| `refused/check.unknown-module-api` | 14 | 0.1% |
+| `refused/check.bare-print-ident` | 11 | 0.1% |
+| `outcome/skipped-to-passed` | 3 | <0.1% |
+| `match` | 149 | 0.8% |
+
+By reference root:
+
+| root | tests | matched | refused | differ |
+|---|---|---|---|---|
+| `core/tests` | 10,374 | 10 | 10,149 | 215 |
+| `tests/xsh` | 6,032 | 139 | 4,665 | 1,228 |
+| `dev/tests` | 1,216 | 0 | 1,212 | 4 |
+| `showcase/tests` | 88 | 0 | 55 | 33 |
+| `bench/codemode/harness_xsh/tests` | 74 | 0 | 74 | 0 |
+| `formal/tests/scripts` | 45 | 0 | 45 | 0 |
+
 ## Negative controls
 
 [`selftest.json`](selftest.json) records `python3 scripts/frontier.py self-test`
@@ -293,6 +386,8 @@ python3 scripts/frontier.py ratchet \
 # python3 scripts/frontier.py ratchet --run receipts/frontier/run-5/run.json --run receipts/frontier/run-6/run.json
 # or, for the X10 integration baseline:
 # python3 scripts/frontier.py ratchet --run receipts/frontier/run-7/run.json --run receipts/frontier/run-8/run.json
+# or, for the post-merge baseline:
+# python3 scripts/frontier.py ratchet --run receipts/frontier/run-9/run.json --run receipts/frontier/run-10/run.json
 python3 scripts/frontier.py verify
 ```
 
