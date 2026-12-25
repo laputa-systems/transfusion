@@ -52,3 +52,11 @@ C10: registry carries 31 pinned repositories with tiers and license flags. Evalu
 ### blood-pdf intake (2026-12-24)
 
 P1 source donor and compiler-regression candidate, pinned at `de60e540c5f4eba36c5a8ddc2b0648b5c2b000ff`. See [receipt](../receipts/C10/blood-pdf.md) and [manifest](../corpus/blood/blood-pdf.manifest.json). The core renderer source is pristine; optional WebP, fonts, prebuilt WASM, other assets and full JS harness are not imported. Qualify the compiler/target/FFI closure separately under R10; no changes to D10, the compiler pin or XSH semantic denominator.
+
+### P0/P1 intake receipts (2026-12-25)
+
+Eight P0/P1 pins were acquired into the verified store with manifests under `receipts/TRF-43/manifests/`; component license audits are recorded under `receipts/TRF-43/license-audit/` and reconciled into `intake` fields in [corpus/blood/sources.json](../corpus/blood/sources.json) (`progress`: 31 projects, 8 acquired/manifest-verified, 1 vendored slice, totals consistent).
+
+License audit results: `bson.blood` cleared (root MIT only); `uq`, `bjsonpath`, `jsonschema-blood`, `bproc` and `marrow` cleared with exclusions (e.g. `uq` MPL-2.0 `src/query` HCL files study-only; OFL fonts/assets excluded from `bjsonpath`/`marrow`; repo tooling/config excluded); `bgpu` and `btorrent` are license-pending (generated bindings/third-party notices and APSL-2.0 notices require review) and blocked from redistribution. No source slices were vendored; every audited slice requires separate approval.
+
+Compiler receipts (qualified macOS arm64 dev build, offline sandboxed scratch, no third-party scripts): `check` passed for `uq`, `bjsonpath`, `bson.blood`, `bproc`, `bgpu` and `marrow`; refused for `jsonschema-blood` (`package.lock` `regex` pin expects v0.0.21, toolchain is 0.0.19) and `btorrent` (`package.lock` official dependency `tls` path cannot be verified against workspace.blood). `test` passed for `uq` (148), `bjsonpath` (4), `bson.blood` (86), `bgpu` (19) and `marrow` (2); `bproc` refused with no matching tests; `jsonschema-blood` and `btorrent` refused for the same workspace refusals as check. P1 workload receipts under `receipts/TRF-43/workloads/` classify `bgpu` and `marrow` as compiler-regression workloads and `btorrent` as blocked. `normadb` remains unconfirmed/ineligible and `libwayland-blood` review-needed per license flags above.

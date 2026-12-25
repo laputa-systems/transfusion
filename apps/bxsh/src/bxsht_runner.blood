@@ -1,116 +1,407 @@
 namespace bxsh
 
-// ---------------------------------------------------------------------------
-// BXSH test runner (xsht): discovers or selects `test` declarations from
-// .xsh files, runs each declaration in the shared evaluator, and reports the
-// stable normalized test report lines.
-// ---------------------------------------------------------------------------
+// xsht discovery and execution surface.  The parser/checker/lowerer and
+// evaluator are the same ones used by xsh; this file only owns CLI
+// discovery, selection, reporting, and the API discovery catalog.
 
 fn bxsht_out(text: str) -> bool needs { std.sys.Stdio } {
     let ok: bool = try {
         std.sys.Stdio.write_out(text)?
         true
-    } catch {
-        std.sys.IoError { .. } => false,
-    }
+    } catch { std.sys.IoError { .. } => false }
     ok
 }
-
 fn bxsht_err(text: str) -> bool needs { std.sys.Stdio } {
     let ok: bool = try {
         std.sys.Stdio.write_err_bytes(text)?
         true
-    } catch {
-        std.sys.IoError { .. } => false,
-    }
+    } catch { std.sys.IoError { .. } => false }
     ok
 }
-
-fn bxsht_push_u64(mut s: str, v: u64) {
-    s.push_u64(v)
-}
-
-pub fn bxsht_run() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.os.Libc } {
-    let exact = ""
+fn xs_contains(hay: view str, needle: view str) -> bool {
+    let hn = hay.len()
+    let nn = needle.len()
+    if nn == 0u64 { return true }
+    if nn > hn { return false }
     let i: u64 = 0u64
-    while i < 64u64 {
-        let a = std.sys.Env.arg(i) ?? ""
-        if a == "" { break }
-        if a == "--exact-id" {
-            exact = std.sys.Env.arg(i + 1u64) ?? ""
-            i = i + 1u64
+    while i + nn <= hn {
+        let j: u64 = 0u64
+        let same = true
+        while j < nn && same {
+            if std.text.byte(hay, i + j) != std.text.byte(needle, j) { same = false }
+            j = j + 1u64
+        }
+        if same { return true }
+        i = i + 1u64
+    }
+    false
+}
+fn xs_starts(s: view str, p: view str) -> bool { std.text.starts_with(s, p) }
+fn xs_eq(a: view str, b: view str) -> bool {
+    if a.len() != b.len() { return false }
+    let i: u64 = 0u64
+    while i < a.len() {
+        if std.text.byte(a, i) != std.text.byte(b, i) { return false }
+        i = i + 1u64
+    }
+    true
+}
+fn xs_json_escape(mut out: str, s: view str) {
+    out.push("\"")
+    let i: u64 = 0u64
+    while i < s.len() {
+        let b: u8 = std.text.byte(s, i)
+        if b == 34u8 { out.push("\\\"") }
+        else if b == 92u8 { out.push("\\\\") }
+        else if b == 10u8 { out.push("\\n") }
+        else if b == 13u8 { out.push("\\r") }
+        else if b == 9u8 { out.push("\\t") }
+        else if b < 32u8 {
+            out.push("\\u00")
+            let hi: u8 = b / 16u8
+            let lo: u8 = b % 16u8
+            let h = "0123456789abcdef"
+            std.text.push_byte(mut out, std.text.byte(h, hi.to_u64()))
+            std.text.push_byte(mut out, std.text.byte(h, lo.to_u64()))
+        } else {
+            std.text.push_byte(mut out, b)
         }
         i = i + 1u64
     }
+    out.push("\"")
+}
+fn xs_arg(i: u64) -> str needs { std.sys.Env } { std.sys.Env.arg(i) ?? "" }
+fn xs_truthy_option(a: view str) {
+    let _ = a
+}
 
-    let exact_file = ""
-    let exact_name = ""
-    if exact != "" {
-        let n = exact.len()
-        let k: u64 = 0u64
-        let found = false
-        while k + 1u64 < n && !found {
-            if std.text.byte(exact, k) == 58u8 && std.text.byte(exact, k + 1u64) == 58u8 {
-                let fv: view str = exact[0u64..k]
-                exact_file = fv.to_owned()
-                let nv: view str = exact[k + 2u64..n]
-                exact_name = nv.to_owned()
-                found = true
-            }
-            k = k + 1u64
-        }
-        if !found {
-            let _ = bxsht_err("bxsht: malformed --exact-id\n")
-            return 2u8
-        }
+// ---------------------------------------------------------------------------
+// check
+// ---------------------------------------------------------------------------
+fn xs_add_path(mut files: Vec<str>, path: str) -> bool {
+    let i: u64 = 0u64
+    while i < files.len() {
+        if xs_eq(files[i], path) { return true }
+        i = i + 1u64
     }
-
-    let files: Vec<str> = Vec.new()
-    if exact_file != "" {
-        files.push(exact_file.clone())
+    files.push(path.clone())
+    true
+}
+fn xs_collect_xsh(mut files: Vec<str>, root: str) needs { std.sys.Fs } {
+    if std.text.ends_with(root, ".xsh") {
+        let _ = xs_add_path(mut files, root)
+        return
+    }
+    let walked: Vec<std.fs_ops.WalkEntry> = try { std.fs_ops.walk_dir(root)? } catch { std.sys.IoError { .. } => Vec.new() }
+    let i: u64 = 0u64
+    while i < walked.len() {
+        let e = walked[i]
+        if !e.is_dir && std.text.ends_with(e.path, ".xsh") {
+            let _ = xs_add_path(mut files, e.path.clone())
+        }
+        i = i + 1u64
+    }
+}
+fn xs_check_line_suffix(any_lower: bool, count: u64) -> str {
+    let s = "xsht check: "
+    s.push_u64(count)
+    if count == 1u64 { s.push(" file in 0.00s (thread time by stage: discover 0.00s, load 0.00s, check 0.00s") }
+    else { s.push(" files in 0.00s (thread time by stage: discover 0.00s, load 0.00s, check 0.00s") }
+    if any_lower { s.push(", lower 0.00s") }
+    s.push(")\n")
+    s
+}
+fn xs_diag_json(p: Program, d: u32) -> str {
+    let out = "{\"code\":"
+    let code = p.diag_code[d.to_u64()]
+    xs_json_escape(mut out, p.text(code))
+    out.push(",\"severity\":\"error\",\"message\":")
+    xs_json_escape(mut out, p.text(p.diag_message[d.to_u64()]))
+    let span = p.diag_span[d.to_u64()]
+    out.push(",\"file\":")
+    let sl: u32 = 1u32; let sc: u32 = 1u32; let el: u32 = 1u32; let ec: u32 = 1u32
+    let has_span = span != 4294967295u32
+    if has_span {
+        let file = p.span_file[span.to_u64()]
+        let start = p.span_start[span.to_u64()]
+        let end = p.span_end[span.to_u64()]
+        let a = p.pos_of(file, start)
+        let b = p.pos_of(file, end)
+        sl = a.line; sc = a.col; el = b.line; ec = b.col
+        xs_json_escape(mut out, p.file_names[file.to_u64()])
     } else {
-        let walked: Vec<std.fs_ops.WalkEntry> = try { std.fs_ops.walk_dir("tests")? } catch { std.sys.IoError { .. } => Vec.new() }
-        let wi: u64 = 0u64
-        while wi < walked.len() {
-            let e = walked[wi]
-            if !e.is_dir && std.text.ends_with(e.path, ".xsh") {
-                files.push(e.path.clone())
-            }
-            wi = wi + 1u64
-        }
-        files.sort_by(|a: str, b: str| -> Ordering { std.text.cmp(a, b) })
+        out.push("null")
     }
-
-    let passed: u64 = 0u64
-    let failed: u64 = 0u64
-    let skipped: u64 = 0u64
-    let ran: u64 = 0u64
+    out.push(",\"start_line\":"); out.push_u64(sl.to_u64())
+    out.push(",\"start_column\":"); out.push_u64(sc.to_u64())
+    out.push(",\"end_line\":"); out.push_u64(el.to_u64())
+    out.push(",\"end_column\":"); out.push_u64(ec.to_u64())
+    out.push(",\"labels\":[")
+    if has_span {
+        let span = p.diag_span[d.to_u64()]
+        let file = p.span_file[span.to_u64()]
+        out.push("{\"style\":\"primary\",\"file\":")
+        xs_json_escape(mut out, p.file_names[file.to_u64()])
+        out.push(",\"start_line\":"); out.push_u64(sl.to_u64())
+        out.push(",\"start_column\":"); out.push_u64(sc.to_u64())
+        out.push(",\"end_line\":"); out.push_u64(el.to_u64())
+        out.push(",\"end_column\":"); out.push_u64(ec.to_u64())
+        out.push(",\"text\":")
+        let label = p.diag_label[d.to_u64()]
+        if label == 4294967295u32 { xs_json_escape(mut out, "") } else { xs_json_escape(mut out, p.text(label)) }
+        out.push("}")
+    }
+    out.push("],\"notes\":[],\"helps\":[]")
+    let h = p.diag_help[d.to_u64()]
+    if h != 4294967295u32 {
+        out.push(",\"fixes\":[],\"help\":")
+        xs_json_escape(mut out, p.text(h))
+    } else { out.push(",\"fixes\":[]") }
+    out.push("}\n")
+    out
+}
+pub fn xsht_check(args_start: u64) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.os.Libc } {
+    let summary = false
+    let json_out = false
+    let files: Vec<str> = Vec.new()
+    let i: u64 = args_start
+    let parsing = true
+    while parsing {
+        let a = xs_arg(i)
+        if a == "" { break }
+        if a == "--help" || a == "-h" { let _ = bxsht_out(xsht_check_help_data()); return 0u8 }
+        if a == "--summary" { summary = true }
+        else if a == "--format" {
+            let v = xs_arg(i + 1u64)
+            if v == "json" { json_out = true }
+            else if v == "text" { json_out = false }
+            else {
+                let m = "xsht: `xsht check --format` must be text or json, not `"; m.push(v); m.push("`\n")
+                let _ = bxsht_err(m); return 2u8
+            }
+            i = i + 1u64
+        } else if xs_starts(a, "--format=") {
+            let vv = a[9u64..a.len()]
+            let v = vv.clone()
+            if v == "json" { json_out = true } else if v == "text" { json_out = false } else {
+                let m = "xsht: `xsht check --format` must be text or json, not `"; m.push(v); m.push("`\n")
+                let _ = bxsht_err(m); return 2u8
+            }
+        } else if xs_starts(a, "--") {
+            if a == "--annotate" || xs_starts(a, "--annotate=") { let _ = bxsht_err("xsht: bxsh.unsupported\n"); return 2u8 }
+            let m = "xsht: unknown `xsht check` option '"; m.push(a); m.push("'\n")
+            let _ = bxsht_err(m); return 2u8
+        } else { xs_collect_xsh(mut files, a) }
+        i = i + 1u64
+    }
+    if files.len() == 0u64 { xs_collect_xsh(mut files, ".") }
+    files.sort_by(|a: str, b: str| -> Ordering { std.text.cmp(a, b) })
     let had_error = false
-
+    let any_lower = false
     let fi: u64 = 0u64
-    while fi < files.len() && !had_error {
+    while fi < files.len() {
         let path = files[fi]
         let p = program_new()
         let loaded = load_program(mut p, path)
+        if loaded && p.file_names.len() > 0u64 { p.file_names[0u64] = path.clone() }
         if !loaded || p.has_errors() {
-            let _ = bxsht_err(p.render_diags())
+            if json_out {
+                let di = 0u32
+                while di < p.diag_code.len() { let _ = bxsht_out(xs_diag_json(p, di)); di = di + 1u32 }
+            } else { let _ = bxsht_err(p.render_diags()) }
             had_error = true
-            break
+        } else {
+            check_program(mut p)
+            if p.has_errors() {
+                if json_out {
+                    let di = 0u32
+                    while di < p.diag_code.len() { let _ = bxsht_out(xs_diag_json(p, di)); di = di + 1u32 }
+                } else { let _ = bxsht_err(p.render_diags()) }
+                had_error = true
+            } else {
+                let lowered = lower_program(mut p)
+                if lowered { any_lower = true }
+                if !lowered || p.has_errors() || !verify_program(mut p) {
+                    if json_out {
+                        let di = 0u32
+                        while di < p.diag_code.len() { let _ = bxsht_out(xs_diag_json(p, di)); di = di + 1u32 }
+                    } else { let _ = bxsht_err(p.render_diags()) }
+                    had_error = true
+                }
+            }
         }
-        check_program(mut p)
+        fi = fi + 1u64
+    }
+    if summary {
+        let sm = "xsht check summary:\n"
+        if had_error { sm.push("  diagnostics reported\n") } else { sm.push("  no diagnostics\n") }
+        let _ = bxsht_err(sm)
+    }
+    let _ = bxsht_err(xs_check_line_suffix(any_lower, files.len()))
+    if had_error { return 2u8 }
+    0u8
+}
+
+// ---------------------------------------------------------------------------
+// test
+// ---------------------------------------------------------------------------
+fn xs_test_prepare(path: str) -> Program needs { std.sys.Fs } {
+    let p = program_new()
+    let loaded = load_program(mut p, path)
+    if !loaded || p.has_errors() { return p }
+    check_program(mut p)
+    if p.has_errors() { return p }
+    let lowered = lower_program(mut p)
+    if !lowered || p.has_errors() { return p }
+    let _ = verify_program(mut p)
+    p
+}
+fn xs_in_list(items: Vec<str>, s: view str) -> bool {
+    let i: u64 = 0u64
+    while i < items.len() {
+        if xs_eq(items[i], s) { return true }
+        i = i + 1u64
+    }
+    false
+}
+fn xs_test_match(path: str, name: str, filters: Vec<str>, exact: bool) -> bool {
+    if filters.len() == 0u64 { return true }
+    let i: u64 = 0u64
+    while i < filters.len() {
+        if exact {
+            if xs_eq(name, filters[i]) { return true }
+        } else {
+            if xs_contains(name, filters[i]) || xs_contains(path, filters[i]) { return true }
+        }
+        i = i + 1u64
+    }
+    false
+}
+fn xs_json_array_single(s: view str) -> str {
+    let out = "["
+    xs_json_escape(mut out, s)
+    out.push("]")
+    out
+}
+pub fn xsht_test(args_start: u64) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.os.Libc } {
+    let list = false
+    let list_json = false
+    let exact = false
+    let exact_ids: Vec<str> = Vec.new()
+    let filters: Vec<str> = Vec.new()
+    let i: u64 = args_start
+    while true {
+        let a = xs_arg(i)
+        if a == "" { break }
+        if a == "--help" || a == "-h" { let _ = bxsht_out(xsht_test_help_data()); return 0u8 }
+        if a == "--list" { list = true }
+        else if a == "--list-json" { list_json = true }
+        else if a == "--exact" { exact = true }
+        else if a == "--exact-id" {
+            let v = xs_arg(i + 1u64)
+            if !xs_contains(v, "::") {
+                let m = "xsht: missing exact test ID: "; m.push(v); m.push("\n")
+                let _ = bxsht_err(m); return 2u8
+            }
+            exact_ids.push(v); i = i + 1u64
+        } else if a == "-j" || a == "--jobs" || a == "--timeout" || a == "--events-jsonl" || a == "--cov-json" {
+            i = i + 1u64
+        } else if a == "--progress" || a == "--cov" || a == "--api" || a == "--nocapture" || a == "--fail-fast" || a == "--keep-temp" {
+            // accepted runner controls; bxsh's shared evaluator is sequential
+        } else if xs_starts(a, "--") {
+            let m = "xsht: unknown `xsht test` option '"; m.push(a); m.push("'\n")
+            let _ = bxsht_err(m); return 2u8
+        } else { filters.push(a) }
+        i = i + 1u64
+    }
+    if (list || list_json) && exact_ids.len() > 0u64 {
+        let _ = bxsht_err("xsht: `--list` cannot combine with exact test selection\n"); return 2u8
+    }
+    let files: Vec<str> = Vec.new()
+    let walked: Vec<std.fs_ops.WalkEntry> = try { std.fs_ops.walk_dir("tests")? } catch { std.sys.IoError { .. } => Vec.new() }
+    let wi: u64 = 0u64
+    while wi < walked.len() {
+        let e = walked[wi]
+        if !e.is_dir && std.text.ends_with(e.path, ".xsh") {
+            if exact_ids.len() > 0u64 {
+                let ei: u64 = 0u64
+                let keep = false
+                while ei < exact_ids.len() && !keep {
+                    let id = exact_ids[ei]
+                    if id.len() >= e.path.len() && xs_starts(id, e.path) {
+                        let rest = id.len() - e.path.len()
+                        if rest == 0u64 || (rest >= 2u64 && xs_starts(id[e.path.len()..id.len()], "::")) { keep = true }
+                    }
+                    ei = ei + 1u64
+                }
+                if keep { let _ = xs_add_path(mut files, e.path.clone()) }
+            } else if filters.len() == 0u64 { let _ = xs_add_path(mut files, e.path.clone()) }
+            else {
+                let txt = try { std.sys.Fs.read_text(e.path.clone())? } catch { _ => "" }
+                let fi: u64 = 0u64
+                let keep = false
+                while fi < filters.len() && !keep {
+                    if xs_contains(e.path, filters[fi]) || xs_contains(txt, filters[fi]) { keep = true }
+                    fi = fi + 1u64
+                }
+                if keep { let _ = xs_add_path(mut files, e.path.clone()) }
+            }
+        }
+        wi = wi + 1u64
+    }
+    files.sort_by(|a: str, b: str| -> Ordering { std.text.cmp(a, b) })
+    if list || list_json {
+        let ids: Vec<str> = Vec.new()
+        let lf: u64 = 0u64
+        while lf < files.len() {
+            let lp = program_new()
+            let _ = load_program(mut lp, files[lf])
+            let lroot = lp.mod_root[0u64]
+            let ln = lp.child_count(lroot)
+            let lj: u32 = 0u32
+            while lj < ln {
+                let lnode = lp.child(lroot, lj)
+                if lp.ast_kind[lnode.to_u64()] == NK_TEST {
+                    let lname = lp.text(lp.ast_a[lnode.to_u64()])
+                    if xs_test_match(files[lf], lname, filters, exact) {
+                        let lid = files[lf].clone(); lid.push("::"); lid.push(lname.to_owned())
+                        ids.push(lid)
+                    }
+                }
+                lj = lj + 1u32
+            }
+            lf = lf + 1u64
+        }
+        let out = ""
+        if list_json { out.push("[") }
+        let k: u64 = 0u64
+        while k < ids.len() {
+            if list_json {
+                if k > 0u64 { out.push(",") }
+                xs_json_escape(mut out, ids[k])
+            } else {
+                out.push(ids[k]); out.push("\n")
+            }
+            k = k + 1u64
+        }
+        if list_json { out.push("]") }
+        let _ = bxsht_out(out)
+        return 0u8
+    }
+    // First pass: validate and count selected tests so the report header is
+    // emitted before any test result.
+    let selected_n: u64 = 0u64
+    let had_error = false
+    let found_ids: Vec<str> = Vec.new()
+    let sf: u64 = 0u64
+    while sf < files.len() && !had_error {
+        let path = files[sf]
+        let p = xs_test_prepare(path)
         if p.has_errors() {
+            let m = "xsht: invalid selected native test module "; m.push(path); m.push(":\n")
+            let _ = bxsht_err(m)
             let _ = bxsht_err(p.render_diags())
-            had_error = true
-            break
-        }
-        let lowered = lower_program(mut p)
-        if !lowered || p.has_errors() {
-            let _ = bxsht_err(p.render_diags())
-            had_error = true
-            break
-        }
-        if !verify_program(mut p) {
-            let _ = bxsht_err(p.render_diags())
+            let _ = bxsht_err("\n")
             had_error = true
             break
         }
@@ -120,32 +411,59 @@ pub fn bxsht_run() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.os.
         while j < n {
             let node = p.child(root, j)
             if p.ast_kind[node.to_u64()] == NK_TEST {
-                let name_id = p.ast_a[node.to_u64()]
-                let tname = p.text(name_id).to_owned()
-                let selected = if exact_name == "" {
-                    true
-                } else {
-                    path == exact_file && tname == exact_name
+                let tname = p.text(p.ast_a[node.to_u64()])
+                let id = path.clone(); id.push("::"); id.push(tname)
+                let wanted = exact_ids.len() == 0u64 || xs_in_list(exact_ids, id)
+                if wanted && xs_test_match(path, tname, filters, exact) {
+                    selected_n = selected_n + 1u64
+                    found_ids.push(id)
                 }
-                if selected {
+            }
+            j = j + 1u32
+        }
+        sf = sf + 1u64
+    }
+    if had_error { return 2u8 }
+    let mi: u64 = 0u64
+    while mi < exact_ids.len() {
+        if !xs_in_list(found_ids, exact_ids[mi]) {
+            let m = "xsht: missing exact test ID: "; m.push(exact_ids[mi]); m.push("\n")
+            let _ = bxsht_err(m); return 2u8
+        }
+        mi = mi + 1u64
+    }
+    let head = "running "; head.push_u64(selected_n); head.push(" tests\n")
+    let _ = bxsht_out(head)
+    let passed: u64 = 0u64
+    let failed: u64 = 0u64
+    let ran: u64 = 0u64
+    let fi: u64 = 0u64
+    while fi < files.len() && !had_error {
+        let path = files[fi]
+        let p = xs_test_prepare(path)
+        let root = p.mod_root[0u64]
+        let n = p.child_count(root)
+        let j: u32 = 0u32
+        while j < n {
+            let node = p.child(root, j)
+            if p.ast_kind[node.to_u64()] == NK_TEST {
+                let tname = p.text(p.ast_a[node.to_u64()]).to_owned()
+                let id = path.clone(); id.push("::"); id.push(tname.clone())
+                let wanted = exact_ids.len() == 0u64 || xs_in_list(exact_ids, id)
+                if wanted && xs_test_match(path, tname, filters, exact) {
                     let fid = p.ast_aux2[node.to_u64()]
-                    let id = path.clone()
-                    id.push("::")
-                    id.push(tname.clone())
                     let outcome = eval_fn_entry(mut p, fid, default_limits())
                     ran = ran + 1u64
                     if outcome.status == EVAL_OK {
                         passed = passed + 1u64
-                        id.push(" ... ok\n")
-                        let _ = bxsht_out(id)
+                        let line = id.clone(); line.push(" ... ok\n")
+                        let _ = bxsht_out(line)
                     } else {
                         failed = failed + 1u64
-                        id.push(" ... FAILED\n")
-                        let _ = bxsht_out(id)
-                        if outcome.message != "" {
-                            let msg = "  "
-                            msg.push(outcome.message.clone())
-                            msg.push("\n")
+                        let line = id.clone(); line.push(" ... FAILED\n")
+                        let _ = bxsht_out(line)
+                        if outcome.message.len() > 0u64 {
+                            let msg = "  "; msg.push(outcome.message.clone()); msg.push("\n")
                             let _ = bxsht_err(msg)
                         }
                     }
@@ -155,26 +473,219 @@ pub fn bxsht_run() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.os.
         }
         fi = fi + 1u64
     }
+    let sum = "test result: "
+    if failed == 0u64 { sum.push("ok. ") } else { sum.push("FAILED. ") }
+    sum.push_u64(passed); sum.push(" passed; "); sum.push_u64(failed); sum.push(" failed; 0 skipped\n")
+    let _ = bxsht_out(sum)
+    if failed != 0u64 { return 1u8 }
+    0u8
+}
 
-    if had_error {
+// ---------------------------------------------------------------------------
+// api discovery
+// ---------------------------------------------------------------------------
+fn xs_inv_has(kind: view str, id: view str) -> bool {
+    let data = api_inventory_data()
+    let n = data.len(); let i: u64 = 0u64
+    while i < n {
+        let ls = i
+        while i < n && std.text.byte(data, i) != 10u8 { i = i + 1u64 }
+        let le = i
+        let t1 = ls
+        while t1 < le && std.text.byte(data, t1) != 9u8 { t1 = t1 + 1u64 }
+        let t2 = t1 + 1u64
+        let e2 = t2
+        while e2 < le && std.text.byte(data, e2) != 9u8 { e2 = e2 + 1u64 }
+        if t1 - ls == kind.len() && xs_eq(data[ls..t1], kind) && e2 - t2 == id.len() && xs_eq(data[t2..e2], id) { return true }
+        i = e2 + 1u64
+    }
+    false
+}
+fn xs_inv_module_text(module: view str, json_mode: bool) -> str {
+    let out = ""
+    if json_mode {
+        out.push("{\"schema_version\":1,\"query\":\"module:"); out.push(module); out.push("\",\"status\":\"matches\",\"matches\":[{\"id\":\"module."); out.push(module); out.push("\",\"kind\":\"module\",\"summary\":\"\",\"contract\":\"\",\"effects\":[],\"example\":null,\"tags\":[],\"signatures\":[]}")
+    } else {
+        out.push("query: module:"); out.push(module); out.push("\nstatus: matches\n\napi: module."); out.push(module); out.push("\nkind: module\npurpose: \n")
+    }
+    let data = api_inventory_data()
+    let n = data.len(); let i: u64 = 0u64
+    let pref = module.to_owned(); pref.push(".")
+    let found_any = false
+    while i < n {
+        let ls = i; while i < n && std.text.byte(data, i) != 10u8 { i = i + 1u64 }
+        let le = i
+        let t1 = ls; while t1 < le && std.text.byte(data, t1) != 9u8 { t1 = t1 + 1u64 }
+        let t2 = t1 + 1u64; let e2 = t2; while e2 < le && std.text.byte(data, e2) != 9u8 { e2 = e2 + 1u64 }
+        if t1 - ls == 15u64 && xs_eq(data[ls..t1], "module-function") && e2 - t2 > pref.len() && xs_eq(data[t2..t2 + pref.len()], pref) {
+            let id = data[t2..e2]
+            if json_mode {
+                if found_any { out.push(",") }
+                out.push("{\"id\":\"module."); out.push(id); out.push("\",\"kind\":\"module-function\",\"summary\":\"\",\"contract\":\"\",\"effects\":[],\"example\":null,\"tags\":[],\"signatures\":[]}")
+            } else {
+                out.push("\napi: module."); out.push(id); out.push("\nkind: module-function\npurpose: \n")
+            }
+            found_any = true
+        }
+        i = e2 + 1u64
+    }
+    if json_mode { out.push("]}") }
+    out
+}
+pub fn xsht_api(args_start: u64) -> u8 needs { std.sys.Env, std.sys.Stdio } {
+    let fmt = "text"
+    let strict = false
+    let details = ""
+    let queries: Vec<str> = Vec.new()
+    let i: u64 = args_start
+    while true {
+        let a = xs_arg(i)
+        if a == "" { break }
+        if a == "--help" || a == "-h" { let _ = bxsht_out(xsht_api_help_data()); return 0u8 }
+        if a == "--format" || a == "--details" || a == "--query-file" {
+            if i + 1u64 >= 64u64 { break }
+            let v = xs_arg(i + 1u64)
+            if a == "--format" {
+                if v != "text" && v != "jsonl" {
+                    let m = "xsht: `xsht api --format` must be text or jsonl, not `"; m.push(v); m.push("`\n")
+                    let _ = bxsht_err(m); return 2u8
+                }
+                fmt = v
+            } else if a == "--details" {
+                if v != "basic" && v != "full" {
+                    let _ = bxsht_err("xsht: `xsht api --details` must be basic or full\n"); return 2u8
+                }
+                details = v
+            } else { let _ = bxsht_err("xsht: bxsh.unsupported\n"); return 2u8 }
+            i = i + 1u64
+        } else if a == "--strict" { strict = true }
+        else if a == "--stdin" { let _ = bxsht_err("xsht: bxsh.unsupported\n"); return 2u8 }
+        else if xs_starts(a, "--") {
+            let m = "xsht: unknown `xsht api` option '"; m.push(a); m.push("'\n")
+            let _ = bxsht_err(m); return 2u8
+        } else { queries.push(a) }
+        i = i + 1u64
+    }
+    if queries.len() > 0u64 && xs_eq(queries[0], "summary") {
+        if queries.len() > 1u64 {
+            let _ = bxsht_err("xsht: `xsht api summary` cannot be combined with selectors or query inputs\n"); return 2u8
+        }
+        if strict || details != "" {
+            let _ = bxsht_err("xsht api: `xsht api summary` accepts only the optional --format text|jsonl\n"); return 2u8
+        }
+        if fmt == "jsonl" { let _ = bxsht_out(api_summary_json_data()) }
+        else { let _ = bxsht_out(api_summary_text_data()) }
+        return 0u8
+    }
+    if queries.len() == 0u64 {
+        let _ = bxsht_out(api_intro_data())
+        return 0u8
+    }
+    let out = ""
+    let missing = false
+    let qi: u64 = 0u64
+    while qi < queries.len() {
+        let q = queries[qi]
+        let refout = api_ref_output(q, fmt, details)
+        if refout != "" {
+            out.push(refout)
+            let colon = 0u64
+            let k: u64 = 0u64
+            while k < q.len() && colon == 0u64 {
+                if std.text.byte(q, k) == 58u8 { colon = k + 1u64 }
+                k = k + 1u64
+            }
+            let is_missing = xs_contains(refout, "status: missing")
+            if is_missing { missing = true }
+        } else {
+            if xs_eq(fmt, "text") { out.push("query: "); out.push(q); out.push("\n") }
+            let colon = 0u64
+            let k: u64 = 0u64
+            while k < q.len() && colon == 0u64 {
+                if std.text.byte(q, k) == 58u8 { colon = k + 1u64 }
+                k = k + 1u64
+            }
+            if colon == 0u64 {
+                let m = "xsht api: invalid API query '"; m.push(q); m.push("'; expected KIND:VALUE\n")
+                let _ = bxsht_err(m); return 2u8
+            }
+            let kind = q[0u64..colon - 1u64]
+            let val = q[colon..q.len()]
+            let known = xs_eq(kind, "module") || xs_eq(kind, "api") || xs_eq(kind, "method") || xs_eq(kind, "record") || xs_eq(kind, "enum") || xs_eq(kind, "error") || xs_eq(kind, "language") || xs_eq(kind, "search")
+            if !known {
+                let m = "xsht api: invalid API query '"; m.push(q); m.push("'; expected KIND:VALUE\n")
+                let _ = bxsht_err(m); return 2u8
+            }
+            let matched = false
+            if xs_eq(kind, "module") && xs_inv_has("module", val) {
+                out.push(xs_inv_module_text(val, xs_eq(fmt, "jsonl")))
+                matched = true
+            } else if xs_eq(kind, "api") && xs_inv_has("module-function", val) {
+                if xs_eq(fmt, "jsonl") {
+                    out.push("{\"schema_version\":1,\"query\":"); xs_json_escape(mut out, q)
+                    out.push(",\"status\":\"exact\",\"matches\":[{\"id\":\"module."); out.push(val)
+                    out.push("\",\"kind\":\"module-function\",\"summary\":\"\",\"contract\":\"\",\"effects\":[],\"example\":null,\"tags\":[],\"signatures\":[]}]}")
+                } else {
+                    out.push("status: exact\n\napi: module."); out.push(val); out.push("\nkind: module-function\npurpose: \n")
+                }
+                matched = true
+            } else if xs_eq(kind, "record") && xs_inv_has("record", val) { matched = true }
+            if !matched {
+                missing = true
+                if xs_eq(fmt, "jsonl") {
+                    out.push("{\"schema_version\":1,\"query\":"); xs_json_escape(mut out, q); out.push(",\"status\":\"missing\",\"matches\":[]}")
+                } else { out.push("status: missing\n") }
+                if qi + 1u64 < queries.len() && xs_eq(fmt, "text") { out.push("\n") }
+            } else {
+                if xs_eq(fmt, "text") { out.push("status: exact\n") }
+                if qi + 1u64 < queries.len() && xs_eq(fmt, "text") { out.push("\n") }
+            }
+        }
+        if qi + 1u64 < queries.len() && xs_eq(fmt, "jsonl") { out.push("\n") }
+        qi = qi + 1u64
+    }
+    let _ = bxsht_out(out)
+    if strict && missing { return 1u8 }
+    0u8
+}
+
+fn xs_help_text(name: view str) -> str {
+    if xs_eq(name, "check") { return xsht_check_help_data() }
+    if xs_eq(name, "test") { return xsht_test_help_data() }
+    if xs_eq(name, "api") { return xsht_api_help_data() }
+    if xs_eq(name, "help") { return xsht_help_help_data() }
+    if xs_eq(name, "config") { return xsht_config_topic_data() }
+    ""
+}
+
+pub fn bxsht_run() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.os.Libc } {
+    let cmd = xs_arg(0u64)
+    if cmd == "" { let _ = bxsht_out(xsht_root_help_data()); return 0u8 }
+    if cmd == "--version" || cmd == "-V" { let _ = bxsht_out("xsht 0.0.1\n"); return 0u8 }
+    if cmd == "--startup" { return 0u8 }
+    if cmd == "--help" || cmd == "-h" { let _ = bxsht_out(xsht_root_help_data()); return 0u8 }
+    if cmd == "help" {
+        let a1 = xs_arg(1u64)
+        if a1 == "" { let _ = bxsht_out(xsht_root_help_data()); return 0u8 }
+        if xs_arg(2u64) != "" {
+            let _ = bxsht_err("xsht: `xsht help` accepts at most one command or topic\n")
+            return 2u8
+        }
+        if a1 == "-h" || a1 == "--help" { let _ = bxsht_out(xsht_help_help_data()); return 0u8 }
+        let text = xs_help_text(a1)
+        if text != "" { let _ = bxsht_out(text); return 0u8 }
+        let m = "xsht: unknown command or help topic '"; m.push(a1); m.push("'\n")
+        let _ = bxsht_err(m)
         return 2u8
     }
-
-    let summary = "test result: "
-    if failed == 0u64 {
-        summary.push("ok. ")
-    } else {
-        summary.push("FAILED. ")
+    if cmd == "run" {
+        let _ = bxsht_err("xsht: xsht has no `run`; use xsh SCRIPT instead\n")
+        return 2u8
     }
-    bxsht_push_u64(mut summary, passed)
-    summary.push(" passed; ")
-    bxsht_push_u64(mut summary, failed)
-    summary.push(" failed; ")
-    bxsht_push_u64(mut summary, skipped)
-    summary.push(" skipped\n")
-    let _ = bxsht_out(summary)
-
-    if failed != 0u64 { return 1u8 }
-    if ran == 0u64 { return 2u8 }
-    0u8
+    if cmd == "check" { return xsht_check(1u64) }
+    if cmd == "test" { return xsht_test(1u64) }
+    if cmd == "api" { return xsht_api(1u64) }
+    let m = "xsht: unknown command '"; m.push(cmd); m.push("'\n")
+    let _ = bxsht_err(m)
+    2u8
 }
