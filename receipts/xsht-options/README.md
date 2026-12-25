@@ -73,12 +73,12 @@ sh bootstrap/buildlib-tasks build.xsh run apps/build
 
 Result: `rc=0`, `dev-store HIT`
 `c580e06dc39b6550c04071477f3f0db493c24fd50b55a7bf7194e15fa868c770`,
-both builds `"ok":true`, total elapsed 92 s on the shared host. Outputs:
+both builds `"ok":true`, total elapsed 46 s on the shared host. Outputs:
 
 | Binary | Bytes | SHA-256 |
 | --- | ---: | --- |
 | `.work/chain/out/xsh` | 632,592 | `f0f1ddbd51dab30533e6bae7ccc5663348c038e11d678dc834ae03b3b6838092` |
-| `.work/chain/out/xsht` | 897,393 | `291717a9d01513b3abadfaae0c8fbeedfc6ba5eb74ddbbb9a4c9e106b2552984` |
+| `.work/chain/out/xsht` | 897,393 | `e9fa0f7f3c73a5c036d950e8065c7e397d577e1aafe4b73ec082cd8e7129fe62` |
 
 ## Tests
 
@@ -88,11 +88,13 @@ Executable Blood tests added in `apps/bxsh/tests/xsht_options_tests.blood`
 - `xsht_test_jobs_one_is_accepted` — `-j 1`, `--jobs 1`, and native last-wins
   `-j 2 -j 1` run the selected test and print the normal `ok` report.
 - `xsht_test_jobs_validation_and_refusal` — `-j 2`/`--jobs 2` refused with
-  `bxsh.unsupported`; `-j 0`/`--jobs abc` native positive-integer error; `-j`
-  missing value error; `-j1`/`--jobs=1` unknown-option errors (not FILTERs).
-- `xsht_test_timeout_option_refused_or_diagnosed` — `--timeout 30s` and
-  `--timeout 0` refused; `--timeout wat` and `1m30s` native duration errors;
-  missing value error; `--timeout=30s` unknown option.
+  `bxsh.unsupported`; `-j 0`/`--jobs abc`/u64-overflow native positive-integer
+  error; `-j` missing value error; `-j1`/`--jobs=1` unknown-option errors (not
+  FILTERs).
+- `xsht_test_timeout_option_refused_or_diagnosed` — `--timeout` for `30s`,
+  `0`, `250ms`, `5m`, `2h`, and `none` refused; `--timeout wat`, `1m30s`, and a
+  u64-overflow literal produce native duration errors; missing value error;
+  `--timeout=30s` unknown option.
 - `xsht_test_events_and_coverage_options_refused` — `--events-jsonl`,
   `--cov-json`, `--cov`, `--api --cov` refused and neither `ev.jsonl` nor
   `cov.json` created; `--api` requires-`--cov` error; list/list-json conflicts;
@@ -101,6 +103,8 @@ Executable Blood tests added in `apps/bxsh/tests/xsht_options_tests.blood`
   `--nocapture`, `--fail-fast`, `--keep-temp` refused; `--cov` combined with a
   selected invalid module still prints only `bxsh.unsupported` (no `err[` and no
   stdout), proving refusal precedes selection and diagnostics.
+- Unknown-option cases cover `-`, `--`, `-z`, and `--wat` as well as `-j1` and
+  `--jobs=1`/`--timeout=30s`.
 
 Command:
 
@@ -161,14 +165,16 @@ in scope:
 - Implemented: `-j 1`, `--jobs 1`, and `-j 2 -j 1` (last wins) exit 0 on both.
 - Explicitly refused by the candidate (exit 2, stdout empty, stderr
   `xsht: bxsh.unsupported`): `-j 2`, `--timeout 30s`, `--timeout 0`,
+  `--timeout 250ms`, `--timeout 5m`, `--timeout 2h`, `--timeout none`,
   `--events-jsonl ev.jsonl`, `--cov-json cov.json`, `--progress`, `--cov`,
   `--api --cov`, `--nocapture`, `--fail-fast`, `--keep-temp`.
   Neither `ev.jsonl` nor `cov.json` is created by the candidate; the reference
   creates them.
 - Shared input diagnostics matching the reference: missing
   `--jobs`/`--timeout`/`--events-jsonl`/`--cov-json` values, invalid
-  `--jobs 0`, invalid `--timeout wat`, `--api` without `--cov`,
-  `--events-jsonl` with `--list`, and unknown `-j1`.
+  `--jobs 0`, u64-overflow `--jobs`/`--timeout`, invalid `--timeout wat`,
+  `--api` without `--cov`, `--events-jsonl` with `--list`, and unknown `-j1`,
+  `-`, `--`, `-z`, `--wat`.
 
 ## Files changed
 
