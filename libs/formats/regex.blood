@@ -1,0 +1,1236 @@
+/// Regex subset for Transfusion `formats`: a small compiled pattern language sized to the
+/// early fleet consumer (Buildlib CI-filter: `^release-([0-9a-f]{40})$` and
+/// `^[A-Za-z0-9_-]+$`, plus ordinary grouping, alternation, classes and quantifiers).
+///
+/// Semantics (matched to the pinned XSH oracle for the supported subset):
+/// - `matches(text)` is an unanchored search: true when the pattern matches anywhere in `text`.
+///   `^` and `$` are strict anchors (start and end of the whole text, not of a line), so an
+///   anchored pattern gives full-match semantics.
+/// - `captures(text)` returns `[]` when nothing matches. Otherwise it returns one entry per
+///   group: index 0 is the whole match, then each capturing `(...)` in opening order. A group
+///   that did not participate in the match is `""`.
+/// - Matching is leftmost-first with greedy quantifiers (a trailing `?` makes a quantifier
+///   lazy); alternation prefers the earlier branch. `.` matches any scalar except `\n`.
+/// - Unsupported syntax is a typed compile error, never a silent match.
+///
+/// Pure Blood, no capabilities. Implementation is Transfusion-owned: a recursive-descent
+/// parser to an AST, a small bytecode compiler, and a Pike-VM leftmost-first matcher so that
+/// nullable repetitions terminate. Donor reads: `upstream/blood/skills/blood/references/language.md`
+/// for Blood syntax and `upstream/blood/std/text/utf8.blood` for UTF-8 scalar decoding idioms.
+namespace formats
+
+/// Why a regex pattern could not be compiled. Every variant is a refusal, never a match.
+@derive(Copy, Eq, Show)
+pub enum RegexErrorKind {
+    UnclosedGroup,
+    UnbalancedClose,
+    UnclosedClass,
+    InvalidClass,
+    InvalidRange,
+    InvalidQuantifier,
+    NothingToRepeat,
+    InvalidEscape,
+    Unsupported,
+}
+
+/// A compile failure: the classification, the byte offset in the pattern, and a message.
+@derive(Eq, Show)
+pub struct RegexError {
+    pub kind: RegexErrorKind
+    pub at: u64
+    pub message: str
+}
+
+/// Bytecode instruction. All payloads are scalars so instructions copy freely.
+@derive(Copy)
+priv enum Inst {
+    Match,
+    Char(u32),
+    Any,
+    Class(u64),
+    Split { first: u64, second: u64 },
+    Jump(u64),
+    Save(u64),
+    Start,
+    End,
+}
+
+priv struct CharClass {
+    negated: bool,
+    ranges: Vec<(u32, u32)>,
+}
+
+/// A compiled pattern; construct with `Regex.compile`.
+pub struct Regex {
+    insts: Vec<Inst>,
+    classes: Vec<CharClass>,
+    group_count: u64,
+}
+
+/// AST node. Children live behind `Vec`, so the enum is finite-size and cloneable.
+priv enum Ast {
+    Empty,
+    Char(u32),
+    Any,
+    Class(u64),
+    Start,
+    End,
+    Seq(Vec<Ast>),
+    Alt(Vec<Ast>),
+    Group { index: u64, child: Ast },
+    Repeat {
+        child: Ast,
+        min: u64,
+        max: Option<u64>,
+        greedy: bool,
+        at: u64,
+    },
+}
+
+priv struct Parser {
+    pat: str,
+    at: u64,
+    classes: Vec<CharClass>,
+    groups: u64,
+}
+
+priv struct Program {
+    insts: Vec<Inst>,
+    groups: u64,
+}
+
+priv struct Quant {
+    min: u64,
+    max: Option<u64>,
+    greedy: bool,
+    at: u64,
+}
+
+priv enum EscItem {
+    Char(u32),
+    Ranges { negated: bool, ranges: Vec<(u32, u32)> },
+}
+
+priv const MAX_REPEAT: u64 = 512u64;
+priv const MAX_INSTS: u64 = 100000u64;
+
+priv fn err(kind: RegexErrorKind, at: u64, message: str) -> RegexError {
+    RegexError { kind: kind, at: at, message: message.clone() }
+}
+
+/// Decode one UTF-8 scalar at byte offset `at` of valid Blood `str`; returns (scalar, width).
+priv fn decode_scalar(s: str, at: u64) -> (u32, u64) {
+    let b0: u8 = s.byte(at)
+    if b0 < 128u8 {
+        return (b0.to_u32(), 1u64)
+    }
+    if b0 < 224u8 {
+        let b1: u8 = s.byte(at + 1u64)
+        let c: u32 = ((b0 & 31u8).to_u32() << 6u32) | (b1 & 63u8).to_u32()
+        return (c, 2u64)
+    }
+    if b0 < 240u8 {
+        let b1: u8 = s.byte(at + 1u64)
+        let b2: u8 = s.byte(at + 2u64)
+        let c: u32 = ((b0 & 15u8).to_u32() << 12u32)
+            | ((b1 & 63u8).to_u32() << 6u32)
+            | (b2 & 63u8).to_u32()
+        return (c, 3u64)
+    }
+    let b1: u8 = s.byte(at + 1u64)
+    let b2: u8 = s.byte(at + 2u64)
+    let b3: u8 = s.byte(at + 3u64)
+    let c: u32 = ((b0 & 7u8).to_u32() << 18u32)
+        | ((b1 & 63u8).to_u32() << 12u32)
+        | ((b2 & 63u8).to_u32() << 6u32)
+        | (b3 & 63u8).to_u32()
+    (c, 4u64)
+}
+
+priv fn is_digit_byte(b: u8) -> bool {
+    b >= 48u8 && b <= 57u8
+}
+
+priv fn at_end(p: Parser) -> bool {
+    p.at >= p.pat.len
+}
+
+priv fn peek_byte(p: Parser) -> u8 {
+    if p.at < p.pat.len { p.pat.byte(p.at) } else { 0u8 }
+}
+
+priv fn peek_next_byte(p: Parser) -> u8 {
+    if p.at + 1u64 < p.pat.len { p.pat.byte(p.at + 1u64) } else { 0u8 }
+}
+
+priv fn add_class(mut p: Parser, negated: bool, ranges: Vec<(u32, u32)>) -> u64 {
+    let idx: u64 = p.classes.len()
+    p.classes.push(CharClass { negated: negated, ranges: ranges.clone() })
+    idx
+}
+
+/// Parse one escape after `\`; `p.at` points at the backslash.
+priv fn parse_escape(mut p: Parser) -> Result<EscItem, RegexError> {
+    let start: u64 = p.at
+    p.at += 1u64
+    if at_end(p) {
+        return .Err(err(.InvalidEscape, start, "trailing backslash in pattern"))
+    }
+    let b: u8 = peek_byte(p)
+    if b >= 128u8 {
+        let (cp, w) = decode_scalar(p.pat, p.at)
+        p.at += w
+        return .Ok(.Char(cp))
+    }
+    p.at += 1u64
+    match b {
+        'n' => .Ok(.Char(10u32)),
+        'r' => .Ok(.Char(13u32)),
+        't' => .Ok(.Char(9u32)),
+        'd' => {
+            let r: Vec<(u32, u32)> = [(48u32, 57u32)]
+            .Ok(.Ranges { negated: false, ranges: r })
+        }
+        'D' => {
+            let r: Vec<(u32, u32)> = [(48u32, 57u32)]
+            .Ok(.Ranges { negated: true, ranges: r })
+        }
+        'w' => {
+            let r: Vec<(u32, u32)> = [(48u32, 57u32), (65u32, 90u32), (95u32, 95u32), (97u32, 122u32)]
+            .Ok(.Ranges { negated: false, ranges: r })
+        }
+        'W' => {
+            let r: Vec<(u32, u32)> = [(48u32, 57u32), (65u32, 90u32), (95u32, 95u32), (97u32, 122u32)]
+            .Ok(.Ranges { negated: true, ranges: r })
+        }
+        's' => {
+            let r: Vec<(u32, u32)> = [(9u32, 13u32), (32u32, 32u32)]
+            .Ok(.Ranges { negated: false, ranges: r })
+        }
+        'S' => {
+            let r: Vec<(u32, u32)> = [(9u32, 13u32), (32u32, 32u32)]
+            .Ok(.Ranges { negated: true, ranges: r })
+        }
+        'p' | 'P' => .Err(err(.Unsupported, start, "Unicode character classes are not supported")),
+        '\\' => .Ok(.Char(92u32)),
+        '.' => .Ok(.Char(46u32)),
+        '*' => .Ok(.Char(42u32)),
+        '+' => .Ok(.Char(43u32)),
+        '?' => .Ok(.Char(63u32)),
+        '(' => .Ok(.Char(40u32)),
+        ')' => .Ok(.Char(41u32)),
+        '[' => .Ok(.Char(91u32)),
+        ']' => .Ok(.Char(93u32)),
+        '{' => .Ok(.Char(123u32)),
+        '}' => .Ok(.Char(125u32)),
+        '|' => .Ok(.Char(124u32)),
+        '^' => .Ok(.Char(94u32)),
+        '$' => .Ok(.Char(36u32)),
+        '-' => .Ok(.Char(45u32)),
+        '/' => .Ok(.Char(47u32)),
+        '_' => .Ok(.Char(95u32)),
+        ':' => .Ok(.Char(58u32)),
+        ',' => .Ok(.Char(44u32)),
+        ' ' => .Ok(.Char(32u32)),
+        '#' => .Ok(.Char(35u32)),
+        '@' => .Ok(.Char(64u32)),
+        '!' => .Ok(.Char(33u32)),
+        '=' => .Ok(.Char(61u32)),
+        '~' => .Ok(.Char(126u32)),
+        '"' => .Ok(.Char(34u32)),
+        '\'' => .Ok(.Char(39u32)),
+        _ => .Err(err(.InvalidEscape, start, "unrecognized escape sequence")),
+    }
+}
+
+/// Parse one item inside a character class (literal scalar or escape).
+priv fn parse_class_item(mut p: Parser) -> Result<EscItem, RegexError> {
+    let b: u8 = peek_byte(p)
+    if b == '\\' {
+        return parse_escape(mut p)
+    }
+    let (cp, w) = decode_scalar(p.pat, p.at)
+    p.at += w
+    .Ok(.Char(cp))
+}
+
+/// Parse `[...]` at `p.at`, returning the class index in `p.classes`.
+priv fn parse_class(mut p: Parser) -> Result<u64, RegexError> {
+    let start: u64 = p.at
+    p.at += 1u64
+    let negated: bool = false
+    if !at_end(p) && peek_byte(p) == '^' {
+        negated = true
+        p.at += 1u64
+    }
+    if at_end(p) {
+        return .Err(err(.UnclosedClass, start, "found unclosed character class"))
+    }
+    if peek_byte(p) == ']' {
+        return .Err(err(.InvalidClass, start, "empty character class"))
+    }
+    let ranges: Vec<(u32, u32)> = Vec.new<(u32, u32)>()
+    let closed: bool = false
+    while !closed {
+        if at_end(p) {
+            return .Err(err(.UnclosedClass, start, "found unclosed character class"))
+        }
+        let b: u8 = peek_byte(p)
+        if b == ']' {
+            p.at += 1u64
+            closed = true
+            continue
+        }
+        if b == '[' {
+            return .Err(err(.Unsupported, p.at, "nested character classes are not supported"))
+        }
+        if b == '&' && peek_next_byte(p) == '&' {
+            return .Err(err(.Unsupported, p.at, "character class intersection is not supported"))
+        }
+        let item: EscItem = parse_class_item(mut p)?
+        match item {
+            EscItem.Char(cp) => {
+                if !at_end(p) && peek_byte(p) == '-' && peek_next_byte(p) != ']' && p.at + 1u64 < p.pat.len {
+                    p.at += 1u64
+                    let rhs: EscItem = parse_class_item(mut p)?
+                    match rhs {
+                        EscItem.Char(hi) => {
+                            if hi < cp {
+                                return .Err(err(.InvalidRange, p.at, "invalid range in character class"))
+                            }
+                            ranges.push((cp, hi))
+                        }
+                        EscItem.Ranges { .. } => {
+                            return .Err(err(.InvalidClass, p.at, "character class ranges must start and end with a single character"))
+                        }
+                    }
+                } else {
+                    ranges.push((cp, cp))
+                }
+            }
+            EscItem.Ranges { negated: neg, ranges: rs } => {
+                if neg {
+                    return .Err(err(.Unsupported, p.at, "negated shorthand is not supported inside a character class"))
+                }
+                if !at_end(p) && peek_byte(p) == '-' && peek_next_byte(p) != ']' && p.at + 1u64 < p.pat.len {
+                    return .Err(err(.InvalidClass, p.at, "character class ranges must start and end with a single character"))
+                }
+                let k: u64 = 0u64
+                for r in rs {
+                    ranges.push(r)
+                    k += 1u64
+                }
+            }
+        }
+    }
+    .Ok(add_class(mut p, negated, ranges))
+}
+
+/// Parse a non-empty decimal integer for a counted repetition.
+priv fn parse_count(mut p: Parser) -> Result<u64, RegexError> {
+    let start: u64 = p.at
+    let value: u64 = 0u64
+    let digits: u64 = 0u64
+    while !at_end(p) && is_digit_byte(peek_byte(p)) {
+        let d: u8 = peek_byte(p) - 48u8
+        value = value * 10u64 + d.to_u64()
+        if value > 1000000u64 {
+            return .Err(err(.InvalidQuantifier, start, "counted repetition is too large"))
+        }
+        p.at += 1u64
+        digits += 1u64
+    }
+    if digits == 0u64 {
+        return .Err(err(.InvalidQuantifier, p.at, "expected decimal number, but found no digits"))
+    }
+    .Ok(value)
+}
+
+/// Consume an optional lazy `?` suffix and reject a second quantifier on the same atom.
+priv fn finish_quantifier(mut p: Parser, min: u64, max: Option<u64>, at: u64) -> Result<Quant, RegexError> {
+    let greedy: bool = true
+    if !at_end(p) && peek_byte(p) == '?' {
+        greedy = false
+        p.at += 1u64
+    }
+    if !at_end(p) {
+        let b: u8 = peek_byte(p)
+        if b == '*' || b == '+' || b == '?' || b == '{' {
+            return .Err(err(.NothingToRepeat, p.at, "repetition operator must be applied to a sub-expression"))
+        }
+    }
+    if min > MAX_REPEAT {
+        return .Err(err(.InvalidQuantifier, at, "counted repetition is too large"))
+    }
+    match max {
+        .Some(m) => if m > MAX_REPEAT {
+            return .Err(err(.InvalidQuantifier, at, "counted repetition is too large"))
+        }
+        .None => {}
+    }
+    .Ok(Quant { min: min, max: max, greedy: greedy, at: at })
+}
+
+/// Parse an optional quantifier following an atom at `p.at`.
+priv fn parse_quantifier(mut p: Parser) -> Result<Option<Quant>, RegexError> {
+    if at_end(p) {
+        return .Ok(.None)
+    }
+    let at: u64 = p.at
+    let b: u8 = peek_byte(p)
+    if b == '*' {
+        p.at += 1u64
+        let q = finish_quantifier(mut p, 0u64, .None, at)?
+        return .Ok(.Some(q))
+    }
+    if b == '+' {
+        p.at += 1u64
+        let q = finish_quantifier(mut p, 1u64, .None, at)?
+        return .Ok(.Some(q))
+    }
+    if b == '?' {
+        p.at += 1u64
+        let q = finish_quantifier(mut p, 0u64, .Some(1u64), at)?
+        return .Ok(.Some(q))
+    }
+    if b != '{' {
+        return .Ok(.None)
+    }
+    p.at += 1u64
+    let min: u64 = parse_count(mut p)?
+    if at_end(p) {
+        return .Err(err(.InvalidQuantifier, at, "found unclosed counted repetition operator"))
+    }
+    if peek_byte(p) == '}' {
+        p.at += 1u64
+        let q = finish_quantifier(mut p, min, .Some(min), at)?
+        return .Ok(.Some(q))
+    }
+    if peek_byte(p) != ',' {
+        return .Err(err(.InvalidQuantifier, p.at, "expected closing brace for counted repetition"))
+    }
+    p.at += 1u64
+    if at_end(p) {
+        return .Err(err(.InvalidQuantifier, at, "found incomplete and unclosed counted repetition operator"))
+    }
+    if peek_byte(p) == '}' {
+        p.at += 1u64
+        let q = finish_quantifier(mut p, min, .None, at)?
+        return .Ok(.Some(q))
+    }
+    let max: u64 = parse_count(mut p)?
+    if at_end(p) {
+        return .Err(err(.InvalidQuantifier, at, "found counted repetition with min and max that is unclosed"))
+    }
+    if peek_byte(p) != '}' {
+        return .Err(err(.InvalidQuantifier, p.at, "expected closing brace for counted repetition"))
+    }
+    p.at += 1u64
+    if max < min {
+        return .Err(err(.InvalidQuantifier, at, "found counted repetition with a min bigger than its max"))
+    }
+    let q = finish_quantifier(mut p, min, .Some(max), at)?
+    .Ok(.Some(q))
+}
+
+/// Parse one atom at `p.at`.
+priv fn parse_atom(mut p: Parser) -> Result<Ast, RegexError> {
+    let start: u64 = p.at
+    let b: u8 = peek_byte(p)
+    if b == '(' {
+        p.at += 1u64
+        if !at_end(p) && peek_byte(p) == '?' {
+            if peek_next_byte(p) == ':' {
+                p.at += 2u64
+                let inner = parse_alt(mut p)?
+                if at_end(p) || peek_byte(p) != ')' {
+                    return .Err(err(.UnclosedGroup, start, "found open group without closing ')'"))
+                }
+                p.at += 1u64
+                return .Ok(inner)
+            }
+            return .Err(err(.Unsupported, start, "inline flags and special groups are not supported"))
+        }
+        p.groups += 1u64
+        let index: u64 = p.groups
+        let inner = parse_alt(mut p)?
+        if at_end(p) || peek_byte(p) != ')' {
+            return .Err(err(.UnclosedGroup, start, "found open group without closing ')'"))
+        }
+        p.at += 1u64
+        return .Ok(Ast.Group { index: index, child: inner })
+    }
+    if b == '[' {
+        let k = parse_class(mut p)?
+        return .Ok(Ast.Class(k))
+    }
+    if b == '.' {
+        p.at += 1u64
+        return .Ok(Ast.Any)
+    }
+    if b == '^' {
+        p.at += 1u64
+        return .Ok(Ast.Start)
+    }
+    if b == '$' {
+        p.at += 1u64
+        return .Ok(Ast.End)
+    }
+    if b == '\\' {
+        let item = parse_escape(mut p)?
+        match item {
+            EscItem.Char(cp) => return .Ok(Ast.Char(cp)),
+            EscItem.Ranges { negated, ranges } => {
+                let k = add_class(mut p, negated, ranges)
+                return .Ok(Ast.Class(k))
+            }
+        }
+    }
+    if b == '*' || b == '+' || b == '?' || b == '{' {
+        return .Err(err(.NothingToRepeat, p.at, "repetition operator must be applied to a sub-expression"))
+    }
+    if b == ')' {
+        return .Err(err(.UnbalancedClose, p.at, "found closing ')' without matching '('"))
+    }
+    let (cp, w) = decode_scalar(p.pat, p.at)
+    p.at += w
+    .Ok(Ast.Char(cp))
+}
+
+/// Parse a sequence of quantified atoms up to `|`, `)` or end.
+priv fn parse_concat(mut p: Parser) -> Result<Ast, RegexError> {
+    let items: Vec<Ast> = Vec.new<Ast>()
+    while !at_end(p) {
+        let b: u8 = peek_byte(p)
+        if b == '|' || b == ')' {
+            break
+        }
+        let atom = parse_atom(mut p)?
+        let maybe_quant = parse_quantifier(mut p)?
+        match maybe_quant {
+            .Some(q) => {
+                items.push(Ast.Repeat {
+                    child: atom,
+                    min: q.min,
+                    max: q.max,
+                    greedy: q.greedy,
+                    at: q.at,
+                })
+            }
+            .None => items.push(atom),
+        }
+    }
+    if items.len() == 1u64 {
+        let maybe = items.try_remove(0u64)
+        match maybe {
+            .Some(only) => return .Ok(only),
+            .None => return .Ok(Ast.Empty),
+        }
+    }
+    if items.len() == 0u64 {
+        return .Ok(Ast.Empty)
+    }
+    .Ok(Ast.Seq(items))
+}
+
+/// Parse `a|b|...`.
+priv fn parse_alt(mut p: Parser) -> Result<Ast, RegexError> {
+    let branches: Vec<Ast> = Vec.new<Ast>()
+    let first = parse_concat(mut p)?
+    branches.push(first)
+    while !at_end(p) && peek_byte(p) == '|' {
+        p.at += 1u64
+        let next = parse_concat(mut p)?
+        branches.push(next)
+    }
+    if branches.len() == 1u64 {
+        let maybe = branches.try_remove(0u64)
+        match maybe {
+            .Some(only) => return .Ok(only),
+            .None => return .Ok(Ast.Empty),
+        }
+    }
+    .Ok(Ast.Alt(branches))
+}
+
+priv fn push_inst(mut prog: Program, inst: Inst) {
+    prog.insts.push(inst)
+}
+
+priv fn patch_inst(mut prog: Program, at: u64, inst: Inst) {
+    prog.insts[at] = inst
+}
+
+/// Compile an AST node into `prog.insts`, appending after existing instructions.
+priv fn compile_node(mut prog: Program, move node: Ast) -> Result<(), RegexError> {
+    if prog.insts.len() > MAX_INSTS {
+        return .Err(err(.InvalidQuantifier, 0u64, "pattern compiles to too many instructions"))
+    }
+    match node {
+        Ast.Empty => {}
+        Ast.Char(cp) => push_inst(mut prog, Inst.Char(cp)),
+        Ast.Any => push_inst(mut prog, Inst.Any),
+        Ast.Class(k) => push_inst(mut prog, Inst.Class(k)),
+        Ast.Start => push_inst(mut prog, Inst.Start),
+        Ast.End => push_inst(mut prog, Inst.End),
+        Ast.Seq(children) => {
+            for child in move children {
+                compile_node(mut prog, move child)?
+            }
+        }
+        Ast.Alt(children) => {
+            let total: u64 = children.len()
+            let jumps: Vec<u64> = Vec.new<u64>()
+            let i: u64 = 0u64
+            for child in move children {
+                if i + 1u64 == total {
+                    compile_node(mut prog, move child)?
+                } else {
+                    let split_at: u64 = prog.insts.len()
+                    push_inst(mut prog, Inst.Split { first: 0u64, second: 0u64 })
+                    let branch_start: u64 = prog.insts.len()
+                    compile_node(mut prog, move child)?
+                    let jump_at: u64 = prog.insts.len()
+                    push_inst(mut prog, Inst.Jump(0u64))
+                    jumps.push(jump_at)
+                    let next_start: u64 = prog.insts.len()
+                    patch_inst(mut prog, split_at, Inst.Split { first: branch_start, second: next_start })
+                }
+                i += 1u64
+            }
+            let end_at: u64 = prog.insts.len()
+            for j in jumps {
+                patch_inst(mut prog, j, Inst.Jump(end_at))
+            }
+        }
+        Ast.Group { index: index, child: child } => {
+            let open: u64 = 2u64 * index
+            push_inst(mut prog, Inst.Save(open))
+            compile_node(mut prog, move child)?
+            push_inst(mut prog, Inst.Save(open + 1u64))
+        }
+        Ast.Repeat { child: child, min: min, max: max, greedy: greedy, at: at } => {
+            if prog.insts.len() > MAX_INSTS {
+                return .Err(err(.InvalidQuantifier, at, "pattern compiles to too many instructions"))
+            }
+            let r: u64 = 0u64
+            while r < min {
+                if prog.insts.len() > MAX_INSTS {
+                    return .Err(err(.InvalidQuantifier, at, "pattern compiles to too many instructions"))
+                }
+                compile_node(mut prog, move child.clone())?
+                r += 1u64
+            }
+            match max {
+                .Some(m) => {
+                    let extra: u64 = m - min
+                    let guards: Vec<(u64, u64)> = Vec.new<(u64, u64)>()
+                    let e: u64 = 0u64
+                    while e < extra {
+                        if prog.insts.len() > MAX_INSTS {
+                            return .Err(err(.InvalidQuantifier, at, "pattern compiles to too many instructions"))
+                        }
+                        let split_at: u64 = prog.insts.len()
+                        push_inst(mut prog, Inst.Split { first: 0u64, second: 0u64 })
+                        let body_start: u64 = prog.insts.len()
+                        compile_node(mut prog, move child.clone())?
+                        guards.push((split_at, body_start))
+                        e += 1u64
+                    }
+                    let after: u64 = prog.insts.len()
+                    for g in guards {
+                        let (split_at, body_start) = g
+                        if greedy {
+                            patch_inst(mut prog, split_at, Inst.Split { first: body_start, second: after })
+                        } else {
+                            patch_inst(mut prog, split_at, Inst.Split { first: after, second: body_start })
+                        }
+                    }
+                }
+                .None => {
+                    let loop_start: u64 = prog.insts.len()
+                    push_inst(mut prog, Inst.Split { first: 0u64, second: 0u64 })
+                    let body_start: u64 = prog.insts.len()
+                    compile_node(mut prog, move child)?
+                    push_inst(mut prog, Inst.Jump(loop_start))
+                    let after: u64 = prog.insts.len()
+                    if greedy {
+                        patch_inst(mut prog, loop_start, Inst.Split { first: body_start, second: after })
+                    } else {
+                        patch_inst(mut prog, loop_start, Inst.Split { first: after, second: body_start })
+                    }
+                }
+            }
+        }
+    }
+    .Ok(())
+}
+
+/// Compile a pattern string into a `Regex`.
+pub fn Regex.compile(pattern: str) -> Result<Regex, RegexError> {
+    let parser: Parser = Parser {
+        pat: pattern.clone(),
+        at: 0u64,
+        classes: Vec.new<CharClass>(),
+        groups: 0u64,
+    }
+    let p: Parser = parser
+    let ast = parse_alt(mut p)?
+    if !at_end(p) {
+        let b: u8 = peek_byte(p)
+        if b == ')' {
+            return .Err(err(.UnbalancedClose, p.at, "found closing ')' without matching '('"))
+        }
+        return .Err(err(.Unsupported, p.at, "unexpected character in pattern"))
+    }
+    let classes: Vec<CharClass> = p.classes.clone()
+    let group_count: u64 = p.groups
+    let prog: Program = Program { insts: Vec.new<Inst>(), groups: group_count }
+    push_inst(mut prog, Inst.Save(0u64))
+    compile_node(mut prog, move ast)?
+    push_inst(mut prog, Inst.Save(1u64))
+    push_inst(mut prog, Inst.Match)
+    .Ok(Regex { insts: prog.insts, classes: classes, group_count: group_count })
+}
+
+/// The number of capturing groups in the pattern (excluding group 0).
+pub fn Regex.group_count(rx: Regex) -> u64 {
+    rx.group_count
+}
+
+priv struct Thread {
+    pc: u64,
+    slots: Vec<Option<u64>>,
+}
+
+priv fn blank_slots(rx: Regex) -> Vec<Option<u64>> {
+    let out: Vec<Option<u64>> = Vec.new<Option<u64>>()
+    let n: u64 = 2u64 * (rx.group_count + 1u64)
+    let i: u64 = 0u64
+    while i < n {
+        out.push(.None)
+        i += 1u64
+    }
+    out
+}
+
+priv fn class_matches(rx: Regex, k: u64, cp: u32) -> bool {
+    let negated: bool = rx.classes[k].negated
+    let n: u64 = rx.classes[k].ranges.len()
+    let hit: bool = false
+    let i: u64 = 0u64
+    while i < n {
+        let pair = rx.classes[k].ranges[i]
+        let lo: u32 = pair.0
+        let hi: u32 = pair.1
+        if cp >= lo && cp <= hi {
+            hit = true
+            break
+        }
+        i += 1u64
+    }
+    if negated { !hit } else { hit }
+}
+
+/// Epsilon closure: add reachable consuming threads to `next` (in priority order) and return
+/// the slots of the first `Match` reached, killing lower-priority work once one is reached.
+priv fn add_thread(
+    mut next: Vec<Thread>,
+    mut seen: Vec<u64>,
+    rx: Regex,
+    start_pc: u64,
+    start_slots: Vec<Option<u64>>,
+    pos: u64,
+    len: u64,
+) -> Option<Vec<Option<u64>>> {
+    let work: Vec<(u64, Vec<Option<u64>>)> = Vec.new<(u64, Vec<Option<u64>>)>()
+    work.push((start_pc, start_slots.clone()))
+    let found: Option<Vec<Option<u64>>> = .None
+    while work.len() > 0u64 && found is .None {
+        let popped = work.try_pop()
+        let .Some(entry) = popped else { break }
+        let pc0: u64 = entry.0
+        let slots0: Vec<Option<u64>> = entry.1
+        if seen.contains(pc0) {
+            continue
+        }
+        seen.push(pc0)
+        let inst: Inst = rx.insts[pc0]
+        match inst {
+            Inst.Match => {
+                found = .Some(slots0)
+            }
+            Inst.Char(cp) => {
+                next.push(Thread { pc: pc0, slots: slots0 })
+            }
+            Inst.Any => {
+                next.push(Thread { pc: pc0, slots: slots0 })
+            }
+            Inst.Class(k) => {
+                next.push(Thread { pc: pc0, slots: slots0 })
+            }
+            Inst.Jump(target) => {
+                work.push((target, slots0))
+            }
+            Inst.Split { first: first, second: second } => {
+                work.push((second, slots0.clone()))
+                work.push((first, slots0))
+            }
+            Inst.Save(slot) => {
+                slots0[slot] = .Some(pos)
+                work.push((pc0 + 1u64, slots0))
+            }
+            Inst.Start => {
+                if pos == 0u64 {
+                    work.push((pc0 + 1u64, slots0))
+                }
+            }
+            Inst.End => {
+                if pos == len {
+                    work.push((pc0 + 1u64, slots0))
+                }
+            }
+        }
+    }
+    found
+}
+
+/// Leftmost-first search. Returns the capture slots of the winning match, if any.
+priv fn run(rx: Regex, text: str) -> Option<Vec<Option<u64>>> {
+    let len: u64 = text.len
+    let best: Option<Vec<Option<u64>>> = .None
+    let clist: Vec<Thread> = Vec.new<Thread>()
+    let seen: Vec<u64> = Vec.new<u64>()
+    let init: Vec<Option<u64>> = blank_slots(rx)
+    init[0] = .Some(0u64)
+    let init_match = add_thread(mut clist, mut seen, rx, 0u64, init, 0u64, len)
+    match init_match {
+        .Some(ms) => { best = .Some(ms) }
+        .None => {}
+    }
+    let pos: u64 = 0u64
+    while clist.len() > 0u64 {
+        let have: bool = pos < len
+        let ch: u32 = 0u32
+        let width: u64 = 1u64
+        if have {
+            let (c0, w0) = decode_scalar(text, pos)
+            ch = c0
+            width = w0
+        }
+        let nlist: Vec<Thread> = Vec.new<Thread>()
+        let nseen: Vec<u64> = Vec.new<u64>()
+        let matched_now: bool = false
+        while clist.len() > 0u64 && !matched_now {
+            let popped = clist.try_remove(0u64)
+            let .Some(t) = popped else { break }
+            let inst: Inst = rx.insts[t.pc]
+            match inst {
+                Inst.Char(cp) => {
+                    if have && ch == cp {
+                        let res = add_thread(mut nlist, mut nseen, rx, t.pc + 1u64, t.slots, pos + width, len)
+                        match res {
+                            .Some(ms) => {
+                                best = .Some(ms)
+                                matched_now = true
+                            }
+                            .None => {}
+                        }
+                    }
+                }
+                Inst.Any => {
+                    if have && ch != 10u32 {
+                        let res = add_thread(mut nlist, mut nseen, rx, t.pc + 1u64, t.slots, pos + width, len)
+                        match res {
+                            .Some(ms) => {
+                                best = .Some(ms)
+                                matched_now = true
+                            }
+                            .None => {}
+                        }
+                    }
+                }
+                Inst.Class(k) => {
+                    if have && class_matches(rx, k, ch) {
+                        let res = add_thread(mut nlist, mut nseen, rx, t.pc + 1u64, t.slots, pos + width, len)
+                        match res {
+                            .Some(ms) => {
+                                best = .Some(ms)
+                                matched_now = true
+                            }
+                            .None => {}
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        if !have {
+            break
+        }
+        pos += width
+        if best is .None {
+            let init2: Vec<Option<u64>> = blank_slots(rx)
+            init2[0] = .Some(pos)
+            let res2 = add_thread(mut nlist, mut nseen, rx, 0u64, init2, pos, len)
+            match res2 {
+                .Some(ms2) => { best = .Some(ms2) }
+                .None => {}
+            }
+        }
+        clist = nlist
+    }
+    best
+}
+
+/// Whether `rx` matches anywhere in `text` (unanchored search; use `^`/`$` for full match).
+pub fn Regex.matches(rx: Regex, text: str) -> bool {
+    let found = run(rx, text)
+    match found {
+        .Some(_) => true,
+        .None => false,
+    }
+}
+
+/// Captures of the leftmost-first match: `[]` when nothing matches; otherwise
+/// `[whole, group1, ...]` with `""` for a group that did not participate.
+pub fn Regex.captures(rx: Regex, text: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new<str>()
+    let found = run(rx, text)
+    let .Some(slots) = found else { return out }
+    let n: u64 = rx.group_count + 1u64
+    let i: u64 = 0u64
+    while i < n {
+        let s_opt = slots[2u64 * i]
+        let e_opt = slots[2u64 * i + 1u64]
+        let piece: str = ""
+        if s_opt is .Some(a) {
+            if e_opt is .Some(b) {
+                piece = text[a..b].clone()
+            }
+        }
+        out.push(piece)
+        i += 1u64
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Seeded tests (known-answer cases plus negative controls).
+
+priv const HEX40: str = "0123456789abcdef0123456789abcdef01234567";
+
+test "regex matches the release tag pattern and extracts the commit" {
+    let release = match Regex.compile(r"^release-([0-9a-f]{40})$") {
+        .Ok(r) => r,
+        .Err(e) => {
+            assert false
+            return
+        }
+    }
+    assert Regex.group_count(release) == 1u64
+    assert Regex.matches(release, "release-0123456789abcdef0123456789abcdef01234567")
+    let caps = Regex.captures(release, "release-0123456789abcdef0123456789abcdef01234567")
+    assert caps.len() == 2u64
+    assert caps[0] == "release-0123456789abcdef0123456789abcdef01234567"
+    assert caps[1] == "0123456789abcdef0123456789abcdef01234567"
+    // Negative controls: 39 and 41 hex chars, wrong case, missing prefix, extra suffix.
+    assert !Regex.matches(release, "release-0123456789abcdef0123456789abcdef0123456")
+    assert !Regex.matches(release, "release-0123456789abcdef0123456789abcdef012345678")
+    assert !Regex.matches(release, "release-0123456789ABCDEF0123456789abcdef01234567")
+    assert !Regex.matches(release, "0123456789abcdef0123456789abcdef01234567")
+    assert !Regex.matches(release, "release-0123456789abcdef0123456789abcdef01234567x")
+    assert Regex.captures(release, "release-short").is_empty()
+}
+
+test "regex matches the group name pattern" {
+    let name = match Regex.compile(r"^[A-Za-z0-9_-]+$") {
+        .Ok(r) => r,
+        .Err(e) => {
+            assert false
+            return
+        }
+    }
+    assert Regex.matches(name, "app")
+    assert Regex.matches(name, "A-Za-z_0-9")
+    assert Regex.matches(name, "-")
+    assert !Regex.matches(name, "")
+    assert !Regex.matches(name, "a b")
+    assert !Regex.matches(name, "a.b")
+    assert !Regex.matches(name, "a/b")
+    assert !Regex.matches(name, "é")
+}
+
+test "regex anchors are strict and search is unanchored" {
+    let anchored = match Regex.compile(r"^a$") {
+        .Ok(r) => r,
+        .Err(_) => { assert false; return }
+    }
+    assert Regex.matches(anchored, "a")
+    assert !Regex.matches(anchored, "ba")
+    assert !Regex.matches(anchored, "ab")
+    assert !Regex.matches(anchored, "a\n")
+    let bare = match Regex.compile("b") {
+        .Ok(r) => r,
+        .Err(_) => { assert false; return }
+    }
+    assert Regex.matches(bare, "abc")
+    assert !Regex.matches(bare, "ac")
+    let starts = match Regex.compile("^b") {
+        .Ok(r) => r,
+        .Err(_) => { assert false; return }
+    }
+    assert !Regex.matches(starts, "ab")
+    assert Regex.matches(starts, "bc")
+    let ends = match Regex.compile("c$") {
+        .Ok(r) => r,
+        .Err(_) => { assert false; return }
+    }
+    assert !Regex.matches(ends, "cd")
+    assert Regex.matches(ends, "cdc" [1..3].clone())
+    let empty = match Regex.compile(r"^$") {
+        .Ok(r) => r,
+        .Err(_) => { assert false; return }
+    }
+    assert Regex.matches(empty, "")
+    assert !Regex.matches(empty, "a")
+    assert Regex.matches(empty, "\n") == false
+}
+
+test "regex captures explicit no-match and unmatched-group semantics" {
+    let rx = match Regex.compile(r"(a)?(b)") {
+        .Ok(r) => r,
+        .Err(_) => { assert false; return }
+    }
+    let on_b = Regex.captures(rx, "b")
+    assert on_b.len() == 3u64
+    assert on_b[0] == "b" && on_b[1] == "" && on_b[2] == "b"
+    let on_ab = Regex.captures(rx, "ab")
+    assert on_ab.len() == 3u64
+    assert on_ab[0] == "ab" && on_ab[1] == "a" && on_ab[2] == "b"
+    assert Regex.captures(rx, "xyz").is_empty()
+    let left = match Regex.compile(r"(a)(b)?") {
+        .Ok(r) => r,
+        .Err(_) => { assert false; return }
+    }
+    let on_a = Regex.captures(left, "a")
+    assert on_a.len() == 3u64
+    assert on_a[0] == "a" && on_a[1] == "a" && on_a[2] == ""
+    let noncap = match Regex.compile(r"(?:ab)(c)") {
+        .Ok(r) => r,
+        .Err(_) => { assert false; return }
+    }
+    assert Regex.group_count(noncap) == 1u64
+    let noncap_caps = Regex.captures(noncap, "abc")
+    assert noncap_caps.len() == 2u64
+    assert noncap_caps[0] == "abc" && noncap_caps[1] == "c"
+}
+
+test "regex dot classes escapes and shorthands" {
+    let dot = match Regex.compile(".") {
+        .Ok(r) => r,
+        .Err(_) => { assert false; return }
+    }
+    assert Regex.matches(dot, "x")
+    assert Regex.matches(dot, "\r")
+    assert Regex.matches(dot, "é")
+    assert !Regex.matches(dot, "\n")
+    let hex = match Regex.compile(r"^[0-9a-f]+$") {
+        .Ok(r) => r,
+        .Err(_) => { assert false; return }
+    }
+    assert Regex.matches(hex, "deadbeef09")
+    assert !Regex.matches(hex, "DEAD")
+    assert !Regex.matches(hex, "xyz")
+    let neg = match Regex.compile(r"^[^a-c]$") {
+        .Ok(r) => r,
+        .Err(_) => { assert false; return }
+    }
+    assert Regex.matches(neg, "d")
+    assert !Regex.matches(neg, "b")
+    let digits = match Regex.compile(r"^[0-9]+$") {
+        .Ok(r) => r,
+        .Err(_) => { assert false; return }
+    }
+    assert Regex.matches(digits, "123")
+    assert !Regex.matches(digits, "12a")
+    let dash = match Regex.compile(r"^[a\-z]$") {
+        .Ok(r) => r,
+        .Err(_) => { assert false; return }
+    }
+    assert Regex.matches(dash, "-")
+    assert !Regex.matches(dash, "z") == false
+    let bracket = match Regex.compile(r"^[\]]$") {
+        .Ok(r) => r,
+        .Err(_) => { assert false; return }
+    }
+    assert Regex.matches(bracket, "]")
+    let literal_dot = match Regex.compile(r"a\.b") {
+        .Ok(r) => r,
+        .Err(_) => { assert false; return }
+    }
+    assert Regex.matches(literal_dot, "a.b")
+    assert !Regex.matches(literal_dot, "axb")
+    let literal_plus = match Regex.compile(r"^a\+$") {
+        .Ok(r) => r,
+        .Err(_) => { assert false; return }
+    }
+    assert Regex.matches(literal_plus, "a+")
+    assert !Regex.matches(literal_plus, "aa")
+    let shorthand = match Regex.compile(r"^\d+\s\w+$") {
+        .Ok(r) => r,
+        .Err(_) => { assert false; return }
+    }
+    assert Regex.matches(shorthand, "42 ok")
+    assert !Regex.matches(shorthand, "abc ok")
+}
+
+test "regex alternation quantifiers and laziness" {
+    let a_first = match Regex.compile("a|ab") {
+        .Ok(r) => r,
+        .Err(_) => { assert false; return }
+    }
+    let c1 = Regex.captures(a_first, "ab")
+    assert c1.len() == 1u64 && c1[0] == "a"
+    let ab_first = match Regex.compile("ab|a") {
+        .Ok(r) => r,
+        .Err(_) => { assert false; return }
+    }
+    let c2 = Regex.captures(ab_first, "ab")
+    assert c2.len() == 1u64 && c2[0] == "ab"
+    let greedy = match Regex.compile("a{2,3}") {
+        .Ok(r) => r,
+        .Err(_) => { assert false; return }
+    }
+    assert Regex.matches(greedy, "aaaa")
+    let gc = Regex.captures(greedy, "aaaa")
+    assert gc[0] == "aaa"
+    let lazy = match Regex.compile("a{2,3}?") {
+        .Ok(r) => r,
+        .Err(_) => { assert false; return }
+    }
+    assert Regex.captures(lazy, "aaaa")[0] == "aa"
+    let open = match Regex.compile("^a{2,}$") {
+        .Ok(r) => r,
+        .Err(_) => { assert false; return }
+    }
+    assert Regex.matches(open, "aaaa")
+    assert !Regex.matches(open, "a")
+    let optional = match Regex.compile("^a?b$") {
+        .Ok(r) => r,
+        .Err(_) => { assert false; return }
+    }
+    assert Regex.matches(optional, "b")
+    assert Regex.matches(optional, "ab")
+    assert !Regex.matches(optional, "aab")
+    let star = match Regex.compile("^a*b$") {
+        .Ok(r) => r,
+        .Err(_) => { assert false; return }
+    }
+    assert Regex.matches(star, "b")
+    assert Regex.matches(star, "aaab")
+    assert !Regex.matches(star, "aaac")
+    let plus = match Regex.compile("^a+b$") {
+        .Ok(r) => r,
+        .Err(_) => { assert false; return }
+    }
+    assert Regex.matches(plus, "ab")
+    assert !Regex.matches(plus, "b")
+    let exact = match Regex.compile(r"^[0-9a-f]{40}$") {
+        .Ok(r) => r,
+        .Err(_) => { assert false; return }
+    }
+    let ok40 = match Regex.compile(r"^[0-9a-f]{40}$") {
+        .Ok(r) => r,
+        .Err(_) => { assert false; return }
+    }
+    let c40 = Regex.captures(ok40, HEX40)
+    assert c40.len() == 1u64 && c40[0] == HEX40
+    // Exact length boundary: 39, 40 and 41 characters.
+    assert !Regex.matches(exact, HEX40[0..39].clone())
+    assert Regex.matches(exact, HEX40)
+    let longer: str = HEX40
+    let extra = "0123456789abcdef0123456789abcdef01234567a"
+    assert !Regex.matches(exact, extra)
+    // `longer` reuse sanity.
+    assert Regex.matches(exact, longer)
+}
+
+test "regex rejects malformed and unsupported patterns with typed errors" {
+    match Regex.compile("(a") {
+        .Err(e) => assert e.kind == RegexErrorKind.UnclosedGroup,
+        .Ok(_) => assert false,
+    }
+    match Regex.compile("a)") {
+        .Err(e) => assert e.kind == RegexErrorKind.UnbalancedClose,
+        .Ok(_) => assert false,
+    }
+    match Regex.compile("[a") {
+        .Err(e) => assert e.kind == RegexErrorKind.UnclosedClass,
+        .Ok(_) => assert false,
+    }
+    match Regex.compile("[]") {
+        .Err(e) => assert e.kind == RegexErrorKind.InvalidClass,
+        .Ok(_) => assert false,
+    }
+    match Regex.compile(r"[z-a]") {
+        .Err(e) => assert e.kind == RegexErrorKind.InvalidRange,
+        .Ok(_) => assert false,
+    }
+    match Regex.compile("a{2,1}") {
+        .Err(e) => assert e.kind == RegexErrorKind.InvalidQuantifier,
+        .Ok(_) => assert false,
+    }
+    match Regex.compile("a{") {
+        .Err(e) => assert e.kind == RegexErrorKind.InvalidQuantifier,
+        .Ok(_) => assert false,
+    }
+    match Regex.compile("a{2,3") {
+        .Err(e) => assert e.kind == RegexErrorKind.InvalidQuantifier,
+        .Ok(_) => assert false,
+    }
+    match Regex.compile("*a") {
+        .Err(e) => assert e.kind == RegexErrorKind.NothingToRepeat,
+        .Ok(_) => assert false,
+    }
+    match Regex.compile("+") {
+        .Err(e) => assert e.kind == RegexErrorKind.NothingToRepeat,
+        .Ok(_) => assert false,
+    }
+    match Regex.compile("a**") {
+        .Err(e) => assert e.kind == RegexErrorKind.NothingToRepeat,
+        .Ok(_) => assert false,
+    }
+    match Regex.compile(r"\q") {
+        .Err(e) => assert e.kind == RegexErrorKind.InvalidEscape,
+        .Ok(_) => assert false,
+    }
+    match Regex.compile(r"\1") {
+        .Err(e) => assert e.kind == RegexErrorKind.InvalidEscape,
+        .Ok(_) => assert false,
+    }
+    match Regex.compile("(?=a)") {
+        .Err(e) => assert e.kind == RegexErrorKind.Unsupported,
+        .Ok(_) => assert false,
+    }
+    match Regex.compile("(?i)a") {
+        .Err(e) => assert e.kind == RegexErrorKind.Unsupported,
+        .Ok(_) => assert false,
+    }
+    match Regex.compile(r"\p{L}") {
+        .Err(e) => assert e.kind == RegexErrorKind.Unsupported,
+        .Ok(_) => assert false,
+    }
+    match Regex.compile("[a&&b]") {
+        .Err(e) => assert e.kind == RegexErrorKind.Unsupported,
+        .Ok(_) => assert false,
+    }
+    match Regex.compile("[[a]]") {
+        .Err(e) => assert e.kind == RegexErrorKind.Unsupported,
+        .Ok(_) => assert false,
+    }
+    match Regex.compile(r"[\d-a]") {
+        .Err(e) => assert e.kind == RegexErrorKind.InvalidClass,
+        .Ok(_) => assert false,
+    }
+}
