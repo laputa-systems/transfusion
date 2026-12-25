@@ -7,8 +7,12 @@ docs/blood-corpus.md. Subcommands:
   discover   explicit network, read-only GitHub metadata scan (TRF-44)
   acquire    explicit network: exact-pin tarball fetch, tree verification,
              manifest and licence inventory into a verified store (TRF-43)
-  check      offline, confined compiler check of an acquired project
-  test       offline, confined selected tests of an acquired project
+  check      offline, confined compiler check of an acquired project or a
+             manifest-verified vendored slice (--vendor)
+  test       offline, confined selected tests of an acquired project or a
+             manifest-verified vendored slice (--vendor)
+  differential  offline old/new compiler outcome comparison from recorded
+             receipts or explicit compiler paths (TRF-44)
   progress   offline structured per-project status/reconciliation
 
 No third-party project script, installer, CI recipe or package manager is ever
@@ -22,8 +26,10 @@ Scope: macOS arm64 (aarch64-apple-darwin) only. Never claim Linux qualification.
 
 import argparse
 import base64
+import contextlib
 import datetime
 import hashlib
+import io
 import json
 import os
 import re
@@ -56,6 +62,9 @@ SCHEMA_DISCOVER = "transfusion.blood-corpus.discover/v1"
 SCHEMA_CHECK = "transfusion.blood-corpus.check/v1"
 SCHEMA_TEST = "transfusion.blood-corpus.test/v1"
 SCHEMA_PROGRESS = "transfusion.blood-corpus.progress/v1"
+SCHEMA_DIFFERENTIAL = "transfusion.blood-corpus.differential/v1"
+VENDOR_REL = "corpus/blood/vendor"
+DIFFERENTIAL_REL = "receipts/TRF-44/differential"
 
 BLOOD_EXT = ".blood"
 MANIFEST_NAMES = ("package.blood", "workspace.blood")
@@ -1523,9 +1532,14 @@ def resolve_compiler_entry(args):
             die("no verified dev-store entry found in dev-apps-build.log")
         entry = candidates[-1]
     entry_path = Path(entry).resolve()
-    stage4 = entry_path / "stage4"
-    manifest = entry_path / "manifest.tsv"
-    if not stage4.is_file() or not manifest.is_file():
+    explicit_stage4 = entry_path.is_file()
+    if explicit_stage4:
+        stage4 = entry_path
+        manifest = entry_path.parent / "manifest.tsv"
+    else:
+        stage4 = entry_path / "stage4"
+        manifest = entry_path / "manifest.tsv"
+    if not stage4.is_file() or (not explicit_stage4 and not manifest.is_file()):
         die("compiler entry is missing stage4/manifest.tsv: <CACHE> entry")
     if not os.access(str(stage4), os.X_OK):
         die("stage4 is not executable")
@@ -1537,11 +1551,11 @@ def resolve_compiler_entry(args):
     except CorpusError:
         version_info = None
     return {
-        "entry_path": str(entry_path),
-        "entry_name": entry_path.name,
+        "entry_path": str(entry_path.parent if explicit_stage4 else entry_path),
+        "entry_name": entry_path.parent.name if explicit_stage4 else entry_path.name,
         "stage4": str(stage4),
         "stage4_sha256": sha256_file(stage4),
-        "manifest_sha256": sha256_file(manifest),
+        "manifest_sha256": sha256_file(manifest) if manifest.is_file() else None,
         "version": version_info,
     }
 
@@ -1583,6 +1597,170 @@ def tree_digest(root):
             count += 1
             total += size
     return {"digest_sha256": digest.hexdigest(), "file_count": count, "bytes": total}
+
+
+def receipts_rel(receipts_dir):
+    resolved = Path(receipts_dir).resolve()
+    try:
+        return str(resolved.relative_to(REPO)).replace(os.sep, "/")
+    except ValueError:
+        return sanitize_text(str(resolved))
+
+
+def find_vendor_manifest(repo):
+    for path in sorted((REPO / "corpus/blood").glob("*.manifest.json")):
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except ValueError:
+            continue
+        if data.get("repo") == repo:
+            return path, data
+    die("no vendored manifest under corpus/blood for %s" % repo)
+
+
+def verify_vendor_tree(manifest, root, store_manifest_path=None):
+    repo = manifest.get("repo")
+    object_format = manifest.get("object_format", "sha1")
+    expected = manifest.get("files") or []
+    slice_local = set(manifest.get("slice_local_files") or [])
+    for entry in expected:
+        if not isinstance(entry, dict) or not entry.get("path"):
+            die("vendor manifest for %s has an invalid file entry" % repo)
+    entries = walk_tree(root, hash_name=object_format)
+    actual = {entry["path"]: entry for entry in entries}
+    expected_by_path = {entry["path"]: entry for entry in expected}
+    if len(expected_by_path) != len(expected):
+        die("vendor manifest for %s has duplicate paths" % repo)
+    if set(actual) != set(expected_by_path):
+        missing = sorted(set(expected_by_path) - set(actual))
+        extra = sorted(set(actual) - set(expected_by_path))
+        die(
+            "vendored slice set mismatch for %s: missing=%s extra=%s"
+            % (repo, missing[:5], extra[:5])
+        )
+    total_bytes = 0
+    for path in sorted(expected_by_path, key=lambda item: item.encode("utf-8")):
+        entry = actual[path]
+        wanted = expected_by_path[path]
+        total_bytes += entry["size"]
+        if entry["size"] != wanted.get("size"):
+            die(
+                "vendor manifest mismatch for %s: size %d != %r"
+                % (path, entry["size"], wanted.get("size"))
+            )
+        if entry["sha256"] != wanted.get("sha256"):
+            die("vendor manifest mismatch for %s: sha256 differs" % path)
+        if entry["git_blob_oid"] != wanted.get("sha"):
+            die("vendor manifest mismatch for %s: git blob oid differs" % path)
+    if len(expected_by_path) != manifest.get("file_count"):
+        die(
+            "vendor manifest file_count %r != %d files"
+            % (manifest.get("file_count"), len(expected_by_path))
+        )
+    if total_bytes != manifest.get("total_bytes"):
+        die(
+            "vendor manifest total_bytes %r != %d bytes"
+            % (manifest.get("total_bytes"), total_bytes)
+        )
+    for path in slice_local:
+        if path not in expected_by_path:
+            die("vendor manifest slice_local_files lists missing file %s" % path)
+    upstream_files_verified = 0
+    store_manifest_verified = False
+    if manifest.get("store_manifest"):
+        if store_manifest_path is None:
+            store_manifest_path = REPO / manifest["store_manifest"]
+        store_manifest_path = Path(store_manifest_path)
+        if not store_manifest_path.is_file():
+            die("vendor store manifest is missing: %s" % manifest["store_manifest"])
+        if manifest.get("store_manifest_sha256") != sha256_file(store_manifest_path):
+            die("vendor store manifest digest drift: %s" % manifest["store_manifest"])
+        headers = {}
+        rows = {}
+        for line in store_manifest_path.read_text(encoding="utf-8").splitlines():
+            if not line:
+                continue
+            if line.startswith("#"):
+                if "\t" in line:
+                    key, value = line[1:].split("\t", 1)
+                    headers[key] = value
+                continue
+            parts = line.split("\t")
+            if len(parts) != 5:
+                die("invalid vendor store manifest row: %s" % line[:80])
+            rows[parts[0]] = {
+                "mode": parts[1],
+                "size": int(parts[2]),
+                "sha256": parts[3],
+                "git_blob_oid": parts[4],
+            }
+        if (
+            headers.get("repo") != repo
+            or headers.get("commit") != manifest.get("commit")
+            or headers.get("tree") != manifest.get("upstream_tree")
+        ):
+            die("vendor store manifest identity mismatch for %s" % repo)
+        for path, wanted in expected_by_path.items():
+            if path in slice_local:
+                continue
+            row = rows.get(path)
+            if row is None:
+                die("imported vendor file %s is not in the pinned store manifest" % path)
+            actual_entry = actual[path]
+            if (
+                row["size"] != actual_entry["size"]
+                or row["sha256"] != actual_entry["sha256"]
+                or row["git_blob_oid"] != actual_entry["git_blob_oid"]
+            ):
+                die("imported vendor file %s does not match the pinned store manifest" % path)
+            upstream_files_verified += 1
+        store_manifest_verified = True
+    return {
+        "repo": repo,
+        "commit": manifest.get("commit"),
+        "upstream_tree_sha": manifest.get("upstream_tree"),
+        "object_format": object_format,
+        "file_count": len(expected_by_path),
+        "total_bytes": total_bytes,
+        "slice_local_files": sorted(slice_local),
+        "store_manifest": manifest.get("store_manifest"),
+        "store_manifest_sha256": manifest.get("store_manifest_sha256"),
+        "store_manifest_verified": store_manifest_verified,
+        "upstream_files_verified": upstream_files_verified,
+    }
+
+
+def verify_vendor_slice(repo):
+    owner, name = split_repo(repo)
+    manifest_path, manifest = find_vendor_manifest(repo)
+    root = REPO / VENDOR_REL / owner / name
+    if not root.is_dir():
+        die("no vendored slice directory for %s" % repo)
+    summary = verify_vendor_tree(manifest, root)
+    try:
+        manifest_rel = str(manifest_path.resolve().relative_to(REPO)).replace(os.sep, "/")
+    except ValueError:
+        manifest_rel = sanitize_text(str(manifest_path.resolve()))
+    summary["vendor_manifest_path"] = manifest_rel
+    summary["vendor_manifest_sha256"] = sha256_file(manifest_path)
+    return summary
+
+
+def legacy_slice_digest(root):
+    root = Path(root)
+    entries = []
+    for dirpath, dirnames, filenames in os.walk(str(root), followlinks=False):
+        for name in filenames:
+            full = os.path.join(dirpath, name)
+            if os.path.islink(full):
+                continue
+            rel = "./" + os.path.relpath(full, str(root)).replace(os.sep, "/")
+            entries.append((rel, full))
+    entries.sort(key=lambda item: item[0].encode("utf-8"))
+    lines = b"".join(
+        ("%s  %s\n" % (sha256_file(full), rel)).encode("utf-8") for rel, full in entries
+    )
+    return sha256_bytes(lines)
 
 
 def copy_tree_clone(source, dest):
@@ -1689,8 +1867,38 @@ def prepare_run(src, args, kind):
         )
     if os.uname().sysname != "Darwin" or os.uname().machine != "arm64":
         die("corpus check/test is qualified for macOS arm64 only")
-    store = Path(args.store).resolve() if getattr(args, "store", None) else cache_store_root()
-    meta, tree_dir = verify_store_entry(store, src, require_archive=True)
+    owner, name = split_repo(src["repo"])
+    if getattr(args, "vendor", False):
+        vendor_summary = verify_vendor_slice(src["repo"])
+        tree_dir = REPO / VENDOR_REL / owner / name
+        meta = {
+            "tree_sha": vendor_summary["upstream_tree_sha"],
+            "manifest_sha256": vendor_summary["store_manifest_sha256"],
+            "archive_sha256": None,
+        }
+        source_info = {
+            "pristine_source_copied_from": "vendored slice (manifest-verified)",
+            "vendor_path": "%s/%s/%s" % (VENDOR_REL, owner, name),
+            "vendor_manifest_path": vendor_summary["vendor_manifest_path"],
+            "vendor_manifest_sha256": vendor_summary["vendor_manifest_sha256"],
+            "upstream_tree_sha": vendor_summary["upstream_tree_sha"],
+            "store_manifest": vendor_summary["store_manifest"],
+            "store_manifest_sha256": vendor_summary["store_manifest_sha256"],
+            "store_manifest_verified": vendor_summary["store_manifest_verified"],
+            "upstream_files_verified": vendor_summary["upstream_files_verified"],
+            "slice_local_files": vendor_summary["slice_local_files"],
+            "file_count": vendor_summary["file_count"],
+            "total_bytes": vendor_summary["total_bytes"],
+        }
+    else:
+        store = Path(args.store).resolve() if getattr(args, "store", None) else cache_store_root()
+        meta, tree_dir = verify_store_entry(store, src, require_archive=True)
+        source_info = {
+            "pristine_source_copied_from": "verified store tree",
+            "store_tree_sha": meta["tree_sha"],
+            "store_manifest_sha256": meta["manifest_sha256"],
+            "store_archive_sha256": meta["archive_sha256"],
+        }
     compiler = resolve_compiler_entry(args)
     std_source = resolve_std_store(args)
     package = getattr(args, "package", None) or "."
@@ -1732,12 +1940,6 @@ def prepare_run(src, args, kind):
         "BLOOD_TEST_COHORT": "0",
     }
     std_info = tree_digest(std_dir)
-    source_info = {
-        "pristine_source_copied_from": "verified store tree",
-        "store_tree_sha": meta["tree_sha"],
-        "store_manifest_sha256": meta["manifest_sha256"],
-        "store_archive_sha256": meta["archive_sha256"],
-    }
     return scratch, src_dir, std_dir, cwd, profile, env, compiler, meta, std_info, source_info
 
 
@@ -1757,8 +1959,9 @@ def write_compiler_receipt(receipts_dir, src, kind, args, scratch, cwd_rel, cmd_
         err_text += "\n[truncated: %d raw bytes total]\n" % len(err)
     assert_sanitized(out_text, "%s stdout" % stem)
     assert_sanitized(err_text, "%s stderr" % stem)
-    out_rel = "%s/%s/%s.stdout.log" % (RECEIPTS_REL, subdir, stem)
-    err_rel = "%s/%s/%s.stderr.log" % (RECEIPTS_REL, subdir, stem)
+    rel_root = receipts_rel(receipts_dir)
+    out_rel = "%s/%s/%s.stdout.log" % (rel_root, subdir, stem)
+    err_rel = "%s/%s/%s.stderr.log" % (rel_root, subdir, stem)
     write_text(log_dir / (stem + ".stdout.log"), out_text)
     write_text(log_dir / (stem + ".stderr.log"), err_text)
     parsed = parse_compiler_json(out)
@@ -1838,6 +2041,7 @@ def write_compiler_receipt(receipts_dir, src, kind, args, scratch, cwd_rel, cmd_
 def run_check_impl(args):
     sources = select_sources(load_registry(), args)
     receipts_dir = Path(args.receipts_dir).resolve() if getattr(args, "receipts_dir", None) else DEFAULT_RECEIPTS
+    rel_root = receipts_rel(receipts_dir)
     results = []
     for src in sources:
         started = time.monotonic()
@@ -1859,7 +2063,7 @@ def run_check_impl(args):
             receipt_path, receipt = write_compiler_receipt(
                 receipts_dir, src, "check", args, scratch, cwd_rel, argv, rc, out, err, timed_out, elapsed_ms, compiler, meta, std_info, source_info
             )
-            results.append({"repo": src["repo"], "verdict": receipt["verdict"], "exit_code": rc, "receipt": "%s/checks/%s__%s.json" % (RECEIPTS_REL, *src["repo"].split("/"))})
+            results.append({"repo": src["repo"], "verdict": receipt["verdict"], "exit_code": rc, "receipt": "%s/checks/%s__%s.json" % (rel_root, *src["repo"].split("/"))})
             print("check: %s %s (exit %s, %d ms)" % (src["repo"], receipt["verdict"], rc, elapsed_ms), file=sys.stderr)
         except CorpusError as exc:
             results.append({"repo": src["repo"], "verdict": "error", "error": sanitize_text(str(exc))})
@@ -1878,6 +2082,7 @@ def check_impl(args):
 def test_impl(args):
     sources = select_sources(load_registry(), args)
     receipts_dir = Path(args.receipts_dir).resolve() if getattr(args, "receipts_dir", None) else DEFAULT_RECEIPTS
+    rel_root = receipts_rel(receipts_dir)
     results = []
     for src in sources:
         started = time.monotonic()
@@ -1902,7 +2107,7 @@ def test_impl(args):
             receipt_path, receipt = write_compiler_receipt(
                 receipts_dir, src, "test", args, scratch, cwd_rel, argv, rc, out, err, timed_out, elapsed_ms, compiler, meta, std_info, source_info
             )
-            results.append({"repo": src["repo"], "verdict": receipt["verdict"], "exit_code": rc, "receipt": "%s/tests/%s__%s.json" % (RECEIPTS_REL, *src["repo"].split("/"))})
+            results.append({"repo": src["repo"], "verdict": receipt["verdict"], "exit_code": rc, "receipt": "%s/tests/%s__%s.json" % (rel_root, *src["repo"].split("/"))})
             print("test: %s %s (exit %s, %d ms)" % (src["repo"], receipt["verdict"], rc, elapsed_ms), file=sys.stderr)
         except CorpusError as exc:
             results.append({"repo": src["repo"], "verdict": "error", "error": sanitize_text(str(exc))})
@@ -1912,6 +2117,498 @@ def test_impl(args):
                 shutil.rmtree(scratch, ignore_errors=True)
     print(json.dumps({"schema": SCHEMA_TEST, "results": results, "jobs": 1}, indent=2, ensure_ascii=False))
     return 0 if all(r["verdict"] == "pass" for r in results) else 1
+
+
+# ---------------------------------------------------------------------------
+# differential (TRF-44): offline old/new compiler outcome tracking
+# ---------------------------------------------------------------------------
+
+
+def parse_tsv_rows(path):
+    lines = Path(path).read_text(encoding="utf-8").splitlines()
+    if not lines:
+        die("empty TSV file: %s" % path)
+    header = lines[0].split("\t")
+    rows = []
+    for line in lines[1:]:
+        if not line.strip():
+            continue
+        rows.append(dict(zip(header, line.split("\t"))))
+    return rows
+
+
+def parse_recorded_compilers(path):
+    compilers = {}
+    for row in parse_tsv_rows(path):
+        name = row.get("compiler")
+        if not name:
+            continue
+        compilers[name] = {
+            "label": name,
+            "stage4_sha256": row.get("stage4_sha256"),
+            "std_store_sysroot_sha256": row.get("std_store_sysroot_sha256"),
+            "std_store_manifest_sha256": row.get("std_store_manifest_sha256"),
+        }
+    return compilers
+
+
+def parse_recorded_sources(path):
+    sources = {}
+    for line in Path(path).read_text(encoding="utf-8").splitlines():
+        if not line.strip():
+            continue
+        parts = line.split("\t")
+        if len(parts) != 2:
+            die("invalid recorded sources.tsv row: %s" % line[:80])
+        sources[parts[0]] = parts[1]
+    return sources
+
+
+def parse_recorded_timing(path):
+    timing = {}
+    for line in Path(path).read_text(encoding="utf-8").splitlines():
+        if not line.strip():
+            continue
+        parts = line.split("\t")
+        if parts[0] == "compiler" and len(parts) > 1 and parts[1] == "project":
+            continue
+        if len(parts) < 4 or not parts[3].startswith("rc="):
+            die("invalid recorded timing.tsv row: %s" % line[:80])
+        try:
+            rc = int(parts[3][3:])
+        except ValueError:
+            die("invalid recorded timing.tsv rc: %s" % line[:80])
+        timing[(parts[0], parts[1], parts[2])] = rc
+    return timing
+
+
+def explicit_compiler_info(path):
+    raw = Path(path)
+    if not raw.exists():
+        die("compiler path missing: %s" % sanitize_text(str(raw)))
+    resolved = raw.resolve()
+    entry_dir = resolved if resolved.is_dir() else (resolved.parent if resolved.name == "stage4" else None)
+    stage4 = (resolved / "stage4") if resolved.is_dir() else resolved
+    if not stage4.is_file():
+        die("compiler stage4 missing: %s" % sanitize_text(str(stage4)))
+    if not os.access(str(stage4), os.X_OK):
+        die("compiler stage4 is not executable: %s" % sanitize_text(str(stage4)))
+    info = {
+        "stage4_sha256": sha256_file(stage4),
+        "entry_manifest_sha256": None,
+        "path": sanitize_text(str(stage4)),
+    }
+    if entry_dir is not None and (entry_dir / "manifest.tsv").is_file():
+        info["entry_manifest_sha256"] = sha256_file(entry_dir / "manifest.tsv")
+    return info
+
+
+OUTCOME_FIELDS = (
+    "verdict",
+    "ok",
+    "exit_code",
+    "passed",
+    "failed",
+    "picked",
+    "executed",
+    "skipped",
+    "refused",
+    "omitted",
+    "listed",
+    "refusals",
+    "error",
+    "message",
+    "diagnostics",
+)
+
+
+def extract_compiler_outcome(raw, rc, verb):
+    raw = raw or {}
+    ok = raw.get("ok")
+    if verb == "check":
+        if rc == 124:
+            verdict = "timeout"
+        elif rc == 0:
+            verdict = "pass"
+        else:
+            verdict = "fail"
+    else:
+        if rc == 124:
+            verdict = "timeout"
+        elif rc == 0:
+            verdict = "pass"
+        elif rc == 2:
+            verdict = "no-matching-tests"
+        else:
+            verdict = "fail"
+    refusals = []
+    for item in raw.get("refusals") or []:
+        if isinstance(item, dict):
+            refusals.append({"name": item.get("name", ""), "why": item.get("why", "")})
+        else:
+            refusals.append({"name": "", "why": str(item)})
+    diagnostics = []
+    for item in raw.get("diagnostics") or []:
+        if isinstance(item, dict):
+            diagnostics.append(item.get("message") or item.get("detail") or json.dumps(item, sort_keys=True))
+        else:
+            diagnostics.append(str(item))
+    return {
+        "verdict": verdict,
+        "ok": ok,
+        "exit_code": rc,
+        "passed": raw.get("passed"),
+        "failed": raw.get("failed"),
+        "picked": raw.get("picked"),
+        "executed": raw.get("executed"),
+        "skipped": raw.get("skipped"),
+        "refused": raw.get("refused"),
+        "omitted": raw.get("omitted"),
+        "listed": raw.get("listed"),
+        "refusals": sorted(refusals, key=lambda item: (item["name"], item["why"])),
+        "error": raw.get("error"),
+        "message": raw.get("message"),
+        "diagnostics": sorted(diagnostics),
+    }
+
+
+def compare_differential_outcomes(old_outcome, new_outcome):
+    return [field for field in OUTCOME_FIELDS if old_outcome.get(field) != new_outcome.get(field)]
+
+
+def differential_summary(rows):
+    changed_rows = [
+        "%s:%s" % (row["project"], row["verb"]) for row in rows if row["changed_outcome"]
+    ]
+    by_verb = {}
+    for verb in ("check", "test"):
+        vrows = [row for row in rows if row["verb"] == verb]
+        by_verb[verb] = {
+            "rows": len(vrows),
+            "changed_outcomes": sum(1 for row in vrows if row["changed_outcome"]),
+        }
+    return {
+        "rows": len(rows),
+        "projects": len({row["project"] for row in rows}),
+        "changed_outcomes": len(changed_rows),
+        "unchanged_outcomes": len(rows) - len(changed_rows),
+        "changed_rows": changed_rows,
+        "fixtures_unchanged": all(row["fixture_unchanged"] for row in rows),
+        "by_verb": by_verb,
+    }
+
+
+def build_recorded_differential(args, date):
+    recorded_dir = Path(args.recorded_dir).resolve()
+    if not recorded_dir.is_dir():
+        die("recorded receipts directory is missing: %s" % sanitize_text(str(recorded_dir)))
+    compilers_path = recorded_dir / "compilers.tsv"
+    if not compilers_path.is_file():
+        die("recorded differential requires compilers.tsv: %s" % args.recorded_source_ref)
+    compilers = parse_recorded_compilers(compilers_path)
+    old_compiler = compilers.get(args.old_prefix)
+    new_compiler = compilers.get(args.new_prefix)
+    if not old_compiler:
+        die("compilers.tsv has no row for old compiler prefix %r" % args.old_prefix)
+    if not new_compiler:
+        die("compilers.tsv has no row for new compiler prefix %r" % args.new_prefix)
+    old_compiler = dict(old_compiler)
+    new_compiler = dict(new_compiler)
+    for label, prefix, path_value, compiler in (
+        ("old", args.old_prefix, getattr(args, "old_compiler", None), old_compiler),
+        ("new", args.new_prefix, getattr(args, "new_compiler", None), new_compiler),
+    ):
+        compiler["prefix"] = prefix
+        compiler["explicit_path_checked"] = False
+        if path_value:
+            info = explicit_compiler_info(path_value)
+            if info["stage4_sha256"] != compiler.get("stage4_sha256"):
+                die(
+                    "explicit %s compiler sha256 %s does not match recorded stage4_sha256 %s"
+                    % (label, info["stage4_sha256"], compiler.get("stage4_sha256"))
+                )
+            compiler["explicit_path_checked"] = True
+            compiler["explicit_path"] = info["path"]
+    sources_path = recorded_dir / "sources.tsv"
+    if not sources_path.is_file():
+        die("recorded differential requires sources.tsv to verify unchanged fixtures")
+    recorded_sources = parse_recorded_sources(sources_path)
+    timing_path = recorded_dir / "timing.tsv"
+    timing = parse_recorded_timing(timing_path) if timing_path.is_file() else {}
+    mappings = []
+    seen_short = set()
+    for spec in args.recorded_project or []:
+        if "=" not in spec:
+            die("--recorded-project must be SHORT=OWNER/REPO, got %r" % spec)
+        short, repo = spec.split("=", 1)
+        if not short or not repo:
+            die("--recorded-project must be SHORT=OWNER/REPO, got %r" % spec)
+        if short in seen_short:
+            die("duplicate --recorded-project short name %r" % short)
+        seen_short.add(short)
+        mappings.append((short, repo))
+    if not mappings:
+        die("recorded differential requires at least one --recorded-project SHORT=OWNER/REPO")
+    registry = load_registry()
+    by_repo = {s["repo"]: s for s in registry["sources"]}
+    rows = []
+    inputs = []
+
+    def add_input(path, rel):
+        inputs.append({"path": rel, "sha256": sha256_file(path)})
+
+    add_input(compilers_path, "%s/compilers.tsv" % args.recorded_source_ref)
+    add_input(sources_path, "%s/sources.tsv" % args.recorded_source_ref)
+    if timing_path.is_file():
+        add_input(timing_path, "%s/timing.tsv" % args.recorded_source_ref)
+    for short, repo in mappings:
+        src = by_repo.get(repo)
+        if not src:
+            die("repo %s is not in corpus/blood/sources.json" % repo)
+        owner, name = split_repo(repo)
+        vendor_root = REPO / VENDOR_REL / owner / name
+        if not vendor_root.is_dir():
+            die("cannot verify unchanged fixture for %s: vendored slice is missing" % repo)
+        recorded_digest = recorded_sources.get(short)
+        if not recorded_digest:
+            die("recorded sources.tsv has no digest for %s (%s)" % (short, repo))
+        current_digest = legacy_slice_digest(vendor_root)
+        if current_digest != recorded_digest:
+            die(
+                "fixture digest mismatch for %s (%s): recorded %s != current %s"
+                % (repo, short, recorded_digest, current_digest)
+            )
+        for verb in ("check", "test"):
+            old_path = recorded_dir / ("%s-%s-%s.json" % (args.old_prefix, short, verb))
+            new_path = recorded_dir / ("%s-%s-%s.json" % (args.new_prefix, short, verb))
+            if not old_path.is_file():
+                die(
+                    "missing recorded old receipt for %s: %s-%s-%s.json"
+                    % (repo, args.old_prefix, short, verb)
+                )
+            if not new_path.is_file():
+                die(
+                    "missing recorded new receipt for %s: %s-%s-%s.json"
+                    % (repo, args.new_prefix, short, verb)
+                )
+            old_raw = json.loads(old_path.read_text(encoding="utf-8"))
+            new_raw = json.loads(new_path.read_text(encoding="utf-8"))
+            old_rc = timing.get((args.old_prefix, short, verb), old_raw.get("exit_code"))
+            new_rc = timing.get((args.new_prefix, short, verb), new_raw.get("exit_code"))
+            if old_rc is None:
+                die("recorded timing.tsv has no rc for %s %s %s" % (args.old_prefix, short, verb))
+            if new_rc is None:
+                die("recorded timing.tsv has no rc for %s %s %s" % (args.new_prefix, short, verb))
+            old_outcome = extract_compiler_outcome(old_raw, old_rc, verb)
+            new_outcome = extract_compiler_outcome(new_raw, new_rc, verb)
+            changed_fields = compare_differential_outcomes(old_outcome, new_outcome)
+            old_rel = "%s/%s-%s-%s.json" % (args.recorded_source_ref, args.old_prefix, short, verb)
+            new_rel = "%s/%s-%s-%s.json" % (args.recorded_source_ref, args.new_prefix, short, verb)
+            add_input(old_path, old_rel)
+            add_input(new_path, new_rel)
+            rows.append(
+                {
+                    "project": repo,
+                    "pin": src["commit"],
+                    "verb": verb,
+                    "fixture_short_name": short,
+                    "fixture_digest_sha256": current_digest,
+                    "fixture_unchanged": True,
+                    "old": {
+                        "compiler": dict(old_compiler),
+                        "outcome": old_outcome,
+                        "receipt": old_rel,
+                        "receipt_sha256": sha256_file(old_path),
+                    },
+                    "new": {
+                        "compiler": dict(new_compiler),
+                        "outcome": new_outcome,
+                        "receipt": new_rel,
+                        "receipt_sha256": sha256_file(new_path),
+                    },
+                    "changed_outcome": bool(changed_fields),
+                    "changed_fields": changed_fields,
+                }
+            )
+    return {
+        "schema": SCHEMA_DIFFERENTIAL,
+        "date": date,
+        "generated_on": utcnow(),
+        "scope": "Blood ecosystem corpus only; macOS arm64 old-vs-new compiler differential; never blended into the XSH semantic frontier",
+        "mode": "recorded-receipts",
+        "old_compiler": old_compiler,
+        "new_compiler": new_compiler,
+        "recorded_source": {
+            "reference": args.recorded_source_ref,
+            "revision": getattr(args, "recorded_revision", None),
+            "inputs": inputs,
+        },
+        "rows": rows,
+        "summary": differential_summary(rows),
+    }
+
+
+def build_live_differential(args, date, out_path):
+    if not getattr(args, "old_compiler", None) or not getattr(args, "new_compiler", None):
+        die("live differential requires explicit --old-compiler and --new-compiler paths")
+    if not getattr(args, "old_std_store", None) or not getattr(args, "new_std_store", None):
+        die("live differential requires explicit --old-std-store and --new-std-store copies")
+    if not getattr(args, "project", None):
+        die("live differential requires at least one --project owner/repo")
+    old_info = explicit_compiler_info(args.old_compiler)
+    new_info = explicit_compiler_info(args.new_compiler)
+    old_std = Path(args.old_std_store).resolve()
+    new_std = Path(args.new_std_store).resolve()
+    for label, std in (("old", old_std), ("new", new_std)):
+        if not std.is_dir():
+            die("%s std-store directory is missing: %s" % (label, sanitize_text(str(std))))
+    registry = load_registry()
+    by_repo = {s["repo"]: s for s in registry["sources"]}
+    for repo in args.project:
+        if repo not in by_repo:
+            die("repo %s is not in corpus/blood/sources.json" % repo)
+    raw_dir = (
+        Path(args.live_receipts_dir).resolve()
+        if getattr(args, "live_receipts_dir", None)
+        else out_path.with_suffix("")
+    )
+    raw_rel = receipts_rel(raw_dir)
+    old_compiler = {
+        "label": "old",
+        "stage4_sha256": old_info["stage4_sha256"],
+        "entry_manifest_sha256": old_info["entry_manifest_sha256"],
+        "explicit_path": old_info["path"],
+        "std_store_source": sanitize_text(str(old_std)),
+        "std_store_digest": tree_digest(old_std),
+    }
+    new_compiler = {
+        "label": "new",
+        "stage4_sha256": new_info["stage4_sha256"],
+        "entry_manifest_sha256": new_info["entry_manifest_sha256"],
+        "explicit_path": new_info["path"],
+        "std_store_source": sanitize_text(str(new_std)),
+        "std_store_digest": tree_digest(new_std),
+    }
+    for side_label, compiler_path, std_path in (
+        ("old", args.old_compiler, args.old_std_store),
+        ("new", args.new_compiler, args.new_std_store),
+    ):
+        receipts_dir = raw_dir / side_label
+        base = {
+            "project": list(args.project),
+            "tier": [],
+            "store": getattr(args, "store", None),
+            "receipts_dir": str(receipts_dir),
+            "entry": str(Path(compiler_path).resolve()),
+            "std_store": str(Path(std_path).resolve()),
+            "package": getattr(args, "package", None) or ".",
+            "filters": [],
+            "timeout": args.timeout,
+            "confinement": args.confinement,
+            "vendor": False,
+        }
+        check_args = argparse.Namespace(**base)
+        check_args.targets = list(getattr(args, "check_targets", None) or [])
+        test_args = argparse.Namespace(**base)
+        test_args.targets = list(getattr(args, "test_targets", None) or [])
+        test_args.filters = list(getattr(args, "filters", None) or [])
+        with contextlib.redirect_stdout(io.StringIO()):
+            run_check_impl(check_args)
+            test_impl(test_args)
+    rows = []
+    for repo in args.project:
+        src = by_repo[repo]
+        owner, name = split_repo(repo)
+        stem = "%s__%s" % (owner, name)
+        for verb in ("check", "test"):
+            subdir = "checks" if verb == "check" else "tests"
+            old_path = raw_dir / "old" / subdir / (stem + ".json")
+            new_path = raw_dir / "new" / subdir / (stem + ".json")
+            if not old_path.is_file() or not new_path.is_file():
+                die("live differential did not produce receipts for %s %s" % (repo, verb))
+            old_receipt = json.loads(old_path.read_text(encoding="utf-8"))
+            new_receipt = json.loads(new_path.read_text(encoding="utf-8"))
+            old_source = old_receipt.get("source") or {}
+            new_source = new_receipt.get("source") or {}
+            if old_source != new_source:
+                die("live differential fixtures differ between old and new receipts for %s %s" % (repo, verb))
+            old_outcome = extract_compiler_outcome(
+                old_receipt.get("compiler_json") or {}, old_receipt.get("exit_code"), verb
+            )
+            new_outcome = extract_compiler_outcome(
+                new_receipt.get("compiler_json") or {}, new_receipt.get("exit_code"), verb
+            )
+            changed_fields = compare_differential_outcomes(old_outcome, new_outcome)
+            old_rel = "%s/old/%s/%s.json" % (raw_rel, subdir, stem)
+            new_rel = "%s/new/%s/%s.json" % (raw_rel, subdir, stem)
+            rows.append(
+                {
+                    "project": repo,
+                    "pin": src["commit"],
+                    "verb": verb,
+                    "fixture_unchanged": True,
+                    "fixture_source": old_source,
+                    "old": {
+                        "compiler": dict(old_compiler),
+                        "outcome": old_outcome,
+                        "receipt": old_rel,
+                        "receipt_sha256": sha256_file(old_path),
+                    },
+                    "new": {
+                        "compiler": dict(new_compiler),
+                        "outcome": new_outcome,
+                        "receipt": new_rel,
+                        "receipt_sha256": sha256_file(new_path),
+                    },
+                    "changed_outcome": bool(changed_fields),
+                    "changed_fields": changed_fields,
+                }
+            )
+    return {
+        "schema": SCHEMA_DIFFERENTIAL,
+        "date": date,
+        "generated_on": utcnow(),
+        "scope": "Blood ecosystem corpus only; macOS arm64 old-vs-new compiler differential; never blended into the XSH semantic frontier",
+        "mode": "live",
+        "old_compiler": old_compiler,
+        "new_compiler": new_compiler,
+        "rows": rows,
+        "summary": differential_summary(rows),
+    }
+
+
+def differential_command(args):
+    date = args.date or datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d")
+    if not re.match(r"^\d{4}-\d{2}-\d{2}$", date):
+        die("--date must be YYYY-MM-DD")
+    out_path = Path(args.out).resolve() if args.out else (REPO / DIFFERENTIAL_REL / (date + ".json")).resolve()
+    if args.recorded_dir:
+        payload = build_recorded_differential(args, date)
+    else:
+        payload = build_live_differential(args, date, out_path)
+    text = json.dumps(payload, indent=2, ensure_ascii=False) + "\n"
+    assert_sanitized(text, "differential")
+    write_text(out_path, text)
+    try:
+        out_rel = str(out_path.resolve().relative_to(REPO)).replace(os.sep, "/")
+    except ValueError:
+        out_rel = sanitize_text(str(out_path))
+    print(
+        json.dumps(
+            {
+                "schema": payload["schema"],
+                "date": payload["date"],
+                "mode": payload["mode"],
+                "out": out_rel,
+                "summary": payload["summary"],
+            },
+            indent=2,
+            ensure_ascii=False,
+        )
+    )
+    if getattr(args, "fail_on_change", False) and payload["summary"]["changed_outcomes"]:
+        return 1
+    return 0
 
 
 def receipt_exists(path):
@@ -2248,6 +2945,248 @@ def selftest_command(args):
             "sha256 changes on tamper",
             "%s != %s" % (sha256_file(archive)[:12], digest[:12]),
         )
+
+        # 8. Vendored slice manifest self-check and tamper refusal.
+        try:
+            vendor_summary = verify_vendor_slice("MarrowMC/marrow")
+            ok = (
+                vendor_summary["store_manifest_verified"]
+                and vendor_summary["upstream_files_verified"] == 152
+                and vendor_summary["slice_local_files"] == ["workspace.blood"]
+            )
+            record(
+                "vendor-manifest-selfcheck-marrow",
+                ok,
+                "manifest, pinned store TSV and 152 upstream files verified",
+                "files=%d bytes=%d upstream=%d slice_local=%s store_manifest_verified=%s"
+                % (
+                    vendor_summary["file_count"],
+                    vendor_summary["total_bytes"],
+                    vendor_summary["upstream_files_verified"],
+                    ",".join(vendor_summary["slice_local_files"]),
+                    vendor_summary["store_manifest_verified"],
+                ),
+            )
+        except CorpusError as exc:
+            record(
+                "vendor-manifest-selfcheck-marrow",
+                False,
+                "manifest, pinned store TSV and 152 upstream files verified",
+                "refused: %s" % sanitize_text(str(exc)),
+            )
+        manifest_path, manifest = find_vendor_manifest("MarrowMC/marrow")
+        tamper_root = store / "marrow-vendor-tamper"
+        shutil.copytree(REPO / VENDOR_REL / "MarrowMC/marrow", tamper_root)
+        with open(tamper_root / "packages/core/math/lib.blood", "ab") as handle:
+            handle.write(b"\n// tampered\n")
+        try:
+            verify_vendor_tree(
+                manifest, tamper_root, store_manifest_path=REPO / manifest["store_manifest"]
+            )
+            record(
+                "vendor-manifest-tamper-detected",
+                False,
+                "CorpusError vendor manifest mismatch",
+                "tampered copy accepted",
+            )
+        except CorpusError as exc:
+            ok = "vendor manifest mismatch" in str(exc) or "does not match" in str(exc)
+            record(
+                "vendor-manifest-tamper-detected",
+                ok,
+                "CorpusError vendor manifest mismatch",
+                "refused: %s" % sanitize_text(str(exc)),
+            )
+
+        # 9. Differential recorded-receipts controls.
+        diff_dir = store / "differential-recorded"
+        diff_dir.mkdir()
+        (diff_dir / "compilers.tsv").write_text(
+            "compiler\tstage4_sha256\tstd_store_sysroot_sha256\tstd_store_manifest_sha256\n"
+            + "old\t%s\t%s\t%s\n" % ("a" * 64, "c" * 64, "e" * 64)
+            + "candidate\t%s\t%s\t%s\n" % ("b" * 64, "d" * 64, "f" * 64),
+            encoding="utf-8",
+        )
+        uq_digest = legacy_slice_digest(REPO / VENDOR_REL / "kaumnen/uq")
+        (diff_dir / "sources.tsv").write_text("p1\t%s\n" % uq_digest, encoding="utf-8")
+        (diff_dir / "timing.tsv").write_text(
+            "compiler\tproject\tverb\trc\telapsed\n"
+            "old\tp1\tcheck\trc=0\telapsed=0s\n"
+            "old\tp1\ttest\trc=0\telapsed=0s\n"
+            "candidate\tp1\tcheck\trc=0\telapsed=0s\n"
+            "candidate\tp1\ttest\trc=0\telapsed=0s\n",
+            encoding="utf-8",
+        )
+        check_json = json.dumps({"route": "query-v2", "ok": True, "diagnostics": []})
+        test_json = json.dumps(
+            {
+                "route": "query-v2",
+                "ok": True,
+                "passed": 20,
+                "failed": 0,
+                "picked": 20,
+                "exit_code": 0,
+                "refusals": [],
+            }
+        )
+        for prefix in ("old", "candidate"):
+            (diff_dir / ("%s-p1-check.json" % prefix)).write_text(check_json, encoding="utf-8")
+            (diff_dir / ("%s-p1-test.json" % prefix)).write_text(test_json, encoding="utf-8")
+        diff_ns = argparse.Namespace(
+            recorded_dir=str(diff_dir),
+            recorded_source_ref="<SCRATCH>/differential-recorded",
+            recorded_revision=None,
+            old_prefix="old",
+            new_prefix="candidate",
+            recorded_project=["p1=kaumnen/uq"],
+            old_compiler=None,
+            new_compiler=None,
+        )
+        payload = build_recorded_differential(diff_ns, "2026-12-25")
+        ok = (
+            payload["summary"]["rows"] == 2
+            and payload["summary"]["changed_outcomes"] == 0
+            and payload["summary"]["fixtures_unchanged"]
+        )
+        record(
+            "differential-same-outcomes-zero-changes",
+            ok,
+            "2 rows, 0 changed outcomes, fixture unchanged",
+            "rows=%d changed=%d fixtures_unchanged=%s"
+            % (
+                payload["summary"]["rows"],
+                payload["summary"]["changed_outcomes"],
+                payload["summary"]["fixtures_unchanged"],
+            ),
+        )
+        self_ns = argparse.Namespace(**vars(diff_ns))
+        self_ns.new_prefix = "old"
+        self_payload = build_recorded_differential(self_ns, "2026-12-25")
+        ok = (
+            self_payload["summary"]["changed_outcomes"] == 0
+            and self_payload["old_compiler"]["stage4_sha256"]
+            == self_payload["new_compiler"]["stage4_sha256"]
+        )
+        record(
+            "differential-same-compiler-zero-changes",
+            ok,
+            "same compiler identity on both sides reports 0 changed outcomes",
+            "changed=%d stage4_match=%s"
+            % (
+                self_payload["summary"]["changed_outcomes"],
+                self_payload["old_compiler"]["stage4_sha256"]
+                == self_payload["new_compiler"]["stage4_sha256"],
+            ),
+        )
+        (diff_dir / "candidate-p1-test.json").write_text(
+            json.dumps(
+                {
+                    "route": "query-v2",
+                    "ok": True,
+                    "passed": 19,
+                    "failed": 0,
+                    "picked": 20,
+                    "exit_code": 0,
+                    "refusals": [],
+                }
+            ),
+            encoding="utf-8",
+        )
+        mutated = build_recorded_differential(diff_ns, "2026-12-25")
+        changed_rows = [row for row in mutated["rows"] if row["changed_outcome"]]
+        ok = (
+            mutated["summary"]["changed_outcomes"] == 1
+            and len(changed_rows) == 1
+            and changed_rows[0]["verb"] == "test"
+            and "passed" in changed_rows[0]["changed_fields"]
+        )
+        record(
+            "differential-mutated-outcome-detected",
+            ok,
+            "mutated passed count reported as changed outcome",
+            "changed_rows=%s fields=%s"
+            % (
+                ",".join(mutated["summary"]["changed_rows"]),
+                ",".join(changed_rows[0]["changed_fields"]) if changed_rows else "",
+            ),
+        )
+        missing_dir = store / "differential-missing"
+        shutil.copytree(diff_dir, missing_dir)
+        (missing_dir / "candidate-p1-check.json").unlink()
+        miss_ns = argparse.Namespace(**vars(diff_ns))
+        miss_ns.recorded_dir = str(missing_dir)
+        try:
+            build_recorded_differential(miss_ns, "2026-12-25")
+            record(
+                "differential-missing-receipt-refused",
+                False,
+                "CorpusError missing recorded receipt",
+                "comparison proceeded",
+            )
+        except CorpusError as exc:
+            ok = "missing recorded" in str(exc)
+            record(
+                "differential-missing-receipt-refused",
+                ok,
+                "CorpusError missing recorded receipt",
+                "refused: %s" % sanitize_text(str(exc)),
+            )
+
+        # 10. Differential live mode requires explicit compiler paths (no implicit lookup).
+        missing_args_ns = argparse.Namespace(
+            old_compiler=None,
+            new_compiler=None,
+            old_std_store=None,
+            new_std_store=None,
+            project=["kaumnen/uq"],
+        )
+        try:
+            build_live_differential(missing_args_ns, "2026-12-25", store / "live-out.json")
+            record(
+                "differential-explicit-compiler-required",
+                False,
+                "CorpusError explicit compiler paths required",
+                "live differential proceeded",
+            )
+        except CorpusError as exc:
+            ok = "explicit --old-compiler" in str(exc)
+            record(
+                "differential-explicit-compiler-required",
+                ok,
+                "CorpusError explicit compiler paths required",
+                "refused: %s" % sanitize_text(str(exc)),
+            )
+        live_ns = argparse.Namespace(
+            old_compiler=str(store / "missing-old-stage4"),
+            new_compiler=str(store / "missing-new-stage4"),
+            old_std_store=str(store),
+            new_std_store=str(store),
+            project=["kaumnen/uq"],
+            store=str(store),
+            package=".",
+            check_targets=[],
+            test_targets=[],
+            filters=[],
+            timeout=10,
+            confinement="sandbox",
+            live_receipts_dir=None,
+        )
+        try:
+            build_live_differential(live_ns, "2026-12-25", store / "live-out.json")
+            record(
+                "differential-explicit-compiler-path-refused",
+                False,
+                "CorpusError compiler path missing",
+                "live differential proceeded",
+            )
+        except CorpusError as exc:
+            ok = "compiler path missing" in str(exc)
+            record(
+                "differential-explicit-compiler-path-refused",
+                ok,
+                "CorpusError compiler path missing",
+                "refused: %s" % sanitize_text(str(exc)),
+            )
     finally:
         if not os.environ.get("CORPUS_KEEP_SCRATCH"):
             shutil.rmtree(store, ignore_errors=True)
@@ -2295,25 +3234,27 @@ def build_parser():
     p_chk.add_argument("--tier", action="append", choices=["P0", "P1", "P2"], default=[])
     p_chk.add_argument("--store", help="override verified store directory")
     p_chk.add_argument("--receipts-dir", help="receipt directory (default receipts/TRF-43)")
-    p_chk.add_argument("--entry", help="verified stage4 compiler entry directory")
+    p_chk.add_argument("--entry", help="verified stage4 compiler entry directory or explicit stage4 path")
     p_chk.add_argument("--std-store", help="per-worktree std-store copy path")
     p_chk.add_argument("--package", help="relative package directory inside the pinned tree (default .)")
     p_chk.add_argument("--targets", nargs="*", help="check targets passed to the compiler")
     p_chk.add_argument("--timeout", type=int, default=180)
     p_chk.add_argument("--confinement", choices=["sandbox", "none"], default="sandbox")
+    p_chk.add_argument("--vendor", action="store_true", help="verify and run the manifest-verified vendored slice instead of the verified store tree")
 
     p_tst = sub.add_parser("test", help="offline confined selected tests of acquired source")
     p_tst.add_argument("--project", action="append", default=[])
     p_tst.add_argument("--tier", action="append", choices=["P0", "P1", "P2"], default=[])
     p_tst.add_argument("--store", help="override verified store directory")
     p_tst.add_argument("--receipts-dir", help="receipt directory (default receipts/TRF-43)")
-    p_tst.add_argument("--entry", help="verified stage4 compiler entry directory")
+    p_tst.add_argument("--entry", help="verified stage4 compiler entry directory or explicit stage4 path")
     p_tst.add_argument("--std-store", help="per-worktree std-store copy path")
     p_tst.add_argument("--package", help="relative package directory inside the pinned tree (default .)")
     p_tst.add_argument("--targets", nargs="*", help="test targets (files or names) passed to compiler")
     p_tst.add_argument("--filter", dest="filters", action="append", default=[])
     p_tst.add_argument("--timeout", type=int, default=180)
     p_tst.add_argument("--confinement", choices=["sandbox", "none"], default="sandbox")
+    p_tst.add_argument("--vendor", action="store_true", help="verify and run the manifest-verified vendored slice instead of the verified store tree")
 
     p_prg = sub.add_parser("progress", help="structured per-project corpus progress")
     p_prg.add_argument("--receipts-dir", help="receipt directory (default receipts/TRF-43)")
@@ -2323,6 +3264,30 @@ def build_parser():
     p_self = sub.add_parser("selftest", help="negative controls for intake gates and confinement")
     p_self.add_argument("--out", help="write selftest JSON receipt")
     p_self.add_argument("--receipts-dir", help="receipt directory (default receipts/TRF-43)")
+
+    p_diff = sub.add_parser("differential", help="offline old/new compiler outcome differential")
+    p_diff.add_argument("--out", help="write differential JSON (default receipts/TRF-44/differential/<date>.json)")
+    p_diff.add_argument("--date", help="UTC date YYYY-MM-DD for the default output path and receipt field")
+    p_diff.add_argument("--recorded-dir", help="directory of recorded old/new result receipts (offline)")
+    p_diff.add_argument("--recorded-source-ref", default="receipts/TRF-33/corpus-smoke")
+    p_diff.add_argument("--recorded-revision", help="Git revision the recorded receipts were taken from")
+    p_diff.add_argument("--old-prefix", default="old")
+    p_diff.add_argument("--new-prefix", default="candidate")
+    p_diff.add_argument("--recorded-project", action="append", default=[], metavar="SHORT=OWNER/REPO")
+    p_diff.add_argument("--old-compiler", help="explicit path to old stage4 or compiler entry directory")
+    p_diff.add_argument("--new-compiler", help="explicit path to new stage4 or compiler entry directory")
+    p_diff.add_argument("--old-std-store", help="explicit old std-store copy directory")
+    p_diff.add_argument("--new-std-store", help="explicit new std-store copy directory")
+    p_diff.add_argument("--project", action="append", default=[])
+    p_diff.add_argument("--store", help="override verified store directory")
+    p_diff.add_argument("--package", help="relative package directory inside the pinned tree (default .)")
+    p_diff.add_argument("--check-targets", nargs="*", default=[])
+    p_diff.add_argument("--test-targets", nargs="*", default=[])
+    p_diff.add_argument("--filter", dest="filters", action="append", default=[])
+    p_diff.add_argument("--timeout", type=int, default=180)
+    p_diff.add_argument("--confinement", choices=["sandbox", "none"], default="sandbox")
+    p_diff.add_argument("--live-receipts-dir", help="raw live receipt directory (default <out without .json>)")
+    p_diff.add_argument("--fail-on-change", action="store_true", help="exit 1 if any changed outcome is reported")
 
     return parser
 
@@ -2341,6 +3306,7 @@ def main(argv=None):
         "test": test_command,
         "progress": progress_command,
         "selftest": selftest_command,
+        "differential": differential_command,
     }
     command = args.command
     if command.startswith("corpus/"):

@@ -1,0 +1,216 @@
+<p align="center">
+  <img src="site/public/icon-512.png" width="84" alt="Marrow" />
+</p>
+
+<h1 align="center">Marrow</h1>
+
+<p align="center"><strong>The standalone native mod loader for Minecraft.</strong></p>
+
+<p align="center">
+  Native Blood execution, compact <code>.clot</code> modpacks, and deny-by-default sandboxing.<br />
+  Attaches directly to unmodified vanilla Minecraft with zero Forge, Fabric, NeoForge, ASM, or Mixin.<br />
+  <code>main</code> targets latest stable Minecraft <strong>26.4.1</strong> only (JDK 25), with one LTS track planned starting at 27.1.<br />
+  Earlier 1.7.10, 1.21.1, and 26.1.2 multi-version support (Java 8, JNI, MVMAP) is no longer supported and is archived on <a href="https://github.com/MarrowMC/marrow/tree/archive/legacy-multi-version"><code>archive/legacy-multi-version</code></a>.
+</p>
+
+<p align="center">
+  <a href="https://marrowmc.com">Website</a> ·
+  <a href="https://marrowmc.com/download/">Download</a> ·
+  <a href="https://marrowmc.com/changelog/">Changelog</a> ·
+  <a href="https://marrowmc.com/docs">Docs</a> ·
+  <a href="site/docs/specs/MARROW_ARCHITECTURE.md">Architecture</a> ·
+  <a href="site/docs/specs/VERSIONING.md">Versioning</a> ·
+  <a href="https://discord.gg/Pjcg2AEC5M">Discord</a> ·
+  <a href="https://x.com/usemarrow">X</a> ·
+  <a href="LICENSE">License</a>
+</p>
+
+<p align="center">
+  <img src="site/public/media/standalone-sunset-comp.webp" alt="Ember Shrine at sunset on unmodified vanilla Minecraft 26.1.2 running standalone Marrow with Bloodstream's built-in Complementary Reimagined grading preset" />
+</p>
+<p align="center"><sub>Captured on an earlier standalone Marrow build (unmodified vanilla Minecraft 26.1.2; 26.4.1 recapture pending) using Bloodstream's built-in Complementary Reimagined single-pass LDR grading preset.</sub></p>
+
+<details>
+<summary>Compare Vanilla vs. Bloodstream and earlier standalone captures (Minecraft 26.1.2)</summary>
+<br />
+<table>
+  <tr>
+    <td><img src="site/public/media/standalone-sunset-vanilla.webp" alt="Ember Shrine at sunset on unmodified vanilla Minecraft 26.1.2 with Bloodstream off" /><br /><sub><strong>Vanilla:</strong> Bloodstream off, same scene on unmodified vanilla Minecraft 26.1.2.</sub></td>
+    <td><img src="site/public/media/standalone-sunset-comp.webp" alt="Ember Shrine at sunset on unmodified vanilla Minecraft 26.1.2 with Bloodstream's built-in Complementary Reimagined grading preset" /><br /><sub><strong>Bloodstream:</strong> built-in Complementary Reimagined LDR grading preset at sunset.</sub></td>
+  </tr>
+  <tr>
+    <td><img src="site/public/media/standalone-drawer.webp" alt="Bloodstream live in-game shader drawer showing Off and 30 built-in presets beside the Ember Shrine on unmodified vanilla Minecraft 26.1.2" /><br /><sub><strong>Bloodstream drawer:</strong> switch between Off (default) and 30 built-in LDR grading presets over a live, unblurred world.</sub></td>
+    <td><img src="site/public/media/standalone-laserio-gui.webp" alt="Classic stone Laser Node North screen with six-face tabs and docked Holder drawer preview on unmodified vanilla Minecraft 26.1.2" /><br /><sub><strong>Classic stone screens:</strong> Laser Node screen preview with six-face tabs and docked Holder drawer.</sub></td>
+  </tr>
+  <tr>
+    <td><img src="site/public/media/standalone-showcase-dark.webp" alt="Dark-slate Ember Forge machine screen with gauges and side I/O grid beside the Marrow Inspector drawer and Probe HUD on unmodified vanilla Minecraft 26.1.2" /><br /><sub><strong>Minecraft-native UI kits:</strong> integer-snapped dark-slate showcase screen, Inspector, and Probe HUD.</sub></td>
+    <td><img src="site/public/media/standalone-laserio-beams.webp" alt="Early LaserIO preview showing depth-occluded dual-core beams on unmodified vanilla Minecraft 26.1.2" /><br /><sub><strong>LaserIO (unofficial port):</strong> depth-occluded dual-core laser beams rendered in Blood (preview capture).</sub></td>
+  </tr>
+</table>
+<p align="center"><sub>Earlier standalone Marrow captures on unmodified vanilla Minecraft 26.1.2 (26.4.1 recaptures in progress).</sub></p>
+</details>
+
+> **Version & media note:** Marrow targets Minecraft `26.4.1` only and does not load Forge, Fabric, or NeoForge JARs. Earlier multi-version support (`1.7.10`, `1.21.1`, and `26.1.2`, plus Java 8, JNI, and `MVMAP`) was removed from `main` and archived on [`archive/legacy-multi-version`](https://github.com/MarrowMC/marrow/tree/archive/legacy-multi-version). The stills above were captured on earlier standalone Marrow builds on unmodified vanilla Minecraft `26.1.2` (`26.4.1` recaptures are in progress).
+
+## Why Marrow
+
+- **Compact, memory-mapped `.clot` images.** Mod manifests, hook tables, compiled native code, and assets pack ahead of time into one immutable file verified with a BLAKE3-256 integrity hash (not an asymmetric cryptographic signature).
+- **Native hot paths.** Mod logic compiles to native machine code in Blood with zero garbage-collection pauses in tight simulation loops.
+- **Safe by default.** Every mod starts with `caps: []` (no filesystem, network, or renderer access unless declared) and is quarantined automatically after 3 traps in 60 seconds.
+- **Thin JDK 25 FFM Java host.** `host-core` (`host/src/`) builds `marrow-agent-core.jar` and `marrow-bridge-core.jar` with `--release 25` and JDK 25 FFM only (no JNI, no ASM, no Mixin). Hooks on unobfuscated Minecraft `26.4.1` use the standard `java.lang.classfile` API (`ClassFileHooker` + `Mc264Hooks`) and direct-compiled typed classes in `com.marrow.mc264`.
+- **Live code reload workflow.** `marrow dev` watches, rebuilds `--dev --cdylib` mod logic, and swaps running slots without Gradle or an IDE debugger. Adding new blocks, items, or `.clot` content still requires a restart because vanilla registries freeze during startup.
+- **Built-in headless testing.** Unit-test mod logic without a JVM using `marrow.SimHost`, drive a real client over loopback HTTP with `marrow drive` and `marrow mcp`, and verify screenshots with `marrow parity`, `marrow snapshot`, and `marrow diff-png --crop`.
+
+## A mod in 12 lines
+
+Marrow mods are written in **Blood**, where every required service is declared directly on the function signature. This mod sends your coordinates to chat when you press `F6`, asking only for `marrow.Input`, `marrow.Ui`, and `marrow.WorldRead`:
+
+```blood
+namespace whereami
+
+pub fn on_client_tick() needs { marrow.Input, marrow.Ui, marrow.WorldRead } {
+    if !marrow.Input.key_just_pressed(marrow.KEY_F6) {
+        return
+    }
+    let pos: marrow.Vec3d = marrow.WorldRead.player_pos(marrow.LOCAL_PLAYER_ID)
+    let x: i64 = std.f64.floor(pos.x).to_i64()
+    let y: i64 = std.f64.floor(pos.y).to_i64()
+    let z: i64 = std.f64.floor(pos.z).to_i64()
+    let _: bool = marrow.Ui.send_chat("At ${x}, ${y}, ${z}")
+}
+```
+
+SDK v3 splits host access across **16** capability-scoped, side-scoped services under `marrow` (**226** schema-generated opcodes): `Core` (pure `Common`), `Input`, `Assets`, `Net`, `Admin`, `Ui`, `Gpu`, `WorldRead`, `WorldWrite`, `Save`, `Data`, `InputWrite` (client-only), `MenuWrite` (client-only), `Audio` (client-only), `Mic` (client-only), and `Files` (client-only).
+
+## Honest status
+
+Marrow is in **active development** (latest release [`v0.3.6`](https://github.com/MarrowMC/marrow/releases/latest)). Core and SDK use SemVer (`0.3.x`, patch-only releases while early, with `stable`, `beta`, and opt-in `nightly` channels), decoupled from Minecraft's version number; see [`VERSIONING.md`](site/docs/specs/VERSIONING.md) and [`CHANGELOG.md`](CHANGELOG.md). `main` targets the `latest` stable Minecraft release (**`26.4.1`**, JDK 25 FFM, plus one `lts` track for fixes starting when `27.1` lands). Instances and worlds pin exact versions and never auto-upgrade.
+
+| Area | Works today (`main` / `26.4.1`) | Pending / in progress |
+|---|---|---|
+| **Host (`host-core` + `com.marrow.mc264`)** | Builds `marrow-agent-core.jar` and `marrow-bridge-core.jar` with JDK 25 (`--release 25`, FFM only, zero JNI/ASM/Mixin) and **18** registered `*Test.java` suites (`Mc264HooksTest` runs `ClassFile.verify` against real `26.4.1` classes). Direct-compiled `MarrowBlock`, `MarrowItem`, `MarrowBlockItem`, `MarrowEntity`, `MarrowPayload`, and `MarrowPackResources` (`VirtualPackV2`, `pack.mcmeta` format `129`). Registers custom `BlockState`s and `Item.BY_BLOCK` before registry freeze, wires live player locomotion, `MEM1` entity mirror, `ChunkIngestBridge`, `MSH2` block shapes, `MBLB` block bases, custom sounds and creative tabs, SDL3 headless mode, and typed `ServerCommandListener`. | Remaining `Mc264Adapter` `CMD_*` handlers and full `PlayerInvSync`; splitting `com.marrow.mc264` into standalone `marrow-host-<mc>.jar` when `27.1` ships. |
+| **Versioning & compatibility** | Prebuilt SHA-256-verified GitHub Releases for Windows `x86_64`, macOS `arm64`, and Linux `x86_64` installed side by side under `runtimes/<version>/`. Enforces `sdk:` SemVer ranges (`MOD_SDK_MISMATCH`), `.clot` `MMET` v1 metadata (`CLOT_MC_MISMATCH`, `CLOT_ABI_MISMATCH`), atomic `<world>/.marrow/pack.lock.json` downgrade refusal (`WORLD_DOWNGRADE_REFUSED`), and `marrow:handshake` (`MHS1`, ignoring `.Client`-only mods, with `200`-tick `NET_HANDSHAKE_TIMEOUT`). | Standalone Marrow Launcher (coming soon; use the CLI with PrismLauncher today). |
+| **SDK v3, loader & CLI** | **16** capability-split, side-scoped services (**226** opcodes generated from `sdk_schema.blood`, `SDK_SCHEMA_HASH = 0x67E8573C303F5493`), append-only `.bmod` vtable **ABI v4** (`192 B`, `SDK1` prefix compatibility), fail-loud denied calls, open `u64` `PortBus` domains, 256-slot `.clot`/`.bmod` loader (fail-closed on overflow) with 3-in-60 trap quarantine, and **47** native CLI commands (including `pack`, `add`, `play`, `sync`, `update`, `gc`, `logo`). | Splitting `RuntimeCore` into separate `Client` and `Server` instances (deferred behind a shared `ContainerSession` C2S/S2C protocol); end-to-end `marrow dev` reload-latency receipt. |
+| **Renderer (`Renderpearl` / `MRHI`)** | Zero-allocation `MRHI` v1 command stream over Mojang's `Renderpearl` (Vulkan on Windows/Linux, native Metal 3 `libmarrow_metal.dylib` on macOS), built-in SPIR-V pipelines, chunked 3D, VFX, `PIPE_UI48` 2D UI, fullscreen `Bloodstream` Look grading (`look_grade.frag`), and native `GET /screenshot` PNG readback. Backed by a 3-frame `12 MiB` shared-memory `MRHI` arena with zero raw pointers and no OpenGL linking. | Full `Bloodstream` multi-pass shaderpack and `Vessel` terrain parity on `Renderpearl` / `MRHI`; 3D icon baking. |
+| **External mods & ports** | All 8 `MarrowMC/*` repos live separately and target `26.4.1` with `sdk: "^0.3.1"`: [bloodstream](https://github.com/MarrowMC/bloodstream), [vessel](https://github.com/MarrowMC/vessel), [echo](https://github.com/MarrowMC/echo), and 5 unofficial ports ([laserio](https://github.com/MarrowMC/laserio), [refinedstorage](https://github.com/MarrowMC/refinedstorage), [enderio](https://github.com/MarrowMC/enderio), [mekanism](https://github.com/MarrowMC/mekanism), [jei](https://github.com/MarrowMC/jei); verified `MIT`/`BSD`/`Apache-2.0`/`CC0`/`Unlicense`). | Full `26.4.1` live gameplay parity and `marrow test` cleanup across the ported mod repos; rebuilding `vessel` on `26.4.1`. |
+
+## Measured numbers
+
+All figures below come directly from recorded receipts in [`tests/bench/receipts/`](tests/bench/receipts/) or exact counts of this checkout. Unmeasured items stay `pending`.
+
+| Metric | Result | Conditions / Receipt |
+|---|---:|---|
+| JDK 25 Java host (`host/src/`) | **55,043 LOC** | Non-test Java (`--release 25`, FFM only): `main` (41,608) + `mc264` (9,858) + `bridge` (3,577); zero JNI/ASM/Mixin. |
+| Offline 200-mod manifest fuse (`marrow bench --mods 200`) | **0.631 ms** | Packs manifests and 200 synthetic assets into a **36.0 KiB** `.clot` image (36,864 B); does not compile Blood code or start a JVM ([`marrow_200mod.json`](tests/bench/receipts/marrow_200mod.json)) |
+| Warm 200-mod `.clot` `mmap` + header check | **56.1 us** | 55.6 us `mmap` + 0.5 us header; `+ 22.1 us` BLAKE3-256 verify; cold first `mmap`: **5.56 ms** (3-run median: 46.6 us warm, 4.48 ms cold) |
+| Asset lookup (`.clot` VFS) | **12.26 ns/op** | 10,000 / 10,000 hits ([`marrow_200mod.json`](tests/bench/receipts/marrow_200mod.json)) |
+| 10,000-node SoA factory tick | **35.56 us/tick** | **0 B** allocated, 281.2M nodes/s (**7,500 edges**), vs. OpenJDK 25 `HashMap<Long, BlockEntity>` **181.44 us/tick** (180.0 KB/tick, **5.10x** faster) and cached direct-ref OOP **80.03 us/tick** (**2.25x** faster), bit-exact checksum `62670352` ([`java_blockentity_10k.json`](tests/bench/receipts/java_blockentity_10k.json)) |
+| 5-mod upstream asset import (`marrow import-assets`) | **2,788/2,788 PNGs** | `jei`, `refinedstorage`, `enderio`, `mekanism`, `laserio`: **21,435** included assets (**59** sounds), **420.34 ms** under concurrent load, **28.26 MB** `.clot` vs. **56.07 MB** ZIPs, **0** failed ([`asset_import.json`](tests/bench/receipts/asset_import.json)) |
+| End-to-end live reload (`marrow dev`) | **pending** | No receipt records end-to-end save-to-reload latency yet; incremental `--dev` DLL compile-only baseline is **315 ms** in [`marrow_200mod.json`](tests/bench/receipts/marrow_200mod.json) (excluding file watching, shadow copy, and HTTP dispatch). |
+| Minecraft `26.4.1` Vulkan (`RD=12`, `1920x1080`, 3-trial median) | **657.5 med FPS** | RTX 3080 Ti Laptop, Vulkan `1.4.357` (NVIDIA `621.47`), JDK 25: `620.6` avg, `335.7` 1% low ([`mc264_blade_1080p.json`](tests/bench/receipts/mc264_blade_1080p.json)); Apple M4 receipt in [`mc264_air_720p.json`](tests/bench/receipts/mc264_air_720p.json) |
+
+<sub>For future end-to-end reference, [`prism_startup.json`](tests/bench/receipts/prism_startup.json) logs full JVM + OpenGL + modpack cold launches to title screen on the same machine ranging from 15.2 s (NeoForge 1.21.1, 5 JARs) to 45.8 s (ATM10SKY 1.21.1, 329 JARs) and 96.1 s (E2E 1.12.2, 271 JARs). Those full-client timings are not comparable to Marrow's offline `.clot` fuse step.</sub>
+
+## How it works & packages
+
+Marrow packs manifests, `MMET` v1 version metadata, hook tables, compiled mod code, and assets into a single `.clot` image verified with BLAKE3-256 and mapped directly with `mmap`. The JDK 25 Java host (`host/src/`) bridges unobfuscated vanilla Minecraft `26.4.1` over the 10-function `marrow_*` C ABI via FFM (`Arena.global()`, zero JNI, ASM, or Mixin), using `java.lang.classfile` (`ClassFileHooker` + `Mc264Hooks`) and 46 typed hooks (bits `0..45`). Mods declare `caps: []` by default and are quarantined automatically after 3 traps in 60 seconds.
+
+All **66** active Blood packages live in [`workspace.blood`](workspace.blood) under a strict dependency DAG (`Tier 0..7`, **256** edges, `0` cycles, `0` upward deps, `0` strict-wiring violations; `Tier(dep) < Tier(pkg)` across Tiers `0..5` and `7`, with acyclic intra-Tier-6 mod dependencies allowed):
+
+| Tier | Count | Packages | Responsibility |
+|---:|---:|---|---|
+| **0** | 1 | `prim` | Zero-dependency primitives, `FACE_*` constants, and zero-allocation helpers (`caps: []`, `deps: []`) |
+| **1** | 22 | `audio`, `bcfg`, `cmd`, `expr`, `font`, `gl_api`, `graph`, `http`, `image`, `input`, `math`, `nbt`, `pack`, `resource`, `rhi`, `semver`, `sys`, `text`, `theme`, `thermo`, `wire`, `zip` | Wire ABI, `.clot` codec/BLAKE3, `MRHI` v1 RHI contract, C11/ObjC OS & Metal shim, math, PNG/logo renderer, NBT, text, commands, semver, audio, fonts, ZIP, input, expressions, themes, graphs, thermo, HTTP, config |
+| **2** | 22 | `abi_vtable`, `ai`, `anim`, `chunk`, `combat`, `component`, `content`, `craft`, `datapack`, `diag`, `glsl`, `launcher`, `layout`, `manifest`, `mesh`, `net`, `noise`, `particle`, `portal`, `save`, `schematic`, `video` | Manifests & `sdk:` solver, append-only `abi_vtable` v4, GLSL compiler, `MCP1` components, datapacks, saves, crafting, layout, meshes (`.bbmodel`/`.glb`), content, combat, AI, net, noise, anim, schematics, particles, diag, portals, chunks, video, launcher |
+| **3** | 9 | `bot`, `gpu`, `importer`, `marrow` (`packages/sdk`), `progress`, `storage`, `world_mirror`, `world_pool`, `worldgen` | Public SDK v3 (`16` capability-scoped services, `226` opcodes, and `SimHost`), GPU/shader helpers, `world_mirror`, `world_pool`, storage, progression, worldgen, bot, upstream asset importer |
+| **4** | 1 | `ui` | Immediate-mode 2D HUD and semantic UI tree (integer-snapped pixel rendering, pure Blood) |
+| **5** | 4 | `agent`, `cli`, `kit_studio`, `kit_vanilla` | Loopback HTTP/1.1 headless driver and quarantine, dark/light Minecraft-native UI kits, 47-command native `marrow` CLI |
+| **6** | 6 | `examples/*` (6): `ember`, `optic`, `probe`, `showcase`, `siphon`, `vitals` | Example mods targeting `26.4.1` and SDK v3 |
+| **7** | 1 | `runtime` (`packages/runtime`) | Native shared library (`marrow.dll`/`.dylib`/`.so`), `.clot` mount, 256-slot loader, `MRHI` emitter, 10-function `marrow_*` C ABI |
+
+The Java host (`host/src/` and `host/probe/`) sits outside the Blood workspace DAG and binds only the `marrow_*` C ABI over JDK 25 FFM.
+
+The single `cli` binary exposes **47** commands: `new`, `check`, `test`, `prop`, `abi-gen`, `build-host`, `parity`, `mod-parity`, `snapshot`, `sdk`, `build`, `fuse`, `inspect`, `import-assets`, `dev`, `install`, `drive`, `mcp`, `skill`, `bench`, `bench-ab`, `bench-all`, `audit-legacy`, `audit-mods`, `diff-png`, `docs`, `arena-init`, `launch-plan`, `capture-docs`, `capture-site`, `encode-web`, `gen-pack`, `gen-200-mods`, `extract-baselines`, `e2e`, `record`, `mc-driver`, `test-tiers`, `doctor`, `pack`, `add`, `play`, `sync`, `update`, `gc`, `tree`, `logo`.
+
+## Quick start
+
+### Install a prebuilt release (players & mod authors)
+
+Players only need **JDK 25** and PrismLauncher. See [marrowmc.com/download](https://marrowmc.com/download/) for all versions and release notes.
+
+```sh
+# macOS / Linux (latest SHA-256-verified stable release)
+curl -fsSL https://marrowmc.com/install.sh | sh
+
+# Windows (PowerShell)
+irm https://marrowmc.com/install.ps1 | iex
+
+# Attach to a vanilla Minecraft 26.4.1 PrismLauncher instance
+marrow install --prism <instance-dir> --mc 26.4.1
+```
+
+Pin a version with `MARROW_VERSION=v0.3.6`, skip changing your default with `MARROW_NO_DEFAULT=1`, or build `main` from source with `MARROW_CHANNEL=nightly`.
+
+### Build from source (contributors & mod authors)
+
+- **Blood toolchain:** **`v0.0.22`** from [`anomalyco/blood`](https://github.com/anomalyco/blood) (official prebuilt archives for Windows `x86_64`, macOS `arm64`, Linux `x86_64`, and Linux `arm64`; see [CI](.github/workflows/ci.yml)).
+- **JDK:** **JDK 25** (`--release 25`, FFM only; set `MARROW_MC264_CP` and `MARROW_MC264_JAR` to also compile `host/src/mc264` against unobfuscated Minecraft `26.4.1`).
+- **C11 / ObjC compiler:** Clang (for the thin `packages/engine/sys/c/` OS and macOS Metal shim).
+
+```sh
+# 1. Build the native CLI, runtime shared library, and JDK 25 host-core
+blood --db /tmp/marrow-db build cli.main --opt=2 -o marrow
+blood --db /tmp/marrow-db build runtime --cdylib --opt=2 -o packages/runtime/build/libmarrow.so
+./host/src/build-core.sh                 # .\host\src\build-core.ps1 on Windows
+
+# 2. Install the SDK (includes kit_vanilla and deps; add --full for kit_studio), scaffold, test, fuse, and watch a mod
+marrow sdk install
+marrow new whereami
+marrow test whereami
+marrow fuse whereami -o pack.clot --mc 26.4.1 --compile
+marrow inspect pack.clot
+marrow dev whereami --game-dir ./run
+
+# 3. Verify ABI, workspace DAG, snapshots, parity cases, and pixel diffs
+marrow check . --strict-wiring
+marrow abi-gen --check --out-java host/src/main/java/com/marrow/hostcore/HostAbi.java
+marrow parity --json
+marrow snapshot --actual tests/e2e/snapshots --golden tests/e2e/snapshots
+marrow diff-png a.png b.png --crop 0,0,128,128
+
+# 4. Create a deterministic arena world, drive --agent, or connect MCP
+marrow arena-init --version 26.4.1 --game-dir ./run
+marrow drive state --game-dir ./run
+marrow mcp --game-dir ./run
+
+# 5. Import verified upstream mod assets or extract staged baseline receipts
+marrow import-assets <mod-dir> ./upstream.zip -o mod.clot   # rules come from <mod-dir>/import.bcfg
+marrow extract-baselines --dll ./marrow.dll --agent-jar ./marrow-agent-core.jar --bridge-jar ./marrow-bridge-core.jar
+```
+
+### Build the site and docs
+
+The guides are Markdown in [`site/content/docs`](site/content/docs), built by [Bloodline](https://github.com/G9Pedro/bloodline). The pinned Bloodline commit currently builds with Blood `v0.0.19` and Clang 16+ (while Marrow itself builds with Blood `v0.0.22`). From the root of this repository, build it at the commit CI pins and put it on `PATH`:
+
+```sh
+ref=$(sed -n 's/.*BLOODLINE_REF: //p' .github/actions/build-bloodline/action.yml)
+git clone https://github.com/G9Pedro/bloodline ../bloodline
+(cd ../bloodline && git checkout "$ref" && blood pkg fetch && blood build --opt=2 -o bloodline)
+export PATH="$PWD/../bloodline:$PATH"
+
+cd site && bun install
+bun run dev:docs                         # the guides, with live reload
+bun run build                            # the whole site (also needs marrow on PATH)
+```
+
+## Docs & license
+
+- [`AGENTS.md`](AGENTS.md) - repository rules, portability contract, and Definition of Done
+- [`CHANGELOG.md`](CHANGELOG.md) - release notes (also at [marrowmc.com/changelog](https://marrowmc.com/changelog/))
+- [`site/docs/specs/VERSIONING.md`](site/docs/specs/VERSIONING.md) - SemVer, release channels, `latest` + `lts` tracks, `MMET`, `pack.lock.json`, and `MHS1`
+- [`site/docs/specs/MARROW_ARCHITECTURE.md`](site/docs/specs/MARROW_ARCHITECTURE.md) - wire ABI, `.clot` layout, and full architecture spec
+- [`site/docs/specs/RENDERPEARL_RHI.md`](site/docs/specs/RENDERPEARL_RHI.md) - `26.4.1` `Renderpearl` / `MRHI` Vulkan and native Metal contract
+- [`site/docs/ledgers/BLOCKERS.md`](site/docs/ledgers/BLOCKERS.md) - open SDK, host, and E2E gaps encountered while dogfooding
+- [`site/docs/ledgers/BLOOD_FEEDBACK.md`](site/docs/ledgers/BLOOD_FEEDBACK.md) - Blood compiler, runtime, and stdlib issues logged upstream
+- [`LICENSE`](LICENSE) - MIT
+- The five ported mods (`LaserIO`, `JEI`, `Refined Storage 2`, `Ender IO + Modded Conduits`, `Mekanism + Generators`) are **unofficial Marrow ports** whose imported assets come strictly from verified permissive upstream licenses (`MIT`, `BSD`, `Apache-2.0`, `CC0`, or `Unlicense`), each with standalone `LICENSE` and `THIRD_PARTY_NOTICES.md` files.
