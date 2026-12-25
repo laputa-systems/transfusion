@@ -32,15 +32,6 @@ Transfusion campaign backlog (macOS arm64 pass, 2026-12-22). Tickets mirror docs
 - **Effort:** L
 - **Blocked by:** TRF-23, TRF-27
 
-### TRF-12 · P2 · L12 process argv/status, supervision, pipes, timeouts and cancellation (macOS arm64)
-
-- **Area:** Campaign L12
-- **Where:** libs/, apps/bxsh/, tests/
-- **Problem:** No macOS arm64 process, supervision, pipe or cancellation substrate exists.
-- **Recommendation:** Implement process argv/status, supervision, pipes, timeouts and cancellation contracts with native macOS tests, including cleanup and negative controls.
-- **Fix with:** reference-parity
-- **Effort:** L
-
 ### TRF-13 · P2 · L13a JSON/INI/regex subset required for the early fleet consumer
 
 - **Area:** Campaign L13a
@@ -135,7 +126,7 @@ Transfusion campaign backlog (macOS arm64 pass, 2026-12-22). Tickets mirror docs
 - **Recommendation:** Implement the minimal surface needed for the unchanged Buildlib CI-filter operation, with exact behavior against pinned Rust XSH and no special-cased script implementation.
 - **Fix with:** reference-parity
 - **Effort:** L
-- **Blocked by:** TRF-21, TRF-12, TRF-13
+- **Blocked by:** TRF-21, TRF-13
 
 ### TRF-24 · P2 · X12b complete fs/process/effects and core shell forms
 
@@ -213,7 +204,6 @@ Transfusion campaign backlog (macOS arm64 pass, 2026-12-22). Tickets mirror docs
 - **Recommendation:** Implement macOS-applicable terminal/PTY and identity contracts with real PTY behavior and native tests; record Linux/ELF/identity specifics as deferred and unrun without claiming qualification.
 - **Fix with:** reference-parity
 - **Effort:** L
-- **Blocked by:** TRF-12
 
 ### TRF-29 · P3 · X16 Linux-specific guest/PID1 tests (deferred; macOS arm64 pass records them unrun)
 
