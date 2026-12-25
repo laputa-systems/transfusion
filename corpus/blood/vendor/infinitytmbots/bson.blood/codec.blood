@@ -1,0 +1,247 @@
+/// Documents to bytes and back.
+namespace bson
+
+/// The deepest nesting this package reads or writes. MongoDB itself stops at 100.
+pub const MAX_DEPTH: u64 = 200
+
+/// Limits for bytes you didn't write yourself.
+@derive(Copy)
+pub struct DecodeOptions {
+    /// Largest document, in bytes. MongoDB's own limit is 16 MiB.
+    pub max_bytes: u64 = 16_777_216,
+    /// Deepest nesting, up to [[MAX_DEPTH]]. The outer document is level 1.
+    pub max_depth: u64 = MAX_DEPTH,
+    /// Most values in total. A value takes a few bytes of BSON but far more memory once decoded.
+    pub max_values: u64 = 2_000_000,
+}
+
+/// The limits, and how much of them is used.
+@derive(Copy)
+priv struct Budget {
+    priv max_depth: u64,
+    priv max_values: u64,
+    priv used: u64,
+}
+
+/// Reads one document, which must fill `bytes` exactly.
+pub fn Document.from_bytes(bytes: [u8]) -> Document fails { Error } { Document.from_bytes_with(bytes, DecodeOptions {})? }
+
+/// Like [[Document.from_bytes]], with your own limits.
+pub fn Document.from_bytes_with(bytes: [u8], options: DecodeOptions) -> Document fails { Error } {
+    if bytes.len() > options.max_bytes { fail .TooLarge { size: bytes.len(), limit: options.max_bytes } }
+    let budget = Budget { max_depth: std.num.min(options.max_depth, MAX_DEPTH), max_values: options.max_values, used: 0 }
+    read_document(RawDocument.new(bytes)?, 1, mut budget)?
+}
+
+/// Copies the document out, with the default limits on depth and number of values.
+pub fn RawDocument.to_document(d: RawDocument) -> Document fails { Error } {
+    let budget = Budget { max_depth: MAX_DEPTH, max_values: DecodeOptions {}.max_values, used: 0 }
+    read_document(d, 1, mut budget)?
+}
+
+priv fn enter(depth: u64, budget: Budget) fails { Error } {
+    if depth > budget.max_depth { fail .TooDeep { limit: budget.max_depth } }
+}
+
+priv fn spend(mut budget: Budget) fails { Error } {
+    budget.used += 1
+    if budget.used > budget.max_values { fail .TooLarge { size: budget.used, limit: budget.max_values } }
+}
+
+priv fn read_document(raw: RawDocument, depth: u64, mut budget: Budget) -> Document fails { Error } {
+    enter(depth, budget)?
+    let d = doc()
+    let it = raw.iter()
+    while it.next()? is .Some(e) {
+        spend(mut budget)?
+        d.fields.push(Entry { key: owned_text(e.key), value: read_value(e.value, depth, mut budget)? })
+    }
+    d
+}
+
+priv fn read_array(raw: RawDocument, depth: u64, mut budget: Budget) -> Vec<Value> fails { Error } {
+    enter(depth, budget)?
+    let items: Vec<Value> = []
+    let it = raw.iter()
+    while it.next()? is .Some(e) {
+        spend(mut budget)?
+        items.push(read_value(e.value, depth, mut budget)?)
+    }
+    items
+}
+
+/// `depth` is the level of the document that holds the value.
+priv fn read_value(v: RawValue, depth: u64, mut budget: Budget) -> Value fails { Error } {
+    let data = v.data
+    match v.tag {
+        .Double => .Double(std.f64.from_bits(std.bytes.load_u64_le(data, 0))),
+        .Str => .Str(string_at(data)),
+        .Document => .Document(read_document(raw_at(data, v.at)?, depth + 1, mut budget)?),
+        .Array => .Array(read_array(raw_at(data, v.at)?, depth + 1, mut budget)?),
+        .Binary => {
+            let start: u64 = if data[4] == Binary.OLD { 9 } else { 5 }
+            .Binary(Binary { subtype: data[4], bytes: data[start..].to_vec() })
+        },
+        .Undefined => .Undefined,
+        .ObjectId => .ObjectId(object_id_at(data, 0)),
+        .Bool => .Bool(data[0] == 1),
+        .DateTime => .DateTime(DateTime.from_millis(std.bytes.load_i64_le(data, 0))),
+        .Null => .Null,
+        .Regex => {
+            let split = std.bytes.find_byte(data, 0, data.len(), 0)
+            .Regex(Regex { pattern: owned_text(data[0..split]), options: owned_text(data[split + 1..data.len() - 1]) })
+        },
+        .DbPointer => .DbPointer(DbPointer {
+            target: string_at(data[0..data.len() - 12]),
+            id: object_id_at(data, data.len() - 12),
+        }),
+        .JavaScript => .JavaScript(string_at(data)),
+        .Symbol => .Symbol(string_at(data)),
+        .CodeWithScope => {
+            let scope = scope_of(v)?
+            .CodeWithScope(CodeWithScope {
+                code: string_at(data[4..data.len() - scope.bytes.len()]),
+                scope: read_document(scope, depth + 1, mut budget)?,
+            })
+        },
+        .Int32 => .Int32(std.bytes.load_i32_le(data, 0)),
+        .Timestamp => .Timestamp(Timestamp.from_u64(std.bytes.load_u64_le(data, 0))),
+        .Int64 => .Int64(std.bytes.load_i64_le(data, 0)),
+        .Decimal128 => .Decimal128(Decimal128.from_bits(std.bytes.load_u64_le(data, 8), std.bytes.load_u64_le(data, 0))),
+        .MinKey => .MinKey,
+        .MaxKey => .MaxKey,
+    }
+}
+
+/// The text of a length-prefixed string that fills `data`.
+priv fn string_at(data: [u8]) -> str { owned_text(data[4..data.len() - 1]) }
+
+/// Copies bytes already known to be UTF-8.
+priv fn owned_text(bytes: [u8]) -> str { std.text.from_utf8_lossy(bytes) }
+
+/// The document as BSON.
+///
+/// Fails if a key or regex holds a NUL byte, if nesting passes [[MAX_DEPTH]], or if the result
+/// would pass 2 GiB.
+pub fn Document.to_bytes(d: Document) -> Vec<u8> fails { Error } {
+    let out = std.bytes.Bytes.new()
+    write_document(mut out, d, 1)?
+    out.into_vec()
+}
+
+/// Appends the document to `out`, which is left as it was on failure.
+pub fn Document.write_to(d: Document, mut out: std.bytes.Bytes) fails { Error } {
+    let start = out.len()
+    try { write_document(mut out, d, 1)? } catch {
+        e => {
+            out.truncate(start)
+            fail e
+        },
+    }
+}
+
+priv fn write_document(mut out: std.bytes.Bytes, d: Document, depth: u64) fails { Error } {
+    let start = open_document(mut out, depth)?
+    for e in d.fields {
+        out.push_byte(e.value.kind().tag())
+        write_cstring(mut out, e.key, "key")?
+        write_value(mut out, e.value, depth)?
+    }
+    close_document(mut out, start)?
+}
+
+priv fn write_array(mut out: std.bytes.Bytes, items: Vec<Value>, depth: u64) fails { Error } {
+    let start = open_document(mut out, depth)?
+    for i in 0..items.len() {
+        out.push_byte(items[i].kind().tag())
+        out.push_u64(i)
+        out.push_byte(0)
+        write_value(mut out, items[i], depth)?
+    }
+    close_document(mut out, start)?
+}
+
+priv fn open_document(mut out: std.bytes.Bytes, depth: u64) -> u64 fails { Error } {
+    if depth > MAX_DEPTH { fail .TooDeep { limit: MAX_DEPTH } }
+    let start = out.len()
+    out.push_u32_le(0)
+    start
+}
+
+priv fn close_document(mut out: std.bytes.Bytes, start: u64) fails { Error } {
+    out.push_byte(0)
+    out.put_u32_le(start, checked_length(out.len() - start)?)
+}
+
+priv fn checked_length(n: u64) -> u32 fails { Error } {
+    if n > 0x7fff_ffff { fail .TooLarge { size: n, limit: 0x7fff_ffff } }
+    n.to_u32()
+}
+
+priv fn write_cstring(mut out: std.bytes.Bytes, text: str, what: str) fails { Error } {
+    if std.bytes.find_byte(text, 0, text.len(), 0) < text.len() { fail .NulByte { what: what.clone() } }
+    out.push_str(text)
+    out.push_byte(0)
+}
+
+priv fn write_string(mut out: std.bytes.Bytes, text: str) fails { Error } {
+    out.push_u32_le(checked_length(text.len() + 1)?)
+    out.push_str(text)
+    out.push_byte(0)
+}
+
+priv fn write_value(mut out: std.bytes.Bytes, v: Value, depth: u64) fails { Error } {
+    match v {
+        .Double(x) => out.push_u64_le(x.to_bits()),
+        .Str(s) | .JavaScript(s) | .Symbol(s) => write_string(mut out, s)?,
+        .Document(d) => write_document(mut out, d, depth + 1)?,
+        .Array(items) => write_array(mut out, items, depth + 1)?,
+        .Binary(b) => {
+            let old = b.subtype == Binary.OLD
+            out.push_u32_le(checked_length(b.bytes.len() + (if old { 4u64 } else { 0u64 }))?)
+            out.push_byte(b.subtype)
+            if old { out.push_u32_le(checked_length(b.bytes.len())?) }
+            out.push_bytes(b.bytes)
+        },
+        .Undefined | .Null | .MinKey | .MaxKey => (),
+        .ObjectId(id) => out.push_bytes(id.bytes()),
+        .Bool(b) => out.push_byte(if b { 1 } else { 0 }),
+        .DateTime(t) => push_i64_le(mut out, t.millis()),
+        .Regex(r) => {
+            write_cstring(mut out, r.pattern, "regex")?
+            write_cstring(mut out, sorted_options(r.options), "regex")?
+        },
+        .DbPointer(p) => {
+            write_string(mut out, p.target)?
+            out.push_bytes(p.id.bytes())
+        },
+        .CodeWithScope(c) => {
+            let start = out.len()
+            out.push_u32_le(0)
+            write_string(mut out, c.code)?
+            write_document(mut out, c.scope, depth + 1)?
+            out.put_u32_le(start, checked_length(out.len() - start)?)
+        },
+        .Int32(n) => push_i32_le(mut out, n),
+        .Timestamp(t) => out.push_u64_le(t.to_u64()),
+        .Int64(n) => push_i64_le(mut out, n),
+        .Decimal128(d) => {
+            out.push_u64_le(d.lo())
+            out.push_u64_le(d.hi())
+        },
+    }
+}
+
+@overflow(wrap)
+priv fn push_i32_le(mut out: std.bytes.Bytes, n: i32) { out.push_u32_le(n.to_u32()) }
+
+@overflow(wrap)
+priv fn push_i64_le(mut out: std.bytes.Bytes, n: i64) { out.push_u64_le(n.to_u64()) }
+
+/// BSON stores regex options in alphabetical order.
+priv fn sorted_options(options: str) -> str {
+    let bytes = std.bytes.of_str(options)
+    if !std.bytes.is_ascii(bytes) { return options.clone() }
+    bytes.sort()
+    owned_text(bytes)
+}

@@ -1,0 +1,2342 @@
+namespace bjsonpath
+
+/// A selector or document position that does not follow RFC 9535.
+pub struct PathError {
+    pub at: u64,
+}
+
+priv enum CmpOp { Eq, Ne, Lt, Le, Gt, Ge }
+
+priv enum Lit {
+    Null,
+    Bool { v: bool },
+    Num { v: f64 },
+    Str { v: str },
+}
+
+priv struct Query {
+    pub base: bool,
+    pub segs: Vec<QuerySeg>,
+}
+
+priv struct QuerySeg {
+    pub desc: bool,
+    pub sels: Vec<QSel>,
+    pub strict_singular: bool,
+}
+
+priv enum QSel {
+    Name { key: str },
+    Wildcard,
+    Index { idx: i64 },
+    Slice { start: Option<i64>, end: Option<i64>, step: Option<i64> },
+    Filter { expr: Expr },
+}
+
+priv enum Expr {
+    Or { lhs: Expr, rhs: Expr },
+    And { lhs: Expr, rhs: Expr },
+    Not { inner: Expr },
+    Exists { q: Query },
+    Compare { op: CmpOp, lhs: Comparable, rhs: Comparable },
+    FuncTest { fc: FuncCall },
+}
+
+priv enum Comparable {
+    Lit { lit: Lit },
+    Singular { q: Query },
+    Func { fc: FuncCall },
+}
+
+priv enum FuncArg {
+    Lit { lit: Lit },
+    Query { q: Query },
+    Func { fc: FuncCall },
+}
+
+priv enum FuncCall {
+    Length { a: FuncArg },
+    Count { a: FuncArg },
+    Match { a: FuncArg, b: FuncArg },
+    Search { a: FuncArg, b: FuncArg },
+    Value { a: FuncArg },
+}
+
+priv struct BracketResult {
+    sels: Vec<QSel>,
+    strict: bool,
+}
+
+@inline
+priv fn is_ws(c: u8) -> bool { c == ' ' || c == '\t' || c == '\n' || c == '\r' }
+
+@inline
+priv fn is_digit(c: u8) -> bool { c >= '0' && c <= '9' }
+
+@inline
+priv fn is_lower(c: u8) -> bool { c >= 'a' && c <= 'z' }
+
+@inline
+priv fn is_alpha(c: u8) -> bool { (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') }
+
+@inline
+priv fn is_name_first(c: u8) -> bool { is_alpha(c) || c == '_' || c >= 0x80u8 }
+
+@inline
+priv fn is_name_char(c: u8) -> bool { is_name_first(c) || is_digit(c) }
+
+priv fn hex_val(c: u8) -> Option<u32> {
+    if c >= '0' && c <= '9' { .Some((c - '0').to_u32()) }
+    else if c >= 'a' && c <= 'f' { .Some((c - 'a').to_u32() + 10u32) }
+    else if c >= 'A' && c <= 'F' { .Some((c - 'A').to_u32() + 10u32) }
+    else { .None }
+}
+
+priv fn push_scalar(mut b: std.bytes.Bytes, c: u32) {
+    if c < 0x80u32 {
+        b.push_byte(c.to_u8())
+    } else if c < 0x800u32 {
+        b.push_byte((0xC0u32 | (c >> 6u32)).to_u8())
+        b.push_byte((0x80u32 | (c & 0x3Fu32)).to_u8())
+    } else if c < 0x10000u32 {
+        b.push_byte((0xE0u32 | (c >> 12u32)).to_u8())
+        b.push_byte((0x80u32 | ((c >> 6u32) & 0x3Fu32)).to_u8())
+        b.push_byte((0x80u32 | (c & 0x3Fu32)).to_u8())
+    } else {
+        b.push_byte((0xF0u32 | (c >> 18u32)).to_u8())
+        b.push_byte((0x80u32 | ((c >> 12u32) & 0x3Fu32)).to_u8())
+        b.push_byte((0x80u32 | ((c >> 6u32) & 0x3Fu32)).to_u8())
+        b.push_byte((0x80u32 | (c & 0x3Fu32)).to_u8())
+    }
+}
+
+priv struct Parser {
+    src: str,
+    at: u64,
+}
+
+priv fn Parser.peek(p: Parser) -> u8 {
+    if p.at < p.src.len { p.src.byte(p.at) } else { 0u8 }
+}
+
+priv fn Parser.peek_at(p: Parser, off: u64) -> u8 {
+    let i: u64 = p.at + off
+    if i < p.src.len { p.src.byte(i) } else { 0u8 }
+}
+
+priv fn Parser.eof(p: Parser) -> bool { p.at >= p.src.len }
+
+priv fn Parser.skip_ws(mut p: Parser) {
+    while p.at < p.src.len && is_ws(p.src.byte(p.at)) { p.at += 1 }
+}
+
+priv fn Parser.at_keyword(p: Parser, kw: str) -> bool {
+    let n: u64 = kw.len
+    if p.at + n > p.src.len { return false }
+    for i in 0..n {
+        if p.src.byte(p.at + i) != kw.byte(i) { return false }
+    }
+    if p.at + n < p.src.len && is_name_char(p.src.byte(p.at + n)) { return false }
+    true
+}
+
+priv fn Parser.eat_keyword(mut p: Parser, kw: str) -> bool {
+    if !p.at_keyword(kw) { return false }
+    p.at += kw.len
+    true
+}
+
+priv fn Parser.read_hex4(mut p: Parser) -> u32 fails { PathError } {
+    if p.at + 4u64 > p.src.len { fail PathError { at: p.at } }
+    let v: u32 = 0u32
+    for i in 0..4u64 {
+        let d: Option<u32> = hex_val(p.src.byte(p.at + i))
+        let .Some(h) = d else { fail PathError { at: p.at + i } }
+        v = (v << 4u32) | h
+    }
+    p.at += 4u64
+    v
+}
+
+priv fn Parser.parse_string(mut p: Parser) -> str fails { PathError } {
+    let quote: u8 = p.peek()
+    p.at += 1
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    while p.at < p.src.len {
+        let c: u8 = p.src.byte(p.at)
+        if c == quote {
+            p.at += 1
+            return out.to_str() ?? ""
+        }
+        if c < 0x20u8 { fail PathError { at: p.at } }
+        if c == '\\' {
+            p.at += 1
+            if p.at >= p.src.len { fail PathError { at: p.at } }
+            let e: u8 = p.src.byte(p.at)
+            p.at += 1
+            if e == '\\' { out.push_byte('\\') }
+            else if e == '/' { out.push_byte('/') }
+            else if e == 'b' { out.push_byte(8u8) }
+            else if e == 'f' { out.push_byte(12u8) }
+            else if e == 'n' { out.push_byte(10u8) }
+            else if e == 'r' { out.push_byte(13u8) }
+            else if e == 't' { out.push_byte(9u8) }
+            else if e == 'u' {
+                let h1: u32 = p.read_hex4()?
+                if h1 >= 0xD800u32 && h1 <= 0xDBFFu32 {
+                    if p.at + 1u64 >= p.src.len || p.src.byte(p.at) != '\\' || p.src.byte(p.at + 1u64) != 'u' {
+                        fail PathError { at: p.at }
+                    }
+                    p.at += 2u64
+                    let h2: u32 = p.read_hex4()?
+                    if h2 < 0xDC00u32 || h2 > 0xDFFFu32 { fail PathError { at: p.at } }
+                    let cp: u32 = 0x10000u32 + ((h1 - 0xD800u32) << 10u32) + (h2 - 0xDC00u32)
+                    push_scalar(mut out, cp)
+                } else if h1 >= 0xDC00u32 && h1 <= 0xDFFFu32 {
+                    fail PathError { at: p.at }
+                } else {
+                    push_scalar(mut out, h1)
+                }
+            }
+            else if e == quote { out.push_byte(quote) }
+            else { fail PathError { at: p.at } }
+        } else {
+            out.push_byte(c)
+            p.at += 1
+        }
+    }
+    fail PathError { at: p.at }
+}
+
+priv fn Parser.parse_int_exact(mut p: Parser) -> i64 fails { PathError } {
+    let start: u64 = p.at
+    let neg: bool = if p.peek() == '-' { p.at += 1; true } else { false }
+    if p.eof() || !is_digit(p.peek()) { fail PathError { at: p.at } }
+    if p.peek() == '0' {
+        p.at += 1
+        if p.at < p.src.len && is_digit(p.src.byte(p.at)) { fail PathError { at: p.at } }
+        if neg { fail PathError { at: start } }
+        return 0i64
+    }
+    let mag: u64 = 0u64
+    while p.at < p.src.len && is_digit(p.src.byte(p.at)) {
+        mag = mag * 10u64 + (p.src.byte(p.at) - '0').to_u64()
+        if mag > 9007199254740991u64 { fail PathError { at: start } }
+        p.at += 1
+    }
+    if neg { -(mag.to_i64()) } else { mag.to_i64() }
+}
+
+priv fn Parser.parse_number(mut p: Parser) -> f64 fails { PathError } {
+    let start: u64 = p.at
+    if p.peek() == '-' { p.at += 1 }
+    if p.eof() || !is_digit(p.peek()) { fail PathError { at: start } }
+    if p.peek() == '0' {
+        p.at += 1
+        if p.at < p.src.len && is_digit(p.src.byte(p.at)) { fail PathError { at: p.at } }
+    } else {
+        while p.at < p.src.len && is_digit(p.src.byte(p.at)) { p.at += 1 }
+    }
+    if p.at < p.src.len && p.src.byte(p.at) == '.' {
+        p.at += 1
+        if p.eof() || !is_digit(p.peek()) { fail PathError { at: p.at } }
+        while p.at < p.src.len && is_digit(p.src.byte(p.at)) { p.at += 1 }
+    }
+    if p.at < p.src.len && (p.src.byte(p.at) == 'e' || p.src.byte(p.at) == 'E') {
+        p.at += 1
+        if p.at < p.src.len && (p.src.byte(p.at) == '+' || p.src.byte(p.at) == '-') { p.at += 1 }
+        if p.eof() || !is_digit(p.peek()) { fail PathError { at: p.at } }
+        while p.at < p.src.len && is_digit(p.src.byte(p.at)) { p.at += 1 }
+    }
+    let text: str = p.src[start..p.at]
+    std.num.parse_f64(text) ?? 0.0
+}
+
+priv fn Parser.parse_shorthand(mut p: Parser) -> str fails { PathError } {
+    let start: u64 = p.at
+    if p.eof() || !is_name_first(p.peek()) { fail PathError { at: p.at } }
+    p.at += 1
+    while p.at < p.src.len && is_name_char(p.src.byte(p.at)) { p.at += 1 }
+    p.src[start..p.at].clone()
+}
+
+priv fn Parser.parse_literal(mut p: Parser) -> Lit fails { PathError } {
+    let c: u8 = p.peek()
+    if c == '\'' || c == '"' {
+        let s: str = p.parse_string()?
+        return Lit.Str { v: s }
+    }
+    if c == '-' || is_digit(c) {
+        let n: f64 = p.parse_number()?
+        return Lit.Num { v: n }
+    }
+    if p.eat_keyword("true") { return Lit.Bool { v: true } }
+    if p.eat_keyword("false") { return Lit.Bool { v: false } }
+    if p.eat_keyword("null") { return Lit.Null }
+    fail PathError { at: p.at }
+}
+
+priv fn query_is_singular_strict(q: Query) -> bool {
+    for seg in q.segs {
+        if !seg.strict_singular { return false }
+    }
+    true
+}
+
+priv fn is_value_func(fc: FuncCall) -> bool {
+    fc is .Length | .Count | .Value
+}
+
+priv fn is_logical_func(fc: FuncCall) -> bool {
+    fc is .Match | .Search
+}
+
+priv fn Parser.parse_query(mut p: Parser) -> Query fails { PathError } {
+    let c: u8 = p.peek()
+    if c != '$' && c != '@' { fail PathError { at: p.at } }
+    let is_root: bool = c == '$'
+    p.at += 1
+    let segs: Vec<QuerySeg> = []
+    loop {
+        let save: u64 = p.at
+        p.skip_ws()
+        let n: u8 = p.peek()
+        if n == '.' || n == '[' {
+            let seg: QuerySeg = p.parse_segment()?
+            segs.push(move seg)
+        } else {
+            p.at = save
+            break
+        }
+    }
+    Query { base: is_root, segs: segs }
+}
+
+priv fn Parser.parse_segment(mut p: Parser) -> QuerySeg fails { PathError } {
+    if p.peek() == '[' {
+        let br: BracketResult = p.parse_bracketed()?
+        return QuerySeg { desc: false, sels: br.sels, strict_singular: br.strict }
+    }
+    p.at += 1
+    if p.peek() == '.' {
+        p.at += 1
+        if p.peek() == '[' {
+            let br: BracketResult = p.parse_bracketed()?
+            return QuerySeg { desc: true, sels: br.sels, strict_singular: false }
+        }
+        let sels: Vec<QSel> = []
+        if p.peek() == '*' {
+            p.at += 1
+            sels.push(QSel.Wildcard)
+        } else {
+            let name: str = p.parse_shorthand()?
+            sels.push(QSel.Name { key: name })
+        }
+        return QuerySeg { desc: true, sels: sels, strict_singular: false }
+    }
+    let sels: Vec<QSel> = []
+    let strict: bool = p.peek() != '*'
+    if p.peek() == '*' {
+        p.at += 1
+        sels.push(QSel.Wildcard)
+    } else {
+        let name: str = p.parse_shorthand()?
+        sels.push(QSel.Name { key: name })
+    }
+    QuerySeg { desc: false, sels: sels, strict_singular: strict }
+}
+
+priv fn Parser.parse_bracketed(mut p: Parser) -> BracketResult fails { PathError } {
+    p.at += 1
+    let after_lb: u64 = p.at
+    p.skip_ws()
+    let ws_after: bool = p.at != after_lb
+    if p.peek() == ']' { fail PathError { at: p.at } }
+    let sels: Vec<QSel> = []
+    let first_ok: bool = false
+    let ws_before_close: bool = false
+    loop {
+        let sel: QSel = p.parse_sel()?
+        if sels.len() == 0 {
+            first_ok = sel is .Name | .Index
+        }
+        sels.push(move sel)
+        let before: u64 = p.at
+        p.skip_ws()
+        let c: u8 = p.peek()
+        if c == ',' {
+            p.at += 1
+            p.skip_ws()
+            if p.peek() == ']' { fail PathError { at: p.at } }
+        } else if c == ']' {
+            ws_before_close = p.at != before
+            p.at += 1
+            break
+        } else {
+            fail PathError { at: p.at }
+        }
+    }
+    let strict: bool = sels.len() == 1 && !ws_after && !ws_before_close && first_ok
+    BracketResult { sels: sels, strict: strict }
+}
+
+priv fn Parser.parse_sel(mut p: Parser) -> QSel fails { PathError } {
+    let c: u8 = p.peek()
+    if c == '\'' || c == '"' {
+        let key: str = p.parse_string()?
+        return QSel.Name { key: key }
+    }
+    if c == '*' {
+        p.at += 1
+        return QSel.Wildcard
+    }
+    if c == '?' {
+        p.at += 1
+        p.skip_ws()
+        let expr: Expr = p.parse_or()?
+        return QSel.Filter { expr: expr }
+    }
+    if c == ':' || c == '-' || is_digit(c) {
+        return p.parse_index_or_slice()?
+    }
+    fail PathError { at: p.at }
+}
+
+priv fn Parser.parse_index_or_slice(mut p: Parser) -> QSel fails { PathError } {
+    if p.peek() == ':' {
+        p.at += 1
+        return p.finish_slice(.None)?
+    }
+    let v: i64 = p.parse_int_exact()?
+    let before_ws: u64 = p.at
+    p.skip_ws()
+    if p.peek() == ':' {
+        p.at += 1
+        return p.finish_slice(.Some(v))?
+    }
+    p.at = before_ws
+    QSel.Index { idx: v }
+}
+
+priv fn Parser.finish_slice(mut p: Parser, start: Option<i64>) -> QSel fails { PathError } {
+    p.skip_ws()
+    let end_opt: Option<i64> = .None
+    if p.peek() == '-' || is_digit(p.peek()) {
+        end_opt = .Some(p.parse_int_exact()?)
+    }
+    p.skip_ws()
+    let step_opt: Option<i64> = .None
+    if p.peek() == ':' {
+        p.at += 1
+        p.skip_ws()
+        if p.peek() == '-' || is_digit(p.peek()) {
+            step_opt = .Some(p.parse_int_exact()?)
+        }
+        p.skip_ws()
+    }
+    QSel.Slice { start: start, end: end_opt, step: step_opt }
+}
+
+priv fn Parser.try_cmp_op(mut p: Parser) -> Option<CmpOp> {
+    let c: u8 = p.peek()
+    let n: u8 = p.peek_at(1u64)
+    if c == '=' && n == '=' { p.at += 2; return .Some(CmpOp.Eq) }
+    if c == '!' && n == '=' { p.at += 2; return .Some(CmpOp.Ne) }
+    if c == '<' {
+        if n == '=' { p.at += 2; return .Some(CmpOp.Le) }
+        p.at += 1
+        return .Some(CmpOp.Lt)
+    }
+    if c == '>' {
+        if n == '=' { p.at += 2; return .Some(CmpOp.Ge) }
+        p.at += 1
+        return .Some(CmpOp.Gt)
+    }
+    .None
+}
+
+priv fn Parser.parse_or(mut p: Parser) -> Expr fails { PathError } {
+    let lhs: Expr = p.parse_and()?
+    loop {
+        let save: u64 = p.at
+        p.skip_ws()
+        if p.peek() == '|' && p.peek_at(1u64) == '|' {
+            p.at += 2
+            p.skip_ws()
+            let rhs: Expr = p.parse_and()?
+            lhs = Expr.Or { lhs: move lhs, rhs: move rhs }
+        } else {
+            p.at = save
+            break
+        }
+    }
+    lhs
+}
+
+priv fn Parser.parse_and(mut p: Parser) -> Expr fails { PathError } {
+    let lhs: Expr = p.parse_basic()?
+    loop {
+        let save: u64 = p.at
+        p.skip_ws()
+        if p.peek() == '&' && p.peek_at(1u64) == '&' {
+            p.at += 2
+            p.skip_ws()
+            let rhs: Expr = p.parse_basic()?
+            lhs = Expr.And { lhs: move lhs, rhs: move rhs }
+        } else {
+            p.at = save
+            break
+        }
+    }
+    lhs
+}
+
+priv fn Parser.parse_basic(mut p: Parser) -> Expr fails { PathError } {
+    let c: u8 = p.peek()
+    if c == '!' {
+        p.at += 1
+        p.skip_ws()
+        let c2: u8 = p.peek()
+        if c2 == '(' {
+            p.at += 1
+            p.skip_ws()
+            let inner: Expr = p.parse_or()?
+            p.skip_ws()
+            if p.peek() != ')' { fail PathError { at: p.at } }
+            p.at += 1
+            return Expr.Not { inner: inner }
+        }
+        if c2 == '@' || c2 == '$' {
+            let q: Query = p.parse_query()?
+            return Expr.Not { inner: Expr.Exists { q: q } }
+        }
+        if is_lower(c2) && !(p.at_keyword("true") || p.at_keyword("false") || p.at_keyword("null")) {
+            let fc: FuncCall = p.parse_func_call()?
+            if !is_logical_func(fc) { fail PathError { at: p.at } }
+            return Expr.Not { inner: Expr.FuncTest { fc: fc } }
+        }
+        fail PathError { at: p.at }
+    }
+    if c == '(' {
+        p.at += 1
+        p.skip_ws()
+        let inner: Expr = p.parse_or()?
+        p.skip_ws()
+        if p.peek() != ')' { fail PathError { at: p.at } }
+        p.at += 1
+        return inner
+    }
+    let is_kw: bool = p.at_keyword("true") || p.at_keyword("false") || p.at_keyword("null")
+    if (c == '@' || c == '$') {
+        let q: Query = p.parse_query()?
+        let save: u64 = p.at
+        p.skip_ws()
+        let op: Option<CmpOp> = p.try_cmp_op()
+        if op is .Some(o) {
+            if !query_is_singular_strict(q) { fail PathError { at: save } }
+            p.skip_ws()
+            let rhs: Comparable = p.parse_comparable()?
+            let lhs: Comparable = Comparable.Singular { q: q }
+            return Expr.Compare { op: o, lhs: lhs, rhs: rhs }
+        }
+        p.at = save
+        return Expr.Exists { q: q }
+    }
+    if is_lower(c) && !is_kw {
+        let fc: FuncCall = p.parse_func_call()?
+        if is_logical_func(fc) { return Expr.FuncTest { fc: fc } }
+        p.skip_ws()
+        let op: Option<CmpOp> = p.try_cmp_op()
+        let .Some(o) = op else { fail PathError { at: p.at } }
+        p.skip_ws()
+        let rhs: Comparable = p.parse_comparable()?
+        let lhs: Comparable = Comparable.Func { fc: fc }
+        return Expr.Compare { op: o, lhs: lhs, rhs: rhs }
+    }
+    let lhs: Comparable = p.parse_comparable()?
+    p.skip_ws()
+    let op: Option<CmpOp> = p.try_cmp_op()
+    let .Some(o) = op else { fail PathError { at: p.at } }
+    p.skip_ws()
+    let rhs: Comparable = p.parse_comparable()?
+    Expr.Compare { op: o, lhs: lhs, rhs: rhs }
+}
+
+priv fn Parser.parse_comparable(mut p: Parser) -> Comparable fails { PathError } {
+    let c: u8 = p.peek()
+    if c == '@' || c == '$' {
+        let q: Query = p.parse_query()?
+        if !query_is_singular_strict(q) { fail PathError { at: p.at } }
+        return Comparable.Singular { q: q }
+    }
+    let is_kw: bool = p.at_keyword("true") || p.at_keyword("false") || p.at_keyword("null")
+    if c == '\'' || c == '"' || c == '-' || is_digit(c) || is_kw {
+        let lit: Lit = p.parse_literal()?
+        return Comparable.Lit { lit: lit }
+    }
+    if is_lower(c) {
+        let fc: FuncCall = p.parse_func_call()?
+        if !is_value_func(fc) { fail PathError { at: p.at } }
+        return Comparable.Func { fc: fc }
+    }
+    fail PathError { at: p.at }
+}
+
+priv fn Parser.parse_func_call(mut p: Parser) -> FuncCall fails { PathError } {
+    let start: u64 = p.at
+    if p.eof() || !is_lower(p.peek()) { fail PathError { at: p.at } }
+    while p.at < p.src.len && (is_lower(p.src.byte(p.at)) || is_digit(p.src.byte(p.at)) || p.src.byte(p.at) == '_') {
+        p.at += 1
+    }
+    let name: str = p.src[start..p.at]
+    if p.peek() != '(' { fail PathError { at: p.at } }
+    p.at += 1
+    p.skip_ws()
+    if name == "length" {
+        let a: FuncArg = p.parse_value_arg()?
+        p.skip_ws()
+        if p.peek() != ')' { fail PathError { at: p.at } }
+        p.at += 1
+        return FuncCall.Length { a: a }
+    }
+    if name == "count" {
+        let a: FuncArg = p.parse_nodes_arg()?
+        p.skip_ws()
+        if p.peek() != ')' { fail PathError { at: p.at } }
+        p.at += 1
+        return FuncCall.Count { a: a }
+    }
+    if name == "value" {
+        let a: FuncArg = p.parse_nodes_arg()?
+        p.skip_ws()
+        if p.peek() != ')' { fail PathError { at: p.at } }
+        p.at += 1
+        return FuncCall.Value { a: a }
+    }
+    if name == "match" {
+        let a: FuncArg = p.parse_value_arg()?
+        p.skip_ws()
+        if p.peek() != ',' { fail PathError { at: p.at } }
+        p.at += 1
+        p.skip_ws()
+        let b: FuncArg = p.parse_value_arg()?
+        p.skip_ws()
+        if p.peek() != ')' { fail PathError { at: p.at } }
+        p.at += 1
+        return FuncCall.Match { a: a, b: b }
+    }
+    if name == "search" {
+        let a: FuncArg = p.parse_value_arg()?
+        p.skip_ws()
+        if p.peek() != ',' { fail PathError { at: p.at } }
+        p.at += 1
+        p.skip_ws()
+        let b: FuncArg = p.parse_value_arg()?
+        p.skip_ws()
+        if p.peek() != ')' { fail PathError { at: p.at } }
+        p.at += 1
+        return FuncCall.Search { a: a, b: b }
+    }
+    fail PathError { at: start }
+}
+
+priv fn Parser.parse_value_arg(mut p: Parser) -> FuncArg fails { PathError } {
+    let c: u8 = p.peek()
+    if c == '@' || c == '$' {
+        let q: Query = p.parse_query()?
+        if !query_is_singular_strict(q) { fail PathError { at: p.at } }
+        return FuncArg.Query { q: q }
+    }
+    let is_kw: bool = p.at_keyword("true") || p.at_keyword("false") || p.at_keyword("null")
+    if c == '\'' || c == '"' || c == '-' || is_digit(c) || is_kw {
+        let lit: Lit = p.parse_literal()?
+        return FuncArg.Lit { lit: lit }
+    }
+    if is_lower(c) {
+        let fc: FuncCall = p.parse_func_call()?
+        if !is_value_func(fc) { fail PathError { at: p.at } }
+        return FuncArg.Func { fc: fc }
+    }
+    fail PathError { at: p.at }
+}
+
+priv fn Parser.parse_nodes_arg(mut p: Parser) -> FuncArg fails { PathError } {
+    let c: u8 = p.peek()
+    if c == '@' || c == '$' {
+        let q: Query = p.parse_query()?
+        return FuncArg.Query { q: q }
+    }
+    if is_lower(c) {
+        let fc: FuncCall = p.parse_func_call()?
+        // No registered RFC 9535 function returns NodesType.
+        let _ = fc
+        fail PathError { at: p.at }
+    }
+    fail PathError { at: p.at }
+}
+
+pub fn parse_path(move text: str) -> Query fails { PathError } {
+    let p: Parser = Parser { src: text, at: 0u64 }
+    if p.peek() != '$' { fail PathError { at: 0u64 } }
+    let q: Query = p.parse_query()?
+    if p.at != p.src.len { fail PathError { at: p.at } }
+    q
+}
+
+// ---------------------------------------------------------------------------
+// JSON arena: owned zero-copy parser. Strings and numbers are (offset, len)
+// slices of src; only strings containing escapes are decoded into `texts`.
+// ---------------------------------------------------------------------------
+
+priv const JK_NULL: u8 = 0u8
+priv const JK_FALSE: u8 = 1u8
+priv const JK_TRUE: u8 = 2u8
+priv const JK_NUM: u8 = 3u8
+priv const JK_STR: u8 = 4u8
+priv const JK_ARR: u8 = 5u8
+priv const JK_OBJ: u8 = 6u8
+priv const NO_TID: u64 = 0xFFFF_FFFF_FFFF_FFFFu64
+
+/// Scalar: off/count = src slice (numbers raw token; strings including quotes), num = number value.
+/// koff = decoded-text id for escaped strings, NO_TID otherwise.
+/// Array: off = kids start, count = element count.
+/// Object: off = kids start, koff = keys start, count = member count.
+@derive(Copy)
+priv struct JNode {
+    kind: u8,
+    off: u64,
+    count: u64,
+    koff: u64,
+    num: f64,
+}
+
+@derive(Copy)
+priv struct JKey {
+    off: u64,
+    len: u64,
+    tid: u64,
+}
+
+priv struct JDoc {
+    src: str,
+    nodes: Vec<JNode>,
+    kids: Vec<u64>,
+    keys: Vec<JKey>,
+    texts: Vec<str>,
+    root: u64,
+}
+
+priv struct JParser {
+    src: str,
+    at: u64,
+    nodes: Vec<JNode>,
+    kids: Vec<u64>,
+    keys: Vec<JKey>,
+    texts: Vec<str>,
+    kid_stack: Vec<u64>,
+    key_stack: Vec<JKey>,
+}
+
+@inline
+priv fn JParser.peek(p: JParser) -> u8 {
+    if p.at < p.src.len { p.src.byte(p.at) } else { 0u8 }
+}
+
+@inline
+priv fn JParser.skip_ws(mut p: JParser) {
+    while p.at < p.src.len && is_ws(p.src.byte(p.at)) { p.at += 1 }
+}
+
+priv fn JParser.read_jhex4(mut p: JParser) -> u32 fails { PathError } {
+    if p.at + 4u64 > p.src.len { fail PathError { at: p.at } }
+    let v: u32 = 0u32
+    for i in 0..4u64 {
+        let d: Option<u32> = hex_val(p.src.byte(p.at + i))
+        let .Some(h) = d else { fail PathError { at: p.at + i } }
+        v = (v << 4u32) | h
+    }
+    p.at += 4u64
+    v
+}
+
+@inline
+priv fn JParser.push_node(mut p: JParser, kind: u8, off: u64, count: u64, koff: u64, num: f64) -> u64 {
+    let id: u64 = p.nodes.len()
+    p.nodes.push(JNode { kind: kind, off: off, count: count, koff: koff, num: num })
+    id
+}
+
+/// Scans one JSON string. Fast path: no escapes, return the raw quoted slice.
+/// Slow path: decode escapes into a UTF-8 buffer and intern it in `texts`.
+priv fn JParser.parse_jstring(mut p: JParser) -> (u64, u64, u64) fails { PathError } {
+    if p.peek() != '"' { fail PathError { at: p.at } }
+    let start: u64 = p.at
+    p.at += 1
+    while p.at < p.src.len {
+        let c: u8 = p.src.byte(p.at)
+        if c == '"' {
+            p.at += 1
+            return (start, p.at - start, NO_TID)
+        }
+        if c == '\\' { return p.parse_jstring_slow(start)? }
+        if c < 0x20u8 { fail PathError { at: p.at } }
+        p.at += 1
+    }
+    fail PathError { at: p.at }
+}
+
+priv fn JParser.parse_jstring_slow(mut p: JParser, start: u64) -> (u64, u64, u64) fails { PathError } {
+    // p.at is at the first backslash; start is the opening quote.
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    // Re-scan from start+1 to keep the decoder simple; escaped strings are rare.
+    p.at = start + 1u64
+    while p.at < p.src.len {
+        let c: u8 = p.src.byte(p.at)
+        if c == '"' {
+            p.at += 1
+            let s: str = out.to_str() ?? ""
+            let tid: u64 = p.texts.len()
+            p.texts.push(move s)
+            return (start, p.at - start, tid)
+        }
+        if c < 0x20u8 { fail PathError { at: p.at } }
+        if c == '\\' {
+            p.at += 1
+            if p.at >= p.src.len { fail PathError { at: p.at } }
+            let e: u8 = p.src.byte(p.at)
+            p.at += 1
+            if e == '\\' { out.push_byte('\\') }
+            else if e == '/' { out.push_byte('/') }
+            else if e == 'b' { out.push_byte(8u8) }
+            else if e == 'f' { out.push_byte(12u8) }
+            else if e == 'n' { out.push_byte(10u8) }
+            else if e == 'r' { out.push_byte(13u8) }
+            else if e == 't' { out.push_byte(9u8) }
+            else if e == '"' { out.push_byte('"') }
+            else if e == 'u' {
+                let h1: u32 = p.read_jhex4()?
+                if h1 >= 0xD800u32 && h1 <= 0xDBFFu32 {
+                    if p.at + 1u64 >= p.src.len || p.src.byte(p.at) != '\\' || p.src.byte(p.at + 1u64) != 'u' {
+                        fail PathError { at: p.at }
+                    }
+                    p.at += 2u64
+                    let h2: u32 = p.read_jhex4()?
+                    if h2 < 0xDC00u32 || h2 > 0xDFFFu32 { fail PathError { at: p.at } }
+                    let cp: u32 = 0x10000u32 + ((h1 - 0xD800u32) << 10u32) + (h2 - 0xDC00u32)
+                    push_scalar(mut out, cp)
+                } else if h1 >= 0xDC00u32 && h1 <= 0xDFFFu32 {
+                    fail PathError { at: p.at }
+                } else {
+                    push_scalar(mut out, h1)
+                }
+            }
+            else { fail PathError { at: p.at } }
+        } else {
+            out.push_byte(c)
+            p.at += 1
+        }
+    }
+    fail PathError { at: p.at }
+}
+
+priv fn JParser.parse_jnumber(mut p: JParser) -> u64 fails { PathError } {
+    let start: u64 = p.at
+    let neg: bool = if p.peek() == '-' { p.at += 1; true } else { false }
+    if p.at >= p.src.len || !is_digit(p.src.byte(p.at)) { fail PathError { at: p.at } }
+    let int_val: u64 = 0u64
+    let too_big: bool = false
+    if p.src.byte(p.at) == '0' {
+        p.at += 1
+    } else {
+        while p.at < p.src.len && is_digit(p.src.byte(p.at)) {
+            if !too_big {
+                int_val = int_val * 10u64 + (p.src.byte(p.at) - '0').to_u64()
+                if int_val > 9007199254740991u64 { too_big = true }
+            }
+            p.at += 1
+        }
+    }
+    let is_float: bool = false
+    if p.at < p.src.len && p.src.byte(p.at) == '.' {
+        is_float = true
+        p.at += 1
+        if p.at >= p.src.len || !is_digit(p.src.byte(p.at)) { fail PathError { at: p.at } }
+        while p.at < p.src.len && is_digit(p.src.byte(p.at)) { p.at += 1 }
+    }
+    if p.at < p.src.len && (p.src.byte(p.at) == 'e' || p.src.byte(p.at) == 'E') {
+        is_float = true
+        p.at += 1
+        if p.at < p.src.len && (p.src.byte(p.at) == '+' || p.src.byte(p.at) == '-') { p.at += 1 }
+        if p.at >= p.src.len || !is_digit(p.src.byte(p.at)) { fail PathError { at: p.at } }
+        while p.at < p.src.len && is_digit(p.src.byte(p.at)) { p.at += 1 }
+    }
+    let val: f64 = if is_float || too_big {
+        let text: str = p.src[start..p.at]
+        std.num.parse_f64(text) ?? 0.0
+    } else {
+        let iv: f64 = int_val.to_f64()
+        if neg { -iv } else { iv }
+    }
+    p.push_node(JK_NUM, start, p.at - start, NO_TID, val)
+}
+
+priv fn JParser.parse_jarray(mut p: JParser, depth: u64) -> u64 fails { PathError } {
+    p.at += 1
+    p.skip_ws()
+    let base: u64 = p.kid_stack.len()
+    if p.peek() == ']' {
+        p.at += 1
+        return p.push_node(JK_ARR, p.kids.len(), 0u64, 0u64, 0.0)
+    }
+    loop {
+        let vid: u64 = p.parse_value(depth + 1u64)?
+        p.kid_stack.push(move vid)
+        p.skip_ws()
+        let c: u8 = p.peek()
+        if c == ',' { p.at += 1; p.skip_ws() }
+        else if c == ']' { p.at += 1; break }
+        else { fail PathError { at: p.at } }
+    }
+    let off: u64 = p.kids.len()
+    let end: u64 = p.kid_stack.len()
+    let i: u64 = base
+    while i < end {
+        let x: u64 = p.kid_stack[i]
+        p.kids.push(x)
+        i += 1
+    }
+    let cnt: u64 = end - base
+    p.kid_stack.truncate(base)
+    p.push_node(JK_ARR, off, cnt, 0u64, 0.0)
+}
+
+priv fn JParser.parse_jobject(mut p: JParser, depth: u64) -> u64 fails { PathError } {
+    p.at += 1
+    p.skip_ws()
+    let base: u64 = p.kid_stack.len()
+    let kbase: u64 = p.key_stack.len()
+    if p.peek() == '}' {
+        p.at += 1
+        return p.push_node(JK_OBJ, p.kids.len(), 0u64, p.keys.len(), 0.0)
+    }
+    loop {
+        p.skip_ws()
+        let (koff, klen, ktid) = p.parse_jstring()?
+        p.skip_ws()
+        if p.peek() != ':' { fail PathError { at: p.at } }
+        p.at += 1
+        let vid: u64 = p.parse_value(depth + 1u64)?
+        p.kid_stack.push(move vid)
+        p.key_stack.push(JKey { off: koff, len: klen, tid: ktid })
+        p.skip_ws()
+        let c: u8 = p.peek()
+        if c == ',' { p.at += 1 }
+        else if c == '}' { p.at += 1; break }
+        else { fail PathError { at: p.at } }
+    }
+    let off: u64 = p.kids.len()
+    let end: u64 = p.kid_stack.len()
+    let i: u64 = base
+    while i < end {
+        let x: u64 = p.kid_stack[i]
+        p.kids.push(x)
+        i += 1
+    }
+    let cnt: u64 = end - base
+    let koff: u64 = p.keys.len()
+    let kend: u64 = p.key_stack.len()
+    let j: u64 = kbase
+    while j < kend {
+        let k: JKey = p.key_stack[j]
+        p.keys.push(k)
+        j += 1
+    }
+    p.kid_stack.truncate(base)
+    p.key_stack.truncate(kbase)
+    p.push_node(JK_OBJ, off, cnt, koff, 0.0)
+}
+
+priv fn JParser.parse_value(mut p: JParser, depth: u64) -> u64 fails { PathError } {
+    p.skip_ws()
+    if depth > 256u64 { fail PathError { at: p.at } }
+    if p.at >= p.src.len { fail PathError { at: p.at } }
+    let c: u8 = p.src.byte(p.at)
+    if c == '"' {
+        let (off, len, tid) = p.parse_jstring()?
+        return p.push_node(JK_STR, off, len, tid, 0.0)
+    }
+    if c == '[' { return p.parse_jarray(depth)? }
+    if c == '{' { return p.parse_jobject(depth)? }
+    if c == 't' {
+        if p.at + 4u64 <= p.src.len && p.src[p.at..p.at + 4u64] == "true" {
+            p.at += 4u64
+            return p.push_node(JK_TRUE, 0u64, 0u64, 0u64, 0.0)
+        }
+        fail PathError { at: p.at }
+    }
+    if c == 'f' {
+        if p.at + 5u64 <= p.src.len && p.src[p.at..p.at + 5u64] == "false" {
+            p.at += 5u64
+            return p.push_node(JK_FALSE, 0u64, 0u64, 0u64, 0.0)
+        }
+        fail PathError { at: p.at }
+    }
+    if c == 'n' {
+        if p.at + 4u64 <= p.src.len && p.src[p.at..p.at + 4u64] == "null" {
+            p.at += 4u64
+            return p.push_node(JK_NULL, 0u64, 0u64, 0u64, 0.0)
+        }
+        fail PathError { at: p.at }
+    }
+    if c == '-' || is_digit(c) { return p.parse_jnumber()? }
+    fail PathError { at: p.at }
+}
+
+priv fn parse_json(move text: str) -> JDoc fails { PathError } {
+    let src_len: u64 = text.len
+    let p: JParser = JParser {
+        src: text,
+        at: 0u64,
+        nodes: Vec.with_capacity<JNode>(src_len / 10u64 + 1024u64),
+        kids: Vec.with_capacity<u64>(src_len / 12u64 + 1024u64),
+        keys: Vec.with_capacity<JKey>(src_len / 48u64 + 1024u64),
+        texts: Vec.new<str>(),
+        kid_stack: Vec.with_capacity<u64>(64u64),
+        key_stack: Vec.with_capacity<JKey>(32u64),
+    }
+    let root: u64 = p.parse_value(0u64)?
+    p.skip_ws()
+    if p.at != p.src.len { fail PathError { at: p.at } }
+    JDoc { src: move p.src, nodes: move p.nodes, kids: move p.kids, keys: move p.keys, texts: move p.texts, root: root }
+}
+
+// ---------------------------------------------------------------------------
+// Arena scalar access helpers
+// ---------------------------------------------------------------------------
+
+priv fn jtext(doc: JDoc, tid: u64) -> str {
+    doc.texts.get_cloned(tid) ?? ""
+}
+
+priv fn key_text(doc: JDoc, k: JKey) -> str {
+    if k.tid == NO_TID {
+        doc.src[k.off + 1u64..k.off + k.len - 1u64].clone()
+    } else {
+        doc.texts.get_cloned(k.tid) ?? ""
+    }
+}
+
+@inline
+priv fn key_eq(doc: JDoc, k: JKey, want: str) -> bool {
+    let wb: [u8] = want
+    let srcb: [u8] = doc.src
+    if k.tid == NO_TID {
+        let n: u64 = k.len - 2u64
+        if n != wb.len { return false }
+        let kb: [u8] = srcb[k.off + 1u64..k.off + k.len - 1u64]
+        std.bytes.eq(kb, wb)
+    } else {
+        if doc.texts.get_view(k.tid) is .Some(s) { std.bytes.eq(s, wb) } else { false }
+    }
+}
+
+priv fn node_str_eq(doc: JDoc, n: JNode, want: str) -> bool {
+    if n.koff == NO_TID {
+        let s: str = doc.src[n.off + 1u64..n.off + n.count - 1u64]
+        s == want
+    } else {
+        if doc.texts.get_view(n.koff) is .Some(s) { s == want } else { false }
+    }
+}
+
+priv fn node_str_cmp(doc: JDoc, n: JNode, want: str) -> Ordering {
+    if n.koff == NO_TID {
+        std.text.cmp(doc.src[n.off + 1u64..n.off + n.count - 1u64], want)
+    } else {
+        if doc.texts.get_view(n.koff) is .Some(s) { std.text.cmp(s, want) } else { Ordering.Equal }
+    }
+}
+
+priv fn node_str_owned(doc: JDoc, n: JNode) -> str {
+    if n.koff == NO_TID {
+        doc.src[n.off + 1u64..n.off + n.count - 1u64].clone()
+    } else {
+        doc.texts.get_cloned(n.koff) ?? ""
+    }
+}
+
+priv fn node_str_count(doc: JDoc, n: JNode) -> u64 {
+    if n.koff == NO_TID {
+        scalar_count_str(doc.src[n.off + 1u64..n.off + n.count - 1u64])
+    } else {
+        if doc.texts.get_view(n.koff) is .Some(s) { scalar_count_str(s) } else { 0u64 }
+    }
+}
+
+priv fn scalar_count_str(s: str) -> u64 {
+    let n: u64 = 0u64
+    for i in 0..s.len {
+        if (s.byte(i) & 0xC0u8) != 0x80u8 { n += 1 }
+    }
+    n
+}
+
+// ---------------------------------------------------------------------------
+// Evaluator over the arena
+// ---------------------------------------------------------------------------
+
+priv enum PathPart {
+    Key { key: str },
+    Index { idx: u64 },
+}
+
+priv struct Ref {
+    id: u64,
+    path: Vec<PathPart>,
+}
+
+priv fn ref_index(parent: Ref, id: u64, idx: u64, want_paths: bool) -> Ref {
+    if want_paths {
+        let p: Vec<PathPart> = parent.path.clone()
+        p.push(PathPart.Index { idx: idx })
+        Ref { id: id, path: move p }
+    } else {
+        Ref { id: id, path: Vec.new<PathPart>() }
+    }
+}
+
+priv fn ref_key(parent: Ref, id: u64, key: str, want_paths: bool) -> Ref {
+    if want_paths {
+        let p: Vec<PathPart> = parent.path.clone()
+        p.push(PathPart.Key { key: key.clone() })
+        Ref { id: id, path: move p }
+    } else {
+        Ref { id: id, path: Vec.new<PathPart>() }
+    }
+}
+
+priv fn desc_name_fast(doc: JDoc, id: u64, key: str, mut out: Vec<Ref>) {
+    let n: JNode = doc.nodes[id]
+    if n.kind == JK_OBJ {
+        let i: u64 = 0u64
+        while i < n.count {
+            let cid: u64 = doc.kids[n.off + i]
+            if key_eq(doc, doc.keys[n.koff + i], key) {
+                out.push(Ref { id: cid, path: Vec.new<PathPart>() })
+            }
+            let ck: u8 = doc.nodes[cid].kind
+            if ck == JK_OBJ || ck == JK_ARR {
+                desc_name_fast(doc, cid, key, mut out)
+            }
+            i += 1u64
+        }
+    } else if n.kind == JK_ARR {
+        let i: u64 = 0u64
+        while i < n.count {
+            let cid: u64 = doc.kids[n.off + i]
+            let ck: u8 = doc.nodes[cid].kind
+            if ck == JK_OBJ || ck == JK_ARR {
+                desc_name_fast(doc, cid, key, mut out)
+            }
+            i += 1u64
+        }
+    }
+}
+
+priv fn query_is_simple(q: Query) -> bool {
+    for seg in q.segs {
+        if seg.desc || seg.sels.len() != 1 { return false }
+        if seg.sels.get_view(0) is .Some(sel) {
+            if !(sel is .Name | .Index) { return false }
+        } else { return false }
+    }
+    true
+}
+
+priv fn singular_id(doc: JDoc, start_id: u64, q: Query) -> Option<u64> {
+    let cur: u64 = if q.base { doc.root } else { start_id }
+    for seg in q.segs {
+        if seg.desc || seg.sels.len() != 1 { return .None }
+        let .Some(sel) = seg.sels.get_view(0) else { return .None }
+        match sel {
+            .Name { key } => {
+                let n: JNode = doc.nodes[cur]
+                if n.kind != JK_OBJ { return .None }
+                let found: Option<u64> = .None
+                for i in 0..n.count {
+                    if key_eq(doc, doc.keys[n.koff + i], key) {
+                        found = .Some(doc.kids[n.off + i])
+                    }
+                }
+                let .Some(v) = found else { return .None }
+                cur = v
+            },
+            .Index { idx } => {
+                let n: JNode = doc.nodes[cur]
+                if n.kind != JK_ARR { return .None }
+                let len: u64 = n.count
+                if idx >= 0i64 {
+                    let u: u64 = idx.to_u64()
+                    if u >= len { return .None }
+                    cur = doc.kids[n.off + u]
+                } else {
+                    let neg: u64 = (-idx).to_u64()
+                    if neg > len { return .None }
+                    cur = doc.kids[n.off + len - neg]
+                }
+            },
+            .Wildcard | .Slice { .. } | .Filter { .. } => return .None,
+        }
+    }
+    .Some(cur)
+}
+
+priv fn comparable_is_lit(c: Comparable) -> bool {
+    c is .Lit
+}
+
+priv fn comparable_empty_on_scalar(c: Comparable) -> bool {
+    match c {
+        .Singular { q } => !q.base && q.segs.len() > 0,
+        .Lit { .. } | .Func { .. } => false,
+    }
+}
+
+/// True when `e` is guaranteed false for a scalar current node (no children),
+/// so filter loops can skip evaluating scalar children entirely.
+priv fn expr_scalar_false(e: Expr) -> bool {
+    match e {
+        .Compare { op, lhs, rhs } => {
+            if op is .Ne { return false }
+            if comparable_is_lit(lhs) { comparable_empty_on_scalar(rhs) }
+            else if comparable_empty_on_scalar(lhs) { comparable_is_lit(rhs) }
+            else { false }
+        },
+        .And { lhs, rhs } => expr_scalar_false(lhs) && expr_scalar_false(rhs),
+        .Or { lhs, rhs } => expr_scalar_false(lhs) && expr_scalar_false(rhs),
+        .Exists { q } => !q.base && q.segs.len() > 0,
+        .Not { .. } | .FuncTest { .. } => false,
+    }
+}
+
+priv fn desc_filter_fast(doc: JDoc, id: u64, expr: Expr, sf: bool, mut out: Vec<Ref>) {
+    let n: JNode = doc.nodes[id]
+    if n.kind == JK_ARR {
+        let i: u64 = 0u64
+        while i < n.count {
+            let cid: u64 = doc.kids[n.off + i]
+            let ck: u8 = doc.nodes[cid].kind
+            if (!sf || ck >= JK_ARR) && eval_expr(expr, doc, cid) {
+                out.push(Ref { id: cid, path: Vec.new<PathPart>() })
+            }
+            i += 1u64
+        }
+        i = 0u64
+        while i < n.count {
+            let cid: u64 = doc.kids[n.off + i]
+            let ck: u8 = doc.nodes[cid].kind
+            if ck == JK_OBJ || ck == JK_ARR {
+                desc_filter_fast(doc, cid, expr, sf, mut out)
+            }
+            i += 1u64
+        }
+    } else if n.kind == JK_OBJ {
+        let i: u64 = 0u64
+        while i < n.count {
+            let cid: u64 = doc.kids[n.off + i]
+            let ck: u8 = doc.nodes[cid].kind
+            if (!sf || ck >= JK_ARR) && eval_expr(expr, doc, cid) {
+                out.push(Ref { id: cid, path: Vec.new<PathPart>() })
+            }
+            i += 1u64
+        }
+        i = 0u64
+        while i < n.count {
+            let cid: u64 = doc.kids[n.off + i]
+            let ck: u8 = doc.nodes[cid].kind
+            if ck == JK_OBJ || ck == JK_ARR {
+                desc_filter_fast(doc, cid, expr, sf, mut out)
+            }
+            i += 1u64
+        }
+    }
+}
+
+priv fn eval_query(q: Query, doc: JDoc, start_id: u64, want_paths: bool) -> Vec<Ref> {
+    let cur: Vec<Ref> = []
+    cur.push(Ref { id: if q.base { doc.root } else { start_id }, path: Vec.new<PathPart>() })
+    for seg in q.segs {
+        let next: Vec<Ref> = []
+        if seg.desc && !want_paths && seg.sels.len() == 1 {
+            if seg.sels.get_view(0) is .Some(sel0) {
+                if sel0 is .Name { key } {
+                    for item in cur {
+                        desc_name_fast(doc, item.id, key, mut next)
+                    }
+                    cur = move next
+                    continue
+                }
+                if sel0 is .Filter { expr } {
+                    let sf: bool = expr_scalar_false(expr)
+                    for item in cur {
+                        desc_filter_fast(doc, item.id, expr, sf, mut next)
+                    }
+                    cur = move next
+                    continue
+                }
+            }
+        }
+        for item in cur {
+            if seg.desc {
+                apply_descendant(seg, doc, item, want_paths, mut next)
+            } else {
+                apply_child(seg.sels, doc, item, want_paths, mut next)
+            }
+        }
+        cur = move next
+    }
+    move cur
+}
+
+priv fn apply_child(sels: Vec<QSel>, doc: JDoc, parent: Ref, want_paths: bool, mut out: Vec<Ref>) {
+    for sel in sels {
+        apply_selector(sel, doc, parent, want_paths, mut out)
+    }
+}
+
+priv fn apply_descendant(seg: QuerySeg, doc: JDoc, item: Ref, want_paths: bool, mut out: Vec<Ref>) {
+    apply_child(seg.sels, doc, item, want_paths, mut out)
+    let n: JNode = doc.nodes[item.id]
+    if n.kind == JK_ARR {
+        let i: u64 = 0u64
+        while i < n.count {
+            let cid: u64 = doc.kids[n.off + i]
+            let ch: Ref = ref_index(item, cid, i, want_paths)
+            apply_descendant(seg, doc, ch, want_paths, mut out)
+            i += 1
+        }
+    } else if n.kind == JK_OBJ {
+        let i: u64 = 0u64
+        while i < n.count {
+            let cid: u64 = doc.kids[n.off + i]
+            let key: str = if want_paths { key_text(doc, doc.keys[n.koff + i]) } else { "" }
+            let ch: Ref = ref_key(item, cid, key, want_paths)
+            apply_descendant(seg, doc, ch, want_paths, mut out)
+            i += 1
+        }
+    }
+}
+
+priv fn emit_children(doc: JDoc, parent: Ref, want_paths: bool, mut out: Vec<Ref>) {
+    let n: JNode = doc.nodes[parent.id]
+    if n.kind == JK_ARR {
+        let i: u64 = 0u64
+        while i < n.count {
+            let cid: u64 = doc.kids[n.off + i]
+            out.push(ref_index(parent, cid, i, want_paths))
+            i += 1
+        }
+    } else if n.kind == JK_OBJ {
+        let i: u64 = 0u64
+        while i < n.count {
+            let cid: u64 = doc.kids[n.off + i]
+            let key: str = if want_paths { key_text(doc, doc.keys[n.koff + i]) } else { "" }
+            out.push(ref_key(parent, cid, key, want_paths))
+            i += 1
+        }
+    }
+}
+
+priv fn select_index(doc: JDoc, parent: Ref, idx: i64, want_paths: bool, mut out: Vec<Ref>) {
+    let n: JNode = doc.nodes[parent.id]
+    if n.kind != JK_ARR { return }
+    let len: u64 = n.count
+    if idx >= 0i64 {
+        let u: u64 = idx.to_u64()
+        if u < len {
+            let cid: u64 = doc.kids[n.off + u]
+            out.push(ref_index(parent, cid, u, want_paths))
+        }
+    } else {
+        let neg: u64 = (-idx).to_u64()
+        if neg <= len {
+            let actual: u64 = len - neg
+            let cid: u64 = doc.kids[n.off + actual]
+            out.push(ref_index(parent, cid, actual, want_paths))
+        }
+    }
+}
+
+priv fn select_slice(doc: JDoc, parent: Ref, start: Option<i64>, end: Option<i64>, step: Option<i64>, want_paths: bool, mut out: Vec<Ref>) {
+    let n: JNode = doc.nodes[parent.id]
+    if n.kind != JK_ARR { return }
+    let len: i64 = n.count.to_i64()
+    let st: i64 = step ?? 1i64
+    if st == 0i64 { return }
+    if st > 0i64 {
+        let s_def: i64 = 0i64
+        let e_def: i64 = len
+        let s_raw: i64 = match start { .Some(v) => v, .None => s_def }
+        let e_raw: i64 = match end { .Some(v) => v, .None => e_def }
+        let ns: i64 = if s_raw >= 0i64 { s_raw } else { len + s_raw }
+        let ne: i64 = if e_raw >= 0i64 { e_raw } else { len + e_raw }
+        let lo: i64 = std.num.clamp(ns, 0i64, len)
+        let hi: i64 = std.num.clamp(ne, 0i64, len)
+        let i: i64 = lo
+        while i < hi {
+            let ui: u64 = i.to_u64()
+            let cid: u64 = doc.kids[n.off + ui]
+            out.push(ref_index(parent, cid, ui, want_paths))
+            i += st
+        }
+    } else {
+        let s_def: i64 = len - 1i64
+        let e_def: i64 = -len - 1i64
+        let s_raw: i64 = match start { .Some(v) => v, .None => s_def }
+        let e_raw: i64 = match end { .Some(v) => v, .None => e_def }
+        let ns: i64 = if s_raw >= 0i64 { s_raw } else { len + s_raw }
+        let ne: i64 = if e_raw >= 0i64 { e_raw } else { len + e_raw }
+        let up: i64 = std.num.clamp(ns, -1i64, len - 1i64)
+        let lo: i64 = std.num.clamp(ne, -1i64, len - 1i64)
+        let i: i64 = up
+        while i > lo {
+            let ui: u64 = i.to_u64()
+            let cid: u64 = doc.kids[n.off + ui]
+            out.push(ref_index(parent, cid, ui, want_paths))
+            i += st
+        }
+    }
+}
+
+priv fn select_filter(expr: Expr, doc: JDoc, parent: Ref, want_paths: bool, mut out: Vec<Ref>) {
+    let n: JNode = doc.nodes[parent.id]
+    let sf: bool = expr_scalar_false(expr)
+    if n.kind == JK_ARR {
+        let i: u64 = 0u64
+        while i < n.count {
+            let cid: u64 = doc.kids[n.off + i]
+            let ck: u8 = doc.nodes[cid].kind
+            if (!sf || ck >= JK_ARR) && eval_expr(expr, doc, cid) {
+                out.push(ref_index(parent, cid, i, want_paths))
+            }
+            i += 1
+        }
+    } else if n.kind == JK_OBJ {
+        let i: u64 = 0u64
+        while i < n.count {
+            let cid: u64 = doc.kids[n.off + i]
+            let ck: u8 = doc.nodes[cid].kind
+            if (!sf || ck >= JK_ARR) && eval_expr(expr, doc, cid) {
+                let key: str = if want_paths { key_text(doc, doc.keys[n.koff + i]) } else { "" }
+                out.push(ref_key(parent, cid, key, want_paths))
+            }
+            i += 1
+        }
+    }
+}
+
+priv fn apply_selector(sel: QSel, doc: JDoc, parent: Ref, want_paths: bool, mut out: Vec<Ref>) {
+    match sel {
+        .Name { key } => {
+            let n: JNode = doc.nodes[parent.id]
+            if n.kind == JK_OBJ {
+                let found: u64 = 0u64
+                let ok: bool = false
+                for i in 0..n.count {
+                    if key_eq(doc, doc.keys[n.koff + i], key) {
+                        found = doc.kids[n.off + i]
+                        ok = true
+                    }
+                }
+                if ok { out.push(ref_key(parent, found, key, want_paths)) }
+            }
+        },
+        .Wildcard => emit_children(doc, parent, want_paths, mut out),
+        .Index { idx } => select_index(doc, parent, idx, want_paths, mut out),
+        .Slice { start, end, step } => select_slice(doc, parent, start, end, step, want_paths, mut out),
+        .Filter { expr } => select_filter(expr, doc, parent, want_paths, mut out),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Filter expressions
+// ---------------------------------------------------------------------------
+
+priv enum QVal {
+    Nothing,
+    Lit { lit: Lit },
+    Node { id: u64 },
+}
+
+priv fn eval_expr(expr: Expr, doc: JDoc, cur_id: u64) -> bool {
+    match expr {
+        .Or { lhs, rhs } => eval_expr(lhs, doc, cur_id) || eval_expr(rhs, doc, cur_id),
+        .And { lhs, rhs } => eval_expr(lhs, doc, cur_id) && eval_expr(rhs, doc, cur_id),
+        .Not { inner } => !eval_expr(inner, doc, cur_id),
+        .Exists { q } => {
+            if query_is_simple(q) {
+                singular_id(doc, cur_id, q).is_some()
+            } else {
+                eval_query(q, doc, cur_id, false).len() > 0
+            }
+        },
+        .FuncTest { fc } => eval_logical_func(fc, doc, cur_id),
+        .Compare { op, lhs, rhs } => {
+            let a: QVal = eval_comparable(lhs, doc, cur_id)
+            let b: QVal = eval_comparable(rhs, doc, cur_id)
+            compare_vals(doc, op, a, b)
+        },
+    }
+}
+
+priv fn query_ids(q: Query, doc: JDoc, cur_id: u64) -> Vec<u64> {
+    let refs: Vec<Ref> = eval_query(q, doc, cur_id, false)
+    let out: Vec<u64> = []
+    for r in refs { out.push(r.id) }
+    move out
+}
+
+priv fn eval_single(q: Query, doc: JDoc, cur_id: u64) -> QVal {
+    if query_is_simple(q) {
+        if singular_id(doc, cur_id, q) is .Some(id) { return QVal.Node { id: id } }
+        return QVal.Nothing
+    }
+    let ids: Vec<u64> = query_ids(q, doc, cur_id)
+    if ids.len() == 1 {
+        return QVal.Node { id: ids[0] }
+    }
+    QVal.Nothing
+}
+
+priv fn eval_comparable(c: Comparable, doc: JDoc, cur_id: u64) -> QVal {
+    match c {
+        .Lit { lit } => QVal.Lit { lit: lit.clone() },
+        .Singular { q } => eval_single(q, doc, cur_id),
+        .Func { fc } => eval_value_func(fc, doc, cur_id),
+    }
+}
+
+priv fn eval_value_arg(a: FuncArg, doc: JDoc, cur_id: u64) -> QVal {
+    match a {
+        .Lit { lit } => QVal.Lit { lit: lit.clone() },
+        .Query { q } => eval_single(q, doc, cur_id),
+        .Func { fc } => eval_value_func(fc, doc, cur_id),
+    }
+}
+
+priv fn eval_nodes_ids(a: FuncArg, doc: JDoc, cur_id: u64) -> Vec<u64> {
+    match a {
+        .Query { q } => query_ids(q, doc, cur_id),
+        .Func { .. } | .Lit { .. } => Vec.new<u64>(),
+    }
+}
+
+priv fn scalar_count(s: str) -> u64 {
+    let n: u64 = 0u64
+    for i in 0..s.len {
+        if (s.byte(i) & 0xC0u8) != 0x80u8 { n += 1 }
+    }
+    n
+}
+
+priv fn length_of(doc: JDoc, v: QVal) -> QVal {
+    match v {
+        .Lit { lit } => match lit {
+            .Str { v: s } => QVal.Lit { lit: Lit.Num { v: scalar_count(s).to_f64() } },
+            .Null | .Bool { .. } | .Num { .. } => QVal.Nothing,
+        },
+        .Node { id } => {
+            let n: JNode = doc.nodes[id]
+            if n.kind == JK_STR {
+                QVal.Lit { lit: Lit.Num { v: node_str_count(doc, n).to_f64() } }
+            } else if n.kind == JK_ARR || n.kind == JK_OBJ {
+                QVal.Lit { lit: Lit.Num { v: n.count.to_f64() } }
+            } else {
+                QVal.Nothing
+            }
+        },
+        .Nothing => QVal.Nothing,
+    }
+}
+
+priv fn eval_value_func(fc: FuncCall, doc: JDoc, cur_id: u64) -> QVal {
+    match fc {
+        .Length { a } => {
+            let v: QVal = eval_value_arg(a, doc, cur_id)
+            length_of(doc, v)
+        },
+        .Count { a } => {
+            let ids: Vec<u64> = eval_nodes_ids(a, doc, cur_id)
+            QVal.Lit { lit: Lit.Num { v: ids.len().to_f64() } }
+        },
+        .Value { a } => {
+            let ids: Vec<u64> = eval_nodes_ids(a, doc, cur_id)
+            if ids.len() == 1 {
+                return QVal.Node { id: ids[0] }
+            }
+            QVal.Nothing
+        },
+        .Match { .. } | .Search { .. } => QVal.Nothing,
+    }
+}
+
+priv fn eval_arg_string(a: FuncArg, doc: JDoc, cur_id: u64) -> Option<str> {
+    let v: QVal = eval_value_arg(a, doc, cur_id)
+    match v {
+        .Lit { lit } => match lit {
+            .Str { v: s } => .Some(s.clone()),
+            .Null | .Bool { .. } | .Num { .. } => .None,
+        },
+        .Node { id } => {
+            let n: JNode = doc.nodes[id]
+            if n.kind == JK_STR { .Some(node_str_owned(doc, n)) } else { .None }
+        },
+        .Nothing => .None,
+    }
+}
+
+priv fn eval_logical_func(fc: FuncCall, doc: JDoc, cur_id: u64) -> bool {
+    match fc {
+        .Match { a, b } => eval_regex_test(a, b, true, doc, cur_id),
+        .Search { a, b } => eval_regex_test(a, b, false, doc, cur_id),
+        .Length { .. } | .Count { .. } | .Value { .. } => false,
+    }
+}
+
+priv fn eval_regex_test(a: FuncArg, b: FuncArg, full: bool, doc: JDoc, cur_id: u64) -> bool {
+    let text_opt: Option<str> = eval_arg_string(a, doc, cur_id)
+    let pat_opt: Option<str> = eval_arg_string(b, doc, cur_id)
+    let .Some(text) = text_opt else { return false }
+    let .Some(pat) = pat_opt else { return false }
+    regex_test(pat, text, full)
+}
+
+// ---------------------------------------------------------------------------
+// Comparisons
+// ---------------------------------------------------------------------------
+
+priv fn node_eq_lit(doc: JDoc, id: u64, lit: Lit) -> bool {
+    let n: JNode = doc.nodes[id]
+    match lit {
+        .Null => n.kind == JK_NULL,
+        .Bool { v } => {
+            if v { n.kind == JK_TRUE } else { n.kind == JK_FALSE }
+        },
+        .Num { v } => if n.kind == JK_NUM { n.num == v } else { false },
+        .Str { v } => if n.kind == JK_STR { node_str_eq(doc, n, v) } else { false },
+    }
+}
+
+priv fn lits_equal(a: Lit, b: Lit) -> bool {
+    match a {
+        .Null => b is .Null,
+        .Bool { v } => match b { .Bool { v: w } => v == w, _ => false },
+        .Num { v } => match b { .Num { v: w } => v == w, _ => false },
+        .Str { v } => match b { .Str { v: w } => v == w, _ => false },
+    }
+}
+
+priv fn nodes_equal(doc: JDoc, a_id: u64, b_id: u64) -> bool {
+    let a: JNode = doc.nodes[a_id]
+    let b: JNode = doc.nodes[b_id]
+    if a.kind != b.kind { return false }
+    if a.kind == JK_NULL || a.kind == JK_TRUE || a.kind == JK_FALSE { return true }
+    if a.kind == JK_NUM { return a.num == b.num }
+    if a.kind == JK_STR {
+        if a.koff == NO_TID && b.koff == NO_TID {
+            return doc.src[a.off + 1u64..a.off + a.count - 1u64] == doc.src[b.off + 1u64..b.off + b.count - 1u64]
+        }
+        return node_str_owned(doc, a) == node_str_owned(doc, b)
+    }
+    if a.kind == JK_ARR {
+        if a.count != b.count { return false }
+        for i in 0..a.count {
+            if !nodes_equal(doc, doc.kids[a.off + i], doc.kids[b.off + i]) { return false }
+        }
+        return true
+    }
+    if a.kind == JK_OBJ {
+        if a.count != b.count { return false }
+        for i in 0..a.count {
+            let key: str = key_text(doc, doc.keys[a.koff + i])
+            let av: u64 = doc.kids[a.off + i]
+            let found: bool = false
+            for j in 0..b.count {
+                if key_eq(doc, doc.keys[b.koff + j], key) {
+                    if !nodes_equal(doc, av, doc.kids[b.off + j]) { return false }
+                    found = true
+                }
+            }
+            if !found { return false }
+        }
+        return true
+    }
+    false
+}
+
+priv fn qval_eq(doc: JDoc, a: QVal, b: QVal) -> bool {
+    match a {
+        .Nothing => b is .Nothing,
+        .Node { id } => match b {
+            .Node { id: idb } => nodes_equal(doc, id, idb),
+            .Lit { lit } => node_eq_lit(doc, id, lit),
+            .Nothing => false,
+        },
+        .Lit { lit: la } => match b {
+            .Lit { lit: lb } => lits_equal(la, lb),
+            .Node { id: idb } => node_eq_lit(doc, idb, la),
+            .Nothing => false,
+        },
+    }
+}
+
+priv fn node_less(doc: JDoc, a_id: u64, b_id: u64) -> bool {
+    let a: JNode = doc.nodes[a_id]
+    let b: JNode = doc.nodes[b_id]
+    if a.kind == JK_NUM && b.kind == JK_NUM { return a.num < b.num }
+    if a.kind == JK_STR && b.kind == JK_STR {
+        if a.koff == NO_TID && b.koff == NO_TID {
+            return std.text.cmp(doc.src[a.off + 1u64..a.off + a.count - 1u64], doc.src[b.off + 1u64..b.off + b.count - 1u64]) is .Less
+        }
+        return std.text.cmp(node_str_owned(doc, a), node_str_owned(doc, b)) is .Less
+    }
+    false
+}
+
+priv fn node_less_lit(doc: JDoc, a_id: u64, b: Lit) -> bool {
+    let n: JNode = doc.nodes[a_id]
+    match b {
+        .Num { v } => if n.kind == JK_NUM { n.num < v } else { false },
+        .Str { v } => if n.kind == JK_STR { node_str_cmp(doc, n, v) is .Less } else { false },
+        _ => false,
+    }
+}
+
+priv fn lit_less_node(a: Lit, doc: JDoc, b_id: u64) -> bool {
+    let n: JNode = doc.nodes[b_id]
+    match a {
+        .Num { v } => if n.kind == JK_NUM { v < n.num } else { false },
+        .Str { v } => if n.kind == JK_STR { std.text.cmp(v, node_str_owned(doc, n)) is .Less } else { false },
+        _ => false,
+    }
+}
+
+priv fn lit_less(a: Lit, b: Lit) -> bool {
+    match a {
+        .Num { v } => match b { .Num { v: w } => v < w, _ => false },
+        .Str { v } => match b { .Str { v: w } => std.text.cmp(v, w) is .Less, _ => false },
+        _ => false,
+    }
+}
+
+priv fn qval_less(doc: JDoc, a: QVal, b: QVal) -> bool {
+    match a {
+        .Nothing => false,
+        .Node { id } => match b {
+            .Node { id: idb } => node_less(doc, id, idb),
+            .Lit { lit } => node_less_lit(doc, id, lit),
+            .Nothing => false,
+        },
+        .Lit { lit: la } => match b {
+            .Lit { lit: lb } => lit_less(la, lb),
+            .Node { id: idb } => lit_less_node(la, doc, idb),
+            .Nothing => false,
+        },
+    }
+}
+
+priv fn compare_vals(doc: JDoc, op: CmpOp, a: QVal, b: QVal) -> bool {
+    match op {
+        .Eq => qval_eq(doc, a, b),
+        .Ne => !qval_eq(doc, a, b),
+        .Lt => qval_less(doc, a, b),
+        .Le => qval_eq(doc, a, b) || qval_less(doc, a, b),
+        .Gt => qval_less(doc, b, a),
+        .Ge => qval_eq(doc, a, b) || qval_less(doc, b, a),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// I-Regexp (RFC 9485 subset) for match() and search()
+// ---------------------------------------------------------------------------
+
+priv enum RClassItem {
+    Char { c: u32 },
+    Range { lo: u32, hi: u32 },
+    PropUpper { neg: bool },
+}
+
+priv enum RNode {
+    Empty,
+    Char { c: u32 },
+    Any,
+    Class { neg: bool, items: Vec<RClassItem> },
+    Concat { items: Vec<RNode> },
+    Alt { items: Vec<RNode> },
+    Repeat { inner: RNode, min: u64, max: Option<u64> },
+    PropUpper { neg: bool },
+}
+
+priv struct RParser {
+    src: str,
+    at: u64,
+}
+
+priv fn RParser.peek(p: RParser) -> u8 {
+    if p.at < p.src.len { p.src.byte(p.at) } else { 0u8 }
+}
+
+priv fn RParser.peek_at(p: RParser, off: u64) -> u8 {
+    let i: u64 = p.at + off
+    if i < p.src.len { p.src.byte(i) } else { 0u8 }
+}
+
+priv fn RParser.eof(p: RParser) -> bool { p.at >= p.src.len }
+
+priv fn RParser.scalar(p: RParser) -> (u32, u64) {
+    let d: std.text.Decoded = std.text.decode_char(p.src, p.at)
+    let cp: u32 = d.c
+    (cp, d.len)
+}
+
+priv fn RParser.parse_prop(mut p: RParser) -> RClassItem fails { PathError } {
+    // p.at is at 'p' or 'P'
+    let neg: bool = p.peek() == 'P'
+    p.at += 1
+    if p.peek() != '{' { fail PathError { at: p.at } }
+    p.at += 1
+    let start: u64 = p.at
+    while !p.eof() && p.peek() != '}' { p.at += 1 }
+    if p.eof() { fail PathError { at: p.at } }
+    let name: str = p.src[start..p.at]
+    p.at += 1
+    if name == "Lu" { RClassItem.PropUpper { neg: neg } }
+    else { fail PathError { at: start } }
+}
+
+priv fn RParser.parse_escape_item(mut p: RParser) -> RClassItem fails { PathError } {
+    // p.at is just past the backslash
+    if p.eof() { fail PathError { at: p.at } }
+    let e: u8 = p.peek()
+    if e == 'p' || e == 'P' { return p.parse_prop()? }
+    p.at += 1
+    if e == 'n' { return RClassItem.Char { c: 10u32 } }
+    if e == 'r' { return RClassItem.Char { c: 13u32 } }
+    if e == 't' { return RClassItem.Char { c: 9u32 } }
+    if e == 'f' { return RClassItem.Char { c: 12u32 } }
+    if e == 'v' { return RClassItem.Char { c: 11u32 } }
+    if e == 'b' { return RClassItem.Char { c: 8u32 } }
+    if e == '0' { return RClassItem.Char { c: 0u32 } }
+    // Escaped literal: ASCII fast path, otherwise decode the scalar starting at the previous byte.
+    p.at -= 1
+    let sc: (u32, u64) = p.scalar()
+    p.at += sc.1
+    RClassItem.Char { c: sc.0 }
+}
+
+priv fn RParser.parse_class(mut p: RParser) -> RNode fails { PathError } {
+    p.at += 1
+    let neg: bool = if p.peek() == '^' { p.at += 1; true } else { false }
+    let items: Vec<RClassItem> = []
+    let first: bool = true
+    loop {
+        if p.eof() { fail PathError { at: p.at } }
+        if p.peek() == ']' && !first {
+            p.at += 1
+            return RNode.Class { neg: neg, items: move items }
+        }
+        first = false
+        let item: RClassItem = if p.peek() == '\\' {
+            p.at += 1
+            p.parse_escape_item()?
+        } else {
+            let sc: (u32, u64) = p.scalar()
+            p.at += sc.1
+            RClassItem.Char { c: sc.0 }
+        }
+        if item is .Char { c: c0 } {
+            if p.peek() == '-' && p.peek_at(1u64) != ']' && p.at + 1u64 < p.src.len {
+                p.at += 1
+                let rhs: RClassItem = if p.peek() == '\\' {
+                    p.at += 1
+                    p.parse_escape_item()?
+                } else {
+                    let sc: (u32, u64) = p.scalar()
+                    p.at += sc.1
+                    RClassItem.Char { c: sc.0 }
+                }
+                if rhs is .Char { c: c1 } {
+                    if c0 <= c1 {
+                        items.push(RClassItem.Range { lo: c0, hi: c1 })
+                    } else {
+                        fail PathError { at: p.at }
+                    }
+                } else {
+                    fail PathError { at: p.at }
+                }
+            } else {
+                items.push(RClassItem.Char { c: c0 })
+            }
+        } else {
+            items.push(move item)
+        }
+    }
+    RNode.Empty
+}
+
+priv fn RParser.parse_atom(mut p: RParser) -> RNode fails { PathError } {
+    let c: u8 = p.peek()
+    if c == '(' {
+        p.at += 1
+        let inner: RNode = p.parse_alt()?
+        if p.peek() != ')' { fail PathError { at: p.at } }
+        p.at += 1
+        return inner
+    }
+    if c == '[' { return p.parse_class()? }
+    if c == '.' {
+        p.at += 1
+        return RNode.Any
+    }
+    if c == '\\' {
+        p.at += 1
+        if p.eof() { fail PathError { at: p.at } }
+        let e: u8 = p.peek()
+        if e == 'p' || e == 'P' {
+            let item: RClassItem = p.parse_prop()?
+            if item is .PropUpper { neg } {
+                return RNode.PropUpper { neg: neg }
+            }
+            return RNode.Empty
+        }
+        p.at += 1
+        if e == 'n' { return RNode.Char { c: 10u32 } }
+        if e == 'r' { return RNode.Char { c: 13u32 } }
+        if e == 't' { return RNode.Char { c: 9u32 } }
+        if e == 'f' { return RNode.Char { c: 12u32 } }
+        if e == 'v' { return RNode.Char { c: 11u32 } }
+        p.at -= 1
+        let sc: (u32, u64) = p.scalar()
+        p.at += sc.1
+        return RNode.Char { c: sc.0 }
+    }
+    if c == '|' || c == ')' || c == '*' || c == '+' || c == '?' || c == '{' || c == '}' {
+        fail PathError { at: p.at }
+    }
+    let sc: (u32, u64) = p.scalar()
+    p.at += sc.1
+    RNode.Char { c: sc.0 }
+}
+
+priv fn RParser.parse_digits(mut p: RParser) -> u64 fails { PathError } {
+    if p.eof() || !is_digit(p.peek()) { fail PathError { at: p.at } }
+    let n: u64 = 0u64
+    while p.at < p.src.len && is_digit(p.src.byte(p.at)) {
+        n = n * 10u64 + (p.src.byte(p.at) - '0').to_u64()
+        if n > 100000u64 { fail PathError { at: p.at } }
+        p.at += 1
+    }
+    n
+}
+
+priv fn RParser.parse_repeat(mut p: RParser) -> RNode fails { PathError } {
+    let atom: RNode = p.parse_atom()?
+    let c: u8 = p.peek()
+    if c == '*' {
+        p.at += 1
+        return RNode.Repeat { inner: move atom, min: 0u64, max: .None }
+    }
+    if c == '+' {
+        p.at += 1
+        return RNode.Repeat { inner: move atom, min: 1u64, max: .None }
+    }
+    if c == '?' {
+        p.at += 1
+        return RNode.Repeat { inner: move atom, min: 0u64, max: .Some(1u64) }
+    }
+    if c == '{' {
+        p.at += 1
+        let lo: u64 = p.parse_digits()?
+        if p.peek() == '}' {
+            p.at += 1
+            return RNode.Repeat { inner: move atom, min: lo, max: .Some(lo) }
+        }
+        if p.peek() != ',' { fail PathError { at: p.at } }
+        p.at += 1
+        if p.peek() == '}' {
+            p.at += 1
+            return RNode.Repeat { inner: move atom, min: lo, max: .None }
+        }
+        let hi: u64 = p.parse_digits()?
+        if p.peek() != '}' { fail PathError { at: p.at } }
+        p.at += 1
+        if hi < lo { fail PathError { at: p.at } }
+        return RNode.Repeat { inner: move atom, min: lo, max: .Some(hi) }
+    }
+    atom
+}
+
+priv fn RParser.parse_concat(mut p: RParser) -> RNode fails { PathError } {
+    let first: RNode = p.parse_repeat()?
+    if p.eof() || p.peek() == '|' || p.peek() == ')' { return first }
+    let items: Vec<RNode> = []
+    items.push(move first)
+    while !p.eof() && p.peek() != '|' && p.peek() != ')' {
+        let a: RNode = p.parse_repeat()?
+        items.push(move a)
+    }
+    RNode.Concat { items: move items }
+}
+
+priv fn RParser.parse_alt(mut p: RParser) -> RNode fails { PathError } {
+    let first: RNode = p.parse_concat()?
+    if p.peek() != '|' { return first }
+    let items: Vec<RNode> = []
+    items.push(move first)
+    while p.peek() == '|' {
+        p.at += 1
+        let part: RNode = p.parse_concat()?
+        items.push(move part)
+    }
+    RNode.Alt { items: move items }
+}
+
+priv fn parse_regex(move pat: str) -> RNode fails { PathError } {
+    let p: RParser = RParser { src: pat, at: 0u64 }
+    let root: RNode = p.parse_alt()?
+    if !p.eof() { fail PathError { at: p.at } }
+    root
+}
+
+priv fn is_upper_scalar(c: u32) -> bool {
+    let ch: std.text.Char = std.text.Char(c)
+    std.text.upper_char(ch) == ch && std.text.lower_char(ch) != ch
+}
+
+priv fn class_matches(neg: bool, items: Vec<RClassItem>, c: u32) -> bool {
+    let hit: bool = false
+    for item in items {
+        match item {
+            .Char { c: x } => if x == c { hit = true },
+            .Range { lo, hi } => if c >= lo && c <= hi { hit = true },
+            .PropUpper { neg: pn } => if is_upper_scalar(c) != pn { hit = true },
+        }
+    }
+    if neg { !hit } else { hit }
+}
+
+priv fn dedup_positions(mut v: Vec<u64>) {
+    if v.len() <= 1u64 { return }
+    v.sort()
+    let out: Vec<u64> = []
+    for x in v {
+        if out.len() == 0u64 || out[out.len() - 1u64] != x { out.push(x) }
+    }
+    v.clear()
+    for x in out { v.push(x) }
+}
+
+priv fn rmatch_repeat(inner: RNode, text: Vec<u32>, pos: u64, count: u64, min: u64, max: Option<u64>, mut out: Vec<u64>) {
+    if count >= min { out.push(pos) }
+    let maxed: bool = match max { .Some(m) => count >= m, .None => false }
+    if maxed { return }
+    if count > text.len() + min + 2u64 { return }
+    let ends: Vec<u64> = rmatch(inner, text, pos)
+    for e in ends {
+        if e == pos {
+            if count < min {
+                rmatch_repeat(inner, text, e, count + 1u64, min, max, mut out)
+            }
+        } else {
+            rmatch_repeat(inner, text, e, count + 1u64, min, max, mut out)
+        }
+    }
+}
+
+priv fn rmatch(node: RNode, text: Vec<u32>, pos: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    match node {
+        .Empty => out.push(pos),
+        .Char { c } => {
+            if pos < text.len() && text[pos] == c { out.push(pos + 1u64) }
+        },
+        .Any => {
+            if pos < text.len() && text[pos] != 10u32 && text[pos] != 13u32 { out.push(pos + 1u64) }
+        },
+        .Class { neg, items } => {
+            if pos < text.len() && class_matches(neg, items, text[pos]) { out.push(pos + 1u64) }
+        },
+        .PropUpper { neg } => {
+            if pos < text.len() {
+                let up: bool = is_upper_scalar(text[pos])
+                if up != neg { out.push(pos + 1u64) }
+            }
+        },
+        .Concat { items } => {
+            let cur: Vec<u64> = [pos]
+            for item in items {
+                let nxt: Vec<u64> = []
+                for p in cur {
+                    let ends: Vec<u64> = rmatch(item, text, p)
+                    for e in ends { nxt.push(e) }
+                }
+                dedup_positions(mut nxt)
+                cur = move nxt
+                if cur.len() == 0 { break }
+            }
+            for p in cur { out.push(p) }
+        },
+        .Alt { items } => {
+            for item in items {
+                let ends: Vec<u64> = rmatch(item, text, pos)
+                for e in ends { out.push(e) }
+            }
+        },
+        .Repeat { inner, min, max } => {
+            rmatch_repeat(inner, text, pos, 0u64, min, max, mut out)
+        },
+    }
+    dedup_positions(mut out)
+    move out
+}
+
+priv fn utf8_scalars(s: str) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let at: u64 = 0u64
+    while at < s.len {
+        let d: std.text.Decoded = std.text.decode_char(s, at)
+        let cp: u32 = d.c
+        out.push(cp)
+        at += d.len
+    }
+    move out
+}
+
+priv fn regex_test(pat: str, text: str, full: bool) -> bool {
+    let root: RNode = try { parse_regex(pat.clone())? } catch { PathError { .. } => return false }
+    let chars: Vec<u32> = utf8_scalars(text)
+    if full {
+        let ends: Vec<u64> = rmatch(root, chars, 0u64)
+        for e in ends { if e == chars.len() { return true } }
+        return false
+    }
+    for start in 0..=chars.len() {
+        let ends: Vec<u64> = rmatch(root, chars, start)
+        if ends.len() > 0 { return true }
+    }
+    false
+}
+
+// ---------------------------------------------------------------------------
+// Output: compact JSON values or normalized paths
+// ---------------------------------------------------------------------------
+
+priv fn hex_digit(n: u8) -> u8 {
+    if n < 10u8 { '0' + n } else { 'a' + (n - 10u8) }
+}
+
+priv fn normalized_path(path: Vec<PathPart>) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    b.push_str("$")
+    for part in path {
+        match part {
+            .Index { idx } => {
+                b.push_byte('[')
+                b.push_u64(idx)
+                b.push_byte(']')
+            },
+            .Key { key } => {
+                b.push_str("['")
+                for i in 0..key.len {
+                    let c: u8 = key.byte(i)
+                    if c == '\'' { b.push_str("\\'") }
+                    else if c == '\\' { b.push_str("\\\\") }
+                    else if c == 8u8 { b.push_str("\\b") }
+                    else if c == 12u8 { b.push_str("\\f") }
+                    else if c == 10u8 { b.push_str("\\n") }
+                    else if c == 13u8 { b.push_str("\\r") }
+                    else if c == 9u8 { b.push_str("\\t") }
+                    else if c < 0x20u8 {
+                        b.push_str("\\u00")
+                        b.push_byte(hex_digit(c >> 4u8))
+                        b.push_byte(hex_digit(c & 0x0Fu8))
+                    } else {
+                        b.push_byte(c)
+                    }
+                }
+                b.push_str("']")
+            },
+        }
+    }
+    b.to_str() ?? "$"
+}
+
+priv fn push_json_escaped(mut b: std.bytes.Bytes, s: str) {
+    for i in 0..s.len {
+        let c: u8 = s.byte(i)
+        if c == '"' { b.push_str("\\\"") }
+        else if c == '\\' { b.push_str("\\\\") }
+        else if c == 8u8 { b.push_str("\\b") }
+        else if c == 12u8 { b.push_str("\\f") }
+        else if c == 10u8 { b.push_str("\\n") }
+        else if c == 13u8 { b.push_str("\\r") }
+        else if c == 9u8 { b.push_str("\\t") }
+        else if c < 0x20u8 {
+            b.push_str("\\u00")
+            b.push_byte(hex_digit(c >> 4u8))
+            b.push_byte(hex_digit(c & 0x0Fu8))
+        } else {
+            b.push_byte(c)
+        }
+    }
+}
+
+priv fn write_json_string(mut b: std.bytes.Bytes, s: str) {
+    b.push_byte('"')
+    push_json_escaped(mut b, s)
+    b.push_byte('"')
+}
+
+priv fn write_json_key(mut b: std.bytes.Bytes, doc: JDoc, k: JKey) {
+    if k.tid == NO_TID {
+        b.push_str(doc.src[k.off..k.off + k.len])
+    } else {
+        write_json_string(mut b, key_text(doc, k))
+    }
+}
+
+priv fn write_json_node(mut b: std.bytes.Bytes, doc: JDoc, id: u64) {
+    let n: JNode = doc.nodes[id]
+    if n.kind == JK_NULL { b.push_str("null") }
+    else if n.kind == JK_FALSE { b.push_str("false") }
+    else if n.kind == JK_TRUE { b.push_str("true") }
+    else if n.kind == JK_NUM { b.push_str(doc.src[n.off..n.off + n.count]) }
+    else if n.kind == JK_STR { b.push_str(doc.src[n.off..n.off + n.count]) }
+    else if n.kind == JK_ARR {
+        b.push_byte('[')
+        let i: u64 = 0u64
+        while i < n.count {
+            if i > 0u64 { b.push_byte(',') }
+            write_json_node(mut b, doc, doc.kids[n.off + i])
+            i += 1
+        }
+        b.push_byte(']')
+    } else if n.kind == JK_OBJ {
+        b.push_byte('{')
+        let i: u64 = 0u64
+        while i < n.count {
+            if i > 0u64 { b.push_byte(',') }
+            write_json_key(mut b, doc, doc.keys[n.koff + i])
+            b.push_byte(':')
+            write_json_node(mut b, doc, doc.kids[n.off + i])
+            i += 1
+        }
+        b.push_byte('}')
+    }
+}
+
+priv fn format_results(doc: JDoc, results: Vec<Ref>, want_paths: bool) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    b.push_byte('[')
+    for i in 0..results.len() {
+        if i > 0u64 { b.push_byte(',') }
+        if results.get_view(i) is .Some(np) {
+            if want_paths {
+                write_json_string(mut b, normalized_path(np.path.clone()))
+            } else {
+                write_json_node(mut b, doc, np.id)
+            }
+        }
+    }
+    b.push_byte(']')
+    b.to_str() ?? "[]"
+}
+
+// ---------------------------------------------------------------------------
+// CLI
+// ---------------------------------------------------------------------------
+
+priv const USAGE: str = "bjsonpath — RFC 9535 JSONPath in Blood\n\nusage: bjsonpath [--paths] [--validate] QUERY [FILE]\n\n  QUERY        JSONPath selector, e.g. '$.store.book[?@.price < 10].title'\n  FILE         JSON document (default: stdin)\n  --paths      print the normalized path of each match as a JSON array\n  --validate   parse the selector only; exit 0 when valid\n"
+
+priv fn run_cli() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } {
+    let args: Vec<str> = std.os.args()
+    let want_paths: bool = false
+    let validate_only: bool = false
+    let query: Option<str> = .None
+    let path: Option<str> = .None
+    let query_file: Option<str> = .None
+    let want_qfile: bool = false
+    for arg in args {
+        if want_qfile { query_file = .Some(arg.clone()); want_qfile = false }
+        else if arg == "--paths" { want_paths = true }
+        else if arg == "--validate" { validate_only = true }
+        else if arg == "--query-file" { want_qfile = true }
+        else if arg == "--help" || arg == "-h" {
+            std.sys.Stdio.write_out(USAGE) ?? return 1u8
+            return 0u8
+        }
+        else if arg == "--version" {
+            std.sys.Stdio.write_out("bjsonpath 0.1.0\n") ?? return 1u8
+            return 0u8
+        }
+        else if arg == "--" { continue }
+        else if query is .None { query = .Some(arg.clone()) }
+        else if path is .None { path = .Some(arg.clone()) }
+        else {
+            std.sys.Stdio.eprintln("bjsonpath: too many arguments")
+            return 2u8
+        }
+    }
+    let qtext: str = if query_file is .Some(pf) {
+        try { std.sys.Fs.read_text(pf)? } catch {
+            std.sys.IoError { .. } => { std.sys.Stdio.eprintln("bjsonpath: cannot read query file"); return 2u8 },
+            std.Malformed { .. } => { std.sys.Stdio.eprintln("bjsonpath: query file is not UTF-8"); return 2u8 },
+        }
+    } else {
+        let .Some(q) = query else {
+            std.sys.Stdio.eprintln("bjsonpath: missing QUERY (try --help)")
+            return 2u8
+        }
+        q
+    }
+    let parsed: Query = try { parse_path(move qtext)? } catch {
+        PathError { at } => {
+            std.sys.Stdio.eprintln("bjsonpath: invalid selector at byte $at")
+            return 2u8
+        },
+    }
+    if validate_only { return 0u8 }
+    let text: str = if path is .Some(p) {
+        try { std.sys.Fs.read_text(p)? } catch {
+            std.sys.IoError { .. } => { std.sys.Stdio.eprintln("bjsonpath: cannot read file"); return 1u8 },
+            std.Malformed { .. } => { std.sys.Stdio.eprintln("bjsonpath: file is not UTF-8"); return 1u8 },
+        }
+    } else {
+        let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+        loop {
+            let n: u64 = try { std.sys.Stdio.read_in(mut buf)? } catch {
+                std.sys.IoError { .. } => { std.sys.Stdio.eprintln("bjsonpath: cannot read stdin"); return 1u8 },
+            }
+            if n == 0u64 { break }
+        }
+        buf.to_str() ?? ""
+    }
+    let doc: JDoc = try { parse_json(move text)? } catch {
+        PathError { .. } => { std.sys.Stdio.eprintln("bjsonpath: invalid JSON document"); return 1u8 },
+    }
+    let results: Vec<Ref> = eval_query(parsed, doc, doc.root, want_paths)
+    let output: str = format_results(doc, results, want_paths)
+    try { std.sys.Stdio.write_out(output)? } catch {
+        std.sys.IoError { .. } => { std.sys.Stdio.eprintln("bjsonpath: cannot write output"); return 1u8 },
+    }
+    try { std.sys.Stdio.write_out("\n")? } catch {
+        std.sys.IoError { .. } => { return 0u8 },
+    }
+    0u8
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        run_cli()
+    }
+}

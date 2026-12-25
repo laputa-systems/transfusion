@@ -1,0 +1,693 @@
+/// `top -b`: the state of the system and its processes, once or again and again.
+///
+/// Only for output to a file or another program. The screen with its keys belongs to the original, and so
+/// does everybody who has saved settings for it.
+namespace bproc
+
+struct Look {
+    /// Bytes 0 to 5: `kmgtpe`.
+    sum_unit: u64
+    unit: u64
+    width: u64
+    wide_pid: u64
+    args: bool
+    idle_too: bool
+    dead_too: bool
+    each_cpu: bool
+    /// A place in `SORTS`.
+    sort: u64
+    up: bool
+    pids: Vec<u64>
+    /// 0 none, 1 by effective user, 2 by any.
+    by_user: u8
+    user: u32
+    not_user: bool
+    utf8: bool
+}
+
+/// One process in one frame. `used` are its ticks since the frame before.
+@derive(Copy)
+struct Row { q: Proc, virt: u64, res: u64, shr: u64, code: u64, data: u64, used: u64 }
+
+/// What `/proc/stat` counts, for all processors and for each.
+struct Ticks { all: Vec<[u64; 10]> }
+
+priv const SORTS: [str; 21] = ["PID", "PPID", "PGRP", "SID", "UID", "USER", "PR", "NI", "P", "nTH", "VIRT", "RES", "SHR", "CODE", "DATA", "S", "%CPU", "%MEM", "TIME", "TIME+", "COMMAND"]
+priv const TOP_LONG: [str; 15] = ["batch", "cmdline-toggle", "delay", "scale-summary-mem", "scale-task-mem", "idle-toggle", "iterations", "sort-override", "pid", "accum-time-toggle", "filter-any-user", "filter-only-euser", "width", "single-cpu-toggle", "secure-mode"]
+priv const TOP_SHORT: [u8; 15] = ['b', 'c', 'd', 'E', 'e', 'i', 'n', 'o', 'p', 'S', 'U', 'u', 'w', '1', 's']
+
+pub fn top(mut c: Ctx) -> bool needs { Sys, Kids } {
+    let l = Look { sum_unit: 1, unit: 0, width: 80, wide_pid: 5, args: false, idle_too: true, dead_too: false, each_cpu: false, sort: 16, up: false, pids: [], by_user: 0, user: 0, not_user: false, utf8: false }
+    let batch = false
+    let rounds: u64 = 0
+    let nap = std.os.Timespec { sec: 3, nsec: 0 }
+    let names = Names.new(false)
+    let env_width = true
+    let full = false
+    let secure = false
+    let delayed = false
+    let i: u64 = 1
+    while i < c.words.len() {
+        let w: std.bytes.Bytes = own(c.words[i])
+        let d: [u8] = w.view_of()
+        i += 1
+        if d.len() < 2 || d[0] != '-' { return c.pass(b"options") }
+        let letters = std.bytes.Bytes.new()
+        let value: Option<std.bytes.Bytes> = .None
+        if d[1] == '-' {
+            let eq = std.bytes.find_byte(d, 0, d.len(), '=')
+            for k in 0..TOP_LONG.len() { if same(d[2..eq], TOP_LONG[k]) { letters.push_byte(TOP_SHORT[k]) } }
+            if letters.len() == 0 { return c.pass(b"options") }
+            if eq < d.len() { value = .Some(own(d[eq + 1..])) }
+        } else { letters.push_bytes(d[1..]) }
+        let k: u64 = 0
+        while k < letters.len() {
+            let b = letters.view_of()[k]
+            k += 1
+            if b is 'd' | 'E' | 'e' | 'n' | 'o' | 'p' | 'U' | 'u' {
+                let v = std.bytes.Bytes.new()
+                if value is .Some(x) { v = x.clone(); value = .None } else if k < letters.len() { v = own(letters.view_of()[k..]); k = letters.len() } else {
+                    if i >= c.words.len() { return c.pass(b"options") }
+                    v = own(c.words[i])
+                    i += 1
+                }
+                let t: [u8] = v.view_of()
+                if t.len() > 0 && t[0] == '=' { t = t[1..] }
+                if t.len() == 0 || t[0] is ' ' | '=' { return c.pass(b"options") }
+                match b {
+                    'n' => {
+                        let .Some(n) = given_u64(t) else { return c.pass(b"options") }
+                        if n == 0 || n > 1000000000 { return c.pass(b"options") }
+                        rounds = n
+                    }
+                    'd' => {
+                        let dot = std.bytes.find_byte(t, 0, t.len(), '.')
+                        let .Some(sec) = given_u64(t[0..dot]) else { return c.pass(b"options") }
+                        let nsec: u64 = 0
+                        if dot < t.len() {
+                            let tail = t[dot + 1..]
+                            if tail.len() > 9 { return c.pass(b"options") }
+                            let .Some(f) = all_u64(tail) else { return c.pass(b"options") }
+                            nsec = f
+                            for _k in tail.len()..9 { nsec = nsec * 10 }
+                        }
+                        if sec > 1000000 { return c.pass(b"options") }
+                        delayed = true
+                        nap = std.os.Timespec { sec: sec.to_i64(), nsec: nsec.to_i64() }
+                    }
+                    'E' | 'e' => {
+                        let at = std.bytes.find_byte(b"kmgtpe", 0, 6, t[0])
+                        if t.len() != 1 || at >= (if b == 'E' { 6u64 } else { 5u64 }) { return c.pass(b"options") }
+                        if b == 'E' { l.sum_unit = at } else { l.unit = at }
+                    }
+                    'o' => {
+                        l.up = t[0] == '-'
+                        if t[0] is '-' | '+' { t = t[1..] }
+                        let hit = false
+                        for n in 0..SORTS.len() { if same(t, SORTS[n]) { l.sort = n; hit = true } }
+                        if !hit { return c.pass(b"this field to sort by") }
+                    }
+                    'p' => {
+                        let at: u64 = 0
+                        while at < t.len() {
+                            let e = std.bytes.find_byte(t, at, t.len(), ',')
+                            let .Some(n) = given_u64(t[at..e]) else { return c.pass(b"options") }
+                            if n == 0 || n > 4194304 || l.pids.len() >= 20 { return c.pass(b"options") }
+                            let known = false
+                            for x in l.pids { if x == n { known = true } }
+                            if !known { l.pids.push(n) }
+                            at = e + 1
+                        }
+                    }
+                    _ => {
+                        if l.by_user != 0 { return c.pass(b"options") }
+                        if t[0] == '!' { l.not_user = true; t = t[1..] }
+                        // The original reads this as octal.
+                        if t.len() > 1 && t[0] == '0' { return c.pass(b"a number with a zero in front") }
+                        if given_u64(t) is .Some(n) { if n >= 0xffff_ffff { return c.pass(b"options") }; l.user = n.to_u32() } else {
+                            let .Some(n) = names.number(t) else { return c.pass(b"a user that isn't in /etc/passwd") }
+                            l.user = n
+                        }
+                        l.by_user = if b == 'u' { 1 } else { 2 }
+                    }
+                }
+                continue
+            }
+            if b == 'w' {
+                // Its number may be missing.
+                let v = std.bytes.Bytes.new()
+                if value is .Some(x) { v = x.clone(); value = .None } else if k < letters.len() { v = own(letters.view_of()[k..]); k = letters.len() } else if i < c.words.len() && is_digit(first_of(c.words[i])) { v = own(c.words[i]); i += 1 }
+                if v.len() == 0 { full = true; continue }
+                let .Some(n) = given_u64(v) else { return c.pass(b"options") }
+                if n < 3 || n > 512 { return c.pass(b"options") }
+                l.width = n
+                env_width = false
+                continue
+            }
+            if value is .Some(_) { return c.pass(b"options") }
+            match b {
+                'b' => batch = true
+                'c' => l.args = !l.args
+                'i' => l.idle_too = !l.idle_too
+                'S' => l.dead_too = !l.dead_too
+                '1' => l.each_cpu = !l.each_cpu
+                's' => secure = true
+                _ => return c.pass(b"options")
+            }
+        }
+    }
+    if !batch { return c.pass(b"the screen with its keys") }
+    if (secure && delayed) || (l.pids.len() > 0 && l.by_user != 0) { return c.pass(b"options") }
+    // From the second frame on the original leaves out one that would stand first among all processes.
+    if l.by_user != 0 && rounds != 1 { return c.pass(b"one user's processes in several frames") }
+    let size: [u8; 8] = [0; 8]
+    if Sys.sys_ioctl(1, 0x5413, mut size) == 0 { return c.pass(b"output to a terminal") }
+    if own_settings() { return c.pass(b"settings of its own") }
+    if env_get("LIBPROC_HIDE_KERNEL\0") is .Some(_) { return c.pass(b"LIBPROC_HIDE_KERNEL is set") }
+    if env_get("COLUMNS\0") is .Some(_) || env_get("LINES\0") is .Some(_) { if env_width { return c.pass(b"a size from the environment") } }
+    if env_width && full { l.width = 512 }
+    // Somebody without a name here may turn up in any frame, and only the original can ask elsewhere.
+    if rounds != 1 && foreign_names() { return c.pass(b"users from outside /etc/passwd") }
+    let .Some(utf8) = utf8_locale() else { return c.pass(b"a language that may be missing") }
+    l.utf8 = utf8
+
+    let dir = ProcDir.open()
+    if !dir.alive() { return c.pass(b"/proc isn't there") }
+    let b = std.bytes.Bytes.new()
+    if slurp_line(b"/proc/sys/kernel/pid_max\0", mut b) != 0 { return c.pass(b"/proc/sys/kernel/pid_max can't be read") }
+    let k: u64 = 0
+    let most = take_u64(b, mut k)
+    while most >= 100000 && l.wide_pid < 10 { most = most / 10; l.wide_pid += 1 }
+
+    // Two looks a tenth of a second apart, so that already the first frame knows who is busy.
+    let before = Ticks { all: [] }
+    let old: Map<u64, (u64, u64)> = Map.new()
+    let since: u64 = 0
+    let again = std.os.Timespec { sec: 0, nsec: 100000000 }
+    let frame: u64 = 0
+    loop {
+        let now = Ticks { all: [] }
+        if !read_ticks(mut now, mut b) { return top_fails(mut c, b"/proc/stat can't be read") }
+        let text = std.bytes.Bytes.with_capacity(65536)
+        let rows: Vec<Row> = []
+        let .Some(up) = hundredths_up(mut b) else { return top_fails(mut c, b"/proc/uptime can't be read") }
+        if !l.gather(mut dir, frame == 0, mut rows, mut text) { return top_fails(mut c, b"not enough free file descriptors") }
+        // Better to know now what can't be shown than after waiting.
+        if frame == 0 && l.utf8 { let t = std.bytes.Bytes.new(); for r in rows { t.clear(); if !l.command(r.q, text, mut t) { return c.pass(b"characters it can't judge") } } }
+        for k in 0..rows.len() {
+            let q = rows[k].q
+            let ticks = q.utime + q.stime
+            // Another process may have the number by now.
+            let had = old.get(q.pid) ?? (0u64, q.start + 1)
+            rows[k].used = if had.1 != q.start { ticks } else if ticks > had.0 { ticks - had.0 } else { 0 }
+        }
+        if frame > 0 {
+            if frame > 1 { c.out.push_byte('\n') }
+            if !l.summary(mut c.out, rows, before, now, up, mut b) { return top_fails(mut c, b"an unusual /proc") }
+            if !l.table(mut c.out, rows, text, since, up, now.all.len() - 1, mut names) { return top_fails(mut c, b"something that only the original shows right") }
+            c.flush()
+            if c.lost != 0 || (rounds > 0 && frame >= rounds) { break }
+        }
+        old = Map.new()
+        for r in rows { old.insert(r.q.pid, (r.q.utime + r.q.stime, r.q.start)) }
+        before = move now
+        since = up
+        let left = std.os.Timespec { sec: 0, nsec: 0 }
+        let _ = Sys.sys_nanosleep(if frame == 0 { again } else { nap }, mut left)
+        frame += 1
+        continue()
+    }
+    true
+}
+
+/// Hands over while nothing is written yet. Later that isn't possible, and a frame that may be wrong is an error.
+priv fn top_fails(mut c: Ctx, why: [u8]) -> bool needs { Sys } {
+    c.out.clear()
+    if !c.wrote { return c.pass(why) }
+    let m = own(b"top: ")
+    m.push_bytes(why)
+    m.push_byte('\n')
+    c.err(m)
+    c.status = 1
+    true
+}
+
+priv fn first_of(d: [u8]) -> u8 { if d.len() > 0 { d[0] } else { 0 } }
+
+/// Whether somebody saved settings for `top`, for everybody or for this user.
+priv fn own_settings() -> bool needs { Sys } {
+    if Sys.sys_access(b"/etc/toprc\0", 0) == 0 || Sys.sys_access(b"/etc/topdefaultrc\0", 0) == 0 { return true }
+    let home = env_get("HOME\0") ?? own(b"")
+    for tail in ["/.toprc\0", "/.config/procps/toprc\0"] {
+        let p = home.clone()
+        p.push_str(tail)
+        if Sys.sys_access(p, 0) == 0 { return true }
+    }
+    if home.len() == 0 { return true }
+    env_get("XDG_CONFIG_HOME\0") is .Some(_)
+}
+
+priv fn hundredths_up(mut b: std.bytes.Bytes) -> Option<u64> needs { Sys } {
+    if slurp_line(b"/proc/uptime\0", mut b) != 0 { return .None }
+    let k: u64 = 0
+    let v = take_u64(b, mut k) * 100
+    if k < b.len() && b.view_of()[k] == '.' { k += 1; v += take_u64(b, mut k) }
+    .Some(v)
+}
+
+priv fn read_ticks(mut t: Ticks, mut b: std.bytes.Bytes) -> bool needs { Sys } {
+    if slurp(AT_CWD, b"/proc/stat\0", mut b) != 0 { return false }
+    let d: [u8] = b.view_of()
+    let at: u64 = 0
+    while at + 3 < d.len() && same(d[at..at + 3], b"cpu") {
+        let end = std.bytes.find_byte(d, at, d.len(), '\n')
+        let k = std.bytes.find_byte(d, at, end, ' ')
+        let v: [u64; 10] = [0; 10]
+        for n in 0..10 {
+            while k < end && d[k] == ' ' { k += 1 }
+            if k < end { v[n] = take_u64(d, mut k) }
+        }
+        t.all.push(v)
+        at = end + 1
+    }
+    t.all.len() > 1
+}
+
+/// Reads all processes. The first time only what is needed to know later who was busy.
+priv fn Look.gather(l: Look, mut dir: ProcDir, short: bool, mut rows: Vec<Row>, mut text: std.bytes.Bytes) -> bool needs { Sys, Kids } {
+    let pids: Vec<u64> = []
+    if l.pids.len() > 0 { for p in l.pids { pids.push(p) } } else {
+        let _ = Kids.kid_seek(dir.fd, 0, 0)
+        pids = dir.pids()
+    }
+    let need = NEED_STAT | (if l.pids.len() > 0 || l.by_user == 2 { NEED_STATUS } else { NEED_OWNER }) | (if l.args { NEED_ARGS } else { 0 })
+    if short { need = NEED_STAT | (if l.args && l.utf8 { NEED_ARGS } else { 0 }) }
+    let me = Sys.sys_getpid().to_u64()
+    let place: u64 = 0
+    for k in 0..pids.len() { if pids[k] == me { place = k } }
+    let w = Crew.start(pids.len(), place)
+    let mine: Vec<Row> = []
+    let my_text = std.bytes.Bytes.with_capacity(16384)
+    let ok = read_part(mut dir, pids, w.from(w.me), w.from(w.me + 1), need, short, mut mine, mut my_text)
+    let buf = std.bytes.Bytes.new()
+    if w.is_copy() {
+        buf.push_u64_le(mine.len())
+        for r in mine { r.q.push(mut buf); for v in [r.virt, r.res, r.shr, r.code, r.data] { buf.push_u64_le(v) } }
+        buf.push_bytes(my_text)
+        w.hand_in(mut buf, if ok { 1 } else { 0 })
+    }
+    if w.parts < 2 { rows = move mine; text = move my_text; return ok }
+    // All copies have to end before anything else is decided.
+    for k in 0..w.parts {
+        if k == w.home { add_rows(mut rows, mut text, mine, my_text); continue }
+        if w.collect(k, mut buf) is .Some(code) && code == 1 {
+            let d: [u8] = buf.view_of()
+            let count = std.bytes.load_u64_le(d, 0)
+            let each = PACKED + 40
+            let some: Vec<Row> = [packed_row(d, 8 + n * each) for n in 0..count]
+            add_rows(mut rows, mut text, some, d[8 + count * each..])
+            continue
+        }
+        let more: Vec<Row> = []
+        let more_text = std.bytes.Bytes.new()
+        if !read_part(mut dir, pids, w.from(k), w.from(k + 1), need, short, mut more, mut more_text) { ok = false }
+        add_rows(mut rows, mut text, more, more_text)
+    }
+    ok
+}
+
+priv fn packed_row(d: [u8], at: u64) -> Row {
+    let v = at + PACKED
+    Row { q: unpacked(d, at), virt: std.bytes.load_u64_le(d, v), res: std.bytes.load_u64_le(d, v + 8), shr: std.bytes.load_u64_le(d, v + 16), code: std.bytes.load_u64_le(d, v + 24), data: std.bytes.load_u64_le(d, v + 32), used: 0 }
+}
+
+/// Adds processes whose texts lie in `more`.
+priv fn add_rows(mut rows: Vec<Row>, mut text: std.bytes.Bytes, some: Vec<Row>, more: [u8]) {
+    let by = text.len()
+    text.push_bytes(more)
+    for x in some {
+        let r = x
+        r.q.comm = (x.q.comm.0 + by, x.q.comm.1 + by)
+        r.q.args = (x.q.args.0 + by, x.q.args.1 + by)
+        rows.push(r)
+    }
+}
+
+/// The processes `from` to `to` of the list.
+priv fn read_part(mut dir: ProcDir, pids: Vec<u64>, from: u64, to: u64, need: u32, short: bool, mut rows: Vec<Row>, mut text: std.bytes.Bytes) -> bool needs { Sys } {
+    for k in from..to {
+        let pid = pids[k]
+        let q = no_proc()
+        if !dir.load(pid, 0, need, mut text, mut q) { if dir.starved { return false }; continue }
+        let r = Row { q, virt: 0, res: 0, shr: 0, code: 0, data: 0, used: 0 }
+        if !short {
+            if dir.read(pid, 0, b"/statm\0") != 0 { if dir.starved { return false }; continue }
+            let d: [u8] = dir.buf.view_of()
+            let v: [u64; 6] = [0; 6]
+            let at: u64 = 0
+            for n in 0..6 { if at < d.len() && d[at] == ' ' { at += 1 }; v[n] = take_u64(d, mut at) }
+            r.virt = v[0] * 4
+            r.res = v[1] * 4
+            r.shr = v[2] * 4
+            r.code = v[3] * 4
+            r.data = v[5] * 4
+        }
+        rows.push(r)
+    }
+    true
+}
+
+/// One place after the point, as printf writes it: the exact value of `x` decides, and a tie goes to the even one.
+priv fn put_tenth(mut out: std.bytes.Bytes, x: f64) {
+    let k = (x * 10.0).to_u64()
+    if k.to_f64() > x * 10.0 { k -= 1 }
+    // Twice the distance to the middle, without any rounding: `x` in two halves that multiply exactly.
+    let odd = (2 * k + 1).to_f64()
+    let big = x * 134217729.0
+    let high = big - (big - x)
+    let low = x - high
+    let over = (high * 20.0 - odd) + low * 20.0
+    if over > 0.0 || (over == 0.0 && k & 1 == 1) { k += 1 }
+    out.push_u64(k / 10)
+    out.push_byte('.')
+    out.push_byte((k % 10).to_u8() + '0')
+}
+
+priv fn put_cell(mut out: std.bytes.Bytes, t: [u8], width: u64) {
+    if t.len() < width { put_blanks(mut out, width - t.len()) }
+    out.push_bytes(t)
+}
+
+priv fn put_share(mut out: std.bytes.Bytes, x: f64, width: u64) {
+    let t = std.bytes.Bytes.new()
+    put_tenth(mut t, x)
+    if t.len() > width {
+        // Without the place after the point, and then not at all.
+        t.clear()
+        let k = x.to_u64()
+        let rest = x - k.to_f64()
+        if rest > 0.5 || (rest == 0.5 && k & 1 == 1) { k += 1 }
+        t.push_u64(k)
+        if t.len() > width { t.clear(); t.push_byte('?') }
+    }
+    put_cell(mut out, t, width)
+}
+
+/// Kibibytes in the smallest unit from `unit` on that has room.
+priv fn put_size(mut out: std.bytes.Bytes, kib: u64, unit: u64, width: u64) {
+    let t = std.bytes.Bytes.new()
+    let signs: [u8] = "kmgtp"
+    let x: f32 = kib.to_f32()
+    for k in 0..5 {
+        if k > 0 { x = x / 1024.0f32 }
+        if k < unit { continue }
+        t.clear()
+        if k == 0 { t.push_u64(kib) } else { put_tenth(mut t, x.to_f64()); t.push_byte(signs[k]) }
+        if t.len() <= width { put_cell(mut out, t, width); return }
+    }
+    put_cell(mut out, b"?", width)
+}
+
+/// A number of the summary in ten places, the last a blank or a sign that it was cut.
+priv fn put_sum(mut out: std.bytes.Bytes, kib: u64, unit: u64) {
+    let t = own(b" ")
+    let n = std.bytes.Bytes.new()
+    // The original calculates with 32 bits, and that shows in large numbers.
+    let x: f32 = kib.to_f32()
+    if unit == 0 { n.push_u64(x.to_u64()) } else {
+        for _k in 0..unit { x = x / 1024.0f32 }
+        put_tenth(mut n, x.to_f64())
+    }
+    put_cell(mut t, n, 8)
+    t.push_byte(' ')
+    if t.len() > 10 { t.truncate(9); t.push_byte('+') }
+    out.push_bytes(t)
+}
+
+/// Adds a line, cut to the width.
+priv fn Look.line(l: Look, mut out: std.bytes.Bytes, t: [u8]) {
+    out.push_bytes(if t.len() > l.width { t[0..l.width] } else { t })
+    out.push_byte('\n')
+}
+
+priv fn put_cpu(mut t: std.bytes.Bytes, name: [u8], old: [u64; 10], new: [u64; 10]) {
+    let d: [u64; 10] = [0; 10]
+    let sum: u64 = 0
+    for k in 0..10 { d[k] = if new[k] > old[k] { new[k] - old[k] } else { 0 }; sum += d[k] }
+    // Work for guest systems is the kernel's here.
+    d[2] += d[8] + d[9]
+    if sum == 0 { sum = 1; d[3] = 1 }
+    t.push_bytes(name)
+    t.push_byte(':')
+    let scale: f32 = 100.0f32 / sum.to_f32()
+    for (k, w) in [(0u64, " us,"), (2u64, " sy,"), (1u64, " ni,"), (3u64, " id,"), (4u64, " wa,"), (5u64, " hi,"), (6u64, " si,"), (7u64, " st ")] {
+        put_share(mut t, (d[k].to_f32() * scale).to_f64(), 5)
+        t.push_str(w)
+    }
+}
+
+/// The five lines at the top and the empty one below them.
+priv fn Look.summary(l: Look, mut out: std.bytes.Bytes, rows: Vec<Row>, old: Ticks, new: Ticks, up: u64, mut b: std.bytes.Bytes) -> bool needs { Sys } {
+    let t = own(b"top - ")
+    if !put_status(mut t, up / 100) { return false }
+    l.line(mut out, t)
+    let run: u64 = 0
+    let stop: u64 = 0
+    let dead: u64 = 0
+    for r in rows { match r.q.state { 'R' => run += 1, 'T' | 't' => stop += 1, 'Z' => dead += 1, _ => {} } }
+    t = own(b"Tasks:")
+    for (n, w) in [(rows.len(), " total,"), (run, " running,"), (rows.len() - run - stop - dead, " sleeping,"), (stop, " stopped,"), (dead, " zombie")] {
+        t.push_byte(' ')
+        put_right(mut t, n, 3)
+        t.push_str(w)
+    }
+    l.line(mut out, t)
+    if old.all.len() != new.all.len() { return false }
+    if !l.each_cpu { t = own(b""); put_cpu(mut t, b"%Cpu(s)", old.all[0], new.all[0]); l.line(mut out, t) } else {
+        // Two in a line, which may be cut.
+        t = own(b"")
+        for k in 1..new.all.len() {
+            let name = own(b"%Cpu")
+            name.push_u64(k - 1)
+            while name.len() < 7 { name.push_byte(' ') }
+            put_cpu(mut t, name, old.all[k], new.all[k])
+            if k % 2 == 1 && k + 1 < new.all.len() { t.push_str("  "); continue }
+            l.line(mut out, t)
+            t = own(b"")
+        }
+    }
+    if slurp_short(AT_CWD, b"/proc/meminfo\0", mut b) != 0 { return false }
+    let m: Vec<u64> = []
+    for name in ["MemTotal:", "MemFree:", "MemAvailable:", "Buffers:", "Cached:", "SReclaimable:", "SwapTotal:", "SwapFree:"] {
+        let .Some(v) = value_of(b, name) else { return false }
+        m.push(v)
+    }
+    if m[2] > m[0] || m[7] > m[6] || m[0] == 0 { return false }
+    let unit = own("KMGTPE"[l.sum_unit..l.sum_unit + 1])
+    unit.push_str("iB ")
+    t = unit.clone()
+    t.push_str("Mem :")
+    for (v, w) in [(m[0], "total,"), (m[1], "free,"), (m[0] - m[2], "used,"), (m[3] + m[4] + m[5], "buff/cache     ")] { put_sum(mut t, v, l.sum_unit); t.push_str(w) }
+    if l.each_cpu { t.push_str("  ") } else { l.line(mut out, t); t = own(b"") }
+    t.push_bytes(unit)
+    t.push_str("Swap:")
+    for (v, w) in [(m[6], "total,"), (m[7], "free,"), (m[6] - m[7], "used."), (m[2], "avail Mem ")] { put_sum(mut t, v, l.sum_unit); t.push_str(w) }
+    l.line(mut out, t)
+    out.push_byte('\n')
+    true
+}
+
+/// `MINUTES:SECONDS.HUNDREDTHS` for up to six hours, then `HOURS,MINUTES`, `DAYSd+HOURSh` and `WEEKSw+DAYSd`.
+priv fn put_time(mut out: std.bytes.Bytes, ticks: u64) {
+    let t = std.bytes.Bytes.new()
+    let sec = ticks / 100
+    let min = sec / 60
+    let hours = min / 60
+    let days = hours / 24
+    if min <= 360 {
+        t.push_u64(min)
+        t.push_byte(':')
+        put_zeros(mut t, sec % 60, 2)
+        t.push_byte('.')
+        put_zeros(mut t, ticks % 100, 2)
+    } else if hours <= 96 { t.push_u64(hours); t.push_byte(','); put_zeros(mut t, min % 60, 2) } else if days <= 14 {
+        t.push_u64(days)
+        t.push_str("d+")
+        t.push_u64(hours % 24)
+        t.push_byte('h')
+    } else {
+        t.push_u64(days / 7)
+        t.push_str("w+")
+        t.push_u64(days % 7)
+        t.push_byte('d')
+    }
+    if t.len() > 9 { t = own(b"?") }
+    put_cell(mut out, t, 9)
+}
+
+priv fn Look.time_of(l: Look, q: Proc) -> u64 { q.utime + q.stime + (if l.dead_too { q.cutime + q.cstime } else { 0 }) }
+
+/// The command of a process. `false` when it holds characters whose look only the original knows.
+priv fn Look.command(l: Look, q: Proc, text: [u8], mut out: std.bytes.Bytes) -> bool {
+    let name = text[q.comm.0..q.comm.1]
+    let d = text[q.args.0..q.args.1]
+    if l.args && d.len() > 0 {
+        let e = d.len()
+        while e > 0 && d[e - 1] == 0 { e -= 1 }
+        if e == 0 { out.push_byte('?') }
+        return l.clean(mut out, d[0..e], true)
+    }
+    if !l.args { return l.clean(mut out, name, false) }
+    out.push_byte('[')
+    if !l.clean(mut out, name, false) { return false }
+    out.push_byte(']')
+    if q.state == 'Z' { out.push_str(" <defunct>") }
+    true
+}
+
+/// Appends `d` with a sign for everything that isn't printable. `words` end in a NUL or a new line.
+priv fn Look.clean(l: Look, mut out: std.bytes.Bytes, d: [u8], words: bool) -> bool {
+    for b in d {
+        if b >= 128 { if l.utf8 { return false }; out.push_byte('?') } else if b >= 32 && b < 127 { out.push_byte(b) } else if words && b is 0 | '\n' { out.push_byte(' ') } else { out.push_byte(if l.utf8 { '?' } else { '.' }) }
+    }
+    true
+}
+
+priv fn Look.key(l: Look, r: Row) -> i64 {
+    let q = r.q
+    match l.sort {
+        0 => q.pid.to_i64()
+        1 => q.ppid.to_i64()
+        2 => q.pgrp.to_i64()
+        3 => q.sid.to_i64()
+        4 => q.euid.to_i64()
+        6 => q.prio
+        7 => q.nice
+        8 => q.cpu.to_i64()
+        9 => q.threads.to_i64()
+        10 => r.virt.to_i64()
+        11 | 17 => r.res.to_i64()
+        12 => r.shr.to_i64()
+        13 => r.code.to_i64()
+        14 => r.data.to_i64()
+        15 => q.state.to_i64()
+        16 => r.used.to_i64()
+        _ => l.time_of(q).to_i64()
+    }
+}
+
+/// The processes, one per line.
+priv fn Look.table(l: Look, mut out: std.bytes.Bytes, rows: Vec<Row>, text: std.bytes.Bytes, since: u64, up: u64, cpus: u64, mut names: Names) -> bool needs { Sys } {
+    let by_text = l.sort is 5 | 20
+    if by_text && plain_order() == false { return false }
+    // Where each column ends. One that would touch the edge is left out.
+    let ends: Vec<u64> = []
+    let at = l.wide_pid
+    ends.push(at)
+    for w in [9u64, 4, 4, 8, 7, 7, 2, 6, 6, 10] { at += w; ends.push(at) }
+    let n = ends.len()
+    while n > 0 && ends[n - 1] >= l.width { n -= 1 }
+    let room: u64 = if n == ends.len() && at + 8 < l.width { l.width - at - 2 } else { 0 }
+    let head = std.bytes.Bytes.new()
+    put_blanks(mut head, l.wide_pid - 3)
+    head.push_str("PID USER      PR  NI    VIRT    RES    SHR S  %CPU  %MEM     TIME+ COMMAND")
+    if n > 0 {
+        let e = if room > 0 { head.len() } else { ends[n - 1] }
+        while head.view_of()[e - 1] == ' ' { e -= 1 }
+        out.push_bytes(head.view_range(0, e))
+    }
+    out.push_byte('\n')
+    let mem: u64 = 0
+    {
+        let b = std.bytes.Bytes.new()
+        if slurp_short(AT_CWD, b"/proc/meminfo\0", mut b) != 0 { return false }
+        mem = value_of(b, b"MemTotal:") ?? 0
+        if mem == 0 { return false }
+    }
+    let order: Vec<u64> = []
+    let words: Vec<std.bytes.Bytes> = []
+    for k in 0..rows.len() {
+        let r = rows[k]
+        if by_text {
+            let w = std.bytes.Bytes.new()
+            if l.sort == 5 { put_user(mut w, r.q.euid, mut names) } else if !l.command(r.q, text, mut w) { return false }
+            words.push(w)
+        }
+        if l.by_user != 0 {
+            let q = r.q
+            let hit = q.euid == l.user || (l.by_user == 2 && (q.ruid == l.user || q.suid == l.user || q.fuid == l.user))
+            if hit == l.not_user { continue }
+        }
+        if !l.idle_too && r.used == 0 { continue }
+        order.push(k)
+    }
+    // In this order the roundings are the original's: seconds, their difference, 32 bits, ticks, and the share of one.
+    let span: f32 = if up > since { (up.to_f64() / 100.0 - since.to_f64() / 100.0).to_f32() } else { 0.0f32 }
+    let scale: f32 = if span > 0.0f32 { 100.0f32 / (100.0f32 * span) } else { 0.0f32 }
+    let turn = if l.up { 1i64 } else { -1i64 }
+    if by_text { order.sort_by { a, b => if l.up { words[a].view_of().cmp(words[b].view_of()) } else { words[b].view_of().cmp(words[a].view_of()) } } } else { order.sort_by { a, b => (l.key(rows[a]) * turn).cmp(l.key(rows[b]) * turn) } }
+    for k in order {
+        let r = rows[k]
+        let q = r.q
+        let t = std.bytes.Bytes.with_capacity(l.width + 16)
+        put_right(mut t, q.pid, l.wide_pid)
+        t.push_byte(' ')
+        let user = std.bytes.Bytes.new()
+        put_user(mut user, q.euid, mut names)
+        for b in user.view_of() { if b >= 127 || b < 32 { return false } }
+        if user.len() > 8 { user.truncate(7); user.push_byte('+') }
+        t.push_bytes(user)
+        put_blanks(mut t, 8 - user.len() + 1)
+        let v = std.bytes.Bytes.new()
+        if q.prio <= -100 { v.push_str("rt") } else { v.push_i64(q.prio) }
+        put_cell(mut t, v, 3)
+        v.clear()
+        v.push_i64(q.nice)
+        put_cell(mut t, v, 4)
+        t.push_byte(' ')
+        put_size(mut t, r.virt, l.unit, 7)
+        t.push_byte(' ')
+        put_size(mut t, r.res, l.unit, 6)
+        t.push_byte(' ')
+        put_size(mut t, r.shr, l.unit, 6)
+        t.push_byte(' ')
+        t.push_byte(q.state)
+        let load: f32 = if span > 0.0f32 { r.used.to_f32() * scale } else { 0.0f32 }
+        // No thread can use more than one processor.
+        let most: f32 = if cpus == 1 { 99.9f32 } else { 100.0f32 * (if q.threads < cpus { q.threads } else { cpus }).to_f32() }
+        t.push_byte(' ')
+        put_share(mut t, (if load > most { most } else { load }).to_f64(), 5)
+        t.push_byte(' ')
+        put_share(mut t, (r.res.to_f32() * 100.0f32 / mem.to_f32()).to_f64(), 5)
+        t.push_byte(' ')
+        put_time(mut t, l.time_of(q))
+        if room > 0 {
+            t.push_byte(' ')
+            v.clear()
+            if !l.command(q, text, mut v) { return false }
+            if v.len() > room { v.truncate(room - 1); v.push_byte('+') }
+            t.push_bytes(v)
+        } else { t.truncate(if n > 0 { ends[n - 1] } else { 0 }) }
+        // No row ends in a blank, whatever the process is called.
+        let e = t.len()
+        while e > 0 && t.view_of()[e - 1] == ' ' { e -= 1 }
+        t.truncate(e)
+        out.push_bytes(t)
+        out.push_byte('\n')
+    }
+    if names.unsure() { return false }
+    true
+}
+
+priv fn put_user(mut out: std.bytes.Bytes, id: u32, mut names: Names) needs { Sys } {
+    let hit = names.find(id)
+    if hit.0 == hit.1 { out.push_u64(id.to_u64()) } else { out.push_bytes(names.file.view_range(hit.0, hit.1)) }
+}
+
+/// Whether text is sorted by its bytes here.
+priv fn plain_order() -> bool needs { Sys } {
+    for k in ["LC_ALL\0", "LC_COLLATE\0", "LANG\0"] {
+        if env_get(k) is .Some(v) && v.len() > 0 { return same(v, b"C") || same(v, b"POSIX") || starts(v, b"C.") }
+    }
+    true
+}

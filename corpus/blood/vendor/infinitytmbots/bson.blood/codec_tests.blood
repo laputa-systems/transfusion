@@ -1,0 +1,119 @@
+/// Bytes in and out, and refusing bytes that lie.
+namespace bson.tests
+
+priv fn hex(text: str) -> Vec<u8> { std.enc.hex_decode_vec(text) ?? [] }
+
+priv fn decoded(text: str) -> Result<bson.Document, bson.Error> { try bson.Document.from_bytes(hex(text)) }
+
+test "a small document has the bytes the BSON spec shows" {
+    let d = bson.doc().with("hello", "world")
+    assert std.enc.hex_str(d.to_bytes()?) == "160000000268656c6c6f0006000000776f726c640000"
+    assert bson.Document.from_bytes(d.to_bytes()?)? == d
+    assert std.enc.hex_str(bson.doc().to_bytes()?) == "0500000000"
+}
+
+test "arrays are written with counting keys" {
+    let d = bson.doc().with("a", bson.array([1i32, 2]))
+    assert std.enc.hex_str(d.to_bytes()?) == "1b0000000461001300000010300001000000103100020000000000"
+}
+
+/// One document with every type, so a type added to `Value` but not to the codec shows up here.
+priv fn everything() -> bson.Document fails { bson.Error } {
+    let id = bson.ObjectId.parse("507f1f77bcf86cd799439011")?
+    let d = bson.doc()
+    let values: Vec<bson.Value> = [
+        .Double(-1.5), .Str("héllo\0there"), .Document(person()), .Array([.Int32(1), .Str("two"), .Null]),
+        .Binary(bson.Binary { subtype: 2, bytes: [1u8, 2, 3] }), .Binary(bson.Binary { subtype: 128, bytes: [] }), .Undefined, .ObjectId(id), .Bool(true), .Bool(false),
+        .DateTime(bson.DateTime.from_millis(-5)), .Null, .Regex(bson.Regex.new("a.*b", "im")),
+        .DbPointer(bson.DbPointer { target: "db.c", id }), .JavaScript("1+1"), .Symbol("sym"),
+        .CodeWithScope(bson.CodeWithScope { code: "x", scope: bson.doc().with("x", 1i32) }), .Int32(std.i32.MIN),
+        .Timestamp(bson.Timestamp { time: 7, increment: 9 }), .Int64(std.i64.MIN), .Decimal128(bson.Decimal128.parse("0.1")?),
+        .MinKey, .MaxKey,
+    ]
+    for v in values { d.push(v.kind().alias(), v) }
+    d
+}
+
+test "every type survives a round trip" {
+    let d = everything()?
+    assert bson.Document.from_bytes(d.to_bytes()?)? == d
+}
+
+test "regex options are written in alphabetical order" {
+    let d = bson.doc().with("r", bson.Regex.new("a", "xmi"))
+    assert bson.Document.from_bytes(d.to_bytes()?)?.get<bson.Regex>("r")?.options == "imx"
+}
+
+test "NUL bytes are refused where BSON can't hold them" {
+    assert (try bson.doc().with("a\0b", 1i32).to_bytes()) == .Err(.NulByte { what: "key" })
+    assert (try bson.doc().with("d", bson.doc().with("a\0b", 1i32)).to_bytes()) == .Err(.NulByte { what: "key" })
+    assert (try bson.doc().with("r", bson.Regex.new("a\0b", "")).to_bytes()) == .Err(.NulByte { what: "regex" })
+    assert (try bson.doc().with("r", bson.Regex.new("a", "i\0")).to_bytes()) == .Err(.NulByte { what: "regex" })
+}
+
+test "duplicate keys survive decoding, and lookups take the first" {
+    let d = bson.Document.from_bytes(hex("13000000106100010000001061000200000000"))?
+    assert d.len() == 2
+    assert d.get<i32>("a")? == 1
+}
+
+test "broken framing is refused, with the offset" {
+    // Too short, wrong total, trailing bytes, no terminator.
+    assert decoded("") is .Err(.Malformed { at: 0, .. })
+    assert decoded("04000000") is .Err(.Malformed { at: 0, .. })
+    assert decoded("0600000000") is .Err(.Malformed { at: 0, .. })
+    assert decoded("050000000000") is .Err(.Malformed { at: 0, .. })
+    assert decoded("ffffffff00") is .Err(.Malformed { at: 0, .. })
+    assert decoded("0500000001") is .Err(.Malformed { at: 4, .. })
+    // A key with no end, and a value cut short.
+    assert decoded("0800000001616200") is .Err(.Malformed { .. })
+    assert decoded("0a0000001061000100") is .Err(.Malformed { .. })
+}
+
+test "bad values are refused, with the offset" {
+    // Unknown type 0x14, bool 2, string length 0, -1 and too long, string with no NUL.
+    assert decoded("0800000014610000") == .Err(.UnknownType { at: 4, tag: 0x14 })
+    assert decoded("090000000861000200") is .Err(.Malformed { at: 7, .. })
+    assert decoded("0c0000000261000000000000") is .Err(.Malformed { at: 7, .. })
+    assert decoded("0c0000000261000200000000") is .Err(.Malformed { at: 7, .. })
+    assert decoded("0c000000026100ffffffff00") is .Err(.Malformed { at: 7, .. })
+    assert decoded("0e00000002610001000000410000") is .Err(.Malformed { .. })
+    // Invalid UTF-8 in a key and in a string.
+    assert decoded("0900000008ff000100") == .Err(.InvalidUtf8 { at: 5 })
+    assert decoded("0f0000000261000300000041ff0000") == .Err(.InvalidUtf8 { at: 12 })
+    // Binary with a negative length, and the old subtype with an inner length that disagrees.
+    assert decoded("0d000000056100ffffffff0000") is .Err(.Malformed { at: 7, .. })
+    assert decoded("13000000056100060000000201000000ffff00") is .Err(.Malformed { .. })
+}
+
+/// `depth` documents, each inside the last.
+priv fn nested(depth: u64) -> bson.Document {
+    let d = bson.doc()
+    for _ in 1..depth { d = bson.doc().with("d", d) }
+    d
+}
+
+test "nesting stops at the limit when reading and when writing" {
+    let deepest = nested(bson.MAX_DEPTH)
+    let bytes = deepest.to_bytes()?
+    assert bson.Document.from_bytes(bytes)? == deepest
+    assert (try nested(bson.MAX_DEPTH + 1).to_bytes()) == .Err(.TooDeep { limit: bson.MAX_DEPTH })
+    let options = bson.DecodeOptions { max_depth: 5 }
+    assert bson.Document.from_bytes_with(nested(5).to_bytes()?, options)? == nested(5)
+    assert (try bson.Document.from_bytes_with(nested(6).to_bytes()?, options)) == .Err(.TooDeep { limit: 5 })
+}
+
+test "size and value limits hold" {
+    let bytes = bson.doc().with("a", bson.array([1i32, 2, 3])).to_bytes()?
+    let size = bytes.len()
+    assert (try bson.Document.from_bytes_with(bytes, bson.DecodeOptions { max_bytes: size - 1 })) == .Err(.TooLarge { size, limit: size - 1 })
+    assert bson.Document.from_bytes_with(bytes, bson.DecodeOptions { max_bytes: size, max_values: 4 })?.len() == 1
+    assert (try bson.Document.from_bytes_with(bytes, bson.DecodeOptions { max_values: 3 })) is .Err(.TooLarge { limit: 3, .. })
+}
+
+test "every way of cutting a document short is refused" {
+    let whole = everything()?.to_bytes()?
+    for n in 0..whole.len() {
+        assert (try bson.Document.from_bytes(whole.view_of()[0..n])) is .Err(_)
+    }
+}

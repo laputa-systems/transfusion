@@ -1,0 +1,409 @@
+/// The mount table, and the calls that change it.
+///
+/// Newer kernels take a mount in steps (`fsopen` and its relatives), older and smaller ones only have
+/// mount(2). Everything here tries the first and falls back to the second, as the original does, so the
+/// result in the table is the same.
+namespace bproc
+
+pub extern service Mounts {
+    fn old_mount(@ptr from: [u8], @ptr to: [u8], @ptr kind: Option<[u8]>, flags: u64, @ptr data: Option<[u8]>) -> i32 = "bproc_mount";
+    fn old_umount(@ptr to: [u8], flags: i32) -> i32 = "bproc_umount";
+    fn new_open(nr: i64, ...@ptr kind: [u8], flags: u64) -> i64 = "bproc_syscall";
+    fn new_config(nr: i64, ...fd: i64, command: u64, @ptr key: Option<[u8]>, @ptr value: Option<[u8]>, extra: u64) -> i64 = "bproc_syscall";
+    fn new_mount(nr: i64, ...fd: i64, flags: u64, attributes: u64) -> i64 = "bproc_syscall";
+    fn new_move(nr: i64, ...from: i64, @ptr from_path: [u8], to: i64, @ptr to_path: [u8], flags: u64) -> i64 = "bproc_syscall";
+    fn new_tree(nr: i64, ...at: i64, @ptr path: [u8], flags: u64) -> i64 = "bproc_syscall";
+    fn new_attributes(nr: i64, ...fd: i64, @ptr path: [u8], flags: u64, @ptr what: [u64], size: u64) -> i64 = "bproc_syscall";
+    fn cwd(mut buf: [u8]) -> u64 = "getcwd";
+}
+
+const OPEN_TREE: i64 = 428
+const MOVE_MOUNT: i64 = 429
+const FSOPEN: i64 = 430
+const FSCONFIG: i64 = 431
+const FSMOUNT: i64 = 432
+const FSPICK: i64 = 433
+const MOUNT_SETATTR: i64 = 442
+
+/// What a list of options comes to.
+pub struct Wish {
+    /// For mount(2).
+    flags: u64
+    /// For `mount_setattr`: what to set and what to clear.
+    set: u64
+    clear: u64
+    /// `MS_SHARED` and so on, and whether for everything below too.
+    spread: u64
+    spread_all: bool
+    /// What the file system itself is told, in order.
+    own: Vec<std.bytes.Bytes>
+    remount: bool
+    bind: bool
+    recursive: bool
+    move_it: bool
+    /// `nofail`: a disk that is missing is no failure.
+    soft: bool
+    /// `-w`: never read-only instead.
+    firm: bool
+}
+
+pub fn Wish.new() -> Wish { Wish { flags: 0, set: 0, clear: 0, spread: 0, spread_all: false, own: [], remount: false, bind: false, recursive: false, move_it: false, soft: false, firm: false } }
+
+priv fn Wish.put(mut w: Wish, bit: u64, on: bool, flag: u64) {
+    if on { w.set = w.set | bit; w.clear = w.clear & ~bit; w.flags = w.flags | flag } else { w.clear = w.clear | bit; w.set = w.set & ~bit; w.flags = w.flags & ~flag }
+}
+
+/// `noatime` and its relatives exclude each other.
+priv fn Wish.times(mut w: Wish, attribute: u64, flag: u64) {
+    w.set = w.set & ~0x70 | attribute
+    w.clear = w.clear | 0x70
+    // mount(2) gets all that were asked for, and the kernel chooses.
+    w.flags = w.flags | flag
+}
+
+/// The file system hears of these too, once, where the last one stands.
+priv fn Wish.tell(mut w: Wish, word: [u8], against: [u8]) {
+    let kept: Vec<std.bytes.Bytes> = []
+    for o in w.own { if !same(o, word) && !same(o, against) { kept.push(o.clone()) } }
+    kept.push(own(word))
+    w.own = move kept
+}
+
+/// Adds a comma-separated list. `false` for a word that only the original handles: those for fstab, loop
+/// devices and helpers.
+pub fn Wish.add(mut w: Wish, list: [u8]) -> bool {
+    if std.bytes.find_byte(list, 0, list.len(), '"') < list.len() { return false }
+    let at: u64 = 0
+    while at < list.len() {
+        let end = std.bytes.find_byte(list, at, list.len(), ',')
+        let o = list[at..end]
+        at = end + 1
+        if o.len() == 0 || same(o, b"defaults") { continue }
+        if same(o, b"ro") { w.put(1, true, 1); w.tell(b"ro", b"rw"); continue }
+        if same(o, b"rw") { w.put(1, false, 1); w.tell(b"rw", b"ro"); continue }
+        if same(o, b"nosuid") || same(o, b"suid") { w.put(2, o[0] == 'n', 2); continue }
+        if same(o, b"nodev") || same(o, b"dev") { w.put(4, o[0] == 'n', 4); continue }
+        if same(o, b"noexec") || same(o, b"exec") { w.put(8, o[0] == 'n', 8); continue }
+        if same(o, b"nosymfollow") || same(o, b"symfollow") { w.put(0x200000, o[0] == 'n', 0x100); continue }
+        if same(o, b"nodiratime") { w.set = w.set | 0x80; w.flags = w.flags | 0x800; continue }
+        if same(o, b"noatime") { w.times(0x10, 0x400); continue }
+        if same(o, b"strictatime") { w.times(0x20, 0x1000000); continue }
+        if same(o, b"relatime") { w.times(0, 0x200000); continue }
+        if same(o, b"sync") { w.flags = w.flags | 0x10; w.tell(o, b"async"); continue }
+        if same(o, b"dirsync") { w.flags = w.flags | 0x80; w.tell(o, b""); continue }
+        if same(o, b"lazytime") { w.flags = w.flags | 0x2000000; w.tell(o, b"nolazytime"); continue }
+        if same(o, b"remount") { w.remount = true; continue }
+        if same(o, b"bind") { w.bind = true; continue }
+        if same(o, b"rbind") { w.bind = true; w.recursive = true; continue }
+        if same(o, b"move") { w.move_it = true; continue }
+        if w.propagation(o) { continue }
+        for no in ["atime", "diratime", "norelatime", "nostrictatime", "async", "nolazytime", "silent", "loud", "mand", "nomand", "iversion", "noiversion", "auto", "noauto", "user", "nouser", "users", "nousers", "owner", "noowner", "group", "nogroup", "_netdev", "comment", "loop", "offset", "sizelimit", "encryption", "nofail", "uhelper", "helper", "recursive"] {
+            if same(o, no) || (o.len() > no.len() && starts(o, no) && o[no.len()] == '=') { return false }
+        }
+        if starts(o, b"x-") || starts(o, b"X-") || starts(o, b"verity.") || starts(o, b"ro=") || starts(o, b"rw=") || starts(o, b"no") && o.len() > 2 && std.bytes.find_byte(o, 0, o.len(), '=') < o.len() { return false }
+        w.own.push(own(o))
+    }
+    true
+}
+
+/// `private`, `rshared` and the like.
+pub fn Wish.propagation(mut w: Wish, o: [u8]) -> bool {
+    let deep = o.len() > 1 && o[0] == 'r'
+    let name = if deep { o[1..] } else { o }
+    let bit: u64 = if same(name, b"unbindable") { 0x20000 } else if same(name, b"private") { 0x40000 } else if same(name, b"slave") { 0x80000 } else if same(name, b"shared") { 0x100000 } else { return false }
+    // Two kinds at once are two steps.
+    if w.spread != 0 { return false }
+    w.spread = bit
+    w.spread_all = deep
+    true
+}
+
+/// The same, with a file system that nobody can write to, for a disk that is write-protected.
+pub fn Wish.guarded(w: Wish) -> Option<Wish> {
+    if w.firm { return .None }
+    for o in w.own { if same(o, b"ro") { return .None } }
+    let x = w.clone()
+    x.own = []
+    for o in w.own { if !same(o, b"rw") { x.own.push(o.clone()) } }
+    x.own.push(own(b"ro"))
+    x.flags = x.flags | 1
+    // The mount itself only says so when it has other settings of its own.
+    if x.set | x.clear != 0 { x.set = x.set | 1; x.clear = x.clear & ~1 }
+    .Some(x)
+}
+
+/// Says `rw` where neither that nor `ro` was asked for, as a remount with source and place does.
+pub fn Wish.writable(mut w: Wish) {
+    for o in w.own { if same(o, b"ro") || same(o, b"rw") { return } }
+    let all: Vec<std.bytes.Bytes> = [own(b"rw")]
+    for o in w.own { all.push(o.clone()) }
+    w.own = move all
+}
+
+/// What is left for the file system in one string for mount(2). `b` holds it.
+priv fn Wish.data_or_none(w: Wish, mut b: std.bytes.Bytes) -> Option<[u8]> {
+    for o in w.own {
+        // Flags of mount(2), not words for the file system.
+        if same(o, b"ro") || same(o, b"rw") || same(o, b"sync") || same(o, b"dirsync") || same(o, b"lazytime") { continue }
+        if b.len() > 0 { b.push_byte(',') }
+        b.push_bytes(o)
+    }
+    if b.len() == 0 { return .None }
+    b.push_byte(0)
+    .Some(b.view_of())
+}
+
+pub fn c_path(path: [u8]) -> std.bytes.Bytes {
+    let b = own(path)
+    b.push_byte(0)
+    b
+}
+
+const ENOSYS: i32 = 38
+
+/// Added to an error when something was mounted or changed before it. Then nobody else may try again.
+pub const DONE: i32 = 0x10000
+
+priv fn after(code: i32) -> i32 { if code == 0 { 0 } else { code | DONE } }
+
+/// Mounts a file system. Returns 0 or the reason. `step` tells whether the file system or the place was
+/// the trouble.
+pub fn make_mount(from: [u8], to: [u8], kind: [u8], w: Wish, mut step: u8) -> i32 needs { Sys, Mounts } {
+    let open: [i64; 2] = [-1, -1]
+    let e = mount_steps(from, to, kind, w, mut step, mut open)
+    // A disk stays in use as long as one of these is open, and the next line of fstab may want it.
+    for fd in open { if fd >= 0 { let _ = Sys.sys_close(fd.to_i32()) } }
+    e
+}
+
+priv fn mount_steps(from: [u8], to: [u8], kind: [u8], w: Wish, mut step: u8, mut open: [i64; 2]) -> i32 needs { Sys, Mounts } {
+    step = 'f'
+    let f = Mounts.new_open(FSOPEN, c_path(kind), 1)
+    open[0] = f
+    if f < 0 {
+        let e = errno()
+        if e != ENOSYS { return e }
+        step = 'm'
+        let keep = std.bytes.Bytes.new()
+        let r = Mounts.old_mount(c_path(from), c_path(to), .Some(c_path(kind)), w.flags, w.data_or_none(mut keep))
+        if r != 0 { return errno() }
+        let old = false
+        return if w.spread != 0 { after(make_spread(to, w, mut old)) } else { 0 }
+    }
+    if Mounts.new_config(FSCONFIG, f, 1, .Some(b"source\0"), .Some(c_path(from)), 0) < 0 { return errno() }
+    let bad = w.tell_all(f)
+    if bad != 0 { return bad }
+    if Mounts.new_config(FSCONFIG, f, 6, .None, .None, 0) < 0 { return errno() }
+    let m = Mounts.new_mount(FSMOUNT, f, 1, 0)
+    open[1] = m
+    if m < 0 { return errno() }
+    if w.set | w.clear != 0 {
+        let e = change(m, w.set, w.clear, 0, false)
+        if e != 0 { return e }
+    }
+    step = 't'
+    if Mounts.new_move(MOVE_MOUNT, m, b"\0", -100, c_path(to), 4) < 0 { return errno() }
+    if w.spread != 0 { return after(change(m, 0, 0, w.spread, w.spread_all)) }
+    0
+}
+
+/// Everything the file system itself is told, one by one.
+priv fn Wish.tell_all(w: Wish, f: i64) -> i32 needs { Sys, Mounts } {
+    for o in w.own {
+        let eq = std.bytes.find_byte(o, 0, o.len(), '=')
+        let key = c_path(o.view_of()[0..eq])
+        let r = if eq < o.len() { Mounts.new_config(FSCONFIG, f, 1, .Some(key), .Some(c_path(o.view_of()[eq + 1..])), 0) } else { Mounts.new_config(FSCONFIG, f, 0, .Some(key), .None, 0) }
+        if r < 0 { return errno() }
+    }
+    0
+}
+
+/// `mount_setattr` on an open mount.
+priv fn change(m: i64, set: u64, clear: u64, spread: u64, deep: bool) -> i32 needs { Sys, Mounts } {
+    let what: [u64; 4] = [set, clear, spread, 0]
+    if Mounts.new_attributes(MOUNT_SETATTR, m, b"\0", if deep { 0x9000 } else { 0x1000 }, what, 32) < 0 { errno() } else { 0 }
+}
+
+/// Shows `from` at `to` as well.
+pub fn make_bind(from: [u8], to: [u8], w: Wish) -> i32 needs { Sys, Mounts } {
+    let m = Mounts.new_tree(OPEN_TREE, -100, c_path(from), if w.recursive { 0x88001 } else { 0x80001 })
+    if m < 0 {
+        let e = errno()
+        if e != ENOSYS { return e }
+        if Mounts.old_mount(c_path(from), c_path(to), .None, if w.recursive { 0x5000 } else { 0x1000 }, .None) != 0 { return errno() }
+        // `strictatime` alone is no reason for the second step, also in the original.
+        if w.flags & ~0x1000000 != 0 && Mounts.old_mount(b"none\0", c_path(to), .None, w.flags | 0x1020, .None) != 0 { return after(errno()) }
+        let old = false
+        return if w.spread != 0 { after(make_spread(to, w, mut old)) } else { 0 }
+    }
+    if w.set | w.clear != 0 {
+        let e = change(m, w.set, w.clear, 0, false)
+        if e != 0 { return e }
+    }
+    if Mounts.new_move(MOVE_MOUNT, m, b"\0", -100, c_path(to), 4) < 0 { return errno() }
+    if w.spread != 0 { return after(change(m, 0, 0, w.spread, w.spread_all)) }
+    0
+}
+
+pub fn make_move(from: [u8], to: [u8]) -> i32 needs { Sys, Mounts } {
+    let m = Mounts.new_tree(OPEN_TREE, -100, c_path(from), 0x80000)
+    if m < 0 {
+        let e = errno()
+        if e != ENOSYS { return e }
+        return if Mounts.old_mount(c_path(from), c_path(to), .None, 0x2000, .None) == 0 { 0 } else { errno() }
+    }
+    if Mounts.new_move(MOVE_MOUNT, m, b"\0", -100, c_path(to), 4) < 0 { errno() } else { 0 }
+}
+
+/// `old` tells whether the kernel had only the old way.
+pub fn make_spread(to: [u8], w: Wish, mut old: bool) -> i32 needs { Sys, Mounts } {
+    let m = Mounts.new_tree(OPEN_TREE, -100, c_path(to), 0x80000)
+    if m >= 0 { return change(m, 0, 0, w.spread, w.spread_all) }
+    let e = errno()
+    if e != ENOSYS { return e }
+    old = true
+    if Mounts.old_mount(b"none\0", c_path(to), .None, w.spread | (if w.spread_all { 0x4000 } else { 0 }), .None) == 0 { 0 } else { errno() }
+}
+
+/// Changes a mount that is there. `from` and `kind` are what the table says about it, if anything.
+pub fn make_remount(from: [u8], to: [u8], kind: [u8], w: Wish) -> i32 needs { Sys, Mounts } {
+    let m = Mounts.new_tree(OPEN_TREE, -100, c_path(to), 0x80000)
+    if m < 0 {
+        let e = errno()
+        if e != ENOSYS { return e }
+        let keep = std.bytes.Bytes.new()
+        let k = c_path(kind)
+        let named: Option<[u8]> = if kind.len() > 0 { .Some(k.view_of()) } else { .None }
+        let flags = w.flags | 0x20 | (if w.bind { 0x1000 } else { 0 })
+        return if Mounts.old_mount(c_path(if from.len() > 0 { from } else { "none" }), c_path(to), named, flags, w.data_or_none(mut keep)) == 0 { 0 } else { errno() }
+    }
+    let clear = w.clear
+    if !w.bind {
+        // What isn't asked for goes, except for the times.
+        clear = clear & 0x70 | 0x20000f & ~w.set
+        let f = Mounts.new_tree(FSPICK, m, b"\0", 0xc)
+        if f < 0 { return errno() }
+        let bad = w.tell_all(f)
+        if bad != 0 { return bad }
+        if Mounts.new_config(FSCONFIG, f, 7, .None, .None, 0) < 0 { return errno() }
+    }
+    if w.set | clear == 0 { return 0 }
+    let e = change(m, w.set, clear, 0, false)
+    if w.bind { e } else { after(e) }
+}
+
+// Paths.
+
+/// `path` without links, dots and doubled slashes. A path that doesn't exist comes back as it was.
+pub fn real_path(path: [u8]) -> std.bytes.Bytes needs { Sys, Mounts } {
+    let left = own(path)
+    let done = std.bytes.Bytes.new()
+    if path.len() == 0 { return left }
+    if path[0] != '/' {
+        let b: [u8; 4096] = [0; 4096]
+        if Mounts.cwd(mut b) == 0 { return left }
+        done.push_bytes(b[0..std.bytes.find_byte(b, 0, b.len(), 0)])
+        if done.len() == 1 { done.clear() }
+    }
+    let links: u64 = 0
+    let link: [u8; 4096] = [0; 4096]
+    while left.len() > 0 {
+        let d: [u8] = left.view_of()
+        let from: u64 = 0
+        while from < d.len() && d[from] == '/' { from += 1 }
+        let end = std.bytes.find_byte(d, from, d.len(), '/')
+        let part = own(d[from..end])
+        let rest = own(d[end..])
+        left = move rest
+        if part.len() == 0 || same(part, b".") { continue }
+        if same(part, b"..") {
+            done.truncate(std.bytes.rfind_byte(done, '/') ?? 0)
+            continue
+        }
+        let had = done.len()
+        done.push_byte('/')
+        done.push_bytes(part)
+        let n = Sys.sys_readlinkat(AT_CWD, c_path(done), mut link)
+        if n < 0 {
+            // Not a link is fine, not there isn't.
+            if errno() != 22 { return own(path) }
+            continue
+        }
+        links += 1
+        if links > 40 { return own(path) }
+        let t = own(link[0..n.to_u64()])
+        t.push_bytes(left)
+        left = move t
+        done.truncate(if link[0] == '/' { 0 } else { had })
+    }
+    if done.len() == 0 { done.push_byte('/') }
+    done
+}
+
+// The table.
+
+/// One line of `/proc/self/mountinfo`, as text.
+pub struct Mounted { id: u64, parent: u64, shared: bool, number: std.bytes.Bytes, root: std.bytes.Bytes, to: std.bytes.Bytes, kind: std.bytes.Bytes, from: std.bytes.Bytes, options: std.bytes.Bytes }
+
+/// The mount table, or `None` without `/proc`.
+pub fn mounted() -> Option<Vec<Mounted>> needs { Sys } {
+    let b = std.bytes.Bytes.new()
+    if slurp(AT_CWD, b"/proc/self/mountinfo\0", mut b) != 0 { return .None }
+    let all: Vec<Mounted> = []
+    let d: [u8] = b.view_of()
+    let at: u64 = 0
+    while at < d.len() {
+        let end = std.bytes.find_byte(d, at, d.len(), '\n')
+        let words: Vec<(u64, u64)> = []
+        let k = at
+        while k < end {
+            let e = std.bytes.find_byte(d, k, end, ' ')
+            words.push((k, e))
+            k = e + 1
+        }
+        at = end + 1
+        // ID PARENT DEVICE ROOT PLACE OPTIONS [TAG]... - KIND SOURCE OPTIONS
+        let dash: u64 = 6
+        while dash < words.len() && !same(d[words[dash].0..words[dash].1], b"-") { dash += 1 }
+        if dash + 3 >= words.len() { continue }
+        let k0 = words[0].0
+        let k1 = words[1].0
+        let shared = false
+        for n in 6..dash { if starts(d[words[n].0..words[n].1], b"shared:") { shared = true } }
+        all.push(Mounted {
+            id: take_u64(d, mut k0), parent: take_u64(d, mut k1), shared, number: own(d[words[2].0..words[2].1]), root: unescaped(d[words[3].0..words[3].1]),
+            to: unescaped(d[words[4].0..words[4].1]), kind: own(d[words[dash + 1].0..words[dash + 1].1]),
+            from: unescaped(d[words[dash + 2].0..words[dash + 2].1]), options: merged(d[words[5].0..words[5].1], d[words[dash + 3].0..words[dash + 3].1]),
+        })
+    }
+    .Some(all)
+}
+
+/// Turns `\040` back into a blank, and so on.
+pub fn unescaped(d: [u8]) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.with_capacity(d.len())
+    let k: u64 = 0
+    while k < d.len() {
+        if d[k] == '\\' && k + 3 < d.len() && d[k + 1] >= '0' && d[k + 1] <= '3' && d[k + 2] >= '0' && d[k + 2] <= '7' && d[k + 3] >= '0' && d[k + 3] <= '7' {
+            b.push_byte((d[k + 1] - '0') << 6 | (d[k + 2] - '0') << 3 | (d[k + 3] - '0'))
+            k += 4
+        } else {
+            b.push_byte(d[k])
+            k += 1
+        }
+    }
+    b
+}
+
+/// The options of the mount, then those of its file system. It is read-only when either says so.
+priv fn merged(mine: [u8], its: [u8]) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    let ro = starts_word(mine, b"ro") || starts_word(its, b"ro")
+    b.push_str(if ro { "ro" } else { "rw" })
+    for list in [mine, its] {
+        if list.len() > 2 { b.push_bytes(list[2..]) }
+    }
+    b
+}
+
+priv fn starts_word(d: [u8], w: [u8]) -> bool { starts(d, w) && (d.len() == w.len() || d[w.len()] == ',') }
