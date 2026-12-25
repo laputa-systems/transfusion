@@ -60,17 +60,17 @@ sh bootstrap/buildlib-tasks build.xsh run apps/build
 
 Result: `rc=0`, `dev-store HIT`
 `c580e06dc39b6550c04071477f3f0db493c24fd50b55a7bf7194e15fa868c770`,
-both builds `"ok":true`, total elapsed 42 s on the shared host. Outputs:
+both builds `"ok":true`, total elapsed 65 s on the shared host. Outputs:
 
 | Binary | Bytes | SHA-256 |
 | --- | ---: | --- |
 | `.work/chain/out/xsh` | 516,832 | `506deef560a32eab055b278228ac4dc4b4038b5322a3f48babf7901841f479c1` |
-| `.work/chain/out/xsht` | 831,153 | `426f6aac8782626f97c4837b0c96b3573370856372e68bdb1e138983f5397826` |
+| `.work/chain/out/xsht` | 831,153 | `43cc606d5e5462a5a5ffa884cd9595d0d4d3b66627a38ce7db8d159eaec703e4` |
 
 ## Tests
 
 Executable Blood tests added in `apps/bxsh/tests/xsht_selection_tests.blood`
-(12 tests, using provided `MemFs`, `Stdio.Capture`, `Env.Test`):
+(13 tests, using provided `MemFs`, `Stdio.Capture`, `Env.Test`):
 
 - `xsht_exact_id_outside_tests_runs_selected_test`
 - `xsht_exact_id_outside_tests_requires_configured_root`
@@ -84,6 +84,7 @@ Executable Blood tests added in `apps/bxsh/tests/xsht_selection_tests.blood`
 - `xsht_config_duplicate_key_rejected_as_input_error`
 - `xsht_config_malformed_line_rejected_as_input_error`
 - `xsht_config_key_and_section_collision_rejected`
+- `xsht_config_unreadable_file_rejected_as_input_error`
 
 Command:
 
@@ -95,9 +96,9 @@ DB="$PWD/.work/chain/db-libs-check"
     BLOOD_OBJ_CACHE=0 "$ENTRY/stage4" --db "$DB" --json test bxsh)
 ```
 
-Result: `rc=0`, `ok: true`, `picked: 24`, `executed: 24`, `passed: 24`,
+Result: `rc=0`, `ok: true`, `picked: 25`, `executed: 25`, `passed: 25`,
 `failed: 0`, `skipped: 0`, `refused: 0`, `omitted: 0`, `exit_code: 0`
-(12 existing `ownership_*` tests plus the 12 new selection/config tests; no
+(12 existing `ownership_*` tests plus the 13 new selection/config tests; no
 cached verdicts in the uncached run).
 
 ## Required single-case verification
@@ -115,13 +116,14 @@ Candidate `.work/chain/out/xsht`: `rc=0`,
 `running 1 tests` / `tests/xsh/assertion-report-message.xsh::test_comparison_assertion_renders_optional_message_and_operands ... ok` /
 `test result: ok. 1 passed; 0 failed; 0 skipped`.
 Reference `<COMMON>/.work/ref/xsht` in the same directory: `rc=0` with the same
-test id `... ok 224ms` and identical summary. (Candidate omits the native
+test id `... ok 392ms` and identical summary. (Candidate omits the native
 millisecond suffix on the `ok` line, a pre-existing runner report difference.)
 
 ## Negative controls and native comparison
 
 `receipts/xsht-test/comparison.log` records a 10-case native-vs-candidate run
-(`all-compared-ok`), covering exact IDs inside/outside configured roots, valid
+(`all-compared-ok`) produced by `receipts/xsht-test/compare_probe.py`
+(`python3 receipts/xsht-test/compare_probe.py <COMMON>/.work/ref/xsht .work/chain/out/xsht`), covering exact IDs inside/outside configured roots, valid
 and invalid modules, absent/unknown test names, unselected invalid modules,
 config `test_roots` continuation/comments, absent config with `include`, and
 malformed/duplicate config input. Key controls:
@@ -151,14 +153,17 @@ malformed/duplicate config input. Key controls:
 - `apps/bxsh/tests/xsht_selection_tests.blood`
 - `receipts/xsht-test/README.md`
 - `receipts/xsht-test/comparison.log`
+- `receipts/xsht-test/compare_probe.py`
 
 ## Deferred / gaps
 
 - Full `xsht-config.ini` diagnostics and key schema validation are deferred:
   unknown keys inside known sections (for example `[lint] wat = true`) are
-  still accepted by the candidate instead of rejected as native does, and
-  non-UTF-8 or unreadable config files are treated as absent rather than
-  reported. `exclude` globs are not applied to test discovery.
+  still accepted by the candidate instead of rejected as native does.
+  `exclude` globs are not applied to test discovery. A present but unreadable
+  or non-UTF-8 config is now rejected with a typed `XsTestConfig.Invalid`
+  error rendered as `xsht: failed to read xsht-config.ini 'xsht-config.ini'`
+  (native appends the OS/decoder reason).
 - `--list` combined with `--exact-id` remains rejected by the candidate's
   pre-existing option-conflict check (``xsht: `--list` cannot combine with exact
   test selection``); native allows the combination. Preserved as-is because it
@@ -167,6 +172,7 @@ malformed/duplicate config input. Key controls:
   imports used by the bxsh loader is not implemented; this lane only reads
   current-directory `xsht-config.ini` `test_roots`.
 - `--exact-ids-file`, empty/duplicate exact-ID argument diagnostics, and the
-  native `ok <ms>` timing suffix are not changed.
+  native `ok <ms>` timing suffix are not changed. `--exact-id` is still kept
+  as a string and re-scanned for `::` (reviewer consider).
 - No full frontier sweep or baseline ratchet was run in this lane; the captain
   queues the next sweep.
