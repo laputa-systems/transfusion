@@ -6,11 +6,18 @@
   deferred and not claimed.
 - Lane: `lane/x12a`, feature work `faf9aa5` and receipts `eaabc91` on base
   `edd3238`, then merged with main:
-  - `chore(merge): integrate main 3f40962 into lane/x12a` (`d3fe2d9`)
-  - merge of main `8dc778c` (`8dc778c4d91f05a2e8d19565e961533cbc31758e`,
-    PR #31 ratchet + PR #32 frontier-parse) — the receipt commit on
-    `lane/x12a`.
-  - `apps/bxsh/src/main.blood` was not edited by this lane.
+  - `d3fe2d9` merge of main `3f40962` (PR #29/#30);
+  - `6c7c3c5` merge of main `8dc778c` (PR #31 ratchet + PR #32
+    frontier-parse);
+  - `19c7f61` real-execution checker/lowering relaxations for the protected
+    frontier slice;
+  - `158cbe0` merge of main `ce669e9` (PR #33 frontier-parse-fix) with
+    xsht-test host capability widening;
+  - `9e68676` host test runtime helpers (`test.temp_*`, map indexing, Path
+    parent/mkdir, Path words in `run.capture`).
+  - Base main for the final tree: `ce669e9` (PR #33).  `apps/bxsh/src/main.blood`
+    was not edited by this lane; `apps/bxsht/src/main.blood` only widened its
+    `needs` clause with `std.sys.Process` (see below).
 - Driver: unchanged pinned Buildlib fixture `ci_filter.xsh`
   (587 lines, SHA-256 `c7491b854098a3c5048817510868be2e89329f9214d506f717a4e4f3ae277038`)
   and `example-table.txt` SHA-256
@@ -29,11 +36,11 @@
   `fc7812caebd233a66e066c2f31e897b6e431e97f6e432f02fb8704d0f7a75435`.
 - Staged std store: `<WT>/.work/chain/dev-std-store/sysroot.k2` SHA-256
   `406c1d601230325576353580fb6dfc27002513f1512ac60c38565b01275b1d2a`.
-- Built candidates on the final merged tree:
-  - `out/xsh` 980,176 bytes, SHA-256
-    `c9e6c206f6483d0b755e571ae7af7853bd857fc1170162041889a58846897ac8`
-  - `out/xsht` 1,245,009 bytes, SHA-256
-    `c65b8869a0748f183e5449473b0c5b240c014db13fb9c5764d254f97bb2f84e4`
+- Built candidates on the final merged tree (main `ce669e9`):
+  - `out/xsh` 1,013,264 bytes, SHA-256
+    `4f36bda7174d618cee5d1a0eda3cc688e7e26c0906fb8aba51bc06f4334379f0`
+  - `out/xsht` 1,529,425 bytes, SHA-256
+    `8e9fd812d84da788b38caece8dd65f6684f10a541930ce1330e57abfc0e92c48`
 - Full digest list: [`digests.txt`](digests.txt).
 
 ## Merge integration
@@ -107,6 +114,42 @@
   `apps/bxsh/tests/frontier_parse_tests.blood`, xsht-options code in
   `bxsht_runner.blood`, and `libs/formats/{json,ini,table}.blood` are present;
   no main `x12a-*` files. `main.blood` untouched by this lane.
+
+### Main `ce669e9` (PR #33 frontier-parse-fix)
+
+- `checker.blood` conflicts: kept TRF-23 real pattern/expression typing while
+  taking main's `pattern_facet_type` / comprehension-element helpers,
+  `require`/`require_exact`/`require_stripped` handling (unified with the
+  TRF-23 `require` target inference), and ANY/Error-tolerant variant patterns.
+  Positional variant binds (`Named(names)`, `Changed(tag, paths)`) keep their
+  field types; main's NK_PAT child branch applies only to nested patterns.
+- `lower.blood` conflicts: kept real assignment/index/slice/list/record/match/
+  collect lowering; ignored main's placeholder-only lines.
+- `tests/frontier_parse_tests.blood` from main adds 3 tests (comprehension
+  binding, `.Variant {field}` facet binding, indexed list display).
+
+### xsht test host capability (`bxsht_runner.blood` needs widening)
+
+The captain authorized widening `needs` clauses only in
+`apps/bxsh/src/bxsht_runner.blood` (plus compiler-forced package/entry/test
+needs) so `xsht test` bodies can execute `run.capture` / `test.run_script`
+instead of failing closed with `bxsh.unsupported: host service process is not
+available`:
+
+- `bxsht_runner.blood`: `xsht_test` and `bxsht_run` add `std.sys.Process`
+  (Env already held).
+- `apps/bxsht/src/main.blood`: `main` adds `std.sys.Process`.
+- `xsht_options_tests.blood`/`xsht_selection_tests.blood`: provide blocks that
+  call `xsht_test` add `std.sys.SystemProcess` (compiler-forced).
+- `evaluator.blood`: `eval_fn_entry` uses the host evaluator body
+  (`eval_fn_host`, needs Env/Process); the nested test runner used by
+  `test.run_script`/`test.expect` uses the host body too (plain nested runner
+  kept for the legacy `main.blood` path); `run.capture` accepts Path words;
+  added `test.temp_path`/`test.temp_dir`/`test.temp_file` (real directories
+  and files under a per-run `TestContext.temp_root` in `TMPDIR`), map
+  indexing (`OP_MAP_AT`) and `Path.parent`/`Path.mkdir`.
+- All xsht options, exact-id and selection behavior from main stays intact
+  (60/60 bxsh tests pass, including main's xsht options/selection suites).
 
 ## What was implemented (TRF-23 feature commit)
 
@@ -254,8 +297,10 @@ Note: `scripts/frontier.py run --baseline` compares every protected id in the
 baseline against the selected rows; passing main's full 149-id baseline while
 filtering to 5 files reports the 141 unselected ids as "regressed" even
 though they were not run. The scoped baseline (copy of main's baseline with
-only the 8 protected ids for these 5 files) is what yields the 8/8 result; the
-full 149-id baseline is not re-run in this bounded lane.
+only the 8 protected ids for these 5 files) is what yields the 8/8 result.
+The full 149-id baseline sweep of the final tree is reported in the
+[protected frontier gate](#protected-frontier-gate-149-ids-at-main-ffead90ce669e9-baseline)
+section below.
 
 Differential harness (scratch only, not committed): a copy of the staged
 workspace in `.work/tmp/x12a/harness-ws` with its `bxsh/src/main.blood` main
@@ -288,12 +333,13 @@ and stderr bytes. Per-case outputs and digests are in
 
 ### bxsh tests (uncached)
 
-`stage4 --json test bxsh` on a fresh database: exit 0, `picked: 57`,
-`executed: 57`, `passed: 57`, `failed: 0`, `skipped: 0`, `refused: 0`,
+`stage4 --json test bxsh` on a fresh database: exit 0, `picked: 60`,
+`executed: 60`, `passed: 60`, `failed: 0`, `skipped: 0`, `refused: 0`,
 `omitted: 0`, `cached: 0` ([`test-bxsh.json`](test-bxsh.json)). This is
-main's 51 tests (`frontier_check_contract_tests` 6,
-`frontier_parse_tests` 6, `ownership_tests` 12, `x10cli_tests` 9,
-`xsht_options_tests` 5, `xsht_selection_tests` 13) plus 6 new seeded tests in
+main's 54 tests (including PR #33's 3 new `frontier_parse_tests`;
+`frontier_check_contract_tests` 6, `frontier_parse_tests` 9,
+`ownership_tests` 12, `x10cli_tests` 9, `xsht_options_tests` 5,
+`xsht_selection_tests` 13) plus 6 seeded tests in
 `apps/bxsh/tests/x12a_tests.blood` (full fixture-surface checker acceptance;
 string/list/collect method evaluation; JSON decode/`require` maps, records,
 options and errors; `fp` read_text/report bytes; enum/error messages and
@@ -371,11 +417,15 @@ Receipt commit `eaabc91` and the final merge/receipt commit:
 
 - `receipts/TRF-23/` — this receipt and artifacts.
 
-The merge brings in main's #26–#30 and #31/#32 changes (`main.blood`,
-`bxsht_runner.blood`, `loader.blood`, `core.blood`, `lexer.blood`,
-`x10cli_args.blood`, main tests/parity cases, `libs/formats/*`,
-`receipts/frontier*`, `receipts/frontier-parse`). `apps/bxsh/src/main.blood`
-was not edited by this lane.
+The merges bring in main's #26–#33 changes (`main.blood`, `bxsht_runner.blood`,
+`loader.blood`, `core.blood`, `lexer.blood`, `x10cli_args.blood`, main
+tests/parity cases, `libs/formats/*`, `receipts/frontier*`,
+`receipts/frontier-parse*`). `apps/bxsh/src/main.blood` was not edited by
+this lane. `apps/bxsh/src/bxsht_runner.blood` only widened `xsht_test` and
+`bxsht_run` needs with `std.sys.Process`; `apps/bxsht/src/main.blood` widened
+its `needs` with `std.sys.Process`; `apps/bxsh/tests/xsht_options_tests.blood`
+and `xsht_selection_tests.blood` add `std.sys.SystemProcess` to the provide
+blocks calling `xsht_test` (compiler-forced).
 
 ## Unsupported / deferred / gaps
 
@@ -385,7 +435,8 @@ was not edited by this lane.
   add `std.sys.Process` to `main`'s needs. Until then the committed `out/xsh`
   cannot pass guest argument/environment/process modes (fails closed with
   `bxsh.unsupported`, exit 4); differential verification used the scratch
-  harness described above.
+  harness described above. (`apps/bxsht/src/main.blood` only widened its
+  needs with `std.sys.Process` for `xsht test` host access.)
 - **Process seam**: `run.capture --text` is implemented directly over
   `std.sys.Process` in `x12a_proc.blood` (text capture, exit/signal status,
   spawn-failure status). `libs/proc` has landed on main; switching the seam to
@@ -411,7 +462,7 @@ was not edited by this lane.
 - **Frontier-parse runtime**: frontier-parse's skeleton lowerings for
   `NK_RECORD`/`NK_MATCH`/`NK_CAST`/`NK_PIPE`/`NK_IS`/etc. remain placeholder
   or `Any`-typed in `checker`/`lower` where TRF-23 does not implement them
-  (they compile in all-package check and the 57 bxsh tests pass).
+  (they compile in all-package check and the 60 bxsh tests pass).
 - **Test/runtime additions scoped to merge protection**: `test.expect` uses an
   in-process nested evaluator capturing stdout/stderr (not a child process),
   supports the status check and returns `TestScriptOutput`; fragment
@@ -421,23 +472,46 @@ was not edited by this lane.
   prefix; other process module functions remain typed-only fallbacks.
 - **String/List surface**: implemented set is the methods listed above;
   `Str.len()` intentionally absent (reference has `count_chars`/`byte_len`),
-  `Bytes`/`Set`/`Path` wider methods, map index syntax and nested record
-  destructuring are not implemented.
+  `Bytes`/`Set`/`Path` wider methods and nested record destructuring are not
+  implemented.
 - **Platform**: macOS arm64 only; no cross-build or Linux/musl claim.
 
-## Protected frontier gate (149 ids at main `ffead90` / `8dc778c`)
+## Protected frontier gate (149 ids at main `ffead90`/`ce669e9` baseline)
 
-After the merge of `8dc778c`, a full frontier run of `6c7c3c5` preserved only
-18 of the 149 protected ids. This change set is an attempt to recover them by
-relaxing checker strictness where main was permissive. Result: **37 / 149 preserved** (up from 18 / 149 at `6c7c3c5`) in a full
-sweep (`--jobs 6 --timeout 10 --memory-mb 512`, complete 1,235 files /
-17,829 tests, elapsed 244.7 s): counts `matched 370, refused 14461, differ
-2998, problems []`; per-id rows in
-[`frontier-protected-full.tsv`](frontier-protected-full.tsv), the 112
-remaining ids in [`frontier-regressions.tsv`](frontier-regressions.tsv), and
-the run summary in [`frontier-full-run.json`](frontier-full-run.json).
+The captain confirmed the vacuous-pass finding on main `ce669e9` (a probe
+`for x in [1,2] { assert false }` reports `ok` on main's xsht but FAILED on
+the pinned reference; main `lower.blood` has no `NK_FOR` branch). The 149
+"protected" outcomes were inflated by vacuous passes, so the decision is
+option (1): real execution wins and the captain re-anchors the frontier
+baseline honestly after this lane lands. Protected counts below are recorded
+as information only.
 
-### Checker/mostly-lowering relaxations in this commit
+Final full frontier sweep on this tree (`--jobs 2 --timeout 10 --memory-mb
+512`, baseline `apps/bxsh/compat/frontier/baseline.json`):
+complete 1235 files / 17829 tests, elapsed
+274.3 s, problems `[]`:
+
+- counts: `matched 486`, `refused 14266`, `differ 3077`; `matched_by_outcome` `{'cancelled': 0, 'failed': 17, 'not_executed': 0, 'passed': 469, 'skipped': 0, 'timed_out': 0}`
+- protected-as-info: **49 / 149** match
+  (main baseline); 100 differ due to real
+  execution paths that need native xsh checker diagnostics and host stdlib
+  modules outside TRF-23 scope.  Per-id rows in
+  [`frontier-protected-full.tsv`](frontier-protected-full.tsv); remaining
+  ids in [`frontier-regressions.tsv`](frontier-regressions.tsv); run summary
+  in [`frontier-full-run.json`](frontier-full-run.json).
+- first_cause: `{"error/memory-limit": 2, "error/trap-integer_overflow": 1, "match": 486, "outcome/passed-to-failed": 3001, "outcome/skipped-to-failed": 71, "outcome/skipped-to-passed": 1, "refused/check.argument-name": 1845, "refused/check.display-conversion": 1046, "refused/check.duplicate-name": 105, "refused/check.for-source": 91, "refused/check.index-type": 35, "refused/check.membership-type": 220, "refused/check.not-callable": 16, "refused/check.require-target": 11, "refused/check.slice-type": 155, "refused/check.type-mismatch": 1681, "refused/check.unknown-field": 23, "refused/check.unknown-method": 292, "refused/check.unknown-module-api": 35, "refused/check.unknown-type": 5749, "refused/check.unknown-variant": 84, "refused/check.unresolved-call": 1109, "refused/check.unresolved-name": 1712, "refused/parse.unexpected-token": 32, "refused/verify.invalid-ir": 25, "signaled/signal-15": 1}`
+
+Progress across the lane slices (protected match, informational):
+
+| Tree | Protected match / 149 | Notes |
+| --- | ---: | --- |
+| main `8dc778c` (before this lane) | 149 / 149 | 134 tests passed vacuously (no `NK_FOR`/std-call lowering) |
+| lane `6c7c3c5` | 18 / 149 | real lowering added; checker refusals and runtime gaps |
+| lane `19c7f61` | 37 / 149 | checker relaxations; all 67 refused files check clean |
+| lane `9e68676` + main `ce669e9` | 49 / 149 | xsht-test host Process/Env + `test.temp_*`, map index, Path parent/mkdir |
+
+### Checker/mostly-lowering relaxations from `19c7f61`
+
 
 - `run.capture`/`run.text`/`run.status` command words accept `Str`, `Path`,
   `Any` and `List[Any]` spreads; `test.expect`/`test.run_script`/`test.run_xsh`
@@ -505,14 +579,12 @@ asserts:
   `run.capture`/`test.run_script` status and output text, and native stdlib
   modules (`system.locale_*`, `mime.*`, `shlex.*`, `unix.spawn_process_group`,
   `fs.children`, `bytes.*` methods) that bxsh does not implement.
-- `tests/xsh/effects.xsh`, `full-inference-fsroot-calls.xsh`,
-  `typing-capability-witnesses.xsh`, `bound-list-arguments.xsh` and others
-  call `run.status`/`run.capture` inside `xsht test`, which goes through
-  `bxsht_runner.blood`'s `xsht_test` (`needs { Fs, Env, Stdio, Libc }`) into
-  `eval_fn` without the `Process` capability; `bxsht_runner.blood` and
-  `main.blood` are not editable by this lane, so `run.capture` under `xsht
-  test` fails closed with `bxsh.unsupported: host service process is not
-  available`.
+- `xsht test` bodies now hold `Process`/`Env` (needs widened as authorized),
+  so `run.capture`/`test.run_script` execute; remaining failures in those
+  files are native checker diagnostics and unimplemented stdlib
+  (`process.command_argv`/`process.run`, `system.locale_*`, `mime.*`,
+  `shlex.*`, `fs.children`, `--compare-with` xsht options, redirects in run
+  forms).
 
 Preserving the other protected ids would require either (a) making test
 bodies not execute (reverting real `for`/std-call lowering, which abandons
