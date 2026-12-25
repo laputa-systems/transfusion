@@ -123,7 +123,7 @@ millisecond suffix on the `ok` line, a pre-existing runner report difference.)
 
 `receipts/xsht-test/comparison.log` records a 10-case native-vs-candidate run
 (`all-compared-ok`) produced by `receipts/xsht-test/compare_probe.py`
-(`python3 receipts/xsht-test/compare_probe.py <COMMON>/.work/ref/xsht .work/chain/out/xsht`), covering exact IDs inside/outside configured roots, valid
+(`python3 receipts/xsht-test/compare_probe.py <COMMON>/.work/ref/xsht .work/chain/out/xsht`; run with host Python 3.9.6; `ty`/`ruff` are not installed on this host), covering exact IDs inside/outside configured roots, valid
 and invalid modules, absent/unknown test names, unselected invalid modules,
 config `test_roots` continuation/comments, absent config with `include`, and
 malformed/duplicate config input. Key controls:
