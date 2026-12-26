@@ -5,8 +5,116 @@ fleet repositories using BXSH's frontend/checker/typed IR (`xsht surface`), the
 pinned reference API inventory (`xsht api`, XSH target pin `6aa5a740`), and
 runtime frequency from reference `xsht trace --raw --trace-format jsonl` over
 the five Repomod workloads, D10 Buildlib `ci_filter` workloads, and small
-buildlib/usr entry workloads. Receipts and reproduction commands live in
+buildlib/usr entry workloads. The BXSH-frontend inventory and tier/qualified-
+fraction numbers below are retained as a **cross-check only**; the
+Rust-authoritative re-run section immediately follows and quantifies their
+selection bias. Receipts and reproduction commands live in
 [apps/bxsh/compat/fleet-audit/README.md](../apps/bxsh/compat/fleet-audit/README.md).
+
+## Rust-authoritative re-run (lane fleet-audit-rust)
+
+Published from `lane/fleet-audit-rust` (base `origin/main` `7bea17a7`); the XSH
+repository was read-only and unmodified, no fleet repository was modified, no
+roadmap/TODO/pin edits, no PR. Receipt and reproduction commands:
+[`apps/bxsh/compat/fleet-audit/README.md`](../apps/bxsh/compat/fleet-audit/README.md);
+results: [`results-rust/`](../apps/bxsh/compat/fleet-audit/results-rust/).
+
+- **Extractor state.** The XSH captain (`b559b4e3`, reply `b439c61f` at
+  2026-12-26T16:52Z) accepted the requested command shape and permanent
+  placement: `xsht surface --format jsonl <file>...` emits one JSON object per
+  file (`file`, `repo`, `status` = `ok`/`parse_error`/`check_error`,
+  `diagnostics` stable codes with severity, `imports`, `deps`, `api` canonical
+  ids with kind/count, `language`, `effects`, `type_forms`), exit 0 when all
+  rows emit, plus `--root`/`--manifest`; ids are the `xsht api summary`
+  namespace (`module.*`, `method.<Receiver>.*`, `record.*`, `language.<group>.*`,
+  ...); status codes mirror `xsht check --format json`. `xsht surface` is not
+  on a branch yet (next PR after an XLD-blocking runtime fix). The local
+  prebuilt `<XSH>/target/release/xsht` (SHA-256 `198f731943fb1d02...`, built
+  2026-12-24 21:55) has no `surface` command (`unknown command`), also lacks
+  master's `module-graph`, and predates master `96ab6516f`: it reports 556
+  module functions / 286 methods versus master-reported 570 / 299. A refreshed
+  binary with `xsht surface` is required for the authoritative usage run; the
+  approved fallback used per-file `xsht check --format json` status plus
+  `xsht api summary`/`xsht api` inventory.
+- **Manifest and coverage.** [`fleet-manifest.json`](../apps/bxsh/compat/fleet-audit/fleet-manifest.json)
+  pins 25 repositories (24 fleet + `xsh` reference analysed separately) with
+  exact revisions, trees, roles and 3,547 fleet `.xsh` files. Runtime staging
+  recorded 22 pin-matched repos (3,506 files), one drifted non-git snapshot
+  (`xinfer`, observed `worktree:6268d798…` vs pinned `worktree:c8ad665f…`, 40
+  files) and one missing checkout (`mdevd-rs`, 1 file
+  `examples/xinit-mdevd.xsh`). Rust extraction covered **3,546 of 3,547** files
+  (3,506 pinned-match + 40 drifted).
+- **Rust status (fallback; surface absent).** **2,532 ok (71.41%)**, **1,012
+  check_error (28.53%)**, **2 parse_error (0.06%)**, 0 tool errors. Pinned-match
+  subset: 2,520 ok / 984 check_error / 2 parse_error; drifted `xinfer`: 12 ok /
+  28 check_error. By role: automation 800/1,401 ok; software 1,460/1,855 (plus
+  the 1 missing file); donor 199/201; campaign 73/89 plus 2 parse errors. Top
+  entry-first refusal codes (1,014 refused files): `check.unknown-module` 639,
+  `check.unknown-namespace` 245, `check.missing-module-doc` 36, `check.const`
+  27, `check.unknown-type` 20, `check.unknown-module-api` 14,
+  `check.positional-error-arguments` 11; the only parse failures are 2
+  `lex.invalid-escape` files (`transfusion` standalone reject cases).
+  Diagnostic-code totals (all diagnostics including loaded imports) lead with
+  `check.unresolved-name` 927 files / 17,856 occurrences,
+  `check.unknown-module` 915 / 3,154, `check.unknown-namespace` 417 / 8,021,
+  `check.match-value-exhaustive` 318 / 2,339, `check.type-mismatch` 283 /
+  2,012, `check.pattern-type` 257 / 1,836; per-entry checks count loaded-module
+  diagnostics against the entry.
+- **Cross-check vs BXSH — selection bias.** Over the 3,546 matched files:
+  BXSH accepted 1,179 → Rust ok 1,139 (96.61%) / check_error 40; BXSH checked
+  lower-refused 141 → 130 ok (92.20%) / 11; BXSH check_refused 968 → **929 ok
+  (95.97%)** / 39; BXSH parse/load_refused 1,258 → **334 ok (26.55%)** / 922
+  check_error / 2 parse_error. BXSH's 1,321 checked files (1,320 matched; Rust
+  ok 1,269 = 96.14%) therefore omitted **1,393 of 2,367 BXSH-refused files
+  (58.85%)** that Rust accepts cleanly; Rust clean coverage is **2,532/3,546
+  (71.41%)** versus BXSH's 1,321 checked (37.2%) / 1,180 lower-ok (33.3%). Of
+  the 1,258 BXSH parse/load-refused files, Rust **parses 1,256** (only 2 lex
+  errors) and **checks clean 334** (922 fail later check); 929/968 BXSH
+  check-refused and 130/141 lower-only-refused are clean. The pinned-reference
+  (`6aa5a740`) fallback had accepted 673 of those 2,367; all 673 are still ok
+  and the newer built binary accepts 720 more (1,393 total; version drift
+  disclosed).
+- **Rust API inventory (built binary).** 45 modules, 556 module functions (575
+  overloads), 29 receivers, 286 methods (296 overloads), 111 records, 147
+  language items = **1,145 queryable items** vs pinned `6aa5a740` 1,075:
+  **+70** (24 module functions, 46 methods), 0 removed. New receivers `FsFile`
+  (9), `FsTree` (5), `Http2Connection` (10), `HttpStream` (3); new methods on
+  `Int` (6), `ProcessHandle` (5), `TcpConnection` (5), `Float` (3). `xsht api`
+  query status: 1,090 exact, 45 module rows not queried, 10 constructor-alias
+  selectors unqueryable. The inventory is older than master `96ab6516f`
+  (reported 570 functions / 299 methods) and must be rerun with the refreshed
+  binary.
+- **Re-tier and qualified fractions — blocked on `xsht surface`.** Authoritative
+  usage fields (api/imports/deps/language/effects/type_forms) await the
+  command. A provisional preview over the Rust inventory with BXSH-inherited
+  usage (`results-rust/provisional-tier-preview/`, `provisional: true`) gives
+  Tier A 459, B 179, C 443, D 64 (BXSH baseline 459/179/425/12; +52 new items
+  land D, +18 new methods C via frozen test mentions) and approximate qualified
+  fractions A 9.64% (3,983 estimated tests, 384 protected), B 23.28% (1,392,
+  324), A+B 13.17% (5,375, 708), C 1.40% (12,454, 174), all 4.95% (17,829, 882)
+  versus BXSH baseline A 9.50%, B 23.28%, A+B 13.03%, C 1.40%, all 4.95%
+  (test-tier mapping shifts 57 tests A→C). **This preview is not
+  Rust-authoritative and must not be used as fleet requirements.** **ZXSH: not
+  measured** (no ZXSH qualification data exists in receipts/docs/roadmap). An
+  authoritative tier table, BXSH qualified fractions per tier, and tier
+  blockers await the `xsht surface` run; the BXSH tier/fraction tables below
+  remain the BXSH-derived cross-check.
+- **Permanent tool placement (agreed with XSH captain).** The XSH repository
+  becomes the permanent home for `xsht surface`, the pinned
+  `tools/fleet-audit/fleet-manifest.json` + recipe and a short
+  `docs/fleet-surface-audit.md`; Transfusion/lab keeps the BXSH/ZXSH
+  qualified-fraction measurement and the BXSH cross-check under
+  `apps/bxsh/compat/fleet-audit/`. No XSH repository edits were made; this
+  lane's driver (`rust_surface_inventory.py --mode auto`) runs `xsht surface`
+  automatically once a binary with the command lands.
+- **Gates.** macOS arm64 only: `stage4 --json check` `ok: true`, `diagnostics:
+  []`; `stage4 --json test bxsh` fresh DB uncached `232/232 passed` (`cached 0`,
+  `failed 0`, `skipped 0`, `refused 0`); `rust_surface_inventory.py` ran end to
+  end over 3,546 files; negative control (`--mode surface` on the surface-less
+  binary) exited 1 as expected; mock `xsht surface` protocol test exited 0.
+  Details/digests in `results-rust/gates.json` and the README gates section.
+  No `apps/bxsh/src/` changes, so the full S1/x12a/argv/strict-882 sweep was
+  not rerun (prior baseline retained).
 
 ## Headline numbers
 
@@ -45,7 +153,11 @@ buildlib/usr entry workloads. Receipts and reproduction commands live in
   125/141 lower-only-refused (88.7% — lowerer/IR gaps, including buildlib
   5/5). Reference rejections are recorded by diagnostic code only.
 
-## Static inventory coverage and refusals
+## Static inventory coverage and refusals (BXSH cross-check; selection-biased)
+
+These are BXSH-frontend figures kept as the cross-check; see the
+Rust-authoritative re-run above for the selection-bias matrix (Rust accepts
+1,393 of the 2,367 files BXSH refused to check or lower).
 
 | Role | Files | Checked | Check refused | Parse/load refused | Lower ok |
 | --- | ---: | ---: | ---: | ---: | ---: |
@@ -71,9 +183,12 @@ files), `fs` (694), `process` (397), `env` (330), `time` (154), `io` (110),
 module effects are catalogued per function; the static capability clauses show
 all seven effect families are present in fleet code.
 
-## Tier classification (API items)
+## Tier classification (API items; BXSH-derived baseline)
 
-Tiers are per queryable API item (1,075 items). Basis: Tier A = statically
+These tiers are derived from the BXSH scan, which saw only 1,321 checked files;
+they are the BXSH baseline/cross-check until `xsht surface` enables the
+Rust-authoritative re-tier (see the provisional preview above, explicitly not
+authoritative). Tiers are per queryable API item (1,075 items). Basis: Tier A = statically
 referenced in an automation-role repository (including check-refused syntactic
 references) or observed in a traced automation workload; Tier B = not A,
 statically referenced in a software-stack repository; Tier C = remaining
@@ -104,7 +219,7 @@ Tier D candidates (12 items): `module.syntax`,
 `language.bytes-chunks`. The three language items are heuristic and need manual
 confirmation before any conclusion.
 
-## Secondary compatibility metric: BXSH qualified fraction
+## Secondary compatibility metric: BXSH qualified fraction (BXSH-derived baseline)
 
 Measured numerator: strict protected baseline (882 / 17,829 native test bodies,
 all `passed`, `strict-v1`). Test-tier denominator is an **estimate** from the
@@ -227,6 +342,19 @@ type/display/field conversion and unresolved-call diagnostics; lowering is
 
 ## Limitations / gaps
 
+- **Rust-authoritative re-run blocked on `xsht surface`:** the local prebuilt
+  `xsht` lacks the command (XSH captain's next PR); authoritative usage fields,
+  re-tier, per-tier qualified fractions and tier blockers are not recomputed
+  yet. The provisional preview is non-authoritative. The built binary also
+  predates XSH master `96ab6516f` (inventory 1,145 vs reported 1,172; lacks
+  `module-graph` and Path byte/`bytes.read_le` APIs).
+- **Staging gaps:** `mdevd-rs` local checkout missing (1 fleet file skipped);
+  `xinfer` non-git snapshot drifted from its pinned digest (40 files extracted
+  and flagged `pin_match=no`); all other 22 repos staged at exact pins (3,506
+  files). Fallback status uses entry-level `xsht check`, so loaded-module
+  diagnostics count against the entry and no per-file api/imports/deps/
+  constructs/effects/type_forms exist until `xsht surface`.
+- **ZXSH: not measured**; no ZXSH qualification data exists in the repository.
 - macOS arm64 only; Linux/musl/ELF outcomes are deferred and unqualified.
 - BXSH static extraction covers 3,547 non-reference fleet files, not the 3,931
   `xsh` reference checkout files; xsh itself is recorded separately at its pin
