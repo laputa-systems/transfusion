@@ -16,11 +16,13 @@ exact same candidate artifacts, matched outcomes become protected; a protected
 outcome that stops matching fails the ratchet. This is a compatibility
 frontier measurement, not qualification.
 
-The failure judge (strict-v1) compares failure detail, not only the failure
-classification: reference `failed` outcomes carry `blocked_reason` and their
-normalized detail; host-blocked reference failures never match a candidate
-failure and are never protectable (reported as classification-only), and any
-other reference failure matches only when the normalized details are equal.
+The failure judge (strict-v2) compares independently recorded candidate data
+against the frozen reference: timeouts on either side never match or protect,
+the candidate's own reason category (recorded per invocation, never copied
+from the reference) must agree with the reference reason, and failed outcomes
+must additionally have equal normalized failure detail. Host-blocked reference
+failures never match a candidate failure and are never protectable (reported
+as classification-only).
 
 Subcommands:
   run        run candidate xsht over the frozen native test receipts
@@ -60,10 +62,11 @@ RUN_SCHEMA = "transfusion.compat.frontier-run/v1"
 BASELINE_SCHEMA = "transfusion.compat.frontier-baseline/v1"
 SUMMARY_SCHEMA = "transfusion.compat.frontier-summary/v1"
 SELFTEST_SCHEMA = "transfusion.compat.frontier-self-test/v1"
-JUDGE_VERSION = "strict-v1"
+JUDGE_VERSION = "strict-v2"
 
 TSV_COLUMNS = ("test_id", "root", "path", "reference_outcome", "candidate_outcome",
-               "verdict", "first_cause", "detail")
+               "verdict", "first_cause", "detail", "candidate_reason_kind")
+TSV_DIGEST_COLUMNS = 7
 REFERENCE_OUTCOMES = ("passed", "failed", "skipped", "timed_out", "cancelled", "not_executed")
 RESULT_LINE = re.compile(
     r"^(?P<id>\S.*?) \.\.\. (?P<label>ok|failed|skipped|timed out|cancelled|not executed|FAILED)"
@@ -301,11 +304,22 @@ def parse_candidate(test_id, captured):
 
 
 def judge(reference, observed):
-    """Compare candidate observation against a frozen reference outcome."""
+    """Compare candidate observation against a frozen reference outcome.
+
+    Timed-out runs on either side are infrastructure events and never match or
+    protect. The candidate reason category must come from the candidate's own
+    recorded observation (`observed["reason_kind"]`), never from the reference.
+    """
     ref_outcome = reference["outcome"]
     ref_reason = reference["reason_kind"]
     cand_outcome = observed["outcome"]
     cand_reason = observed["reason_kind"]
+    if observed.get("candidate_reason_missing"):
+        return "differ", "missing-candidate-reason"
+    if ref_outcome == "timed_out":
+        return "differ", "timeout/reference"
+    if cand_outcome == "timed_out":
+        return "differ", "timeout/candidate"
     if ref_outcome == "failed" and cand_outcome == "failed":
         if reference.get("host_blocked"):
             return "differ", "host-blocked/failed"
@@ -320,21 +334,90 @@ def judge(reference, observed):
         return "refused", "refused/%s" % cand_reason
     if cand_outcome in ("error", "signaled", "cancelled", "not_executed"):
         return "differ", "%s/%s" % (cand_outcome, cand_reason)
-    if cand_outcome == "timed_out":
-        return "differ", "timeout/%s" % cand_reason
     if cand_outcome == ref_outcome:
         return "differ", "reason/%s-to-%s" % (ref_reason or "none", cand_reason or "none")
     return "differ", "outcome/%s-to-%s" % (ref_outcome, cand_outcome)
 
 
-def judge_row(reference, row):
-    """Re-judge a stored frontier.tsv row against its reference record."""
+def candidate_reason_from_row(row):
+    """Independently recorded candidate reason category from a stored row.
+
+    Rows written by strict-v2 carry `candidate_reason_kind`; a `passed`
+    candidate observation can only be recorded with no reason (None), so an
+    absent column is derivable for passed rows only. Any other absent value
+    fails closed as a missing candidate reason.
+    """
+    if "candidate_reason_kind" in row:
+        value = row["candidate_reason_kind"]
+        return None if value == "" else value
+    if row.get("candidate_outcome") == "passed":
+        return None
+    return MISSING_CANDIDATE_REASON
+
+
+MISSING_CANDIDATE_REASON = object()
+
+
+def judge_row(reference, row, allow_legacy_passed=False):
+    """Re-judge a stored frontier.tsv row against its reference record.
+
+    The candidate outcome and reason category are taken from the row's own
+    columns; the reference reason is never substituted for candidate data.
+    """
+    if "candidate_reason_kind" in row:
+        cand_reason = row["candidate_reason_kind"]
+        cand_reason = None if cand_reason == "" else cand_reason
+        missing = False
+    elif allow_legacy_passed and row.get("candidate_outcome") == "passed":
+        cand_reason = None
+        missing = False
+    else:
+        cand_reason = None
+        missing = True
     observed = {
         "outcome": row["candidate_outcome"],
-        "reason_kind": reference["reason_kind"],
+        "reason_kind": cand_reason,
         "detail": row.get("detail", ""),
+        "candidate_reason_missing": missing,
     }
     return judge(reference, observed)
+
+
+def matched_entry(reference, row):
+    """Protected evidence entry for a strict match: reference outcome plus the
+    independently recorded candidate outcome and reason category."""
+    if "candidate_reason_kind" in row:
+        cand_reason = row["candidate_reason_kind"]
+        cand_reason = None if cand_reason == "" else cand_reason
+    elif row.get("candidate_outcome") == "passed":
+        cand_reason = None
+    else:
+        cand_reason = None
+    return {
+        "outcome": reference["outcome"],
+        "reason_kind": reference["reason_kind"],
+        "candidate_outcome": row["candidate_outcome"],
+        "candidate_reason_kind": cand_reason,
+    }
+
+
+def expected_entry_matches(expected, got):
+    """Compare a protected baseline entry against a fresh matched entry.
+
+    Baseline entries recorded before strict-v2 lack the candidate evidence
+    fields; those are compared on the reference outcome/reason only until the
+    baseline is re-anchored. Entries carrying candidate evidence require it.
+    """
+    if got is None:
+        return False
+    if got.get("outcome") != expected.get("outcome") \
+            or got.get("reason_kind") != expected.get("reason_kind"):
+        return False
+    if "candidate_outcome" in expected or "candidate_reason_kind" in expected:
+        if got.get("candidate_outcome") != expected.get("candidate_outcome") \
+                or got.get("candidate_reason_kind") != expected.get("candidate_reason_kind"):
+            return False
+    return True
 
 
 def classification_only_entries(reference, rows):
@@ -376,6 +459,7 @@ def row_for(reference, test_id, observed, problems):
         "verdict": verdict,
         "first_cause": cause,
         "detail": observed["detail"],
+        "candidate_reason_kind": observed["reason_kind"] or "",
     }
 
 
@@ -526,8 +610,7 @@ def run_detail(args):
     selected_ref = {tid: reference["by_id"][tid] for tid in selected_ids}
     counts = Counter(row["verdict"] for row in rows)
     matched_rows = [row for row in rows if row["verdict"] == "match"]
-    matched_map = {row["test_id"]: {"outcome": selected_ref[row["test_id"]]["outcome"],
-                                    "reason_kind": selected_ref[row["test_id"]]["reason_kind"]}
+    matched_map = {row["test_id"]: matched_entry(selected_ref[row["test_id"]], row)
                    for row in matched_rows}
     matched_digest = sha256_bytes(canonical_bytes(sorted(matched_map.items())))
     by_outcome = Counter(selected_ref[row["test_id"]]["outcome"] for row in matched_rows)
@@ -576,6 +659,9 @@ def run_detail(args):
             "refused": counts.get("refused", 0),
             "differ": counts.get("differ", 0),
             "matched_by_outcome": {name: by_outcome.get(name, 0) for name in REFERENCE_OUTCOMES},
+            "timeouts_excluded": sum(1 for row in rows
+                                     if row["candidate_outcome"] == "timed_out"
+                                     or row["reference_outcome"] == "timed_out"),
         },
         "matched_sha256": matched_digest,
         "first_cause": dict(sorted(causes.items())),
@@ -593,7 +679,7 @@ def run_detail(args):
         regressions = []
         for test_id, expected in protected.items():
             got = matched_map.get(test_id)
-            if got is None or got != expected:
+            if not expected_entry_matches(expected, got):
                 regressions.append(test_id)
         report["protected"] = {
             "baseline": str(args.baseline),
@@ -630,7 +716,11 @@ def load_baseline(path):
         test_id = item["test_id"]
         if test_id in protected:
             raise SystemExit("duplicate protected test id in %s: %s" % (path, test_id))
-        protected[test_id] = {"outcome": item["outcome"], "reason_kind": item.get("reason_kind")}
+        entry = {"outcome": item["outcome"], "reason_kind": item.get("reason_kind")}
+        if "candidate_outcome" in item or "candidate_reason_kind" in item:
+            entry["candidate_outcome"] = item.get("candidate_outcome")
+            entry["candidate_reason_kind"] = item.get("candidate_reason_kind")
+        protected[test_id] = entry
     data["protected_map"] = protected
     return data
 
@@ -642,14 +732,21 @@ def read_rows(path):
     else:
         text = path.read_text(encoding="utf-8")
     lines = text.splitlines()
-    if not lines or tuple(lines[0].split("\t")) != TSV_COLUMNS:
+    if not lines:
+        raise SystemExit("bad frontier.tsv header in %s" % path)
+    header = tuple(lines[0].split("\t"))
+    if header == TSV_COLUMNS[:TSV_DIGEST_COLUMNS + 1]:
+        columns = TSV_COLUMNS[:TSV_DIGEST_COLUMNS + 1]
+    elif header == TSV_COLUMNS:
+        columns = TSV_COLUMNS
+    else:
         raise SystemExit("bad frontier.tsv header in %s" % path)
     rows = []
     for line in lines[1:]:
         parts = line.split("\t")
-        if len(parts) != len(TSV_COLUMNS):
+        if len(parts) != len(columns):
             raise SystemExit("bad frontier.tsv row in %s: %r" % (path, line[:80]))
-        row = dict(zip(TSV_COLUMNS, parts))
+        row = dict(zip(columns, parts))
         rows.append(row)
     return rows
 
@@ -702,10 +799,13 @@ def cmd_ratchet(args):
                 continue
             if row["reference_outcome"] != ref["outcome"]:
                 problems.append("row reference outcome differs from reference: %s" % row["test_id"])
+            if "candidate_reason_kind" not in row:
+                problems.append("%s: match row lacks recorded candidate reason: %s" % (path.name, row["test_id"]))
+                continue
             verdict, cause = judge_row(ref, row)
             if verdict != "match":
                 problems.append("%s: non-strict match row %s (%s)" % (path.name, row["test_id"], cause))
-            match_map[row["test_id"]] = {"outcome": ref["outcome"], "reason_kind": ref["reason_kind"]}
+            match_map[row["test_id"]] = matched_entry(ref, row)
         if sha256_bytes(canonical_bytes(sorted(match_map.items()))) != run["matched_sha256"]:
             problems.append("%s: matched map digest does not match rows" % path.name)
         matched_maps.append(match_map)
@@ -723,7 +823,8 @@ def cmd_ratchet(args):
         if baseline["reference"]["inputs_sha256"] != runs[0]["reference"]["inputs_sha256"]:
             problems.append("existing baseline was recorded against different reference receipts")
         old_map = baseline["protected_map"]
-        regressed = sorted(test_id for test_id, expected in old_map.items() if new_map.get(test_id) != expected)
+        regressed = sorted(test_id for test_id, expected in old_map.items()
+                           if not expected_entry_matches(expected, new_map.get(test_id)))
         if regressed:
             problems.append("protected outcome regressions: %s" % ", ".join(regressed[:10]))
     if problems:
@@ -740,7 +841,9 @@ def cmd_ratchet(args):
     protected = []
     for test_id in sorted(new_map):
         item = {"test_id": test_id, "outcome": new_map[test_id]["outcome"],
-                "reason_kind": new_map[test_id]["reason_kind"]}
+                "reason_kind": new_map[test_id]["reason_kind"],
+                "candidate_outcome": new_map[test_id].get("candidate_outcome"),
+                "candidate_reason_kind": new_map[test_id].get("candidate_reason_kind")}
         ref = reference["by_id"].get(test_id)
         if item["outcome"] == "failed" and ref is not None:
             item["reference_detail_normalized"] = ref["detail"]
@@ -885,9 +988,18 @@ def cmd_verify(args):
                 if ref is None:
                     problems.append("frontier.tsv match id not in reference: %s" % row["test_id"])
                     continue
-                match_map[row["test_id"]] = {"outcome": ref["outcome"], "reason_kind": ref["reason_kind"]}
                 if row["reference_outcome"] != ref["outcome"]:
                     problems.append("frontier.tsv reference outcome differs: %s" % row["test_id"])
+                verdict, cause = judge_row(ref, row, allow_legacy_passed=True)
+                if verdict != "match":
+                    problems.append("frontier.tsv match row fails strict judge: %s (%s)"
+                                    % (row["test_id"], cause))
+                    continue
+                if "candidate_reason_kind" in row:
+                    match_map[row["test_id"]] = matched_entry(ref, row)
+                else:
+                    match_map[row["test_id"]] = {"outcome": ref["outcome"],
+                                                 "reason_kind": ref["reason_kind"]}
         if match_map != protected:
             problems.append("frontier.tsv matched set differs from protected baseline")
         if len(rows) != baseline["reference"]["tests"]:
@@ -970,6 +1082,11 @@ def _write_wrapper(path, mapping, details=None):
                 "    printf 'test result: ok. 0 passed; 0 failed; 1 skipped\\n'",
                 "    exit 0",
             ])
+        elif outcome == "timed_out":
+            lines.extend([
+                "    sleep 30",
+                "    exit 0",
+            ])
         else:
             lines.extend([
                 "    printf 'err[parse.unexpected-token]: expected expression\\n  fixture:1:1\\n  ^\\n' >&2",
@@ -987,10 +1104,10 @@ def _write_wrapper(path, mapping, details=None):
     path.chmod(0o755)
 
 
-def _self_run(source, reference_dir, candidate, out_dir, jobs=2):
+def _self_run(source, reference_dir, candidate, out_dir, jobs=2, timeout=10.0):
     ns = argparse.Namespace(source=str(source), reference_dir=str(reference_dir), root=[], file=[],
                             limit_files=None, candidate=str(candidate), candidate_xsh=str(candidate),
-                            timeout=10.0, jobs=jobs, out_dir=str(out_dir), baseline=None, keep=False)
+                            timeout=timeout, jobs=jobs, out_dir=str(out_dir), baseline=None, keep=False)
     return run_detail(ns)
 
 
@@ -1301,8 +1418,7 @@ def cmd_self_test(args):
                 row = dict(zip(columns, line.split("\t")))
                 if row["verdict"] == "match":
                     ref = strict_rows[row["test_id"]]
-                    matched[row["test_id"]] = {"outcome": ref["outcome"],
-                                               "reason_kind": ref["reason_kind"]}
+                    matched[row["test_id"]] = matched_entry(ref, row)
             run_data["matched_sha256"] = sha256_bytes(canonical_bytes(sorted(matched.items())))
             run_data["counts"] = {
                 "reference": len(out_lines) - 1,
@@ -1328,6 +1444,130 @@ def cmd_self_test(args):
             "name": "ratchet/refuses-non-strict-matches",
             "ok": refused_ratchet == 1 and not (refused_out / "baseline.json").exists(),
             "detail": "exit %d" % refused_ratchet,
+        })
+        # strict-v2 controls: timeouts never match or protect.
+        timeout_source = scratch / "timeout-source"
+        (timeout_source / "tests" / "s").mkdir(parents=True)
+        (timeout_source / "tests" / "s" / "t.xsh").write_text(
+            "test t_pass {}\ntest t_timeout {}\n", encoding="utf-8")
+        timeout_ref = scratch / "timeout-reference"
+        timeout_ref.mkdir()
+        t_record = {
+            "schema": "transfusion.compat.native-file-receipt/v1",
+            "record_kind": "test-file", "case_id": "native/tests/s/t.xsh",
+            "path": "tests/s/t.xsh", "root": "tests/s", "denominator": "native-test-body",
+            "outcomes": [
+                {"test_id": "tests/s/t.xsh::t_pass", "outcome": "passed"},
+                {"test_id": "tests/s/t.xsh::t_timeout", "outcome": "passed"},
+                {"test_id": "tests/s/t.xsh::t_reftimeout", "outcome": "timed_out",
+                 "reason_kind": "timeout"},
+            ],
+        }
+        (timeout_ref / "tests__s.jsonl").write_text(
+            json.dumps(t_record, sort_keys=True) + "\n", encoding="utf-8")
+        trows = load_reference(timeout_ref)["by_id"]
+        t_pass = trows["tests/s/t.xsh::t_pass"]
+        t_ref_timeout = trows["tests/s/t.xsh::t_reftimeout"]
+        checks.append({
+            "name": "judge/candidate-timeout-never-matches",
+            "ok": judge(t_pass, {"outcome": "timed_out", "reason_kind": "timeout", "detail": ""})
+                  == ("differ", "timeout/candidate")
+                  and judge(t_pass, {"outcome": "passed", "reason_kind": None, "detail": ""})
+                  == ("match", "match"),
+            "detail": judge(t_pass, {"outcome": "timed_out", "reason_kind": "timeout", "detail": ""}),
+        })
+        checks.append({
+            "name": "judge/reference-timeout-never-matches",
+            "ok": judge(t_ref_timeout, {"outcome": "timed_out", "reason_kind": "timeout", "detail": ""})
+                  == ("differ", "timeout/reference")
+                  and judge(t_ref_timeout, {"outcome": "passed", "reason_kind": None, "detail": ""})
+                  == ("differ", "timeout/reference"),
+            "detail": judge(t_ref_timeout, {"outcome": "passed", "reason_kind": None, "detail": ""}),
+        })
+        timeout_candidate = scratch / "timeout-candidate"
+        timeout_mapping = {
+            "tests/s/t.xsh::t_pass": "passed",
+            "tests/s/t.xsh::t_timeout": "timed_out",
+            "tests/s/t.xsh::t_reftimeout": "passed",
+        }
+        _write_wrapper(timeout_candidate, timeout_mapping)
+        trun1 = scratch / "timeout-run1"
+        trun2 = scratch / "timeout-run2"
+        trc1 = _self_run(timeout_source, timeout_ref, timeout_candidate, trun1, jobs=2, timeout=1.0)
+        trc2 = _self_run(timeout_source, timeout_ref, timeout_candidate, trun2, jobs=2, timeout=1.0)
+        tr1 = json.loads((trun1 / "run.json").read_text())
+        tr2 = json.loads((trun2 / "run.json").read_text())
+        trows1 = read_rows(trun1 / "frontier.tsv")
+        t_by_id = {row["test_id"]: row for row in trows1}
+        checks.append({
+            "name": "run/timeouts-never-matched",
+            "ok": trc1 == 0 and trc2 == 0
+                  and tr1["counts"]["matched"] == 1
+                  and tr1["counts"]["matched_by_outcome"]["passed"] == 1
+                  and tr1["counts"]["timeouts_excluded"] == 2
+                  and t_by_id["tests/s/t.xsh::t_timeout"]["verdict"] == "differ"
+                  and t_by_id["tests/s/t.xsh::t_timeout"]["first_cause"] == "timeout/candidate"
+                  and t_by_id["tests/s/t.xsh::t_reftimeout"]["verdict"] == "differ"
+                  and t_by_id["tests/s/t.xsh::t_reftimeout"]["first_cause"] == "timeout/reference"
+                  and tr1["matched_sha256"] == tr2["matched_sha256"],
+            "detail": tr1["counts"],
+        })
+        timeout_out = scratch / "timeout-baseline"
+        timeout_ratchet = _ratchet(scratch, [trun1 / "run.json", trun2 / "run.json"],
+                                   timeout_out, timeout_ref)
+        timeout_baseline = json.loads((timeout_out / "baseline.json").read_text())
+        checks.append({
+            "name": "ratchet/timeouts-never-protected",
+            "ok": timeout_ratchet == 0
+                  and [item["test_id"] for item in timeout_baseline["protected"]]
+                  == ["tests/s/t.xsh::t_pass"],
+            "detail": [item["test_id"] for item in timeout_baseline["protected"]],
+        })
+        # A row whose candidate reason was not independently recorded (or was
+        # copied from the reference) can never be judged a strict match.
+        no_reason_row = {"test_id": "tests/s/c.xsh::t_gmatch", "reference_outcome": "failed",
+                         "candidate_outcome": "failed", "verdict": "match",
+                         "first_cause": "match", "detail": same_detail}
+        checks.append({
+            "name": "judge/row-missing-candidate-reason-fails-closed",
+            "ok": judge_row(gmatch_ref, no_reason_row) == ("differ", "missing-candidate-reason")
+                  and judge_row(gmatch_ref, no_reason_row, allow_legacy_passed=True)
+                  == ("differ", "missing-candidate-reason"),
+            "detail": judge_row(gmatch_ref, no_reason_row),
+        })
+        wrong_reason_row = dict(no_reason_row, candidate_reason_kind="trap-require_violation")
+        right_reason_row = dict(no_reason_row, candidate_reason_kind="test_failure")
+        checks.append({
+            "name": "judge/row-uses-recorded-candidate-reason",
+            "ok": judge_row(gmatch_ref, wrong_reason_row) == ("differ", "failure-class-only")
+                  and judge_row(gmatch_ref, right_reason_row) == ("match", "match"),
+            "detail": [judge_row(gmatch_ref, wrong_reason_row), judge_row(gmatch_ref, right_reason_row)],
+        })
+        no_reason_run = scratch / "no-reason-run"
+        no_reason_run.mkdir(parents=True)
+        nr_data = json.loads((srun1 / "run.json").read_text())
+        nr_lines = (srun1 / "frontier.tsv").read_text(encoding="utf-8").splitlines()
+        nr_cols = nr_lines[0].split("\t")
+        nr_out = [nr_lines[0]]
+        for line in nr_lines[1:]:
+            row = dict(zip(nr_cols, line.split("\t")))
+            row["candidate_reason_kind"] = ""
+            row["verdict"] = "match"
+            row["first_cause"] = "match"
+            nr_out.append("\t".join(row[c] for c in nr_cols))
+        nr_bytes = ("\n".join(nr_out) + "\n").encode("utf-8")
+        (no_reason_run / "frontier.tsv").write_bytes(nr_bytes)
+        nr_data["rows"] = {"frontier_tsv": "frontier.tsv", "sha256": sha256_bytes(nr_bytes),
+                           "bytes": len(nr_bytes)}
+        nr_data["matched_sha256"] = "0" * 64
+        (no_reason_run / "run.json").write_text(json.dumps(nr_data, indent=2, sort_keys=True) + "\n",
+                                                 encoding="utf-8")
+        nr_ratchet = _ratchet(scratch, [no_reason_run / "run.json", no_reason_run / "run.json"],
+                              scratch / "no-reason-baseline", strict_ref)
+        checks.append({
+            "name": "ratchet/refuses-reconstructed-reason-rows",
+            "ok": nr_ratchet == 1 and not (scratch / "no-reason-baseline" / "baseline.json").exists(),
+            "detail": "exit %d" % nr_ratchet,
         })
         passed = all(check["ok"] for check in checks)
     finally:
