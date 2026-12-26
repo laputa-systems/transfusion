@@ -127,7 +127,7 @@ invalid or unsupported IR exits 4, and check or load diagnostics exit 2.
 
 ### Resource bounds and cancellation
 
-`Limits` carries `max_steps` (default 1,000,000), `max_depth` (default 128)
+`Limits` carries `max_steps` (default 16,000,000), `max_depth` (default 128)
 and `max_live` (default 65,536). The evaluator checks the step budget and live
 value count before every instruction and refuses calls beyond `max_depth` with
 `call depth exceeded`. `Machine.cancel_after` cancels once a step count is
