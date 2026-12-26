@@ -142,6 +142,10 @@ pub struct Machine {
     cap_out: str,
     cap_err: str,
     tmp_counter: u64,
+    mono_origin_ns: u64,
+    mono_origin_set: bool,
+    wall_offset_ns: i64,
+    wall_set: bool,
     args: Vec<str>,
     cwd_stack: Vec<str>,
     env_stack: Vec<u32>,
@@ -180,6 +184,10 @@ fn machine_new(limits: Limits) -> Machine {
         cap_out: "",
         cap_err: "",
         tmp_counter: 0u64,
+        mono_origin_ns: 0u64,
+        mono_origin_set: false,
+        wall_offset_ns: 0i64,
+        wall_set: false,
         args: Vec.new(),
         cwd_stack: Vec.new(),
         env_stack: Vec.new(),
@@ -626,20 +634,73 @@ fn xa_list_contains_all(m: Machine, lh: u32, hay: str) -> bool {
     true
 }
 
-fn xa_wall_ms(mut m: Machine) -> i64 needs { std.sys.Fs } {
-    let path = m.abs_path(".xsh-clock-probe")
-    let okw = host_fs_write(path, "", 420u32)
-    if okw != 0i64 { return 0i64 }
-    let ns: i64 = 0
-    let oks: bool = try {
-        let st = std.sys.Fs.stat(path)?
-        ns = st.modified.ns
+pub struct XaClockRead {
+    ok: bool,
+    ns: i64,
+    reason: str,
+}
+
+pub fn xa_timespec_ns(sec: i64, nsec: i64) -> XaClockRead {
+    let total: i64 = 0i64
+    let ok: bool = try {
+        total = sec.checked_mul(1000000000i64)?
+        total = total.checked_add(nsec)?
         true
-    } catch { std.sys.IoError { .. } => false }
-    let okt: bool = try { std.sys.Fs.remove(path)?; true } catch { std.sys.IoError { .. } => false }
-    let _ = okt
-    if !oks { return 0i64 }
+    } catch { std.Overflow { .. } => false }
+    if ok {
+        XaClockRead { ok: true, ns: total, reason: "" }
+    } else {
+        XaClockRead { ok: false, ns: 0i64, reason: "boot clock exceeds the signed nanosecond range" }
+    }
+}
+
+pub fn xa_monotonic_ns_from(elapsed: u64) -> XaClockRead {
+    if elapsed > 9223372036854775807u64 {
+        return XaClockRead { ok: false, ns: 0i64, reason: "monotonic clock exceeds the signed nanosecond range" }
+    }
+    XaClockRead { ok: true, ns: elapsed.to_i64(), reason: "" }
+}
+
+pub fn xa_wall_ns_to_ms(ns: i64) -> i64 {
     ns / 1000000i64
+}
+
+pub fn xa_clock_ns_from_u64(ns: u64, reason: str) -> XaClockRead {
+    if ns > 9223372036854775807u64 {
+        return XaClockRead { ok: false, ns: 0i64, reason: reason.clone() }
+    }
+    XaClockRead { ok: true, ns: ns.to_i64(), reason: "" }
+}
+
+pub fn xa_wall_offset_ns() -> i64 needs { std.sys.Clock } {
+    let wall_ns: i64 = std.sys.Clock.wall().ns
+    wall_ns - std.perf.now_ns().to_i64()
+}
+
+fn xa_boottime_ns() -> XaClockRead {
+    xa_clock_ns_from_u64(std.perf.now_ns(), "boot clock exceeds the signed nanosecond range")
+}
+
+fn xa_monotonic_ns(mut m: Machine) -> XaClockRead {
+    let now: u64 = std.perf.now_ns()
+    if !m.mono_origin_set {
+        m.mono_origin_ns = now
+        m.mono_origin_set = true
+    }
+    let elapsed: u64 = if now > m.mono_origin_ns { now - m.mono_origin_ns } else { 0u64 }
+    xa_monotonic_ns_from(elapsed)
+}
+
+fn xa_now_ms(m: Machine) -> i64 {
+    if !m.wall_set { return 0i64 }
+    let delta: i64 = std.perf.now_ns().to_i64()
+    let ns: i64 = 0i64
+    let ok: bool = try {
+        ns = m.wall_offset_ns.checked_add(delta)?
+        true
+    } catch { std.Overflow { .. } => false }
+    if !ok { return 0i64 }
+    xa_wall_ns_to_ms(ns)
 }
 
 fn xa_process_run_text(prog: str, a1: str, a2: str) -> str needs { std.sys.Process } {
@@ -1275,9 +1336,16 @@ fn Machine.call_module_core(mut m: Machine, p: Program, modname: view str, membe
         return m.store.new_int(53i64)
     }
     if modname == "time" {
-        if member == "now" { return m.store.new_int(xa_wall_ms(mut m)) }
-        if member == "monotonic" || member == "boottime" {
-            return xa_ok_int(mut m, xa_wall_ms(mut m))
+        if member == "now" { return m.store.new_int(xa_now_ms(m)) }
+        if member == "monotonic" {
+            let r = xa_monotonic_ns(mut m)
+            if !r.ok { return xa_err(mut m, r.reason) }
+            return xa_ok_int(mut m, r.ns)
+        }
+        if member == "boottime" {
+            let r = xa_boottime_ns()
+            if !r.ok { return xa_err(mut m, r.reason) }
+            return xa_ok_int(mut m, r.ns)
         }
         if member == "millis" {
             let h = xa_arg(p, names, vals, 0u64, "milliseconds")
@@ -2478,30 +2546,6 @@ fn Machine.call_module_host(mut m: Machine, p: Program, modname: view str, membe
             let rr = m.store.new_result_ok(sh)
             let _ = m.store.destroy(sh)
             return rr
-        }
-    }
-    if modname == "time" && (member == "now" || member == "monotonic" || member == "boottime") {
-        let path = m.abs_path(".xsh-clock-probe-host")
-        let probe = path.clone()
-        probe.push_u64(std.sys.Process.pid().to_u64())
-        m.tmp_counter = m.tmp_counter + 1u64
-        probe.push("-")
-        probe.push_u64(m.tmp_counter)
-        let okw = host_fs_write(probe, "", 420u32)
-        if okw == 0i64 {
-            let ns: i64 = 0
-            let oks: bool = try {
-                let st = std.sys.Fs.stat(probe)?
-                ns = st.modified.ns
-                true
-            } catch { std.sys.IoError { .. } => false }
-            let okt: bool = try { std.sys.Fs.remove(probe)?; true } catch { std.sys.IoError { .. } => false }
-            let _ = okt
-            if oks {
-                let ms = ns / 1000000i64
-                if member == "now" { return m.store.new_int(ms) }
-                return xa_ok_int(mut m, ms)
-            }
         }
     }
     if modname == "time" && member == "sleep" {
@@ -5680,7 +5724,7 @@ fn Machine.eval_fn(mut m: Machine, p: Program, fn_id: u32, argv: Vec<u32>) -> u3
             if tr.ctx_h != 0u32 && m.store.kind(tr.ctx_h) == VK_MAP {
                 let _ = host_fs_write(script_path, tr.source, 420u32)
             }
-            let nr = x12a_run_nested_plain(tr.source, tr.args, tr.env_keys, tr.env_vals, tr.stdin, script_path)
+            let nr = x12a_run_nested_plain(tr.source, tr.args, tr.env_keys, tr.env_vals, tr.stdin, script_path, m.wall_offset_ns, m.wall_set)
             let out_map = m.store.x12a_test_output_map(nr.status == 0, nr.status, nr.stdout, nr.stderr)
             let h = m.store.new_result_ok(out_map)
             let _ = m.store.destroy(out_map)
@@ -5769,7 +5813,7 @@ fn Machine.eval_fn(mut m: Machine, p: Program, fn_id: u32, argv: Vec<u32>) -> u3
             if tr.ctx_h != 0u32 && m.store.kind(tr.ctx_h) == VK_MAP {
                 let _ = host_fs_write(script_path, tr.source, 420u32)
             }
-            let nr = x12a_run_nested_plain(tr.source, tr.args, tr.env_keys, tr.env_vals, tr.stdin, script_path)
+            let nr = x12a_run_nested_plain(tr.source, tr.args, tr.env_keys, tr.env_vals, tr.stdin, script_path, m.wall_offset_ns, m.wall_set)
             let mismatch = nr.status != want_status
             let miss = ""
             if mismatch {
@@ -8070,7 +8114,7 @@ fn Machine.eval_fn_host(mut m: Machine, p: Program, fn_id: u32, argv: Vec<u32>) 
             if tr.ctx_h != 0u32 && m.store.kind(tr.ctx_h) == VK_MAP {
                 let _ = host_fs_write(script_path, tr.source, 420u32)
             }
-            let nr = x12a_run_nested(tr.source, tr.args, tr.env_keys, tr.env_vals, tr.stdin, script_path)
+            let nr = x12a_run_nested(tr.source, tr.args, tr.env_keys, tr.env_vals, tr.stdin, script_path, m.wall_offset_ns, m.wall_set)
             let out_map = m.store.x12a_test_output_map(nr.status == 0, nr.status, nr.stdout, nr.stderr)
             let h = m.store.new_result_ok(out_map)
             let _ = m.store.destroy(out_map)
@@ -8159,7 +8203,7 @@ fn Machine.eval_fn_host(mut m: Machine, p: Program, fn_id: u32, argv: Vec<u32>) 
             if tr.ctx_h != 0u32 && m.store.kind(tr.ctx_h) == VK_MAP {
                 let _ = host_fs_write(script_path, tr.source, 420u32)
             }
-            let nr = x12a_run_nested(tr.source, tr.args, tr.env_keys, tr.env_vals, tr.stdin, script_path)
+            let nr = x12a_run_nested(tr.source, tr.args, tr.env_keys, tr.env_vals, tr.stdin, script_path, m.wall_offset_ns, m.wall_set)
             let mismatch = nr.status != want_status
             let miss = ""
             if mismatch {
@@ -8318,7 +8362,11 @@ pub fn eval_program(mut p: Program, limits: Limits) -> Outcome needs { std.sys.F
 }
 
 pub fn eval_program_args(mut p: Program, limits: Limits, args: Vec<str>) -> Outcome needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, std.os.Libc } {
-    eval_program_run_host(mut p, limits, args)
+    eval_program_run_host(mut p, limits, args, 0i64, false)
+}
+
+pub fn eval_program_args_clock(mut p: Program, limits: Limits, args: Vec<str>, wall_offset_ns: i64, wall_set: bool) -> Outcome needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, std.os.Libc } {
+    eval_program_run_host(mut p, limits, args, wall_offset_ns, wall_set)
 }
 
 fn eval_program_run(mut p: Program, limits: Limits) -> Outcome needs { std.sys.Fs, std.sys.Stdio, std.os.Libc } {
@@ -8400,11 +8448,15 @@ fn Machine.x12a_release_argv(mut m: Machine, margv: Vec<u32>) {
     }
 }
 
-fn eval_program_run_host(mut p: Program, limits: Limits, args: Vec<str>) -> Outcome needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, std.os.Libc } {
+fn eval_program_run_host(mut p: Program, limits: Limits, args: Vec<str>, wall_offset_ns: i64, wall_set: bool) -> Outcome needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, std.os.Libc } {
     if !verify_program(mut p) {
         return invalid_ir_outcome()
     }
     let m = machine_new(limits)
+    if wall_set {
+        m.wall_offset_ns = wall_offset_ns
+        m.wall_set = true
+    }
     m.args = args.clone()
     if cli_has_entries(p) {
         let pre = m.x12a_cli_prevalidate(p, args.clone())
@@ -8892,7 +8944,7 @@ fn xa_nested_load_use_items(mut p: Program, env_keys: Vec<str>, env_vals: Vec<st
     }
 }
 
-fn x12a_run_nested_plain(source: str, args: Vec<str>, env_keys: Vec<str>, env_vals: Vec<str>, stdin: str, script_path: str) -> NestedRun needs { std.sys.Fs, std.sys.Stdio, std.os.Libc } {
+fn x12a_run_nested_plain(source: str, args: Vec<str>, env_keys: Vec<str>, env_vals: Vec<str>, stdin: str, script_path: str, wall_offset_ns: i64, wall_set: bool) -> NestedRun needs { std.sys.Fs, std.sys.Stdio, std.os.Libc } {
     let p = program_new()
     let loaded = load_source(mut p, script_path, source)
     if !loaded || p.has_errors() {
@@ -8915,6 +8967,10 @@ fn x12a_run_nested_plain(source: str, args: Vec<str>, env_keys: Vec<str>, env_va
         return NestedRun { status: 4, stdout: "", stderr: "bxsh.unsupported: IR verification failed\n" }
     }
     let m = machine_new(default_limits())
+    if wall_set {
+        m.wall_offset_ns = wall_offset_ns
+        m.wall_set = true
+    }
     m.args = args.clone()
     m.cap_active = true
     m.stdin_active = true
@@ -8970,7 +9026,7 @@ fn x12a_run_nested_plain(source: str, args: Vec<str>, env_keys: Vec<str>, env_va
     NestedRun { status: mut_status, stdout: m.cap_out.clone(), stderr: m.cap_err.clone() }
 }
 
-fn x12a_run_nested(source: str, args: Vec<str>, env_keys: Vec<str>, env_vals: Vec<str>, stdin: str, script_path: str) -> NestedRun needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, std.os.Libc } {
+fn x12a_run_nested(source: str, args: Vec<str>, env_keys: Vec<str>, env_vals: Vec<str>, stdin: str, script_path: str, wall_offset_ns: i64, wall_set: bool) -> NestedRun needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, std.os.Libc } {
     let p = program_new()
     let loaded = load_source(mut p, script_path, source)
     if !loaded || p.has_errors() {
@@ -8993,6 +9049,10 @@ fn x12a_run_nested(source: str, args: Vec<str>, env_keys: Vec<str>, env_vals: Ve
         return NestedRun { status: 4, stdout: "", stderr: "bxsh.unsupported: IR verification failed\n" }
     }
     let m = machine_new(default_limits())
+    if wall_set {
+        m.wall_offset_ns = wall_offset_ns
+        m.wall_set = true
+    }
     m.args = args.clone()
     m.cap_active = true
     m.stdin_active = true
@@ -9170,6 +9230,10 @@ fn x12a_two_levels_above(file: view str, cwd: view str) -> str {
 }
 
 pub fn eval_fn_entry(mut p: Program, fn_id: u32, limits: Limits) -> Outcome needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, std.os.Libc } {
+    eval_fn_entry_clock(mut p, fn_id, limits, 0i64, false)
+}
+
+pub fn eval_fn_entry_clock(mut p: Program, fn_id: u32, limits: Limits, wall_offset_ns: i64, wall_set: bool) -> Outcome needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, std.os.Libc } {
     if fn_id == NONE_U32 || fn_id.to_u64() >= p.fn_name.len() {
         return Outcome {
             status: EVAL_UNSUPPORTED,
@@ -9199,6 +9263,10 @@ pub fn eval_fn_entry(mut p: Program, fn_id: u32, limits: Limits) -> Outcome need
         }
     }
     let m = machine_new(limits)
+    if wall_set {
+        m.wall_offset_ns = wall_offset_ns
+        m.wall_set = true
+    }
     let argv: Vec<u32> = Vec.new()
     let arity = p.fn_param_len[fn_id.to_u64()].to_u64()
     let ai: u64 = 0u64
@@ -10489,3 +10557,4 @@ fn Machine.unwind_message_of(m: Machine, h: u32) -> str {
     }
     "error".clone()
 }
+
