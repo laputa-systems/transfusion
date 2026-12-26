@@ -4,9 +4,10 @@
 
 - Host/target: macOS arm64 (`aarch64-apple-darwin`) only. Linux, musl and ELF are
   unrun and unqualified.
-- Branch: `lane/repomod-runtime`; merged `origin/main` `1d51c132` (PR #52
-  frontier-failclosed, after #50 frontier strict-failure judge and #51
-  frontier-methods; the lane started from `f779e136`).
+- Branch: `lane/repomod-runtime`; pushed on top of merged `origin/main`
+  `5d8e47a6` (strict-v1 protected baseline 340, after `1d51c132` PR #52
+  frontier-failclosed, #51 frontier-methods and #50 strict-failure judge; the
+  lane started from `f779e136`).
 - Task: general host/std runtime surface consumed by the pinned Repomod scripts,
   plus `cli main` runtime dispatch (argv matching, typed/named/default/variadic
   parameters, computed defaults, usage errors and `--help`).
@@ -91,6 +92,19 @@
 - `apps/bxsh/tests/ownership_tests.blood` — updated one expected message from
   the placeholder `"fs-read failed"` to the reference-shaped
   `"missing.txt: No such file or directory (os error 2)"`.
+- `apps/bxsh/src/x12a_std.blood` — `regex.compile` now reports the
+  `regex-compile` error kind (was a plain error string) and `rp_escape` rejects
+  backreferences (`\1`..`\9`); with the reference-shaped error kind the
+  `test.error_kind(regex.compile(...), "regex-compile")` control passes.
+- `apps/bxsh/tests/fail_closed_tests.blood` and
+  `apps/bxsh/tests/frontier_methods_tests.blood` — see notes below.
+- Merge `19e17395` (origin/main `5d8e47a6`): strict-v1 baseline 340 accepted;
+  no source conflicts.
+- Return lowering keeps main's OP_RETURN runtime wrapping: `coerce_reg` is not
+  applied at returns and skips `TY_ERROR`/`TY_ANY` operands, so `return
+  error.fail(...)` stays an `Err` Result (was wrapped as `Ok(Ok)` by an earlier
+  lane revision) and `Any` values are not double-wrapped at let/call/record
+  boundaries.
 - `apps/bxsh/tests/frontier_methods_tests.blood` — one needed line in
   `frontier_methods_std_surface_checks`: `pure which_runs() -> Bool {
   process.which("sh")?.is_file() ?? false }`; the reference types
@@ -157,9 +171,22 @@
 - x10cli argv: `verify-argv.json`, `pass: true`, 12 cases (`match` 12); one
   transient candidate `ProcessLookupError ... setup-error` on
   `x10cli-argv-dashdash-a-dash-b` in an earlier attempt, clean on retry.
-- Scoped protected check (199 sorted unique file prefixes from
-  `apps/bxsh/compat/frontier/baseline.json`, 610 protected ids, 2,477 reference
-  tests): `PROTECTED_RESULT_PLACEHOLDER`.
+- Scoped protected check (100 sorted unique file prefixes derived from the
+  strict-v1 `apps/bxsh/compat/frontier/baseline.json`, 340 protected ids,
+  1,024 reference tests in those files): `count 340, matched 339, regressed 1`
+  ([`protected-summary.json`](protected-summary.json)); overall in-filter run
+  348 matched (`passed` 348), 0 refused, 676 differ, `problems: []`.
+  The single regression is
+  `tests/xsh/full-inference-order.xsh::test_guarded_copied_storage_rejects_an_incompatible_replacement`:
+  main passed it only because its checker rejected `let some: Int? = 1` (expected
+  Option, found Int), while this lane accepts annotated Option/Result let
+  coercion as the pinned reference does (`p_opt` probe). Once accepted, the
+  script reaches `change(7, some)` and main's checker lacks the reference's
+  copied-storage requirement inference that rejects that call; this is a
+  pre-existing inference gap now visible, not a new type-system relaxation.
+  `core/tests/test-boot-clock.xsh::test_the_live_boot_clock_is_ahead_of_the_process_monotonic_origin`
+  failed once in an earlier sweep (`boot.ns > stamp.ns` timing race) and passes
+  standalone and in the final sweep.
 
 ## Gaps / unsupported / deferred
 
