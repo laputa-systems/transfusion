@@ -457,6 +457,86 @@ By reference root:
 The new protected set is what real execution actually matches today (469
 passed and 17 expected-failure tests); future ratchets must preserve it.
 
+## Protected ratchet to 610 — `main` `daf342f6` (runs 13–14)
+
+After PR #41 promoted the Blood compiler pin to v0.0.22 (`8b39d92`, dev-store
+identity `6b2ddd24…`) and PRs #42 (frontier-types) / #43 (frontier-names)
+merged on `daf342f6`, two complete bounded sweeps confirmed the new protected
+set. Candidate pair rebuilt from `daf342f6` under the promoted compiler:
+
+- `xsh`  `bec7121f299646f9f7b4312efea891d1e82b481eb311ea3cd529408b3210ec8b` (1,233,280 B)
+- `xsht` `ad3abfa0989ee3a62fdca1b47d58880cf37471ea7fbfa4cdcf6fa3f88e421a86` (1,481,505 B)
+
+| run | elapsed s | scope | matched | refused | differ | protected | problems | run.json |
+|---|---|---|---|---|---|---|---|---|
+| 13 | 1659.4 | 1,235 files / 17,829 tests (complete, full scope) | 610 | 11,394 | 5,825 | 486/486 matched, regressed [] | none | [`run-13/run.json`](run-13/run.json) |
+| 14 | 1632.9 | 1,235 files / 17,829 tests (complete, full scope) | 610 | 11,394 | 5,825 | 486/486 matched, regressed [] | none | [`run-14/run.json`](run-14/run.json) |
+
+Both runs agree on `counts` and `matched_sha256`
+(`cac505b8006cf92dff8460d43471378b7484891e24ba425be9ead70fc32ae877`); their
+`frontier.tsv` files differ in free-text `detail` wording (`rows` sha256
+`87c0b7d3…` vs `8dc717fd…`) and by one non-protected row: under host load in
+run 14 one `outcome/passed-to-failed` test hit the 512 MB memory cap
+(`error/memory-limit` 11 vs 12, `passed-to-failed` 5,688 vs 5,687; `matched`,
+`refused` and `differ` counts are identical and no protected id is affected). `python3 scripts/frontier.py
+ratchet --run .work/frontier/main-daf-run-a/run.json --run
+.work/frontier/main-daf-run-b/run.json` updated
+`apps/bxsh/compat/frontier/{baseline.json,passing.txt,frontier.tsv.gz,summary.json}`:
+
+- **matched 610 / 17,829, protected outcomes: 610** (579 `passed` + 31
+  `failed` matching the frozen native reference; 128 new protected ids over
+  the re-anchored 486: 3 generic-constructor tests from frontier-types and
+  125 from frontier-names' 27 target-slice matches plus name-driven matches)
+- refused 11,394, differ 5,825; all 486 previously protected ids preserved
+  (`regressed: []`), `python3 scripts/frontier.py verify` → `verify: ok`,
+  protected 610
+- the 486-id baseline is preserved at
+  [`baseline-protected-486.json`](baseline-protected-486.json)
+
+First-cause distribution (non-matching rows):
+
+| first cause | tests | share |
+|---|---|---|
+| `outcome/passed-to-failed` | 5,688 | 31.9% |
+| `refused/check.type-mismatch` | 5,246 | 29.4% |
+| `refused/check.display-conversion` | 2,041 | 11.4% |
+| `refused/check.unknown-module-api` | 900 | 5.0% |
+| `refused/check.unknown-method` | 722 | 4.0% |
+| `refused/check.unknown-variant` | 481 | 2.7% |
+| `refused/check.membership-type` | 442 | 2.5% |
+| `refused/check.duplicate-name` | 340 | 1.9% |
+| `refused/check.for-source` | 280 | 1.6% |
+| `refused/check.unresolved-call` | 235 | 1.3% |
+| `refused/check.slice-type` | 198 | 1.1% |
+| `refused/check.unknown-field` | 177 | 1.0% |
+| `refused/verify.invalid-ir` | 126 | 0.7% |
+| `outcome/skipped-to-failed` | 120 | 0.7% |
+| `refused/check.not-callable` | 50 | 0.3% |
+| `refused/check.index-type` | 44 | 0.2% |
+| `refused/parse.unexpected-token` | 32 | 0.2% |
+| `refused/check.unknown-type` | 29 | 0.2% |
+| `refused/check.named-arg` | 14 | 0.1% |
+| `refused/check.unresolved-name` | 13 | 0.1% |
+| `refused/check.assign-type` | 12 | 0.1% |
+| `refused/check.require-target` | 12 | 0.1% |
+| `error/memory-limit` | 11–12 | 0.1% |
+| `match` | 610 | 3.4% |
+
+By reference root:
+
+| root | tests | matched | refused | differ |
+|---|---|---|---|---|
+| `core/tests` | 10,374 | 31 | 7,256 | 3,087 |
+| `tests/xsh` | 6,032 | 578 | 2,788 | 2,666 |
+| `dev/tests` | 1,216 | 0 | 1,205 | 11 |
+| `showcase/tests` | 88 | 1 | 26 | 61 |
+| `bench/codemode/harness_xsh/tests` | 74 | 0 | 74 | 0 |
+| `formal/tests/scripts` | 45 | 0 | 45 | 0 |
+
+The 610 protected outcomes are what real execution matches today under the
+v0.0.22 compiler; future ratchets must preserve all of them.
+
+
 ## Negative controls
 
 [`selftest.json`](selftest.json) records `python3 scripts/frontier.py self-test`
