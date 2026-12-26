@@ -168,9 +168,12 @@ run_xsht_expect_fail expect-nested-unsupported "tests/expect_nested_unsupported.
 printf '%s\n' 'proc helper(x: Int) { assert x == 1 }' 'test helper_assert_fails {' '  helper(2)' '}' > "$work/tests/helper_assert_fails.xsh"
 printf '%s\n' 'proc helper(x: Int) { assert x == 1 }' 'test helper_assert_ok {' '  helper(1)' '}' > "$work/tests/helper_assert_ok.xsh"
 printf '%s\n' 'test expect_bare_mismatch { |ctx|' '  test.expect(ctx, "assert true\n", status: 0)' '  test.expect(ctx, "assert true\n", status: 1)' '}' > "$work/tests/expect_bare_mismatch.xsh"
+printf '%s\n' 'test run_xsh_ok { |ctx|' '  let out = test.run_xsh(ctx, "print \"hi\"\n")?' '  assert out.stdout == "hi\n"' '}' > "$work/tests/run_xsh_ok.xsh"
+printf '%s\n' 'test run_xsh_optioned { |ctx|' '  let out = test.run_xsh(ctx, "print \"hi\"\n", args: [])?' '  assert out.stdout == "hi\n"' '}' > "$work/tests/run_xsh_optioned.xsh"
 run_xsht_expect_fail helper-assert-fails "tests/helper_assert_fails.xsh::helper_assert_fails" "assertion failed"
 run_xsht_expect_ok helper-assert-ok "tests/helper_assert_ok.xsh::helper_assert_ok"
 run_xsht_expect_fail expect-bare-mismatch "tests/expect_bare_mismatch.xsh::expect_bare_mismatch" "test.expect: the script did not behave as expected"
+run_xsht_expect_ok run-xsh-option-free "tests/run_xsh_ok.xsh::run_xsh_ok"
 
 # A test module containing an unsupported construct must fail to prepare, not pass.
 printf '%s\n' 'test unsupported_defer_test {' '  defer { print "x" }' '}' > "$work/tests/test_unsupported.xsh"
@@ -186,6 +189,21 @@ elif contains "$out" " ... ok"; then
     bad "xsht-unsupported-module" "stdout reported ok: $out"
 else
     pass "xsht-unsupported-module"
+fi
+
+# test.run_xsh with options must fail closed instead of dropping the options.
+rc=0
+(cd "$work" && "$XSHT" test --exact-id "tests/run_xsh_optioned.xsh::run_xsh_optioned" >"$work/out" 2>"$work/err") || rc=$?
+out=$(cat "$work/out")
+err=$(cat "$work/err")
+if [ "$rc" != 2 ]; then
+    bad "run-xsh-optioned" "exit $rc, want 2 (stdout: $out stderr: $err)"
+elif ! contains "$err" "err[lower.unsupported]: unsupported construct NK_CALL"; then
+    bad "run-xsh-optioned" "missing lower.unsupported diagnostic: $err"
+elif contains "$out" " ... ok"; then
+    bad "run-xsh-optioned" "stdout reported ok: $out"
+else
+    pass "run-xsh-optioned"
 fi
 
 printf 'fail-closed controls: %s passed, %s failed\n' "$passed" "$failed"
