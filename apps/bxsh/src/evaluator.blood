@@ -144,6 +144,12 @@ pub struct Machine {
     tmp_counter: u64,
     args: Vec<str>,
     cwd_stack: Vec<str>,
+    env_stack: Vec<u32>,
+    try_targets: Vec<u32>,
+    try_depths: Vec<u32>,
+    try_err: u32,
+    raising: bool,
+    raise_eh: u32,
     test_failed: bool,
     test_message: str,
 }
@@ -171,6 +177,12 @@ fn machine_new(limits: Limits) -> Machine {
         tmp_counter: 0u64,
         args: Vec.new(),
         cwd_stack: Vec.new(),
+        env_stack: Vec.new(),
+        try_targets: Vec.new(),
+        try_depths: Vec.new(),
+        try_err: 0u32,
+        raising: false,
+        raise_eh: 0u32,
         test_failed: false,
         test_message: "",
     }
@@ -192,7 +204,26 @@ fn Machine.cancel_after(mut m: Machine, steps: u64) {
 // Host filesystem operations.
 // ---------------------------------------------------------------------------
 
-fn host_fs_write(path: str, text: str, mode: u32) -> bool needs { std.sys.Fs } {
+fn xa_io_errno(kind: std.sys.IoKind) -> i64 {
+    let code: i32 = match kind {
+        std.sys.IoKind.NotFound => std.os.ENOENT,
+        std.sys.IoKind.Denied => std.os.EACCES,
+        std.sys.IoKind.Exists => std.os.EEXIST,
+        std.sys.IoKind.NotDir => std.os.ENOTDIR,
+        std.sys.IoKind.IsDir => std.os.EISDIR,
+        std.sys.IoKind.NotEmpty => std.os.ENOTEMPTY,
+        std.sys.IoKind.Invalid => std.os.EINVAL,
+        std.sys.IoKind.TimedOut => std.os.ETIMEDOUT,
+        std.sys.IoKind.BrokenPipe => std.os.EPIPE,
+        std.sys.IoKind.WouldBlock => std.os.EAGAIN,
+        std.sys.IoKind.UnexpectedEof => std.os.EIO,
+        std.sys.IoKind.Other { code } => code,
+    }
+    code.to_i64()
+}
+
+fn host_fs_write(path: str, text: str, mode: u32) -> i64 needs { std.sys.Fs } {
+    let code: i64 = 0
     let ok: bool = try {
         let fd = std.sys.Fs.open(path, std.sys.OpenHow.Truncate)?
         let w: bool = try {
@@ -207,14 +238,16 @@ fn host_fs_write(path: str, text: str, mode: u32) -> bool needs { std.sys.Fs } {
             }
             mode_ok
         } catch {
-            std.sys.IoError { .. } => false,
+            std.sys.IoError { kind, .. } => { code = xa_io_errno(kind); false },
         }
         std.sys.close_quiet(move fd)
         w
     } catch {
-        std.sys.IoError { .. } => false,
+        std.sys.IoError { kind, .. } => { code = xa_io_errno(kind); false },
     }
-    ok
+    if ok { return 0i64 }
+    if code == 0i64 { return 1i64 }
+    code
 }
 
 // ---------------------------------------------------------------------------
@@ -237,12 +270,88 @@ fn Machine.read_int(m: Machine, h: u32) -> i64 {
     m.store.int(h)
 }
 
+fn xa_f64_display(x: f64) -> str {
+    let s = ""
+    std.text.push_f64_shortest(mut s, x)
+    if s == "inf" { return "Infinity" }
+    if s == "-inf" { return "-Infinity" }
+    if s == "NaN" { return "NaN" }
+    let n = s.len()
+    let neg = false
+    let start: u64 = 0u64
+    if n > 0u64 && std.text.byte(s, 0u64) == 45u8 { neg = true; start = 1u64 }
+    let digits = ""
+    let dot_pos: i64 = -1i64
+    let exp_val: i64 = 0i64
+    let i = start
+    while i < n {
+        let b = std.text.byte(s, i)
+        if b == 101u8 || b == 69u8 {
+            i = i + 1u64
+            let neg_exp = false
+            if i < n && std.text.byte(s, i) == 45u8 { neg_exp = true; i = i + 1u64 }
+            else if i < n && std.text.byte(s, i) == 43u8 { i = i + 1u64 }
+            let ev: i64 = 0i64
+            while i < n {
+                let db = std.text.byte(s, i)
+                if db >= 48u8 && db <= 57u8 { ev = ev * 10i64 + (db - 48u8).to_i64() }
+                i = i + 1u64
+            }
+            if neg_exp { exp_val = 0i64 - ev } else { exp_val = ev }
+        } else if b == 46u8 {
+            dot_pos = digits.len().to_i64()
+            i = i + 1u64
+        } else {
+            std.text.push_byte(mut digits, b)
+            i = i + 1u64
+        }
+    }
+    let dl = digits.len().to_i64()
+    if dl == 0i64 { return if neg { "-0" } else { "0" } }
+    let p: i64 = if dot_pos >= 0i64 { dot_pos } else { dl }
+    let q = p + exp_val
+    let out = ""
+    if neg { out.push("-") }
+    let frac_start: i64 = -1i64
+    if q >= dl {
+        out.push(digits)
+        let z = dl
+        while z < q { out.push("0"); z = z + 1i64 }
+    } else if q > 0i64 {
+        let head: view str = digits[0u64..q.to_u64()]
+        out.push(head.to_owned())
+        out.push(".")
+        frac_start = out.len().to_i64()
+        let tail: view str = digits[q.to_u64()..digits.len()]
+        out.push(tail.to_owned())
+    } else {
+        out.push("0.")
+        frac_start = out.len().to_i64()
+        let z: i64 = 0i64
+        while z < 0i64 - q { out.push("0"); z = z + 1i64 }
+        out.push(digits)
+    }
+    if frac_start >= 0i64 {
+        let mut_len = out.len()
+        while mut_len.to_i64() > frac_start && std.text.byte(out, mut_len - 1u64) == 48u8 {
+            mut_len = mut_len - 1u64
+        }
+        if mut_len.to_i64() == frac_start { mut_len = mut_len - 1u64 }
+        let trimmed: view str = out[0u64..mut_len]
+        return trimmed.to_owned()
+    }
+    out
+}
+
 fn Machine.display_value(m: Machine, h: u32) -> str {
     let kind = m.store.kind(h)
     if kind == VK_INT {
         let out = ""
         out.push_i64(m.store.int(h))
         return out
+    }
+    if kind == VK_FLOAT {
+        return xa_f64_display(m.store.float(h))
     }
     if kind == VK_BOOL {
         if m.store.flag_bool(h) { return "true" }
@@ -427,7 +536,7 @@ fn xa_list_contains_all(m: Machine, lh: u32, hay: str) -> bool {
 fn xa_wall_ms(mut m: Machine) -> i64 needs { std.sys.Fs } {
     let path = m.abs_path(".xsh-clock-probe")
     let okw = host_fs_write(path, "", 420u32)
-    if !okw { return 0i64 }
+    if okw != 0i64 { return 0i64 }
     let ns: i64 = 0
     let oks: bool = try {
         let st = std.sys.Fs.stat(path)?
@@ -652,7 +761,7 @@ fn Machine.call_module_core(mut m: Machine, p: Program, modname: view str, membe
             let dh = xa_arg(p, names, vals, 1u64, "data")
             let path = m.abs_path(xa_text_of(m, h))
             let okw = host_fs_write(path, xa_text_of(m, dh), 420u32)
-            if okw { return xa_ok_unit(mut m) }
+            if okw == 0i64 { return xa_ok_unit(mut m) }
             return xa_err(mut m, "fs.write failed")
         }
         if member == "mkdir" {
@@ -886,7 +995,16 @@ fn Machine.call_module_core(mut m: Machine, p: Program, modname: view str, membe
             return m.store.x12a_make_err_kind(HOST_ERR_FAMILY, mm, "test-skip")
         }
     }
-    if modname == "env" && member == "get" {
+    if modname == "env" {
+        if member == "get" {
+            let nh = xa_arg(p, names, vals, 0u64, "name")
+            let name = xa_text_of(m, nh)
+            let ov = m.overlay_find(name)
+            if ov.found {
+                if ov.present { return xa_ok_str(mut m, ov.value) }
+                return xa_err(mut m, "environment variable is not set")
+            }
+        }
         m.set_status(EVAL_UNSUPPORTED, "host service env is not available")
         return 0u32
     }
@@ -933,6 +1051,26 @@ fn xa_path_name(path: str) -> str {
 
 fn Machine.call_method_core(mut m: Machine, p: Program, member: view str, recv: u32, names: Vec<u32>, vals: Vec<u32>) -> u32 needs { std.sys.Fs, std.sys.Stdio } {
     let rk = if recv == 0u32 { VK_UNIT } else { m.store.kind(recv) }
+    if rk == VK_RESULT {
+        if m.store.result_tag(recv) == 0u32 {
+            let payload = m.store.result_payload(recv)
+            return m.call_method_core(p, member, payload, names, vals)
+        }
+        let er = m.store.result_payload(recv)
+        let emsg = "unhandled error".clone()
+        if er != 0u32 && m.store.kind(er) == VK_VARIANT && m.store.variant_field_len(er) > 0u32 {
+            let f0 = m.store.variant_field(er, 0u32)
+            if f0 != 0u32 && m.store.kind(f0) == VK_STR { emsg = m.store.text(f0).to_owned() }
+        }
+        m.set_status(EVAL_TRAP, emsg)
+        return 0u32
+    }
+    if member == "float" {
+        if rk == VK_INT { return m.store.new_float(m.store.int(recv).to_f64()) }
+        if rk == VK_FLOAT { return m.store.alias(recv) }
+        m.set_status(EVAL_TRAP, "float on non-number value")
+        return 0u32
+    }
     if member == "collect" {
         if rk == VK_LIST { return m.store.alias(recv) }
         m.set_status(EVAL_TRAP, "collect on non-List value")
@@ -1196,7 +1334,7 @@ fn Machine.call_method_core(mut m: Machine, p: Program, member: view str, recv: 
         if member == "write_atomic" {
             let dh = xa_arg(p, names, vals, 0u64, "data")
             let okw = host_fs_write(path, xa_text_of(m, dh), 420u32)
-            if okw { return xa_ok_unit(mut m) }
+            if okw == 0i64 { return xa_ok_unit(mut m) }
             return xa_err(mut m, "write_atomic failed")
         }
         if member == "symlink" {
@@ -1229,9 +1367,14 @@ fn Machine.call_method_core(mut m: Machine, p: Program, member: view str, recv: 
         if rk == VK_MAP {
             let key = xa_text_of(m, kh)
             let slot = x12a_map_lookup(m.store, recv, key)
-            if slot < 0i32 { return m.store.new_option_none() }
+            if slot < 0i32 {
+                let msg = "map has no key Str(\""
+                msg.push(key)
+                msg.push("\")")
+                return m.store.x12a_make_err_kind(HOST_ERR_FAMILY, msg, "map-missing")
+            }
             let vh = m.store.map_val(recv, slot.to_u32())
-            return m.store.new_option_some(vh)
+            return m.store.new_result_ok(vh)
         }
     }
     let msg = "unsupported method "
@@ -1252,18 +1395,18 @@ fn Machine.call_module_host(mut m: Machine, p: Program, modname: view str, membe
         let nh = xa_arg(p, names, vals, 0u64, "name")
         let name = xa_text_of(m, nh)
         if member == "get" {
-            let ev = x12a_env_lookup(name)
+            let ev = Machine.env_lookup(m, name)
             if ev.found { return xa_ok_str(mut m, ev.value) }
             return xa_err(mut m, "environment variable is not set")
         }
         if member == "get_or" {
-            let ev = x12a_env_lookup(name)
+            let ev = Machine.env_lookup(m, name)
             if ev.found { return xa_ok_str(mut m, ev.value) }
             let fh = xa_arg(p, names, vals, 1u64, "fallback")
             return xa_ok_str(mut m, xa_text_of(m, fh))
         }
         if member == "bool" {
-            let ev = x12a_env_lookup(name)
+            let ev = Machine.env_lookup(m, name)
             let fb = xa_arg(p, names, vals, 1u64, "fallback")
             let def = fb != 0u32 && m.store.kind(fb) == VK_BOOL && m.store.flag_bool(fb)
             if !ev.found { return xa_ok_bool(mut m, def) }
@@ -1369,6 +1512,9 @@ fn Machine.call_module_host(mut m: Machine, p: Program, modname: view str, membe
             if out_path.len() > 0u64 { cmd.stdout = std.sys.Stream.File { path: out_path } }
             if err_path.len() > 0u64 { cmd.stderr = std.sys.Stream.File { path: err_path } }
             if timeout_ms > 0i64 { std.sys.timeout(mut cmd, (timeout_ms * 1000000i64).to_u64()) }
+            if m.env_stack.len() > 0u64 {
+                cmd.env = std.Option.Some { value: m.child_env_entries() }
+            }
             let s_ok = false
             let s_code: i64 = -1
             let s_sig: i64 = -1
@@ -1408,7 +1554,7 @@ fn Machine.call_module_host(mut m: Machine, p: Program, modname: view str, membe
         probe.push("-")
         probe.push_u64(m.tmp_counter)
         let okw = host_fs_write(probe, "", 420u32)
-        if okw {
+        if okw == 0i64 {
             let ns: i64 = 0
             let oks: bool = try {
                 let st = std.sys.Fs.stat(probe)?
@@ -1473,6 +1619,7 @@ fn Machine.value_eq(m: Machine, l: u32, r: u32) -> bool {
     if lk != rk { return false }
     if lk == VK_UNIT { return true }
     if lk == VK_INT { return m.store.int(l) == m.store.int(r) }
+    if lk == VK_FLOAT { return m.store.float(l) == m.store.float(r) }
     if lk == VK_BOOL { return m.store.flag_bool(l) == m.store.flag_bool(r) }
     if lk == VK_STR || lk == VK_PATH || lk == VK_REGEX || lk == VK_BYTES {
         return m.store.text(l) == m.store.text(r)
@@ -1561,6 +1708,955 @@ fn Machine.make_host_err(mut m: Machine, msg: str) -> u32 {
     rh
 }
 
+// Build a Result[Unit, Error] Err value carrying a kind and optional errno.
+fn Machine.host_result_err(mut m: Machine, msg: str, kind: str, code: i64) -> u32 {
+    let mh = m.store.new_str(msg)
+    let kh = m.store.new_str(kind)
+    let fields: Vec<u32> = Vec.new()
+    fields.push(mh)
+    fields.push(kh)
+    let someh: u32 = 0u32
+    if code >= 0i64 {
+        let ih = m.store.new_int(code)
+        someh = m.store.new_option_some(ih)
+        let _ = m.store.destroy(ih)
+        fields.push(someh)
+    }
+    let vh = m.store.new_variant(HOST_ERR_FAMILY, 0u32, fields)
+    let rh = m.store.new_result_err(HOST_ERR_FAMILY, 0u32, vh)
+    let _ = m.store.destroy(mh)
+    let _ = m.store.destroy(kh)
+    if someh != 0u32 { let _ = m.store.destroy(someh) }
+    let _ = m.store.destroy(vh)
+    rh
+}
+
+fn Machine.map_find(m: Machine, mh: u32, key: u32) -> i64 {
+    let n = m.store.map_len(mh)
+    let i: u32 = 0u32
+    while i < n {
+        if m.value_eq(m.store.map_key(mh, i), key) { return i.to_i64() }
+        i = i + 1u32
+    }
+    -1i64
+}
+
+fn Machine.at_get(mut m: Machine, cont: u32, key: u32) -> u32 {
+    let ck = m.store.kind(cont)
+    if ck == VK_LIST {
+        if m.store.kind(key) != VK_INT {
+            m.set_status(EVAL_TRAP, "list index is not an Int")
+            return 0u32
+        }
+        let idx = m.store.int(key)
+        let n = m.store.list_len(cont).to_i64()
+        if idx < 0i64 || idx >= n {
+            m.set_status(EVAL_TRAP, "index-out-of-range")
+            return 0u32
+        }
+        let eh = m.store.list_at(cont, idx.to_u32())
+        if eh == 0u32 { return 0u32 }
+        return m.store.alias(eh)
+    }
+    if ck == VK_MAP {
+        let slot = m.map_find(cont, key)
+        if slot < 0i64 {
+            m.set_status(EVAL_TRAP, "missing field")
+            return 0u32
+        }
+        let vh = m.store.map_val(cont, slot.to_u32())
+        if vh == 0u32 { return 0u32 }
+        return m.store.alias(vh)
+    }
+    m.set_status(EVAL_TRAP, "indexing on incompatible value")
+    0u32
+}
+
+fn Machine.at_set(mut m: Machine, cont: u32, key: u32, val: u32) -> u32 {
+    let ck = m.store.kind(cont)
+    if ck == VK_LIST {
+        if m.store.kind(key) != VK_INT {
+            m.set_status(EVAL_TRAP, "list index is not an Int")
+            return 0u32
+        }
+        let idx = m.store.int(key)
+        let n = m.store.list_len(cont)
+        if idx < 0i64 || idx >= n.to_i64() {
+            m.set_status(EVAL_TRAP, "index-out-of-range")
+            return 0u32
+        }
+        let items: Vec<u32> = Vec.new()
+        let i: u32 = 0u32
+        while i < n {
+            if i == idx.to_u32() { items.push(val) } else { items.push(m.store.list_at(cont, i)) }
+            i = i + 1u32
+        }
+        return m.store.new_list(items)
+    }
+    if ck == VK_MAP {
+        let slot = m.map_find(cont, key)
+        if slot >= 0i64 { return m.store.new_map_with(cont, slot, key, val) }
+        return m.store.new_map_with(cont, -1i64, key, val)
+    }
+    m.set_status(EVAL_TRAP, "assignment on incompatible value")
+    0u32
+}
+
+struct OverlayVal {
+    found: bool,
+    present: bool,
+    value: str,
+}
+
+fn Machine.overlay_find(m: Machine, name: view str) -> OverlayVal {
+    let si = m.env_stack.len()
+    while si > 0u64 {
+        si = si - 1u64
+        let mh = m.env_stack[si]
+        if mh != 0u32 && m.store.kind(mh) == VK_MAP {
+            let n = m.store.map_len(mh)
+            let k: u32 = 0u32
+            while k < n {
+                let kh = m.store.map_key(mh, k)
+                if m.store.kind(kh) == VK_STR && m.store.text(kh) == name {
+                    let vh = m.store.map_val(mh, k)
+                    if m.store.kind(vh) == VK_STR {
+                        return OverlayVal { found: true, present: true, value: m.store.text(vh).to_owned() }
+                    }
+                    return OverlayVal { found: true, present: false, value: "" }
+                }
+                k = k + 1u32
+            }
+        }
+    }
+    OverlayVal { found: false, present: false, value: "" }
+}
+
+fn Machine.env_lookup(m: Machine, name: str) -> EnvValue needs { std.sys.Env } {
+    let ov = m.overlay_find(name)
+    if ov.found {
+        if ov.present { return EnvValue { found: true, value: ov.value } }
+        return EnvValue { found: false, value: "" }
+    }
+    x12a_env_lookup(name)
+}
+
+fn Machine.child_env_entries(m: Machine) -> Vec<str> needs { std.sys.Env } {
+    let out: Vec<str> = Vec.new()
+    let seen: Vec<str> = Vec.new()
+    let base = std.sys.Env.vars()
+    let i: u64 = 0u64
+    while i < base.len() {
+        let k = base[i].0.clone()
+        let v = base[i].1.clone()
+        let ov = m.overlay_find(k)
+        if ov.found {
+            if ov.present {
+                let line = k.clone()
+                line.push("=")
+                line.push(ov.value)
+                out.push(line)
+            }
+            seen.push(k)
+        } else {
+            let line = k.clone()
+            line.push("=")
+            line.push(v)
+            out.push(line)
+            seen.push(k)
+        }
+        i = i + 1u64
+    }
+    let s: u64 = 0u64
+    while s < m.env_stack.len() {
+        let mh = m.env_stack[s]
+        if mh != 0u32 && m.store.kind(mh) == VK_MAP {
+            let n = m.store.map_len(mh)
+            let k: u32 = 0u32
+            while k < n {
+                let kh = m.store.map_key(mh, k)
+                if m.store.kind(kh) == VK_STR {
+                    let name = m.store.text(kh).to_owned()
+                    let already = false
+                    let si: u64 = 0u64
+                    while si < seen.len() {
+                        if seen[si] == name { already = true }
+                        si = si + 1u64
+                    }
+                    if !already {
+                        seen.push(name.clone())
+                        let ov = m.overlay_find(name)
+                        if ov.present {
+                            let line = name.clone()
+                            line.push("=")
+                            line.push(ov.value)
+                            out.push(line)
+                        }
+                    }
+                }
+                k = k + 1u32
+            }
+        }
+        s = s + 1u64
+    }
+    out
+}
+
+fn Machine.run_capture_env(mut m: Machine, argv: Vec<str>) -> CapturedProc needs { std.sys.Process, std.sys.Env } {
+    if argv.len() == 0u64 {
+        return CapturedProc { spawned: false, ok: false, code: -1, signal: -1, stdout: "", stderr: "" }
+    }
+    let cmd: std.sys.Command = std.sys.command(argv[0].clone())
+    let i: u64 = 1u64
+    while i < argv.len() {
+        std.sys.arg(mut cmd, argv[i].clone())
+        i = i + 1u64
+    }
+    if m.env_stack.len() > 0u64 {
+        cmd.env = std.Option.Some { value: m.child_env_entries() }
+    }
+    let made: Result<std.sys.Output, std.sys.IoError> = try {
+        Result.Ok { value: std.sys.Process.run_status(cmd)? }
+    } catch {
+        e => Result.Err { error: e },
+    }
+    match made {
+        Result.Ok { value: out } => match out.status {
+            std.sys.Exit.Code { code } => CapturedProc { spawned: true, ok: code == 0u8, code: code.to_i64(), signal: -1, stdout: out.stdout.clone(), stderr: out.stderr.clone() },
+            std.sys.Exit.Signal { number } => CapturedProc { spawned: true, ok: false, code: -1, signal: number.to_i64(), stdout: out.stdout.clone(), stderr: out.stderr.clone() },
+            std.sys.Exit.Unknown => CapturedProc { spawned: true, ok: false, code: -1, signal: -1, stdout: out.stdout.clone(), stderr: out.stderr.clone() },
+        },
+        Result.Err { .. } => CapturedProc { spawned: false, ok: false, code: -1, signal: -1, stdout: "", stderr: "" },
+    }
+}
+
+fn Machine.throw_error(mut m: Machine, eh: u32) -> u32 {
+    let n = m.try_targets.len()
+    if n > 0u64 && m.try_depths[n - 1u64] == m.depth {
+        let t = m.try_targets[n - 1u64]
+        m.try_targets.truncate(n - 1u64)
+        m.try_depths.truncate(n - 1u64)
+        if m.try_err != 0u32 { let _ = m.store.destroy(m.try_err) }
+        m.try_err = if eh == 0u32 { 0u32 } else { m.store.alias(eh) }
+        return t
+    }
+    if m.raise_eh != 0u32 { let _ = m.store.destroy(m.raise_eh) }
+    m.raise_eh = if eh == 0u32 { 0u32 } else { m.store.alias(eh) }
+    m.raising = true
+    NONE
+}
+
+fn Machine.propagate_raise(mut m: Machine) -> u32 {
+    if !m.raising { return NONE }
+    let eh = m.raise_eh
+    m.raise_eh = 0u32
+    m.raising = false
+    let t = m.throw_error(eh)
+    if eh != 0u32 { let _ = m.store.destroy(eh) }
+    t
+}
+
+fn Machine.finish_raise(mut m: Machine) {
+    if !m.raising || m.depth > 0u32 { return }
+    m.raising = false
+    let eh = m.raise_eh
+    m.raise_eh = 0u32
+    if m.unwind != 0u32 { let _ = m.store.destroy(m.unwind) }
+    m.unwind = eh
+    m.set_status(EVAL_TRAP, "uncaught error")
+}
+
+fn Machine.compound_value(mut m: Machine, sym: u32, oldh: u32, rh: u32) -> u32 {
+    let lk = m.store.kind(oldh)
+    let rk = m.store.kind(rh)
+    if lk == VK_INT && rk == VK_INT {
+        let a = m.store.int(oldh)
+        let b = m.store.int(rh)
+        let res: i64 = 0
+        let ok = true
+        if sym == SYM_PLUSEQ.to_u32() {
+            let o: bool = try { res = a.checked_add(b)?; true } catch { std.Overflow { .. } => false }
+            ok = o
+        } else if sym == SYM_MINUSEQ.to_u32() {
+            let o: bool = try { res = a.checked_sub(b)?; true } catch { std.Overflow { .. } => false }
+            ok = o
+        } else if sym == SYM_STAREQ.to_u32() {
+            let o: bool = try { res = a.checked_mul(b)?; true } catch { std.Overflow { .. } => false }
+            ok = o
+        } else if sym == SYM_SLASHEQ.to_u32() {
+            let o: bool = try { res = a.checked_div(b)?; true } catch { std.DivByZero { .. } => false, std.Overflow { .. } => false }
+            ok = o
+        } else if sym == SYM_PERCENTEQ.to_u32() {
+            let o: bool = try { res = a.checked_rem(b)?; true } catch { std.DivByZero { .. } => false, std.Overflow { .. } => false }
+            ok = o
+        } else {
+            ok = false
+        }
+        if !ok {
+            m.set_status(EVAL_TRAP, "division error")
+            return 0u32
+        }
+        return m.store.new_int(res)
+    }
+    if lk == VK_FLOAT && rk == VK_FLOAT {
+        let a = m.store.float(oldh)
+        let b = m.store.float(rh)
+        let rf: f64 = if sym == SYM_PLUSEQ.to_u32() { a + b } else if sym == SYM_MINUSEQ.to_u32() { a - b } else if sym == SYM_STAREQ.to_u32() { a * b } else if sym == SYM_SLASHEQ.to_u32() { a / b } else { 0.0f64 }
+        if sym == SYM_PERCENTEQ.to_u32() || (sym != SYM_PLUSEQ.to_u32() && sym != SYM_MINUSEQ.to_u32() && sym != SYM_STAREQ.to_u32() && sym != SYM_SLASHEQ.to_u32()) {
+            m.set_status(EVAL_TRAP, "compound assignment on incompatible values")
+            return 0u32
+        }
+        return m.store.new_float(rf)
+    }
+    if lk == VK_STR && rk == VK_STR && sym == SYM_PLUSEQ.to_u32() {
+        let out = m.store.text(oldh).to_owned()
+        out.push(m.store.text(rh))
+        return m.store.new_str(out)
+    }
+    if lk == VK_LIST && rk == VK_LIST && sym == SYM_PLUSEQ.to_u32() {
+        let items: Vec<u32> = Vec.new()
+        let n = m.store.list_len(oldh)
+        let i: u32 = 0u32
+        while i < n { items.push(m.store.list_at(oldh, i)); i = i + 1u32 }
+        let n2 = m.store.list_len(rh)
+        let j: u32 = 0u32
+        while j < n2 { items.push(m.store.list_at(rh, j)); j = j + 1u32 }
+        return m.store.new_list(items)
+    }
+    m.set_status(EVAL_TRAP, "compound assignment on incompatible values")
+    0u32
+}
+
+fn xa_cmp_handles(m: Machine, a: u32, b: u32) -> i32 {
+    let ak = m.store.kind(a)
+    let bk = m.store.kind(b)
+    if ak != bk { return 9 }
+    if ak == VK_INT {
+        let x = m.store.int(a)
+        let y = m.store.int(b)
+        if x < y { return -1 }
+        if x > y { return 1 }
+        return 0
+    }
+    if ak == VK_FLOAT {
+        let x = m.store.float(a)
+        let y = m.store.float(b)
+        if x < y { return -1 }
+        if x > y { return 1 }
+        if x == y { return 0 }
+        return 9
+    }
+    if ak == VK_BOOL {
+        let x = m.store.flag_bool(a)
+        let y = m.store.flag_bool(b)
+        if x == y { return 0 }
+        if !x { return -1 }
+        return 1
+    }
+    if ak == VK_STR || ak == VK_PATH || ak == VK_BYTES {
+        let x = m.store.text(a)
+        let y = m.store.text(b)
+        if x < y { return -1 }
+        if x > y { return 1 }
+        return 0
+    }
+    if ak == VK_UNIT { return 0 }
+    if ak == VK_OPTION {
+        let xa = m.store.option_tag(a)
+        let xb = m.store.option_tag(b)
+        if xa != xb { if xa < xb { return -1 }
+            return 1 }
+        if xa == 0u32 { return 0 }
+        return xa_cmp_handles(m, m.store.result_payload(a), m.store.result_payload(b))
+    }
+    if ak == VK_VARIANT {
+        let fa = m.store.variant_family(a)
+        let fb = m.store.variant_family(b)
+        if fa != fb { if fa < fb { return -1 }
+            return 1 }
+        let va = m.store.variant_id(a)
+        let vb = m.store.variant_id(b)
+        if va < vb { return -1 }
+        if va > vb { return 1 }
+        return 0
+    }
+    9
+}
+
+fn Machine.list_sort_keys(mut m: Machine, list_h: u32, keys_h: u32, desc_h: u32) -> u32 {
+    if m.store.kind(list_h) != VK_LIST || m.store.kind(keys_h) != VK_LIST {
+        m.set_status(EVAL_TRAP, "sort stage expects a list")
+        return 0u32
+    }
+    let n = m.store.list_len(list_h)
+    if m.store.list_len(keys_h) != n {
+        m.set_status(EVAL_TRAP, "sort keys length mismatch")
+        return 0u32
+    }
+    let desc = m.store.kind(desc_h) == VK_BOOL && m.store.flag_bool(desc_h)
+    let order: Vec<u32> = Vec.new()
+    let i0: u32 = 0u32
+    while i0 < n {
+        order.push(i0)
+        i0 = i0 + 1u32
+    }
+    let tmp: Vec<u32> = Vec.filled<u32>(n.to_u64(), 0u32)
+    let width: u32 = 1u32
+    while width < n {
+        let lo: u32 = 0u32
+        while lo < n {
+            let mut_mid = lo + width
+            if mut_mid > n { mut_mid = n }
+            let mut_hi = lo + width * 2u32
+            if mut_hi > n { mut_hi = n }
+            let li = lo
+            let rj = mut_mid
+            let tk = lo
+            while li < mut_mid && rj < mut_hi {
+                let ka = m.store.list_at(keys_h, order[li.to_u64()])
+                let kb = m.store.list_at(keys_h, order[rj.to_u64()])
+                let mut_c = xa_cmp_handles(m, ka, kb)
+                if mut_c == 9 {
+                    m.set_status(EVAL_TRAP, "sort stage values are not ordered")
+                    return 0u32
+                }
+                if desc { mut_c = 0i32 - mut_c }
+                if mut_c <= 0i32 {
+                    tmp[tk.to_u64()] = order[li.to_u64()]
+                    li = li + 1u32
+                } else {
+                    tmp[tk.to_u64()] = order[rj.to_u64()]
+                    rj = rj + 1u32
+                }
+                tk = tk + 1u32
+            }
+            while li < mut_mid {
+                tmp[tk.to_u64()] = order[li.to_u64()]
+                li = li + 1u32
+                tk = tk + 1u32
+            }
+            while rj < mut_hi {
+                tmp[tk.to_u64()] = order[rj.to_u64()]
+                rj = rj + 1u32
+                tk = tk + 1u32
+            }
+            let cpi = lo
+            while cpi < mut_hi {
+                order[cpi.to_u64()] = tmp[cpi.to_u64()]
+                cpi = cpi + 1u32
+            }
+            lo = mut_hi
+        }
+        width = width * 2u32
+    }
+    let items: Vec<u32> = Vec.new()
+    let ii: u32 = 0u32
+    while ii < n {
+        items.push(m.store.list_at(list_h, order[ii.to_u64()]))
+        ii = ii + 1u32
+    }
+    m.store.new_list(items)
+}
+
+fn Machine.list_unique_keys(mut m: Machine, list_h: u32, keys_h: u32) -> u32 {
+    if m.store.kind(list_h) != VK_LIST || m.store.kind(keys_h) != VK_LIST {
+        m.set_status(EVAL_TRAP, "unique-by stage expects a list")
+        return 0u32
+    }
+    let n = m.store.list_len(list_h)
+    if m.store.list_len(keys_h) != n {
+        m.set_status(EVAL_TRAP, "unique-by keys length mismatch")
+        return 0u32
+    }
+    let seen: Vec<u32> = Vec.new()
+    let items: Vec<u32> = Vec.new()
+    let i: u32 = 0u32
+    while i < n {
+        let key = m.store.list_at(keys_h, i)
+        let dup = false
+        let s: u64 = 0u64
+        while s < seen.len() {
+            if m.value_eq(seen[s], key) { dup = true }
+            s = s + 1u64
+        }
+        if !dup {
+            seen.push(key)
+            items.push(m.store.list_at(list_h, i))
+        }
+        i = i + 1u32
+    }
+    m.store.new_list(items)
+}
+
+fn Machine.list_group_keys(mut m: Machine, list_h: u32, keys_h: u32) -> u32 {
+    if m.store.kind(list_h) != VK_LIST || m.store.kind(keys_h) != VK_LIST {
+        m.set_status(EVAL_TRAP, "group-by stage expects a list")
+        return 0u32
+    }
+    let n = m.store.list_len(list_h)
+    if m.store.list_len(keys_h) != n {
+        m.set_status(EVAL_TRAP, "group-by keys length mismatch")
+        return 0u32
+    }
+    let key_s = m.store.new_str("key")
+    let items_s = m.store.new_str("items")
+    let gkeys: Vec<u32> = Vec.new()
+    let grecs: Vec<u32> = Vec.new()
+    let i: u32 = 0u32
+    while i < n {
+        let key = m.store.list_at(keys_h, i)
+        let item = m.store.list_at(list_h, i)
+        let gidx: i64 = -1i64
+        let g: u64 = 0u64
+        while g < gkeys.len() {
+            if gidx < 0i64 && m.value_eq(gkeys[g], key) { gidx = g.to_i64() }
+            g = g + 1u64
+        }
+        if gidx < 0i64 {
+            let one: Vec<u32> = Vec.new()
+            one.push(item)
+            let il = m.store.new_list(one)
+            let m0 = m.store.new_map()
+            let m1 = m.store.new_map_with(m0, -1i64, key_s, key)
+            let _ = m.store.destroy(m0)
+            let m2 = m.store.new_map_with(m1, -1i64, items_s, il)
+            let _ = m.store.destroy(m1)
+            let _ = m.store.destroy(il)
+            gkeys.push(key)
+            grecs.push(m2)
+        } else {
+            let gi = gidx.to_u32()
+            let oldrec = grecs[gi.to_u64()]
+            let olditems = xa_map_get(m, oldrec, "items")
+            let merged: Vec<u32> = Vec.new()
+            if olditems != 0u32 && m.store.kind(olditems) == VK_LIST {
+                let on = m.store.list_len(olditems)
+                let oi: u32 = 0u32
+                while oi < on {
+                    merged.push(m.store.list_at(olditems, oi))
+                    oi = oi + 1u32
+                }
+            }
+            merged.push(item)
+            let il = m.store.new_list(merged)
+            let m0 = m.store.new_map()
+            let m1 = m.store.new_map_with(m0, -1i64, key_s, key)
+            let _ = m.store.destroy(m0)
+            let m2 = m.store.new_map_with(m1, -1i64, items_s, il)
+            let _ = m.store.destroy(m1)
+            let _ = m.store.destroy(il)
+            let _ = m.store.destroy(oldrec)
+            grecs[gi.to_u64()] = m2
+        }
+        i = i + 1u32
+    }
+    let outitems: Vec<u32> = Vec.new()
+    let gi2: u64 = 0u64
+    while gi2 < grecs.len() {
+        outitems.push(grecs[gi2])
+        gi2 = gi2 + 1u64
+    }
+    let out = m.store.new_list(outitems)
+    let gi3: u64 = 0u64
+    while gi3 < grecs.len() {
+        let _ = m.store.destroy(grecs[gi3])
+        gi3 = gi3 + 1u64
+    }
+    let _ = m.store.destroy(key_s)
+    let _ = m.store.destroy(items_s)
+    out
+}
+
+fn Machine.map_bump_op(mut m: Machine, mh: u32, keyh: u32) -> u32 {
+    if mh == 0u32 || m.store.kind(mh) != VK_MAP {
+        m.set_status(EVAL_TRAP, "count stage accumulator is not a Map")
+        return 0u32
+    }
+    let slot = m.map_find(mh, keyh)
+    if slot >= 0i64 {
+        let cur = m.store.map_val(mh, slot.to_u32())
+        let mut_cur: i64 = 0
+        if m.store.kind(cur) == VK_INT { mut_cur = m.store.int(cur) }
+        let ih = m.store.new_int(mut_cur + 1i64)
+        let nh = m.store.new_map_with(mh, slot, keyh, ih)
+        let _ = m.store.destroy(ih)
+        return nh
+    }
+    let ih = m.store.new_int(1i64)
+    let nh = m.store.new_map_with(mh, -1i64, keyh, ih)
+    let _ = m.store.destroy(ih)
+    nh
+}
+
+fn Machine.map_reduce_op(mut m: Machine, mh: u32, keyh: u32, valh: u32, mode: u32) -> u32 {
+    if mh == 0u32 || m.store.kind(mh) != VK_MAP {
+        m.set_status(EVAL_TRAP, "reduce-by accumulator is not a Map")
+        return 0u32
+    }
+    let slot = m.map_find(mh, keyh)
+    if slot < 0i64 {
+        return m.store.new_map_with(mh, -1i64, keyh, valh)
+    }
+    let cur = m.store.map_val(mh, slot.to_u32())
+    if mode == 1u32 {
+        let combined = m.compound_value(SYM_PLUSEQ.to_u32(), cur, valh)
+        if m.code != 0u8 { return 0u32 }
+        let nh = m.store.new_map_with(mh, slot, keyh, combined)
+        let _ = m.store.destroy(combined)
+        return nh
+    }
+    let c = xa_cmp_handles(m, cur, valh)
+    if c == 9 {
+        m.set_status(EVAL_TRAP, "reduce-by values are not ordered")
+        return 0u32
+    }
+    let pick = cur
+    if mode == 2u32 && c > 0i32 { pick = valh }
+    if mode == 3u32 && c < 0i32 { pick = valh }
+    m.store.new_map_with(mh, slot, keyh, pick)
+}
+
+fn Machine.emit_stdout(mut m: Machine, text: str) -> bool needs { std.sys.Stdio } {
+    if m.cap_active {
+        m.cap_out.push(text)
+        return true
+    }
+    if !m.hosts.has(HOST_STDIO) {
+        m.set_status(EVAL_UNSUPPORTED, "host service stdio is not registered")
+        return false
+    }
+    m.hosts.note(HOST_STDIO)
+    let wrote: bool = try { std.sys.Stdio.write_out(text)?; true } catch { std.sys.IoError { .. } => false }
+    if !wrote {
+        m.set_status(EVAL_TRAP, "stdout write failed")
+        return false
+    }
+    true
+}
+
+fn Machine.list_stage_op(mut m: Machine, code: u32, v0: u32, v1: u32, v2: u32, argc: u32) -> u32 needs { std.sys.Stdio } {
+    if code == STAGE_TEXT_LINES {
+        if m.store.kind(v0) != VK_STR {
+            m.set_status(EVAL_TRAP, "text.lines stage expects Str")
+            return 0u32
+        }
+        let parts = x12a_lines_parts(m.store.text(v0).to_owned())
+        return m.store.x12a_list_of_strs(parts)
+    }
+    if code == STAGE_JSON_LINES {
+        if m.store.kind(v0) != VK_STR {
+            m.set_status(EVAL_TRAP, "json.lines stage expects Str")
+            return 0u32
+        }
+        let parts = x12a_lines_parts(m.store.text(v0).to_owned())
+        let vals: Vec<u32> = Vec.new()
+        let i: u64 = 0u64
+        while i < parts.len() {
+            let line = std.text.trim(parts[i])
+            if line.len() > 0u64 {
+                let h = m.store.x12a_json_value(line.clone())
+                vals.push(h)
+            }
+            i = i + 1u64
+        }
+        let out = m.store.new_list(vals)
+        let j: u64 = 0u64
+        while j < vals.len() {
+            let _ = m.store.destroy(vals[j])
+            j = j + 1u64
+        }
+        return out
+    }
+    if code == STAGE_BYTES_CHUNKS {
+        let k0 = m.store.kind(v0)
+        if k0 != VK_BYTES && k0 != VK_STR {
+            m.set_status(EVAL_TRAP, "bytes.chunks stage expects Bytes")
+            return 0u32
+        }
+        if m.store.kind(v1) != VK_INT || m.store.int(v1) <= 0i64 {
+            m.set_status(EVAL_TRAP, "bytes.chunks size must be positive")
+            return 0u32
+        }
+        let size = m.store.int(v1).to_u64()
+        let txt = m.store.text(v0).to_owned()
+        let vals: Vec<u32> = Vec.new()
+        let off: u64 = 0u64
+        while off < txt.len() {
+            let end = if off + size > txt.len() { txt.len() } else { off + size }
+            let piece: view str = txt[off..end]
+            vals.push(m.store.new_bytes(piece.to_owned()))
+            off = end
+        }
+        let out = m.store.new_list(vals)
+        let j: u64 = 0u64
+        while j < vals.len() {
+            let _ = m.store.destroy(vals[j])
+            j = j + 1u64
+        }
+        return out
+    }
+    if code == STAGE_TABLE_PRINT {
+        if m.store.kind(v0) != VK_LIST {
+            m.set_status(EVAL_TRAP, "table.print stage expects a list")
+            return 0u32
+        }
+        let n = m.store.list_len(v0)
+        let cols: Vec<str> = Vec.new()
+        if argc >= 2u32 && m.store.kind(v1) == VK_LIST {
+            let cn = m.store.list_len(v1)
+            let ci: u32 = 0u32
+            while ci < cn {
+                let ch = m.store.list_at(v1, ci)
+                if m.store.kind(ch) == VK_STR { cols.push(m.store.text(ch).to_owned()) }
+                ci = ci + 1u32
+            }
+        }
+        if cols.len() == 0u64 && n > 0u32 {
+            let row0 = m.store.list_at(v0, 0u32)
+            if m.store.kind(row0) == VK_MAP {
+                let kn = m.store.map_len(row0)
+                let ki: u32 = 0u32
+                while ki < kn {
+                    let kh = m.store.map_key(row0, ki)
+                    if m.store.kind(kh) == VK_STR { cols.push(m.store.text(kh).to_owned()) }
+                    ki = ki + 1u32
+                }
+            }
+        }
+        let out = ""
+        let c: u64 = 0u64
+        while c < cols.len() {
+            if c > 0u64 { out.push("\t") }
+            out.push(cols[c])
+            c = c + 1u64
+        }
+        out.push("\n")
+        let ri: u32 = 0u32
+        while ri < n {
+            let row = m.store.list_at(v0, ri)
+            let c2: u64 = 0u64
+            while c2 < cols.len() {
+                if c2 > 0u64 { out.push("\t") }
+                if m.store.kind(row) == VK_MAP {
+                    let slot = xa_map_get(m, row, cols[c2])
+                    if slot != 0u32 { out.push(m.display_value(slot)) }
+                }
+                c2 = c2 + 1u64
+            }
+            out.push("\n")
+            ri = ri + 1u32
+        }
+        let _ = m.emit_stdout(out)
+        return 0u32
+    }
+    if m.store.kind(v0) != VK_LIST {
+        m.set_status(EVAL_TRAP, "stream stage expects a List")
+        return 0u32
+    }
+    let n = m.store.list_len(v0)
+    if code == STAGE_SORT {
+        return m.list_sort_keys(v0, v0, v1)
+    }
+    if code == STAGE_TAKE {
+        if m.store.kind(v1) != VK_INT {
+            m.set_status(EVAL_TRAP, "take stage expects an Int count")
+            return 0u32
+        }
+        let cnt = m.store.int(v1)
+        let lim = if cnt < 0i64 { 0u32 } else if cnt > n.to_i64() { n } else { cnt.to_u32() }
+        let items: Vec<u32> = Vec.new()
+        let i: u32 = 0u32
+        while i < lim { items.push(m.store.list_at(v0, i)); i = i + 1u32 }
+        return m.store.new_list(items)
+    }
+    if code == STAGE_DROP {
+        if m.store.kind(v1) != VK_INT {
+            m.set_status(EVAL_TRAP, "drop stage expects an Int count")
+            return 0u32
+        }
+        let cnt = m.store.int(v1)
+        let start_i = if cnt < 0i64 { 0u32 } else if cnt > n.to_i64() { n } else { cnt.to_u32() }
+        let items: Vec<u32> = Vec.new()
+        let i: u32 = start_i
+        while i < n { items.push(m.store.list_at(v0, i)); i = i + 1u32 }
+        return m.store.new_list(items)
+    }
+    if code == STAGE_REPEAT {
+        if m.store.kind(v1) != VK_INT || m.store.int(v1) < 0i64 {
+            m.set_status(EVAL_TRAP, "repeat stage expects a non-negative count")
+            return 0u32
+        }
+        let cnt = m.store.int(v1)
+        let items: Vec<u32> = Vec.new()
+        let r: i64 = 0i64
+        while r < cnt {
+            let i: u32 = 0u32
+            while i < n { items.push(m.store.list_at(v0, i)); i = i + 1u32 }
+            r = r + 1i64
+        }
+        return m.store.new_list(items)
+    }
+    if code == STAGE_RANGE {
+        if m.store.kind(v1) != VK_INT || m.store.kind(v2) != VK_INT {
+            m.set_status(EVAL_TRAP, "range stage expects Int bounds")
+            return 0u32
+        }
+        let lo = m.store.int(v1)
+        let hi = m.store.int(v2)
+        let items: Vec<u32> = Vec.new()
+        let hs: Vec<u32> = Vec.new()
+        let x = lo
+        while x < hi {
+            let ih = m.store.new_int(x)
+            hs.push(ih)
+            items.push(ih)
+            x = x + 1i64
+        }
+        let out = m.store.new_list(items)
+        let j: u64 = 0u64
+        while j < hs.len() { let _ = m.store.destroy(hs[j]); j = j + 1u64 }
+        return out
+    }
+    if code == STAGE_ZIP {
+        if m.store.kind(v1) != VK_LIST { m.set_status(EVAL_TRAP, "zip stage expects a list"); return 0u32 }
+        let n2 = m.store.list_len(v1)
+        let lim = if n < n2 { n } else { n2 }
+        let lk = m.store.new_str("left")
+        let rk = m.store.new_str("right")
+        let recs: Vec<u32> = Vec.new()
+        let i: u32 = 0u32
+        while i < lim {
+            let lh = m.store.list_at(v0, i)
+            let rh = m.store.list_at(v1, i)
+            let m0 = m.store.new_map()
+            let m1 = m.store.new_map_with(m0, -1i64, lk, lh)
+            let _ = m.store.destroy(m0)
+            let m2 = m.store.new_map_with(m1, -1i64, rk, rh)
+            let _ = m.store.destroy(m1)
+            recs.push(m2)
+            i = i + 1u32
+        }
+        let out = m.store.new_list(recs)
+        let j: u64 = 0u64
+        while j < recs.len() { let _ = m.store.destroy(recs[j]); j = j + 1u64 }
+        let _ = m.store.destroy(lk)
+        let _ = m.store.destroy(rk)
+        return out
+    }
+    if code == STAGE_BATCH {
+        if m.store.kind(v1) != VK_INT || m.store.int(v1) <= 0i64 {
+            m.set_status(EVAL_TRAP, "batch count must be positive")
+            return 0u32
+        }
+        let size = m.store.int(v1).to_u32()
+        let parts: Vec<u32> = Vec.new()
+        let off: u32 = 0u32
+        while off < n {
+            let end = if off + size > n { n } else { off + size }
+            let sub: Vec<u32> = Vec.new()
+            let i: u32 = off
+            while i < end { sub.push(m.store.list_at(v0, i)); i = i + 1u32 }
+            parts.push(m.store.new_list(sub))
+            off = end
+        }
+        let out = m.store.new_list(parts)
+        let j: u64 = 0u64
+        while j < parts.len() { let _ = m.store.destroy(parts[j]); j = j + 1u64 }
+        return out
+    }
+    if code == STAGE_SHUFFLE {
+        let seed: u64 = if m.store.kind(v1) == VK_INT { m.store.int(v1).to_u64() } else { 0u64 }
+        let state: u64 = seed ^ 0x9e3779b97f4a7c15u64
+        let order: Vec<u32> = Vec.new()
+        let i0: u32 = 0u32
+        while i0 < n { order.push(i0); i0 = i0 + 1u32 }
+        let mut_state = state
+        let k: u32 = n
+        while k > 1u32 {
+            mut_state = mut_state * 6364136223846793005u64 + 1442695040888963407u64
+            let j = (mut_state >> 33u64) % k.to_u64()
+            let tmpv = order[(k - 1u32).to_u64()]
+            order[(k - 1u32).to_u64()] = order[j]
+            order[j] = tmpv
+            k = k - 1u32
+        }
+        let items: Vec<u32> = Vec.new()
+        let ii: u32 = 0u32
+        while ii < n { items.push(m.store.list_at(v0, order[ii.to_u64()])); ii = ii + 1u32 }
+        return m.store.new_list(items)
+    }
+    if code == STAGE_SUM {
+        let total: i64 = 0i64
+        let i: u32 = 0u32
+        while i < n {
+            let eh = m.store.list_at(v0, i)
+            if m.store.kind(eh) != VK_INT {
+                m.set_status(EVAL_TRAP, "sum stage expects Int items")
+                return 0u32
+            }
+            total = total + m.store.int(eh)
+            i = i + 1u32
+        }
+        return m.store.new_int(total)
+    }
+    if code == STAGE_FIRST || code == STAGE_LAST {
+        if n == 0u32 {
+            return xa_err(mut m, "empty sequence")
+        }
+        let idx = if code == STAGE_FIRST { 0u32 } else { n - 1u32 }
+        let eh = m.store.list_at(v0, idx)
+        return m.store.new_result_ok(eh)
+    }
+    if code == STAGE_MIN || code == STAGE_MAX {
+        if n == 0u32 {
+            return xa_err(mut m, "empty sequence")
+        }
+        let mut_best = m.store.list_at(v0, 0u32)
+        let i: u32 = 1u32
+        while i < n {
+            let eh = m.store.list_at(v0, i)
+            let c = xa_cmp_handles(m, eh, mut_best)
+            if c == 9 {
+                m.set_status(EVAL_TRAP, "aggregate items are not ordered")
+                return 0u32
+            }
+            if code == STAGE_MIN && c < 0i32 { mut_best = eh }
+            if code == STAGE_MAX && c > 0i32 { mut_best = eh }
+            i = i + 1u32
+        }
+        return m.store.new_result_ok(mut_best)
+    }
+    if code == STAGE_ENUMERATE {
+        let ik = m.store.new_str("index")
+        let vk = m.store.new_str("value")
+        let recs: Vec<u32> = Vec.new()
+        let i: u32 = 0u32
+        while i < n {
+            let ih = m.store.new_int(i.to_i64())
+            let vh = m.store.list_at(v0, i)
+            let m0 = m.store.new_map()
+            let m1 = m.store.new_map_with(m0, -1i64, ik, ih)
+            let _ = m.store.destroy(m0)
+            let m2 = m.store.new_map_with(m1, -1i64, vk, vh)
+            let _ = m.store.destroy(m1)
+            let _ = m.store.destroy(ih)
+            recs.push(m2)
+            i = i + 1u32
+        }
+        let out = m.store.new_list(recs)
+        let j: u64 = 0u64
+        while j < recs.len() { let _ = m.store.destroy(recs[j]); j = j + 1u64 }
+        let _ = m.store.destroy(ik)
+        let _ = m.store.destroy(vk)
+        return out
+    }
+    if code == STAGE_COUNT {
+        return m.store.new_int(n.to_i64())
+    }
+    m.set_status(EVAL_UNSUPPORTED, "unknown list stage")
+    0u32
+}
+
 fn Machine.coerce_to(mut m: Machine, p: Program, tgt: u32, vh: u32) -> u32 {
     if vh == 0u32 { return 0u32 }
     let vk = m.store.kind(vh)
@@ -1583,6 +2679,8 @@ fn Machine.eval_fn(mut m: Machine, p: Program, fn_id: u32, argv: Vec<u32>) -> u3
     }
     m.depth = m.depth + 1u32
     let scope_entry = m.cwd_stack.len()
+    let env_entry = m.env_stack.len()
+    let try_entry = m.try_targets.len()
     let fi = fn_id.to_u64()
     let start = p.fn_ir_off[fi]
     let len = p.fn_ir_len[fi]
@@ -1654,6 +2752,13 @@ fn Machine.eval_fn(mut m: Machine, p: Program, fn_id: u32, argv: Vec<u32>) -> u3
             vals[ri] = h
             seq[ri] = m.steps
             inst = inst + 1u32
+        } else if op == OP_CONST_FLOAT {
+            let raw = p.text(ia).to_owned()
+            let fv: f64 = try { std.num.parse_f64(raw)? } catch { std.Malformed { .. } => { m.set_status(EVAL_TRAP, "invalid float literal"); break } }
+            let h = m.store.new_float(fv)
+            vals[ri] = h
+            seq[ri] = m.steps
+            inst = inst + 1u32
         } else if op == OP_CONST_BOOL {
             let h = m.store.new_bool(iv != 0)
             vals[ri] = h
@@ -1703,7 +2808,22 @@ fn Machine.eval_fn(mut m: Machine, p: Program, fn_id: u32, argv: Vec<u32>) -> u3
         } else if op == OP_ADD || op == OP_SUB || op == OP_MUL || op == OP_DIV || op == OP_MOD {
             let lh = vals[(ia - start).to_u64()]
             let rh = vals[(ib - start).to_u64()]
-            if m.store.kind(lh) != VK_INT || m.store.kind(rh) != VK_INT {
+            let lk = m.store.kind(lh)
+            let rk = m.store.kind(rh)
+            if lk == VK_FLOAT && rk == VK_FLOAT {
+                if op == OP_MOD {
+                    m.set_status(EVAL_TRAP, "float remainder is not supported")
+                    break
+                }
+                let fa = m.store.float(lh)
+                let fb = m.store.float(rh)
+                let rf: f64 = if op == OP_ADD { fa + fb } else if op == OP_SUB { fa - fb } else if op == OP_MUL { fa * fb } else { fa / fb }
+                let h = m.store.new_float(rf)
+                vals[ri] = h
+                seq[ri] = m.steps
+                inst = inst + 1u32
+            } else {
+            if lk != VK_INT || rk != VK_INT {
                 m.set_status(EVAL_TRAP, "integer arithmetic on non-integer value")
                 break
             }
@@ -1730,13 +2850,23 @@ fn Machine.eval_fn(mut m: Machine, p: Program, fn_id: u32, argv: Vec<u32>) -> u3
             vals[ri] = h
             seq[ri] = m.steps
             inst = inst + 1u32
+            }
         } else if op == OP_EQ || op == OP_NE || op == OP_LT || op == OP_LE || op == OP_GT || op == OP_GE {
             let lh = vals[(ia - start).to_u64()]
             let rh = vals[(ib - start).to_u64()]
             let lk = m.store.kind(lh)
             let rk = m.store.kind(rh)
             let br: bool = false
-            if lk == VK_INT && rk == VK_INT {
+            if lk == VK_FLOAT && rk == VK_FLOAT {
+                let fa = m.store.float(lh)
+                let fb = m.store.float(rh)
+                if op == OP_EQ { br = fa == fb }
+                else if op == OP_NE { br = fa != fb }
+                else if op == OP_LT { br = fa < fb }
+                else if op == OP_LE { br = fa <= fb }
+                else if op == OP_GT { br = fa > fb }
+                else { br = fa >= fb }
+            } else if lk == VK_INT && rk == VK_INT {
                 let a = m.read_int(lh)
                 let b = m.read_int(rh)
                 if op == OP_EQ { br = a == b }
@@ -1829,6 +2959,12 @@ fn Machine.eval_fn(mut m: Machine, p: Program, fn_id: u32, argv: Vec<u32>) -> u3
             let arg = p.ir_arg_at(inst, 0u32)
             let h0 = vals[(arg - start).to_u64()]
             if op == OP_NEG {
+                if m.store.kind(h0) == VK_FLOAT {
+                    let xf = m.store.float(h0)
+                    let h = m.store.new_float(-xf)
+                    vals[ri] = h
+                    seq[ri] = m.steps
+                } else {
                 if m.store.kind(h0) != VK_INT {
                     m.set_status(EVAL_TRAP, "negation of non-integer value")
                     break
@@ -1840,6 +2976,7 @@ fn Machine.eval_fn(mut m: Machine, p: Program, fn_id: u32, argv: Vec<u32>) -> u3
                 let h = m.store.new_int(res)
                 vals[ri] = h
                 seq[ri] = m.steps
+                }
             } else {
                 if m.store.kind(h0) != VK_BOOL {
                     m.set_status(EVAL_TRAP, "not on non-Bool value")
@@ -1871,7 +3008,7 @@ fn Machine.eval_fn(mut m: Machine, p: Program, fn_id: u32, argv: Vec<u32>) -> u3
             let arg = p.ir_arg_at(inst, 0u32)
             let h0 = vals[(arg - start).to_u64()]
             let kind = m.store.kind(h0)
-            if kind == VK_STR || kind == VK_BOOL || kind == VK_INT || kind == VK_PATH || kind == VK_UNIT {
+            if kind == VK_STR || kind == VK_BOOL || kind == VK_INT || kind == VK_FLOAT || kind == VK_PATH || kind == VK_UNIT {
                 let s = m.display_value(h0)
                 let h = m.store.new_str(s)
                 vals[ri] = h
@@ -1964,6 +3101,12 @@ fn Machine.eval_fn(mut m: Machine, p: Program, fn_id: u32, argv: Vec<u32>) -> u3
             }
             let h = m.eval_fn(p, callee, argv)
             if m.code != 0u8 || m.exited { break }
+            if m.raising {
+                let t = m.propagate_raise()
+                if t == NONE { break }
+                inst = t
+                continue
+            }
             vals[ri] = h
             seq[ri] = m.steps
             inst = inst + 1u32
@@ -2024,9 +3167,9 @@ fn Machine.eval_fn(mut m: Machine, p: Program, fn_id: u32, argv: Vec<u32>) -> u3
                 i = i + 1u32
             }
             let h: u32 = if found {
-                m.store.new_option_some(vh)
+                m.store.new_result_ok(vh)
             } else {
-                m.store.new_option_none()
+                m.store.x12a_make_err_kind(HOST_ERR_FAMILY, "map has no key", "map-missing")
             }
             vals[ri] = h
             seq[ri] = m.steps
@@ -2063,6 +3206,12 @@ fn Machine.eval_fn(mut m: Machine, p: Program, fn_id: u32, argv: Vec<u32>) -> u3
             }
             let h = m.eval_fn(p, callee, argv)
             if m.code != 0u8 || m.exited { break }
+            if m.raising {
+                let t = m.propagate_raise()
+                if t == NONE { break }
+                inst = t
+                continue
+            }
             vals[ri] = h
             seq[ri] = m.steps
             inst = inst + 1u32
@@ -2116,12 +3265,13 @@ fn Machine.eval_fn(mut m: Machine, p: Program, fn_id: u32, argv: Vec<u32>) -> u3
                 }
                 mi.to_u32()
             }
-            let ok = host_fs_write(path, text, mode)
-            if !ok {
-                m.set_status(EVAL_TRAP, "fs-write failed")
-                break
+            let wcode = host_fs_write(path, text, mode)
+            let wh: u32 = if wcode == 0i64 {
+                m.store.new_result_ok(0u32)
+            } else {
+                m.host_result_err("fs-write failed", "HostIo", wcode)
             }
-            vals[ri] = 0u32
+            vals[ri] = wh
             seq[ri] = m.steps
             inst = inst + 1u32
         } else if op == OP_CALL_HOST_PATH_READ {
@@ -2139,11 +3289,12 @@ fn Machine.eval_fn(mut m: Machine, p: Program, fn_id: u32, argv: Vec<u32>) -> u3
             }
             let path = m.store.text(ph).to_owned()
             let text = ""
+            let rcode: i64 = -1
             let ok: bool = try {
                 text = std.sys.Fs.read_text(path)?
                 true
             } catch {
-                std.sys.IoError { .. } => false,
+                std.sys.IoError { kind } => { rcode = xa_io_errno(kind); false },
                 std.Malformed { .. } => false,
             }
             let h: u32 = if ok {
@@ -2152,7 +3303,7 @@ fn Machine.eval_fn(mut m: Machine, p: Program, fn_id: u32, argv: Vec<u32>) -> u3
                 let _ = m.store.destroy(sh)
                 rh
             } else {
-                m.make_host_err("fs-read failed")
+                m.host_result_err("fs-read failed", "HostIo", rcode)
             }
             vals[ri] = h
             seq[ri] = m.steps
@@ -2219,6 +3370,21 @@ fn Machine.eval_fn(mut m: Machine, p: Program, fn_id: u32, argv: Vec<u32>) -> u3
                     if m.store.kind(rh2) == VK_STR { msg.push(m.store.text(rh2)) }
                 }
                 if (icv & 3u32) == 0u32 { msg.push(": evaluated to false") }
+                if m.try_targets.len() > 0u64 {
+                    let mh3 = m.store.new_str(msg)
+                    let kh3 = m.store.new_str("AssertionError.Failed")
+                    let fields3: Vec<u32> = Vec.new()
+                    fields3.push(mh3)
+                    fields3.push(kh3)
+                    let eh3 = m.store.new_variant(HOST_ERR_FAMILY, 0u32, fields3)
+                    let t3 = m.throw_error(eh3)
+                    let _ = m.store.destroy(mh3)
+                    let _ = m.store.destroy(kh3)
+                    let _ = m.store.destroy(eh3)
+                    if t3 == NONE { break }
+                    inst = t3
+                    continue
+                }
                 if ia == 1u32 && ib < p.var_owner.len().to_u32() {
                     let fam = p.var_owner[ib.to_u64()]
                     let mh2 = m.store.new_str(msg)
@@ -2406,9 +3572,23 @@ fn Machine.eval_fn(mut m: Machine, p: Program, fn_id: u32, argv: Vec<u32>) -> u3
                 seq[ri] = m.steps
                 inst = inst + 1u32
             } else {
+                let local_try = m.try_targets.len() > 0u64 && m.try_depths[m.try_depths.len() - 1u64] == m.depth
+                if local_try {
+                    let eh = m.store.result_payload(vh)
+                    let t = m.throw_error(eh)
+                    if t == NONE { break }
+                    inst = t
+                    continue
+                }
                 if ty_kind_is(p, p.fn_ret[fi], TY_RESULT) {
                     ret = if vh == 0u32 { 0u32 } else { m.store.alias(vh) }
                     stopped = true
+                } else if m.try_targets.len() > 0u64 {
+                    let eh = m.store.result_payload(vh)
+                    let t = m.throw_error(eh)
+                    if t == NONE { break }
+                    inst = t
+                    continue
                 } else {
                     let eh = m.store.result_payload(vh)
                     if m.unwind != 0u32 {
@@ -2602,14 +3782,40 @@ fn Machine.eval_fn(mut m: Machine, p: Program, fn_id: u32, argv: Vec<u32>) -> u3
                 let fam = m.store.variant_family(vh)
                 let field_name = p.text(member_id).to_owned()
                 if fam == HOST_ERR_FAMILY {
-                    if m.store.variant_field_len(vh) > 0u32 {
-                        let ph = m.store.variant_field(vh, 0u32)
-                        let h: u32 = if ph == 0u32 { 0u32 } else { m.store.alias(ph) }
+                    let hflen = m.store.variant_field_len(vh)
+                    if field_name == "message" {
+                        if hflen > 0u32 {
+                            let ph = m.store.variant_field(vh, 0u32)
+                            let h: u32 = if ph == 0u32 { 0u32 } else { m.store.alias(ph) }
+                            vals[ri] = h
+                            seq[ri] = m.steps
+                            inst = inst + 1u32
+                        } else {
+                            m.set_status(EVAL_TRAP, "error variant has no message")
+                            break
+                        }
+                    } else if field_name == "kind" {
+                        let h: u32 = if hflen > 1u32 {
+                            let ph = m.store.variant_field(vh, 1u32)
+                            if ph == 0u32 { m.store.new_str("error") } else { m.store.alias(ph) }
+                        } else {
+                            m.store.new_str("error")
+                        }
+                        vals[ri] = h
+                        seq[ri] = m.steps
+                        inst = inst + 1u32
+                    } else if field_name == "errno" {
+                        let h: u32 = if hflen > 2u32 {
+                            let ph = m.store.variant_field(vh, 2u32)
+                            if ph == 0u32 { m.store.new_option_none() } else { m.store.alias(ph) }
+                        } else {
+                            m.store.new_option_none()
+                        }
                         vals[ri] = h
                         seq[ri] = m.steps
                         inst = inst + 1u32
                     } else {
-                        m.set_status(EVAL_TRAP, "error variant has no message")
+                        m.set_status(EVAL_TRAP, "missing field")
                         break
                     }
                 } else if vid < p.var_owner.len().to_u32() {
@@ -2637,6 +3843,11 @@ fn Machine.eval_fn(mut m: Machine, p: Program, fn_id: u32, argv: Vec<u32>) -> u3
                             seq[ri] = m.steps
                             inst = inst + 1u32
                         }
+                    } else if field_name == "errno" {
+                        let h = m.store.new_option_none()
+                        vals[ri] = h
+                        seq[ri] = m.steps
+                        inst = inst + 1u32
                     } else if field_name == "message" {
                         let out = p.text(p.err_name[fam.to_u64()]).to_owned()
                         out.push(".")
@@ -2707,8 +3918,29 @@ fn Machine.eval_fn(mut m: Machine, p: Program, fn_id: u32, argv: Vec<u32>) -> u3
             seq[ri] = m.steps
             inst = inst + 1u32
         } else if op == OP_ENV_GET {
-            m.set_status(EVAL_UNSUPPORTED, "host service env is not available")
-            break
+            let a0 = p.ir_arg_at(inst, 0u32)
+            let vh = vals[(a0 - start).to_u64()]
+            if m.store.kind(vh) != VK_STR {
+                m.set_status(EVAL_TRAP, "env.get expects Str")
+                break
+            }
+            let name = m.store.text(vh).to_owned()
+            let ov = m.overlay_find(name)
+            if !ov.found {
+                m.set_status(EVAL_UNSUPPORTED, "host service env is not available")
+                break
+            }
+            let h: u32 = if ov.present {
+                let sh = m.store.new_str(ov.value)
+                let oh = m.store.new_option_some(sh)
+                let _ = m.store.destroy(sh)
+                oh
+            } else {
+                m.store.new_option_none()
+            }
+            vals[ri] = h
+            seq[ri] = m.steps
+            inst = inst + 1u32
         } else if op == OP_RUN_CAPTURE {
             m.set_status(EVAL_UNSUPPORTED, "host service process is not available")
             break
@@ -2772,6 +4004,13 @@ fn Machine.eval_fn(mut m: Machine, p: Program, fn_id: u32, argv: Vec<u32>) -> u3
                 inst = inst + 1u32
             } else {
                 let eh = m.store.x12a_make_err_value(HOST_ERR_FAMILY, msg, "validation")
+                if m.try_targets.len() > 0u64 {
+                    let t = m.throw_error(eh)
+                    let _ = m.store.destroy(eh)
+                    if t == NONE { break }
+                    inst = t
+                    continue
+                }
                 if m.unwind != 0u32 {
                     let _ = m.store.destroy(m.unwind)
                 }
@@ -3228,6 +4467,150 @@ fn Machine.eval_fn(mut m: Machine, p: Program, fn_id: u32, argv: Vec<u32>) -> u3
             vals[ri] = ch
             seq[ri] = m.steps
             inst = inst + 1u32
+        } else if op == OP_LIST_STAGE {
+            let argc0 = p.ir_arg_count(inst)
+            let v0 = vals[(p.ir_arg_at(inst, 0u32) - start).to_u64()]
+            let v1: u32 = if argc0 >= 2u32 { vals[(p.ir_arg_at(inst, 1u32) - start).to_u64()] } else { 0u32 }
+            let v2: u32 = if argc0 >= 3u32 { vals[(p.ir_arg_at(inst, 2u32) - start).to_u64()] } else { 0u32 }
+            let h = m.list_stage_op(ia, v0, v1, v2, argc0)
+            if m.code != 0u8 { break }
+            vals[ri] = h
+            seq[ri] = m.steps
+            inst = inst + 1u32
+        } else if op == OP_LIST_SORT_KEYS {
+            let v0 = vals[(p.ir_arg_at(inst, 0u32) - start).to_u64()]
+            let v1 = vals[(p.ir_arg_at(inst, 1u32) - start).to_u64()]
+            let v2 = vals[(p.ir_arg_at(inst, 2u32) - start).to_u64()]
+            let h = m.list_sort_keys(v0, v1, v2)
+            if m.code != 0u8 { break }
+            vals[ri] = h
+            seq[ri] = m.steps
+            inst = inst + 1u32
+        } else if op == OP_LIST_UNIQUE_KEYS {
+            let v0 = vals[(p.ir_arg_at(inst, 0u32) - start).to_u64()]
+            let v1 = vals[(p.ir_arg_at(inst, 1u32) - start).to_u64()]
+            let h = m.list_unique_keys(v0, v1)
+            if m.code != 0u8 { break }
+            vals[ri] = h
+            seq[ri] = m.steps
+            inst = inst + 1u32
+        } else if op == OP_LIST_GROUP_KEYS {
+            let v0 = vals[(p.ir_arg_at(inst, 0u32) - start).to_u64()]
+            let v1 = vals[(p.ir_arg_at(inst, 1u32) - start).to_u64()]
+            let h = m.list_group_keys(v0, v1)
+            if m.code != 0u8 { break }
+            vals[ri] = h
+            seq[ri] = m.steps
+            inst = inst + 1u32
+        } else if op == OP_MAP_BUMP {
+            let v0 = vals[(p.ir_arg_at(inst, 0u32) - start).to_u64()]
+            let v1 = vals[(p.ir_arg_at(inst, 1u32) - start).to_u64()]
+            let h = m.map_bump_op(v0, v1)
+            if m.code != 0u8 { break }
+            vals[ri] = h
+            seq[ri] = m.steps
+            inst = inst + 1u32
+        } else if op == OP_MAP_REDUCE {
+            let v0 = vals[(p.ir_arg_at(inst, 0u32) - start).to_u64()]
+            let v1 = vals[(p.ir_arg_at(inst, 1u32) - start).to_u64()]
+            let v2 = vals[(p.ir_arg_at(inst, 2u32) - start).to_u64()]
+            let h = m.map_reduce_op(v0, v1, v2, ia)
+            if m.code != 0u8 { break }
+            vals[ri] = h
+            seq[ri] = m.steps
+            inst = inst + 1u32
+        } else if op == OP_TRY_PUSH {
+            if iv < 0 {
+                m.set_status(EVAL_UNSUPPORTED, "negative jump target")
+                break
+            }
+            m.try_targets.push(iv.to_u32())
+            m.try_depths.push(m.depth)
+            vals[ri] = 0u32
+            seq[ri] = m.steps
+            inst = inst + 1u32
+        } else if op == OP_TRY_POP {
+            let tn = m.try_targets.len()
+            if tn > 0u64 {
+                m.try_targets.truncate(tn - 1u64)
+                let dn = m.try_depths.len()
+                if dn > 0u64 { m.try_depths.truncate(dn - 1u64) }
+            }
+            vals[ri] = 0u32
+            seq[ri] = m.steps
+            inst = inst + 1u32
+        } else if op == OP_TRY_RESULT {
+            let eh = m.try_err
+            m.try_err = 0u32
+            let h: u32 = if eh == 0u32 {
+                m.store.x12a_make_err_kind(HOST_ERR_FAMILY, "uncaught error", "validation")
+            } else if m.store.kind(eh) == VK_VARIANT {
+                let fam = m.store.variant_family(eh)
+                let vid = m.store.variant_id(eh)
+                let rr = m.store.new_result_err(fam, vid, eh)
+                let _ = m.store.destroy(eh)
+                rr
+            } else {
+                let _ = m.store.destroy(eh)
+                m.store.x12a_make_err_kind(HOST_ERR_FAMILY, "uncaught error", "validation")
+            }
+            vals[ri] = h
+            seq[ri] = m.steps
+            inst = inst + 1u32
+        } else if op == OP_ENV_PUSH {
+            let a0 = p.ir_arg_at(inst, 0u32)
+            let vh = vals[(a0 - start).to_u64()]
+            if vh != 0u32 && m.store.kind(vh) != VK_MAP {
+                m.set_status(EVAL_TRAP, "env scope expects a Record")
+                break
+            }
+            let stored: u32 = if vh == 0u32 { 0u32 } else { m.store.alias(vh) }
+            m.env_stack.push(stored)
+            vals[ri] = 0u32
+            seq[ri] = m.steps
+            inst = inst + 1u32
+        } else if op == OP_ENV_POP {
+            let en = m.env_stack.len()
+            if en > 0u64 {
+                let eh = m.env_stack[en - 1u64]
+                m.env_stack.truncate(en - 1u64)
+                if eh != 0u32 { let _ = m.store.destroy(eh) }
+            }
+            vals[ri] = 0u32
+            seq[ri] = m.steps
+            inst = inst + 1u32
+        } else if op == OP_AT_GET {
+            let a0 = p.ir_arg_at(inst, 0u32)
+            let a1 = p.ir_arg_at(inst, 1u32)
+            let cont = vals[(a0 - start).to_u64()]
+            let key = vals[(a1 - start).to_u64()]
+            let h = m.at_get(cont, key)
+            if m.code != 0u8 { break }
+            vals[ri] = h
+            seq[ri] = m.steps
+            inst = inst + 1u32
+        } else if op == OP_AT_SET {
+            let a0 = p.ir_arg_at(inst, 0u32)
+            let a1 = p.ir_arg_at(inst, 1u32)
+            let a2 = p.ir_arg_at(inst, 2u32)
+            let cont = vals[(a0 - start).to_u64()]
+            let key = vals[(a1 - start).to_u64()]
+            let val = vals[(a2 - start).to_u64()]
+            let h = m.at_set(cont, key, val)
+            if m.code != 0u8 { break }
+            vals[ri] = h
+            seq[ri] = m.steps
+            inst = inst + 1u32
+        } else if op == OP_COMPOUND {
+            let a0 = p.ir_arg_at(inst, 0u32)
+            let a1 = p.ir_arg_at(inst, 1u32)
+            let oldh = vals[(a0 - start).to_u64()]
+            let rh = vals[(a1 - start).to_u64()]
+            let h = m.compound_value(ia, oldh, rh)
+            if m.code != 0u8 { break }
+            vals[ri] = h
+            seq[ri] = m.steps
+            inst = inst + 1u32
         } else if op == OP_SCOPE_PUSH {
             let arg = p.ir_arg_at(inst, 0u32)
             let vh = vals[(arg - start).to_u64()]
@@ -3386,7 +4769,7 @@ fn Machine.eval_fn(mut m: Machine, p: Program, fn_id: u32, argv: Vec<u32>) -> u3
                         let ck = m.store.kind(ch)
                         if ck == VK_BYTES || ck == VK_STR { content = m.store.text(ch).to_owned() }
                     }
-                    if host_fs_write(tpath, content, 420u32) { t_ok = true } else { fail_msg = "test.temp_file could not write file" }
+                    if host_fs_write(tpath, content, 420u32) == 0i64 { t_ok = true } else { fail_msg = "test.temp_file could not write file" }
                 }
                 if t_ok {
                     let mph2 = m.store.new_path(tpath)
@@ -3502,6 +4885,18 @@ fn Machine.eval_fn(mut m: Machine, p: Program, fn_id: u32, argv: Vec<u32>) -> u3
     }
 
     while m.cwd_stack.len() > scope_entry { let nn = m.cwd_stack.len(); m.cwd_stack.truncate(nn - 1u64) }
+    while m.env_stack.len() > env_entry {
+        let en = m.env_stack.len()
+        let eh = m.env_stack[en - 1u64]
+        m.env_stack.truncate(en - 1u64)
+        if eh != 0u32 { let _ = m.store.destroy(eh) }
+    }
+    while m.try_targets.len() > try_entry {
+        let tn = m.try_targets.len()
+        m.try_targets.truncate(tn - 1u64)
+        let dn = m.try_depths.len()
+        if dn > 0u64 { m.try_depths.truncate(dn - 1u64) }
+    }
     let ci: u64 = 0u64
     while ci < vals.len() {
         let h = vals[ci]
@@ -3519,6 +4914,7 @@ fn Machine.eval_fn(mut m: Machine, p: Program, fn_id: u32, argv: Vec<u32>) -> u3
         lj = lj + 1u64
     }
     m.depth = m.depth - 1u32
+    m.finish_raise()
     ret
 }
 
@@ -3529,6 +4925,8 @@ fn Machine.eval_fn_host(mut m: Machine, p: Program, fn_id: u32, argv: Vec<u32>) 
     }
     m.depth = m.depth + 1u32
     let scope_entry = m.cwd_stack.len()
+    let env_entry = m.env_stack.len()
+    let try_entry = m.try_targets.len()
     let fi = fn_id.to_u64()
     let start = p.fn_ir_off[fi]
     let len = p.fn_ir_len[fi]
@@ -3600,6 +4998,13 @@ fn Machine.eval_fn_host(mut m: Machine, p: Program, fn_id: u32, argv: Vec<u32>) 
             vals[ri] = h
             seq[ri] = m.steps
             inst = inst + 1u32
+        } else if op == OP_CONST_FLOAT {
+            let raw = p.text(ia).to_owned()
+            let fv: f64 = try { std.num.parse_f64(raw)? } catch { std.Malformed { .. } => { m.set_status(EVAL_TRAP, "invalid float literal"); break } }
+            let h = m.store.new_float(fv)
+            vals[ri] = h
+            seq[ri] = m.steps
+            inst = inst + 1u32
         } else if op == OP_CONST_BOOL {
             let h = m.store.new_bool(iv != 0)
             vals[ri] = h
@@ -3649,7 +5054,22 @@ fn Machine.eval_fn_host(mut m: Machine, p: Program, fn_id: u32, argv: Vec<u32>) 
         } else if op == OP_ADD || op == OP_SUB || op == OP_MUL || op == OP_DIV || op == OP_MOD {
             let lh = vals[(ia - start).to_u64()]
             let rh = vals[(ib - start).to_u64()]
-            if m.store.kind(lh) != VK_INT || m.store.kind(rh) != VK_INT {
+            let lk = m.store.kind(lh)
+            let rk = m.store.kind(rh)
+            if lk == VK_FLOAT && rk == VK_FLOAT {
+                if op == OP_MOD {
+                    m.set_status(EVAL_TRAP, "float remainder is not supported")
+                    break
+                }
+                let fa = m.store.float(lh)
+                let fb = m.store.float(rh)
+                let rf: f64 = if op == OP_ADD { fa + fb } else if op == OP_SUB { fa - fb } else if op == OP_MUL { fa * fb } else { fa / fb }
+                let h = m.store.new_float(rf)
+                vals[ri] = h
+                seq[ri] = m.steps
+                inst = inst + 1u32
+            } else {
+            if lk != VK_INT || rk != VK_INT {
                 m.set_status(EVAL_TRAP, "integer arithmetic on non-integer value")
                 break
             }
@@ -3676,13 +5096,23 @@ fn Machine.eval_fn_host(mut m: Machine, p: Program, fn_id: u32, argv: Vec<u32>) 
             vals[ri] = h
             seq[ri] = m.steps
             inst = inst + 1u32
+            }
         } else if op == OP_EQ || op == OP_NE || op == OP_LT || op == OP_LE || op == OP_GT || op == OP_GE {
             let lh = vals[(ia - start).to_u64()]
             let rh = vals[(ib - start).to_u64()]
             let lk = m.store.kind(lh)
             let rk = m.store.kind(rh)
             let br: bool = false
-            if lk == VK_INT && rk == VK_INT {
+            if lk == VK_FLOAT && rk == VK_FLOAT {
+                let fa = m.store.float(lh)
+                let fb = m.store.float(rh)
+                if op == OP_EQ { br = fa == fb }
+                else if op == OP_NE { br = fa != fb }
+                else if op == OP_LT { br = fa < fb }
+                else if op == OP_LE { br = fa <= fb }
+                else if op == OP_GT { br = fa > fb }
+                else { br = fa >= fb }
+            } else if lk == VK_INT && rk == VK_INT {
                 let a = m.read_int(lh)
                 let b = m.read_int(rh)
                 if op == OP_EQ { br = a == b }
@@ -3775,6 +5205,12 @@ fn Machine.eval_fn_host(mut m: Machine, p: Program, fn_id: u32, argv: Vec<u32>) 
             let arg = p.ir_arg_at(inst, 0u32)
             let h0 = vals[(arg - start).to_u64()]
             if op == OP_NEG {
+                if m.store.kind(h0) == VK_FLOAT {
+                    let xf = m.store.float(h0)
+                    let h = m.store.new_float(-xf)
+                    vals[ri] = h
+                    seq[ri] = m.steps
+                } else {
                 if m.store.kind(h0) != VK_INT {
                     m.set_status(EVAL_TRAP, "negation of non-integer value")
                     break
@@ -3786,6 +5222,7 @@ fn Machine.eval_fn_host(mut m: Machine, p: Program, fn_id: u32, argv: Vec<u32>) 
                 let h = m.store.new_int(res)
                 vals[ri] = h
                 seq[ri] = m.steps
+                }
             } else {
                 if m.store.kind(h0) != VK_BOOL {
                     m.set_status(EVAL_TRAP, "not on non-Bool value")
@@ -3817,7 +5254,7 @@ fn Machine.eval_fn_host(mut m: Machine, p: Program, fn_id: u32, argv: Vec<u32>) 
             let arg = p.ir_arg_at(inst, 0u32)
             let h0 = vals[(arg - start).to_u64()]
             let kind = m.store.kind(h0)
-            if kind == VK_STR || kind == VK_BOOL || kind == VK_INT || kind == VK_PATH || kind == VK_UNIT {
+            if kind == VK_STR || kind == VK_BOOL || kind == VK_INT || kind == VK_FLOAT || kind == VK_PATH || kind == VK_UNIT {
                 let s = m.display_value(h0)
                 let h = m.store.new_str(s)
                 vals[ri] = h
@@ -3910,6 +5347,12 @@ fn Machine.eval_fn_host(mut m: Machine, p: Program, fn_id: u32, argv: Vec<u32>) 
             }
             let h = m.eval_fn_host(p, callee, argv)
             if m.code != 0u8 || m.exited { break }
+            if m.raising {
+                let t = m.propagate_raise()
+                if t == NONE { break }
+                inst = t
+                continue
+            }
             vals[ri] = h
             seq[ri] = m.steps
             inst = inst + 1u32
@@ -3970,9 +5413,9 @@ fn Machine.eval_fn_host(mut m: Machine, p: Program, fn_id: u32, argv: Vec<u32>) 
                 i = i + 1u32
             }
             let h: u32 = if found {
-                m.store.new_option_some(vh)
+                m.store.new_result_ok(vh)
             } else {
-                m.store.new_option_none()
+                m.store.x12a_make_err_kind(HOST_ERR_FAMILY, "map has no key", "map-missing")
             }
             vals[ri] = h
             seq[ri] = m.steps
@@ -4009,6 +5452,12 @@ fn Machine.eval_fn_host(mut m: Machine, p: Program, fn_id: u32, argv: Vec<u32>) 
             }
             let h = m.eval_fn_host(p, callee, argv)
             if m.code != 0u8 || m.exited { break }
+            if m.raising {
+                let t = m.propagate_raise()
+                if t == NONE { break }
+                inst = t
+                continue
+            }
             vals[ri] = h
             seq[ri] = m.steps
             inst = inst + 1u32
@@ -4062,12 +5511,13 @@ fn Machine.eval_fn_host(mut m: Machine, p: Program, fn_id: u32, argv: Vec<u32>) 
                 }
                 mi.to_u32()
             }
-            let ok = host_fs_write(path, text, mode)
-            if !ok {
-                m.set_status(EVAL_TRAP, "fs-write failed")
-                break
+            let wcode = host_fs_write(path, text, mode)
+            let wh: u32 = if wcode == 0i64 {
+                m.store.new_result_ok(0u32)
+            } else {
+                m.host_result_err("fs-write failed", "HostIo", wcode)
             }
-            vals[ri] = 0u32
+            vals[ri] = wh
             seq[ri] = m.steps
             inst = inst + 1u32
         } else if op == OP_CALL_HOST_PATH_READ {
@@ -4085,11 +5535,12 @@ fn Machine.eval_fn_host(mut m: Machine, p: Program, fn_id: u32, argv: Vec<u32>) 
             }
             let path = m.store.text(ph).to_owned()
             let text = ""
+            let rcode: i64 = -1
             let ok: bool = try {
                 text = std.sys.Fs.read_text(path)?
                 true
             } catch {
-                std.sys.IoError { .. } => false,
+                std.sys.IoError { kind } => { rcode = xa_io_errno(kind); false },
                 std.Malformed { .. } => false,
             }
             let h: u32 = if ok {
@@ -4098,7 +5549,7 @@ fn Machine.eval_fn_host(mut m: Machine, p: Program, fn_id: u32, argv: Vec<u32>) 
                 let _ = m.store.destroy(sh)
                 rh
             } else {
-                m.make_host_err("fs-read failed")
+                m.host_result_err("fs-read failed", "HostIo", rcode)
             }
             vals[ri] = h
             seq[ri] = m.steps
@@ -4165,6 +5616,21 @@ fn Machine.eval_fn_host(mut m: Machine, p: Program, fn_id: u32, argv: Vec<u32>) 
                     if m.store.kind(rh2) == VK_STR { msg.push(m.store.text(rh2)) }
                 }
                 if (icv & 3u32) == 0u32 { msg.push(": evaluated to false") }
+                if m.try_targets.len() > 0u64 {
+                    let mh3 = m.store.new_str(msg)
+                    let kh3 = m.store.new_str("AssertionError.Failed")
+                    let fields3: Vec<u32> = Vec.new()
+                    fields3.push(mh3)
+                    fields3.push(kh3)
+                    let eh3 = m.store.new_variant(HOST_ERR_FAMILY, 0u32, fields3)
+                    let t3 = m.throw_error(eh3)
+                    let _ = m.store.destroy(mh3)
+                    let _ = m.store.destroy(kh3)
+                    let _ = m.store.destroy(eh3)
+                    if t3 == NONE { break }
+                    inst = t3
+                    continue
+                }
                 if ia == 1u32 && ib < p.var_owner.len().to_u32() {
                     let fam = p.var_owner[ib.to_u64()]
                     let mh2 = m.store.new_str(msg)
@@ -4352,6 +5818,14 @@ fn Machine.eval_fn_host(mut m: Machine, p: Program, fn_id: u32, argv: Vec<u32>) 
                 seq[ri] = m.steps
                 inst = inst + 1u32
             } else {
+                let local_try = m.try_targets.len() > 0u64 && m.try_depths[m.try_depths.len() - 1u64] == m.depth
+                if local_try {
+                    let eh = m.store.result_payload(vh)
+                    let t = m.throw_error(eh)
+                    if t == NONE { break }
+                    inst = t
+                    continue
+                }
                 if ia == 1u32 {
                     vals[ri] = 0u32
                     seq[ri] = m.steps
@@ -4359,6 +5833,12 @@ fn Machine.eval_fn_host(mut m: Machine, p: Program, fn_id: u32, argv: Vec<u32>) 
                 } else if ty_kind_is(p, p.fn_ret[fi], TY_RESULT) {
                     ret = if vh == 0u32 { 0u32 } else { m.store.alias(vh) }
                     stopped = true
+                } else if m.try_targets.len() > 0u64 {
+                    let eh = m.store.result_payload(vh)
+                    let t = m.throw_error(eh)
+                    if t == NONE { break }
+                    inst = t
+                    continue
                 } else {
                     let eh = m.store.result_payload(vh)
                     if m.unwind != 0u32 {
@@ -4552,14 +6032,40 @@ fn Machine.eval_fn_host(mut m: Machine, p: Program, fn_id: u32, argv: Vec<u32>) 
                 let fam = m.store.variant_family(vh)
                 let field_name = p.text(member_id).to_owned()
                 if fam == HOST_ERR_FAMILY {
-                    if m.store.variant_field_len(vh) > 0u32 {
-                        let ph = m.store.variant_field(vh, 0u32)
-                        let h: u32 = if ph == 0u32 { 0u32 } else { m.store.alias(ph) }
+                    let hflen = m.store.variant_field_len(vh)
+                    if field_name == "message" {
+                        if hflen > 0u32 {
+                            let ph = m.store.variant_field(vh, 0u32)
+                            let h: u32 = if ph == 0u32 { 0u32 } else { m.store.alias(ph) }
+                            vals[ri] = h
+                            seq[ri] = m.steps
+                            inst = inst + 1u32
+                        } else {
+                            m.set_status(EVAL_TRAP, "error variant has no message")
+                            break
+                        }
+                    } else if field_name == "kind" {
+                        let h: u32 = if hflen > 1u32 {
+                            let ph = m.store.variant_field(vh, 1u32)
+                            if ph == 0u32 { m.store.new_str("error") } else { m.store.alias(ph) }
+                        } else {
+                            m.store.new_str("error")
+                        }
+                        vals[ri] = h
+                        seq[ri] = m.steps
+                        inst = inst + 1u32
+                    } else if field_name == "errno" {
+                        let h: u32 = if hflen > 2u32 {
+                            let ph = m.store.variant_field(vh, 2u32)
+                            if ph == 0u32 { m.store.new_option_none() } else { m.store.alias(ph) }
+                        } else {
+                            m.store.new_option_none()
+                        }
                         vals[ri] = h
                         seq[ri] = m.steps
                         inst = inst + 1u32
                     } else {
-                        m.set_status(EVAL_TRAP, "error variant has no message")
+                        m.set_status(EVAL_TRAP, "missing field")
                         break
                     }
                 } else if vid < p.var_owner.len().to_u32() {
@@ -4587,6 +6093,11 @@ fn Machine.eval_fn_host(mut m: Machine, p: Program, fn_id: u32, argv: Vec<u32>) 
                             seq[ri] = m.steps
                             inst = inst + 1u32
                         }
+                    } else if field_name == "errno" {
+                        let h = m.store.new_option_none()
+                        vals[ri] = h
+                        seq[ri] = m.steps
+                        inst = inst + 1u32
                     } else if field_name == "message" {
                         let out = p.text(p.err_name[fam.to_u64()]).to_owned()
                         out.push(".")
@@ -4664,7 +6175,7 @@ fn Machine.eval_fn_host(mut m: Machine, p: Program, fn_id: u32, argv: Vec<u32>) 
                 break
             }
             let name = m.store.text(vh).to_owned()
-            let ev = x12a_env_lookup(name)
+            let ev = Machine.env_lookup(m, name)
             let h: u32 = if ev.found {
                 let sh = m.store.new_str(ev.value)
                 let oh = m.store.new_option_some(sh)
@@ -4676,7 +6187,8 @@ fn Machine.eval_fn_host(mut m: Machine, p: Program, fn_id: u32, argv: Vec<u32>) 
             vals[ri] = h
             seq[ri] = m.steps
             inst = inst + 1u32
-        } else if op == OP_RUN_CAPTURE {
+        } else if op == OP_RUN_CAPTURE || op == OP_RUN_TRY {
+            let try_mode = op == OP_RUN_TRY
             let a0 = p.ir_arg_at(inst, 0u32)
             let lh = vals[(a0 - start).to_u64()]
             if m.store.kind(lh) != VK_LIST {
@@ -4697,14 +6209,69 @@ fn Machine.eval_fn_host(mut m: Machine, p: Program, fn_id: u32, argv: Vec<u32>) 
                 i = i + 1u32
             }
             if m.code != 0u8 { break }
-            let cap = x12a_run_capture(argv)
+            let cap = m.run_capture_env(argv)
             let rcode = ia
             let h = 0u32
             if rcode == 3u32 || rcode == 4u32 {
-                if !cap.spawned {
+                if !cap.spawned && !try_mode {
+                    let prog0 = if argv.len() > 0u64 { argv[0].clone() } else { "" }
+                    let msg0 = "failed to spawn `"
+                    msg0.push(prog0)
+                    msg0.push("`")
+                    let eh0 = m.store.x12a_make_err_value(HOST_ERR_FAMILY, msg0, "ProcessError.Spawn")
+                    if m.try_targets.len() > 0u64 {
+                        let t0 = m.throw_error(eh0)
+                        let _ = m.store.destroy(eh0)
+                        if t0 == NONE { break }
+                        inst = t0
+                        continue
+                    }
+                    if ty_kind_is(p, p.fn_ret[fi], TY_RESULT) {
+                        let rr0 = m.store.new_result_err(HOST_ERR_FAMILY, 0u32, eh0)
+                        let _ = m.store.destroy(eh0)
+                        ret = rr0
+                        stopped = true
+                        break
+                    }
+                    if m.unwind != 0u32 { let _ = m.store.destroy(m.unwind) }
+                    m.unwind = eh0
+                    m.set_status(EVAL_TRAP, "uncaught error")
+                    break
+                } else if !cap.spawned {
                     if rcode == 3u32 { h = m.store.new_str("") } else { h = m.store.new_bytes("") }
-                } else if !cap.ok {
-                    m.set_status(EVAL_TRAP, "process failed")
+                } else if !cap.ok && !try_mode {
+                    let prog0 = if argv.len() > 0u64 { argv[0].clone() } else { "" }
+                    let msg0 = ""
+                    if cap.code >= 0i64 {
+                        msg0.push("`")
+                        msg0.push(prog0)
+                        msg0.push("` exited with status ")
+                        msg0.push_i64(cap.code)
+                    } else {
+                        msg0.push("`")
+                        msg0.push(prog0)
+                        msg0.push("` terminated by signal ")
+                        msg0.push_i64(cap.signal)
+                    }
+                    let kind0 = if cap.code >= 0i64 { "ProcessError.NonzeroExit" } else { "ProcessError.Signal" }
+                    let eh0 = m.store.x12a_make_err_value(HOST_ERR_FAMILY, msg0, kind0)
+                    if m.try_targets.len() > 0u64 {
+                        let t0 = m.throw_error(eh0)
+                        let _ = m.store.destroy(eh0)
+                        if t0 == NONE { break }
+                        inst = t0
+                        continue
+                    }
+                    if ty_kind_is(p, p.fn_ret[fi], TY_RESULT) {
+                        let rr0 = m.store.new_result_err(HOST_ERR_FAMILY, 0u32, eh0)
+                        let _ = m.store.destroy(eh0)
+                        ret = rr0
+                        stopped = true
+                        break
+                    }
+                    if m.unwind != 0u32 { let _ = m.store.destroy(m.unwind) }
+                    m.unwind = eh0
+                    m.set_status(EVAL_TRAP, "uncaught error")
                     break
                 } else if rcode == 3u32 {
                     h = m.store.new_str(cap.stdout)
@@ -4718,7 +6285,38 @@ fn Machine.eval_fn_host(mut m: Machine, p: Program, fn_id: u32, argv: Vec<u32>) 
             } else {
                 h = m.store.x12a_status_map(cap.ok, cap.code, cap.signal)
             }
-            vals[ri] = h
+            let outh = h
+            if try_mode {
+                let spawn_only = rcode == 1u32 || rcode == 2u32 || (rcode != 3u32 && rcode != 4u32)
+                let try_ok = if spawn_only { cap.spawned } else { cap.spawned && cap.ok }
+                if try_ok {
+                    let rr = m.store.new_result_ok(h)
+                    if h != 0u32 { let _ = m.store.destroy(h) }
+                    outh = rr
+                } else {
+                    if h != 0u32 { let _ = m.store.destroy(h) }
+                    let prog = if argv.len() > 0u64 { argv[0].clone() } else { "" }
+                    let msg = ""
+                    if !cap.spawned {
+                        msg.push("failed to spawn `")
+                        msg.push(prog)
+                        msg.push("`")
+                    } else if cap.code >= 0i64 {
+                        msg.push("`")
+                        msg.push(prog)
+                        msg.push("` exited with status ")
+                        msg.push_i64(cap.code)
+                    } else {
+                        msg.push("`")
+                        msg.push(prog)
+                        msg.push("` terminated by signal ")
+                        msg.push_i64(cap.signal)
+                    }
+                    let kind = if !cap.spawned { "ProcessError.Spawn" } else if cap.code >= 0i64 { "ProcessError.NonzeroExit" } else { "ProcessError.Signal" }
+                    outh = m.host_result_err(msg, kind, -1i64)
+                }
+            }
+            vals[ri] = outh
             seq[ri] = m.steps
             inst = inst + 1u32
         } else if op == OP_EXIT {
@@ -4781,6 +6379,13 @@ fn Machine.eval_fn_host(mut m: Machine, p: Program, fn_id: u32, argv: Vec<u32>) 
                 inst = inst + 1u32
             } else {
                 let eh = m.store.x12a_make_err_value(HOST_ERR_FAMILY, msg, "validation")
+                if m.try_targets.len() > 0u64 {
+                    let t = m.throw_error(eh)
+                    let _ = m.store.destroy(eh)
+                    if t == NONE { break }
+                    inst = t
+                    continue
+                }
                 if m.unwind != 0u32 {
                     let _ = m.store.destroy(m.unwind)
                 }
@@ -5237,6 +6842,150 @@ fn Machine.eval_fn_host(mut m: Machine, p: Program, fn_id: u32, argv: Vec<u32>) 
             vals[ri] = ch
             seq[ri] = m.steps
             inst = inst + 1u32
+        } else if op == OP_LIST_STAGE {
+            let argc0 = p.ir_arg_count(inst)
+            let v0 = vals[(p.ir_arg_at(inst, 0u32) - start).to_u64()]
+            let v1: u32 = if argc0 >= 2u32 { vals[(p.ir_arg_at(inst, 1u32) - start).to_u64()] } else { 0u32 }
+            let v2: u32 = if argc0 >= 3u32 { vals[(p.ir_arg_at(inst, 2u32) - start).to_u64()] } else { 0u32 }
+            let h = m.list_stage_op(ia, v0, v1, v2, argc0)
+            if m.code != 0u8 { break }
+            vals[ri] = h
+            seq[ri] = m.steps
+            inst = inst + 1u32
+        } else if op == OP_LIST_SORT_KEYS {
+            let v0 = vals[(p.ir_arg_at(inst, 0u32) - start).to_u64()]
+            let v1 = vals[(p.ir_arg_at(inst, 1u32) - start).to_u64()]
+            let v2 = vals[(p.ir_arg_at(inst, 2u32) - start).to_u64()]
+            let h = m.list_sort_keys(v0, v1, v2)
+            if m.code != 0u8 { break }
+            vals[ri] = h
+            seq[ri] = m.steps
+            inst = inst + 1u32
+        } else if op == OP_LIST_UNIQUE_KEYS {
+            let v0 = vals[(p.ir_arg_at(inst, 0u32) - start).to_u64()]
+            let v1 = vals[(p.ir_arg_at(inst, 1u32) - start).to_u64()]
+            let h = m.list_unique_keys(v0, v1)
+            if m.code != 0u8 { break }
+            vals[ri] = h
+            seq[ri] = m.steps
+            inst = inst + 1u32
+        } else if op == OP_LIST_GROUP_KEYS {
+            let v0 = vals[(p.ir_arg_at(inst, 0u32) - start).to_u64()]
+            let v1 = vals[(p.ir_arg_at(inst, 1u32) - start).to_u64()]
+            let h = m.list_group_keys(v0, v1)
+            if m.code != 0u8 { break }
+            vals[ri] = h
+            seq[ri] = m.steps
+            inst = inst + 1u32
+        } else if op == OP_MAP_BUMP {
+            let v0 = vals[(p.ir_arg_at(inst, 0u32) - start).to_u64()]
+            let v1 = vals[(p.ir_arg_at(inst, 1u32) - start).to_u64()]
+            let h = m.map_bump_op(v0, v1)
+            if m.code != 0u8 { break }
+            vals[ri] = h
+            seq[ri] = m.steps
+            inst = inst + 1u32
+        } else if op == OP_MAP_REDUCE {
+            let v0 = vals[(p.ir_arg_at(inst, 0u32) - start).to_u64()]
+            let v1 = vals[(p.ir_arg_at(inst, 1u32) - start).to_u64()]
+            let v2 = vals[(p.ir_arg_at(inst, 2u32) - start).to_u64()]
+            let h = m.map_reduce_op(v0, v1, v2, ia)
+            if m.code != 0u8 { break }
+            vals[ri] = h
+            seq[ri] = m.steps
+            inst = inst + 1u32
+        } else if op == OP_TRY_PUSH {
+            if iv < 0 {
+                m.set_status(EVAL_UNSUPPORTED, "negative jump target")
+                break
+            }
+            m.try_targets.push(iv.to_u32())
+            m.try_depths.push(m.depth)
+            vals[ri] = 0u32
+            seq[ri] = m.steps
+            inst = inst + 1u32
+        } else if op == OP_TRY_POP {
+            let tn = m.try_targets.len()
+            if tn > 0u64 {
+                m.try_targets.truncate(tn - 1u64)
+                let dn = m.try_depths.len()
+                if dn > 0u64 { m.try_depths.truncate(dn - 1u64) }
+            }
+            vals[ri] = 0u32
+            seq[ri] = m.steps
+            inst = inst + 1u32
+        } else if op == OP_TRY_RESULT {
+            let eh = m.try_err
+            m.try_err = 0u32
+            let h: u32 = if eh == 0u32 {
+                m.store.x12a_make_err_kind(HOST_ERR_FAMILY, "uncaught error", "validation")
+            } else if m.store.kind(eh) == VK_VARIANT {
+                let fam = m.store.variant_family(eh)
+                let vid = m.store.variant_id(eh)
+                let rr = m.store.new_result_err(fam, vid, eh)
+                let _ = m.store.destroy(eh)
+                rr
+            } else {
+                let _ = m.store.destroy(eh)
+                m.store.x12a_make_err_kind(HOST_ERR_FAMILY, "uncaught error", "validation")
+            }
+            vals[ri] = h
+            seq[ri] = m.steps
+            inst = inst + 1u32
+        } else if op == OP_ENV_PUSH {
+            let a0 = p.ir_arg_at(inst, 0u32)
+            let vh = vals[(a0 - start).to_u64()]
+            if vh != 0u32 && m.store.kind(vh) != VK_MAP {
+                m.set_status(EVAL_TRAP, "env scope expects a Record")
+                break
+            }
+            let stored: u32 = if vh == 0u32 { 0u32 } else { m.store.alias(vh) }
+            m.env_stack.push(stored)
+            vals[ri] = 0u32
+            seq[ri] = m.steps
+            inst = inst + 1u32
+        } else if op == OP_ENV_POP {
+            let en = m.env_stack.len()
+            if en > 0u64 {
+                let eh = m.env_stack[en - 1u64]
+                m.env_stack.truncate(en - 1u64)
+                if eh != 0u32 { let _ = m.store.destroy(eh) }
+            }
+            vals[ri] = 0u32
+            seq[ri] = m.steps
+            inst = inst + 1u32
+        } else if op == OP_AT_GET {
+            let a0 = p.ir_arg_at(inst, 0u32)
+            let a1 = p.ir_arg_at(inst, 1u32)
+            let cont = vals[(a0 - start).to_u64()]
+            let key = vals[(a1 - start).to_u64()]
+            let h = m.at_get(cont, key)
+            if m.code != 0u8 { break }
+            vals[ri] = h
+            seq[ri] = m.steps
+            inst = inst + 1u32
+        } else if op == OP_AT_SET {
+            let a0 = p.ir_arg_at(inst, 0u32)
+            let a1 = p.ir_arg_at(inst, 1u32)
+            let a2 = p.ir_arg_at(inst, 2u32)
+            let cont = vals[(a0 - start).to_u64()]
+            let key = vals[(a1 - start).to_u64()]
+            let val = vals[(a2 - start).to_u64()]
+            let h = m.at_set(cont, key, val)
+            if m.code != 0u8 { break }
+            vals[ri] = h
+            seq[ri] = m.steps
+            inst = inst + 1u32
+        } else if op == OP_COMPOUND {
+            let a0 = p.ir_arg_at(inst, 0u32)
+            let a1 = p.ir_arg_at(inst, 1u32)
+            let oldh = vals[(a0 - start).to_u64()]
+            let rh = vals[(a1 - start).to_u64()]
+            let h = m.compound_value(ia, oldh, rh)
+            if m.code != 0u8 { break }
+            vals[ri] = h
+            seq[ri] = m.steps
+            inst = inst + 1u32
         } else if op == OP_SCOPE_PUSH {
             let arg = p.ir_arg_at(inst, 0u32)
             let vh = vals[(arg - start).to_u64()]
@@ -5395,7 +7144,7 @@ fn Machine.eval_fn_host(mut m: Machine, p: Program, fn_id: u32, argv: Vec<u32>) 
                         let ck = m.store.kind(ch)
                         if ck == VK_BYTES || ck == VK_STR { content = m.store.text(ch).to_owned() }
                     }
-                    if host_fs_write(tpath, content, 420u32) { t_ok = true } else { fail_msg = "test.temp_file could not write file" }
+                    if host_fs_write(tpath, content, 420u32) == 0i64 { t_ok = true } else { fail_msg = "test.temp_file could not write file" }
                 }
                 if t_ok {
                     let mph2 = m.store.new_path(tpath)
@@ -5511,6 +7260,18 @@ fn Machine.eval_fn_host(mut m: Machine, p: Program, fn_id: u32, argv: Vec<u32>) 
     }
 
     while m.cwd_stack.len() > scope_entry { let nn = m.cwd_stack.len(); m.cwd_stack.truncate(nn - 1u64) }
+    while m.env_stack.len() > env_entry {
+        let en = m.env_stack.len()
+        let eh = m.env_stack[en - 1u64]
+        m.env_stack.truncate(en - 1u64)
+        if eh != 0u32 { let _ = m.store.destroy(eh) }
+    }
+    while m.try_targets.len() > try_entry {
+        let tn = m.try_targets.len()
+        m.try_targets.truncate(tn - 1u64)
+        let dn = m.try_depths.len()
+        if dn > 0u64 { m.try_depths.truncate(dn - 1u64) }
+    }
     let ci: u64 = 0u64
     while ci < vals.len() {
         let h = vals[ci]
@@ -5528,6 +7289,7 @@ fn Machine.eval_fn_host(mut m: Machine, p: Program, fn_id: u32, argv: Vec<u32>) 
         lj = lj + 1u64
     }
     m.depth = m.depth - 1u32
+    m.finish_raise()
     ret
 }
 
