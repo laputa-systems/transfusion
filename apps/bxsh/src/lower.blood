@@ -2423,7 +2423,21 @@ fn Lower.stage_call_node(p: Program, stage: u32) -> u32 {
 
 fn lw_expr_has_placeholder(p: Program, node: u32) -> bool {
     if node == NONE { return false }
-    if p.ast_kind[node.to_u64()] == NK_PLACEHOLDER { return true }
+    let k = p.ast_kind[node.to_u64()]
+    if k == NK_PLACEHOLDER { return true }
+    if k == NK_FSTR || k == NK_PATHFMT {
+        let begin = p.ast_a[node.to_u64()]
+        let count = p.ast_b[node.to_u64()]
+        let fi: u32 = 0u32
+        while fi < count {
+            let pid = (begin + fi).to_u64()
+            if fi < p.fpart_kind.len().to_u32() && p.fpart_kind[pid] == FPART_EXPR {
+                if lw_expr_has_placeholder(p, p.fpart_val[pid]) { return true }
+            }
+            fi = fi + 1u32
+        }
+        return false
+    }
     let n = p.child_count(node)
     let i: u32 = 0u32
     while i < n {
@@ -2460,7 +2474,7 @@ fn lw_is_cb(p: Program, val: u32) -> bool {
     let k = p.ast_kind[val.to_u64()]
     if k == NK_BLOCK || k == NK_PLACEHOLDER { return true }
     if k == NK_IDENT && p.ast_aux2[val.to_u64()] == 3u32 { return true }
-    if k == NK_DOT && p.ast_aux2[val.to_u64()] == DOT_FN_REF { return true }
+    if k == NK_DOT && (p.ast_aux2[val.to_u64()] == DOT_FN_REF || p.ast_aux2[val.to_u64()] == DOT_STD_FN_REF) { return true }
     lw_expr_has_placeholder(p, val)
 }
 
@@ -2580,6 +2594,22 @@ fn Lower.pipe_cb(mut lw: Lower, mut p: Program, arg_val: u32, first: u32, second
         lw.ph_active = saved_active
         lw.ph_reg = saved_reg
         return r
+    }
+    if vk == NK_DOT && p.ast_aux2[arg_val.to_u64()] == DOT_STD_FN_REF {
+        let recv = p.child(arg_val, 0u32)
+        if recv == NONE || p.ast_kind[recv.to_u64()] != NK_IDENT || two {
+            lw.fail(mut p, NK_PIPE, span, "pipe stage module function reference is not lowered")
+            return 0u32
+        }
+        let mod_sid = p.ast_a[recv.to_u64()]
+        let member_sid = p.ast_a[arg_val.to_u64()]
+        let aty = p.ast_ty[arg_val.to_u64()]
+        let rty: u32 = if ty_kind_is(p, aty, TY_FN) { p.ty_a[aty.to_u64()] } else { p.ty_any() }
+        let nm = lw.int_const(mut p, 0, span)
+        let inst = lw.emit(mut p, OP_CALL_MODULE, rty, mod_sid, member_sid, 0u32, 0, span)
+        p.ir_arg(inst, nm)
+        p.ir_arg(inst, first)
+        return inst
     }
     if (vk == NK_IDENT && p.ast_aux2[arg_val.to_u64()] == 3u32) || (vk == NK_DOT && p.ast_aux2[arg_val.to_u64()] == DOT_FN_REF) {
         let fid = p.ast_aux[arg_val.to_u64()]
@@ -3321,6 +3351,35 @@ fn Lower.pipe_expr(mut lw: Lower, mut p: Program, node: u32) -> u32 {
     lw.unsupported_expr(mut p, NK_PIPE, span, "pipe stage is not lowered")
 }
 
+fn Lower.module_spread_args(mut lw: Lower, mut p: Program, val: u32, mut argregs: Vec<u32>, span: u32) {
+    let inner = p.child(val, 0u32)
+    if inner == NONE {
+        lw.fail(mut p, NK_CALL, span, "module call spread has no source")
+        return
+    }
+    let it = p.ast_ty[inner.to_u64()]
+    if !ty_kind_is(p, it, TY_RECORD) {
+        lw.fail(mut p, NK_CALL, span, "module call spread requires a record")
+        return
+    }
+    let rec = p.ty_a[it.to_u64()]
+    let recv = lw.expr(mut p, inner)
+    if lw.failed { return }
+    let fstart = p.rec_field_start[rec.to_u64()]
+    let flen = p.rec_field_len[rec.to_u64()]
+    let i: u32 = 0u32
+    while i < flen && !lw.failed {
+        let sid = p.rec_field_name[(fstart + i).to_u64()]
+        let fty = p.rec_field_type[(fstart + i).to_u64()]
+        let nm = lw.int_const(mut p, sid.to_i64(), span)
+        argregs.push(nm)
+        let fr = lw.emit(mut p, OP_FIELD_GET, fty, sid, 0u32, 0u32, 0, span)
+        p.ir_arg(fr, recv)
+        argregs.push(fr)
+        i = i + 1u32
+    }
+}
+
 fn Lower.call_expr(mut lw: Lower, mut p: Program, node: u32) -> u32 {
     let tag = p.ast_aux[node.to_u64()]
     let aux = p.ast_aux2[node.to_u64()]
@@ -3857,15 +3916,21 @@ fn Lower.call_expr(mut lw: Lower, mut p: Program, node: u32) -> u32 {
         let member_sid = p.ast_a[callee.to_u64()]
         let argregs: Vec<u32> = Vec.new()
         let i: u32 = 0u32
-        while i < argc {
+        while i < argc && !lw.failed {
             let arg = p.child(node, 1u32 + i)
             let aname = p.ast_a[arg.to_u64()]
-            let nm = lw.int_const(mut p, aname.to_i64(), span)
-            argregs.push(nm)
-            let r = lw.expr(mut p, p.child(arg, 0u32))
-            argregs.push(r)
+            let val = p.child(arg, 0u32)
+            if val != NONE && p.ast_kind[val.to_u64()] == NK_SPREAD {
+                lw.module_spread_args(mut p, val, mut argregs, span)
+            } else {
+                let nm = lw.int_const(mut p, aname.to_i64(), span)
+                argregs.push(nm)
+                let r = lw.expr(mut p, val)
+                argregs.push(r)
+            }
             i = i + 1u32
         }
+        if lw.failed { return lw.unit_const(mut p, span) }
         let inst = lw.emit(mut p, OP_CALL_MODULE, ty, mod_sid, member_sid, 0u32, 0, span)
         let j: u64 = 0u64
         while j < argregs.len() {
@@ -5061,6 +5126,46 @@ fn Lower.expr(mut lw: Lower, mut p: Program, node: u32) -> u32 {
             let lty = p.ast_ty[lhs_node.to_u64()]
             let lreg = lw.expr(mut p, lhs_node)
             let uty = p.ty_unit()
+            if lty.to_u64() < p.ty_kind.len() && p.ty_kind[lty.to_u64()] == TY_INFER {
+                if p.ast_kind[rhs_node.to_u64()] == NK_BLOCK {
+                    return lw.unsupported_expr(mut p, k, span, "?? error-handler block on inferred operand is not lowered")
+                }
+                let uty0 = p.ty_unit()
+                let bty = p.ty_bool()
+                let opt_ty = p.ty_option(p.ty_infer())
+                let isopt = lw.emit(mut p, OP_IS_TYPE, bty, opt_ty, 0u32, 0u32, 0, span)
+                p.ir_arg(isopt, lreg)
+                let jres = lw.emit(mut p, OP_JMP_IF_FALSE, uty0, isopt, 0u32, 0u32, 0, span)
+                let jnone = lw.emit(mut p, OP_JMP_IF_OPTION_NONE, uty0, lreg, 0u32, 0u32, 0, span)
+                let opay = lw.emit1(mut p, OP_OPTION_PAYLOAD, ty, lreg, span)
+                let jend1 = lw.emit(mut p, OP_JMP, uty0, 0u32, 0u32, 0u32, 0, span)
+                let lres = p.ir_count()
+                p.set_ir_target(jres, lres)
+                let res_ty = p.ty_result(p.ty_infer(), p.ty_error())
+                let isres = lw.emit(mut p, OP_IS_TYPE, bty, res_ty, 0u32, 0u32, 0, span)
+                p.ir_arg(isres, lreg)
+                let jplain = lw.emit(mut p, OP_JMP_IF_FALSE, uty0, isres, 0u32, 0u32, 0, span)
+                let jerr0 = lw.emit(mut p, OP_JMP_IF_ERR, uty0, lreg, 0u32, 0u32, 0, span)
+                let rpay = lw.emit1(mut p, OP_RESULT_OK_PAYLOAD, ty, lreg, span)
+                let jend2 = lw.emit(mut p, OP_JMP, uty0, 0u32, 0u32, 0u32, 0, span)
+                let lplain = p.ir_count()
+                p.set_ir_target(jplain, lplain)
+                let jend3 = lw.emit(mut p, OP_JMP, uty0, 0u32, 0u32, 0u32, 0, span)
+                let lfb = p.ir_count()
+                p.set_ir_target(jnone, lfb)
+                p.set_ir_target(jerr0, lfb)
+                let rreg0 = lw.expr(mut p, rhs_node)
+                let end_l0 = p.ir_count()
+                p.set_ir_target(jend1, end_l0)
+                p.set_ir_target(jend2, end_l0)
+                p.set_ir_target(jend3, end_l0)
+                let phi0 = lw.emit(mut p, OP_PHI_MANY, ty, 0u32, 0u32, 0u32, 0, span)
+                p.ir_arg(phi0, opay)
+                p.ir_arg(phi0, rpay)
+                p.ir_arg(phi0, lreg)
+                p.ir_arg(phi0, rreg0)
+                return phi0
+            }
             if lty.to_u64() < p.ty_kind.len() && p.ty_kind[lty.to_u64()] == TY_OPTION {
                 let jnone = lw.emit(mut p, OP_JMP_IF_OPTION_NONE, uty, lreg, 0u32, 0u32, 0, span)
                 let payload = lw.emit1(mut p, OP_OPTION_PAYLOAD, ty, lreg, span)
@@ -5102,6 +5207,15 @@ fn Lower.expr(mut lw: Lower, mut p: Program, node: u32) -> u32 {
                 return phi
             }
             return lw.unsupported_expr(mut p, k, span, "?? operand is not Option or Result")
+        }
+        if (sym == SYM_AMP || sym == SYM_PIPE || sym == SYM_MINUS) && ty_kind_is(p, ty, TY_RECORD) && ty_collection_name_is(p, ty, "Set") {
+            let lhs = lw.expr(mut p, lhs_node)
+            let rhs = lw.expr(mut p, rhs_node)
+            let sel: u32 = if sym == SYM_AMP { XM_SET_INTERSECT } else if sym == SYM_PIPE { XM_SET_UNION } else { XM_SET_DIFF }
+            let inst = lw.emit(mut p, OP_STD_METHOD, ty, sel, 0u32, 0u32, 0, span)
+            p.ir_arg(inst, lhs)
+            p.ir_arg(inst, rhs)
+            return inst
         }
         if sym != SYM_PLUS && sym != SYM_MINUS && sym != SYM_STAR && sym != SYM_SLASH && sym != SYM_PERCENT && sym != SYM_EQQ && sym != SYM_NEQ && sym != SYM_LT && sym != SYM_LE && sym != SYM_GT && sym != SYM_GE && sym != SYM_ANDAND && sym != SYM_OROR && sym != SYM_IN && sym != SYM_NOTIN {
             return lw.unsupported_expr(mut p, k, span, "binary operator is not lowered")
@@ -5221,6 +5335,18 @@ fn Lower.expr(mut lw: Lower, mut p: Program, node: u32) -> u32 {
         return lw.block(mut p, node)
     }
     if k == NK_DOT {
+        let daux = p.ast_aux2[node.to_u64()]
+        if daux == DOT_ENV_PATH || daux == DOT_ENV_PATH_LIST || daux == DOT_ENV_PATHLIST {
+            let member_sid = p.ast_a[node.to_u64()]
+            let uty = p.ty_unit()
+            let dummy = lw.emit(mut p, OP_CONST_UNIT, uty, 0u32, 0u32, 0u32, 0, span)
+            let nm = lw.str_const(mut p, member_sid, span)
+            let sel: u32 = if daux == DOT_ENV_PATH { XH_ENV_PATH } else if daux == DOT_ENV_PATH_LIST { XH_ENV_PATH_LIST } else { XH_ENV_PATHLIST }
+            let inst = lw.emit(mut p, OP_STD_METHOD, ty, sel, 0u32, 0u32, 0, span)
+            p.ir_arg(inst, dummy)
+            p.ir_arg(inst, nm)
+            return inst
+        }
         if p.ast_c[node.to_u64()] != 0u32 {
             let variant = p.ast_c[node.to_u64()] - 1u32
             if variant.to_u64() >= p.var_owner.len() {
