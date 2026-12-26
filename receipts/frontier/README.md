@@ -459,6 +459,12 @@ passed and 17 expected-failure tests); future ratchets must preserve it.
 
 ## Protected ratchet to 610 — `main` `daf342f6` (runs 13–14)
 
+> **Superseded** by the strict re-anchor below (runs 15–16): the 610-outcome
+> baseline mixed 579 passes (including vacuous passes) with 31 failure-class-only
+> matches and predates the strict-v1 failure judge (#50) and fail-closed lowering
+> (#52). Preserved at [`baseline-610-with-failure-class.json`](baseline-610-with-failure-class.json) (sha256
+> `8fcc21adecd0f15918acc19c800a6e2008d8fdb8f6bfb6c836314b84ffc365e1`).
+
 After PR #41 promoted the Blood compiler pin to v0.0.22 (`8b39d92`, dev-store
 identity `6b2ddd24…`) and PRs #42 (frontier-types) / #43 (frontier-names)
 merged on `daf342f6`, two complete bounded sweeps confirmed the new protected
@@ -535,6 +541,78 @@ By reference root:
 
 The 610 protected outcomes are what real execution matches today under the
 v0.0.22 compiler; future ratchets must preserve all of them.
+
+
+## Strict re-anchor — `main` `1d51c132` (runs 15–16, strict-v1 judge)
+
+After the audit of the 610 outcomes (#46: all 31 failed ids failure-class-only,
+114 passed ids confirmed vacuous, recommendation to split strict protection), the
+strict-v1 failure judge (#50) and fail-closed lowering (#52: unsupported AST nodes
+exit 4 with `err[lower.unsupported]`; `assert` failures always trap; `test.*` APIs
+real or `EVAL_UNSUPPORTED`; `test.expect` checks status/stdout/stderr/args), the
+baseline was **deliberately re-anchored from scratch** with no pre-existing
+baseline, under the strict judge, from two agreeing complete runs on `main`
+`1d51c132`:
+
+- `xsh`  `bbf8501facc702e53c647dad343314f1ae994a17ca742ec9c991085fda017e69` (1,515,344 B)
+- `xsht` `e20477615333fc1b9758a1741adb3a39c076bcdae6ff83d4143dfd36b37a0484` (1,763,441 B)
+
+| run | elapsed s | scope | matched | refused | differ | problems | run.json |
+|---|---|---|---|---|---|---|---|
+| 15 | 1436.5 | 1,235 files / 17,829 tests (complete, full scope) | 340 | 15,798 | 1,691 | none | [`run-15/run.json`](run-15/run.json) |
+| 16 | 1435.3 | 1,235 files / 17,829 tests (complete, full scope) | 340 | 15,798 | 1,691 | none | [`run-16/run.json`](run-16/run.json) |
+
+Both runs agree on `counts`, `first_cause` and `matched_sha256`
+(`6e275dba38ee2352b599eb74284adf7d266cec5e26bac833e5b4fa6b3cae7131`); rows
+sha256 differ only in free-text detail. `python3 scripts/frontier.py ratchet`
+(with `baseline.json` removed first) wrote the strict baseline:
+
+- **matched 340 / 17,829, protected outcomes: 340** — all `passed` (0 failed;
+  strict-v1 requires normalized failure-detail equality for failed matches and
+  refuses host-blocked failures entirely, and there are currently no such
+  matches)
+- judge `strict-v1`, `strict: true`, `classification_only: []`
+- refused 15,798, differ 1,691; `python3 scripts/frontier.py verify` → `verify: ok`, protected 340
+- baseline sha256 `eed1484386d223d58c52ad7a5fdc18aa86f641e2cb07830d25753dc909a054f2`
+
+What was remanded relative to the 610 baseline (and why):
+
+- 31 failed ids: failure-class-only under the strict judge (29 `sandbox-denied`
+  host-blocked + 2 `tests/xsh/stdlib/unix.xsh` process-list); recorded in
+  [`audit-610/`](audit-610/README.md) and [`judge-strict/trial.json`](judge-strict/trial.json).
+- 356 previously-passing ids: 114 confirmed vacuous by the audit plus further
+  silent-lowering passes that fail closed now (`refused/lower.unsupported` 5,498
+  rows); per-id evidence in `receipts/fail-closed/remanded-ids.tsv`.
+- Net: 610 → 340 protected, every one genuinely passing its assertions today.
+  Per the Chief of Staff: "rather 500 trustworthy protected outcomes than 5,000
+  questionable ones"; the strict baseline is the floor for future ratchets.
+
+First-cause distribution (non-matching rows):
+
+| first cause | tests | share |
+|---|---|---:|
+| `refused/check.type-mismatch` | 7,833 | 43.9% |
+| `refused/lower.unsupported` | 5,498 | 30.8% |
+| `refused/check.display-conversion` | 2,140 | 12.0% |
+| `outcome/passed-to-failed` | 1,686 | 9.5% |
+| `refused/check.unresolved-call` | 145 | 0.8% |
+| `refused/check.unresolved-name` | 77 | 0.4% |
+| `refused/check.unknown-type` | 46 | 0.3% |
+| `refused/check.slice-type` | 27 | 0.2% |
+| `refused/check.named-arg` | 14 | 0.1% |
+| `refused/check.index-type` | 9 | 0.1% |
+| `refused/check.unknown-field` | 9 | 0.1% |
+| `error/memory-limit` / `outcome/skipped-to-failed` | 3 / 2 | <0.1% |
+| `match` | 340 | 1.9% |
+
+Preserved for the record: [`baseline-610-with-failure-class.json`](baseline-610-with-failure-class.json),
+[`baseline-protected-486.json`](baseline-protected-486.json),
+[`baseline-vacuous-149.json`](baseline-vacuous-149.json), runs 9–16, the
+[`audit-610/`](audit-610/README.md) evidence and [`judge-strict/`](judge-strict/README.md).
+The `refused/lower.unsupported` bucket is now visible instead of hidden: those
+constructs are genuine implementation work for future lanes (float, pipe, try,
+spawn, wait, defer variants, with/tempdir, field/index assignment targets,
+optioned test/exec helpers, ...), not compatibility gains.
 
 
 ## Negative controls

@@ -34,6 +34,25 @@ regenerated on main at `--recorded-utc 2026-12-26T00:36:00Z` with the same flags
 `2ad1421a6fed579571ab6a6eb12b83efdd796a0a9c45ba04889540ab1b5b80b9`). The previous
 samples remain in git history.
 
+## Strict re-anchor refresh (2026-12-26T02:24Z)
+
+PR #52 merged fail-closed lowering and the strict-v1 frontier re-anchor (runs 15–16 on
+`main` `1d51c132`) replaced the mixed 610 baseline with the strict 340-outcome baseline
+(`apps/bxsh/compat/frontier/baseline.json` sha256
+`eed1484386d223d58c52ad7a5fdc18aa86f641e2cb07830d25753dc909a054f2`; all `passed`; judge
+`strict-v1`). `scripts/refresh.py` was extended for this documented strict re-anchor:
+`DEFAULT_RATCHET_RUNS` is now `receipts/frontier/run-15`/`run-16`; for a strict baseline
+(`strict: true`, `judge: strict-v1`) the gate requires every protected outcome to be
+`passed`, requires the `## Strict re-anchor` section in `receipts/frontier/README.md`,
+and accepts dropping a preserved-baseline id only when it was a preserved `failed`
+outcome (failure-class-only) or is listed in `receipts/fail-closed/remanded-ids.tsv`
+(261 of the preserved 486 ids, all documented; 115 strict ids are new passes);
+otherwise the exact preservation check remains for non-strict baselines. Sample
+receipts were regenerated: plan sha256 `9d8540cee93d8a28128050bbe4ea6a0f821dc0029b880feaec89f4f33646799f`
+(no-op), verify 17/17 PASS sha256
+`3b3d60b77a5cc1e0b1d2257bd3b15b5283e0c1f60f48f7190e422c3d78414685`; selftest 31/31
+re-run; plan/verify recorded-utc `2026-12-26T02:24:00Z`.
+
 ## Inputs
 
 | Input | Value |
@@ -44,7 +63,7 @@ samples remain in git history.
 | Current tree dev-build identity (sealed) | `5e9418e7aad93f581ccfa2e62e9f1ac3c62b936e1dc39af84679fa0d7eeedb1c` (wired `build.xsh` sha256 `92fea2d2…`, `scripts/bootstrap-chain.sh` `6532ce0d…`) |
 | Promotion dev-store entry (preserved) | identity `6b2ddd248b46432b8963289ab38ba552fe9b0e332ca375b7b29b043523e1a7b5`; stage4 45679059 B sha256 `c3ee21e9…`; sealed std-store manifest `345972e6…`, `sysroot.k2` 9295 B `76653b87…` |
 | Rollback entry (preserved) | identity `c580e06dc39b6550c04071477f3f0db493c24fd50b55a7bf7194e15fa868c770` (v0.0.19); stage4 41742035 B `fc7812ca…`; std-store manifest `f644ab0b…`; seed `blood-0.0.19-macos-arm64.tar.gz` 121604720 B sha256 `7cbb55da…` |
-| Working-tree input digest | 35 files (`locks/`, `provenance/`, `scripts/`, `bootstrap/`, `build.xsh`), `9c79d5f32377d44f117e9c0a1bf844e1ae434578e166e21608ec2566e0c73693` (refreshed 2026-12-26T00:36Z after PR #50 changed `scripts/frontier.py`; original sample digest `2d8adc8c…`) |
+| Working-tree input digest | 35 files (`locks/`, `provenance/`, `scripts/`, `bootstrap/`, `build.xsh`), `8886396a2a057732ea0f0851b08e7772f9ebdb867ec2f79dd2631734245aa937` (refreshed 2026-12-26T02:24Z after the strict re-anchor changed the current baseline and `scripts/refresh.py` gained strict-re-anchor gate support; earlier sample digests `2d8adc8c…`, `9c79d5f3…`) |
 | Bootstrap closure | 6 packages (`std`, `compiler`, `pkg/{binfmt,core,diff,verify}`), 2984 files, digest `ddbc23fddfa7934b2c87725b0547558350e6ee2fb0144792426f086be9ad3823` |
 | Current tree baseline | `apps/bxsh/compat/frontier/baseline.json` sha256 `8fcc21adecd0f15918acc19c800a6e2008d8fdb8f6bfb6c836314b84ffc365e1`; 610 protected (579 passed + 31 failed); `frontier.tsv.gz` sha256 `8577ef47…` |
 | Preserved promotion baseline | `receipts/frontier/baseline-protected-486.json` sha256 `cd3f245b375dff69c5e4d4b2718576d29a4cd82015fd2ea5bf87d3ea6b24dfd0`; 486 protected (469 passed + 17 failed) |
