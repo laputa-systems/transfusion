@@ -4,9 +4,9 @@
 
 - Host/target: macOS arm64 (`aarch64-apple-darwin`) only. Linux, musl and ELF are
   unrun and unqualified.
-- Branch: `lane/repomod-runtime`; base `origin/main` `f779e136` (after merging
-  PR #47 frontier-check2, #48 frontier-eval, #49 repomod-cli parser grammar and
-  #50 frontier strict-failure judge into the lane's start point).
+- Branch: `lane/repomod-runtime`; merged `origin/main` `1d51c132` (PR #52
+  frontier-failclosed, after #50 frontier strict-failure judge and #51
+  frontier-methods; the lane started from `f779e136`).
 - Task: general host/std runtime surface consumed by the pinned Repomod scripts,
   plus `cli main` runtime dispatch (argv matching, typed/named/default/variadic
   parameters, computed defaults, usage errors and `--help`).
@@ -91,6 +91,25 @@
 - `apps/bxsh/tests/ownership_tests.blood` — updated one expected message from
   the placeholder `"fs-read failed"` to the reference-shaped
   `"missing.txt: No such file or directory (os error 2)"`.
+- `apps/bxsh/tests/frontier_methods_tests.blood` — one needed line in
+  `frontier_methods_std_surface_checks`: `pure which_runs() -> Bool {
+  process.which("sh")?.is_file() ?? false }`; the reference types
+  `Path.is_file()` as `Result[Bool, Error]` (verified against the pinned
+  reference, which rejects the bare `.is_file()` in a `Bool` function), and
+  #52's lowering rejects `??` on non-Result operands.
+- `apps/bxsh/tests/fail_closed_tests.blood` — one needed line in
+  `fail_closed_lowering_rejects_unsupported_constructs`: the pipeline probe now
+  uses `xs |> sum()` (a stage this lane still does not lower) instead of
+  `xs |> map { |v| v } |> collect()`, because this lane deliberately lowers
+  `map`/`collect` (and `sort`/`sort-by`/`where`/`each`/`par-map`) for Repomod.
+  All other fail-closed controls are unchanged and pass.
+- Merge resolutions against #52 (`1d51c132`, fail-closed lowering):
+  `record_lit`, record/variant constructor and call lowering keep main's
+  resolved/repeated/unsupported checks with this lane's `Option`/`Result`
+  coercion; `lower_program` keeps main's test-tail `OP_QUESTION` unwrap and
+  `failed` return plus this lane's CLI default-function lowering; pipeline
+  stages outside the lowered set now call `unsupported_expr(NK_PIPE, ...)`
+  instead of dropping the stage.
 - No edits to `parser.blood`, `lexer.blood`, `main.blood`, `ir.blood`,
   `value.blood`, `core.blood`, `bxsht_runner.blood`, `x10cli_args.blood`,
   `libs/`, `scripts/`, `locks/`, `provenance/`, `upstream/`, `TODO.md`, `docs/`,
@@ -129,10 +148,10 @@
 - `stage4 --json check` (in `<WT>/.work/chain/apps-ws`,
   `BLOOD_STD_STORE=<WT>/.work/chain/dev-std-store`, `BLOOD_OBJ_CACHE=0`):
   `ok: true`, 0 diagnostics.
-- `stage4 --json test bxsh` uncached: `ok: true`, 91 picked / 91 executed
+- `stage4 --json test bxsh` uncached: `ok: true`, 98 picked / 98 executed
   (67 pre-existing + 7 new `repomod_runtime_tests` + 5 `frontier_methods` +
-  12 other merged tests), 91 passed, 0 failed, 0 skipped, 0 refused
-  (`test-bxsh.json`).
+  12 other merged tests + 7 `fail_closed_tests`), 98 passed, 0 failed,
+  0 skipped, 0 refused (`test-bxsh.json`).
 - S1 oracle: `verify-s1.json`, `pass: true`, 7 cases (`match` 7).
 - x12a: `verify-x12a.json`, `pass: true`, 2 cases (`match` 2).
 - x10cli argv: `verify-argv.json`, `pass: true`, 12 cases (`match` 12); one
@@ -164,9 +183,8 @@
 - `Path.read_bytes`, `fs.walk`, `fs.files` and other APIs outside the Repomod
   runtime list keep main's existing behavior.
 - Path predicates (`exists`/`is_file`/`is_dir`/`is_symlink`/`executable`) are
-  typed `Bool` per merged main #51's internal `frontier_methods_tests`, while the
-  reference types them `Result[Bool, Error]`; runtime still returns an Ok Result
-  so `?? false` works and displays correctly. Repomod probes only use `??`.
+  typed `Result[Bool, Error]` matching the reference; #51's internal
+  `frontier_methods_tests` probe was adjusted with `?? false` accordingly.
 - CLI doc comments are scanned from the entry source via spans (parser does not
   attach docs); metadata `with { ... }` help is only used for `--help`, matching
   reference probes. Computed default options are accepted as `--opt=value` and
