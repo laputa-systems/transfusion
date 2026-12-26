@@ -8,30 +8,33 @@ frozen reference tree were not modified.
 
 `<WT>` is the lane worktree, `<MAIN>` the main checkout and `<CACHE>` the shared
 cache. The lane branched from `origin/main` `5d8e47a6` and merged `origin/main`
-`92ffa2c5` (four new commits) in merge commit `fe69c4f1`. The merge had one
-conflict in `apps/bxsh/src/checker.blood` (constant list, `record_lit_expr`
-map/record branches, and Path method dispatch); resolved preserving both
-lanes: kept `CK_CALL_TEST_RUN_XSH` from main, kept `DOT_CONST_FN`/
-`IDENT_CONST_FN` and record-update path handling, adopted main's richer
-`record_has_computed_key`/map-literal typing and Path `exists`/`relative_to`/
-`ext`/`glob` methods, and taught `record_has_computed_key` to skip
-`FIELD_KEY_PATH`.
+`92ffa2c5` (merge `fe69c4f1`; one conflict in `checker.blood` resolved
+preserving both lanes), then merged `origin/main` `99880370` (#58
+repomod-check-typing, incl. #56 repomod-check-parser) in merge commit
+`ccb851d0`. That merge was textually clean (`ort` auto-merge of
+`checker.blood`, `lower.blood`, `parser.blood`); verified both sides survived:
+the lane's `method_args_plain` Path arg resolution, `nk_is_stmt_kind` arm
+bodies, `DOT_CONST_FN`/`IDENT_CONST_FN` module constants, `FIELD_KEY_PATH`
+checks and `record_has_computed_key` skip are intact alongside main's
+try/spawn/wait flow typing, Option narrowing/coercion, proc-typed callbacks,
+`CK_CALL_FNVAL` operand order, and the #56 `NK_UNIT`/`fail (expr)`/guarded
+return parsing.
 
 ## Inputs
 
 | Input | Value |
 | --- | --- |
 | Base main | `5d8e47a6` |
-| Merged main | `92ffa2c5` (frontier-mismatch #54, repomod-runtime #53, frontier-lower-b #57; merge commit `fe69c4f1`) |
+| Merged main | `99880370` (#58 repomod-check-typing incl. #56 repomod-check-parser; also carries #54/#53/#57 from `92ffa2c5`); merge commit `ccb851d0` |
 | Compiler identity | `5e9418e7aad93f581ccfa2e62e9f1ac3c62b936e1dc39af84679fa0d7eeedb1c` (`dev-store HIT`) |
 | Shared dev store entry | `<CACHE>/devbuild/entries/5e9418e7aad93f581ccfa2e62e9f1ac3c62b936e1dc39af84679fa0d7eeedb1c` |
 | `stage4` SHA-256 | `c3ee21e946aedfb12469d5bb210bc942593ff98e915c6a04df65faba6e66e348` (45,679,059 B) |
 | Store manifest SHA-256 | `7236e6d11d820ddc56d0ebd86547eae91bc05d21c0ad98357b74f7904e019274` |
 | Sealed std-store manifest SHA-256 | `345972e6124c3c35dcfa9df5095890a7af920673349419a5362148a933efc83d` |
-| Built `xsh` | 1,962,208 B, SHA-256 `df83d32940d7c6bb1c4ebff430d1bcf158a75da6a2d7d8b020a0d538ad752f93` |
-| Built `xsht` | 2,210,401 B, SHA-256 `73c6ddb2b15c794126b4f8d63cda53fdf72c36b4ad313b218239881fb9375844` |
+| Built `xsh` | 1,978,784 B, SHA-256 `5a1e29162d83c9b8366f897699f511ba3004ef396e8ea172cc3a52c637d865f5` |
+| Built `xsht` | 2,226,977 B, SHA-256 `74a249feae911bc7469264b066fa4e6002fc6822dc3010ec129a3704a8624deb` |
 | Frontier baseline | `apps/bxsh/compat/frontier/baseline.json` (strict-v1, protected 340) |
-| Commits | `3cb609e3` lane feature commit; `fe69c4f1` merge of `origin/main` `92ffa2c5` |
+| Commits | `3cb609e3` lane feature commit; `fe69c4f1` merge of `92ffa2c5`; `ccb851d0` merge of `99880370` |
 
 ## Cluster before (committed `apps/bxsh/compat/frontier/frontier.tsv.gz`)
 
@@ -126,27 +129,27 @@ All commands ran from `<WT>` with
 | --- | --- | --- |
 | Build | `sh bootstrap-chain.sh dev-apps-build` (shared cache) | `dev-store HIT 5e9418e7…`, `bxsh.main`/`bxsht.main` `ok:true`, wrapper ok |
 | Workspace check | `stage4 --db .work/chain/db-ident-check --json check` in `.work/chain/apps-ws` with `BLOOD_STD_STORE=.work/chain/dev-std-store`, `BLOOD_OBJ_CACHE=0` | `ok: true`, `diagnostics: []` (0 diagnostics) |
-| bxsh tests (uncached) | `stage4 --db .work/chain/db-ident-test --json test bxsh` with `BLOOD_NO_VERDICT_CACHE=1` | picked 129, executed 129, cached 0, passed 129, failed 0, skipped 0, refused 0, exit 0 (merged suite incl. 10 new frontier_ident tests) |
+| bxsh tests (uncached) | `stage4 --db .work/chain/db-ident-test --json test bxsh` with `BLOOD_NO_VERDICT_CACHE=1` | picked 141, executed 141, cached 0, passed 141, failed 0, skipped 0, refused 0, exit 0 (fresh DB `db-ident-test3`; 131 main tests + 10 frontier_ident) |
 | S1 oracle | `python3 scripts/oracle.py verify --reference-dir <MAIN>/.work/ref --candidate-dir .work/chain/out --reference-record apps/bxsh/compat/reference/reference-set.json --build-record receipts/oracle/build/reference-build.json …` | `pass: true`, `problems: []`, verdicts `{"match": 7}` |
 | x12a oracle | same with `--selection apps/bxsh/parity/x12a-selection.tsv`, `--reference-record receipts/TRF-23/reference-set.json` | `pass: true`, `problems: []`, verdicts `{"match": 2}` |
 | x10cli argv oracle | same with `--selection apps/bxsh/parity/x10cli-argv-selection.tsv`, `--reference-record receipts/TRF-39/argv-reference-set.json` | `pass: true`, `problems: []`, verdicts `{"match": 12}` |
-| Protected scoped sweep | `python3 scripts/frontier.py run --candidate .work/chain/out/xsht --candidate-xsh .work/chain/out/xsh --source <MAIN>/.work/xsh-ref --file <each of the 100 protected files> --baseline apps/bxsh/compat/frontier/baseline.json --out-dir .work/frontier/ident-protected --jobs 4 --timeout 10 --memory-mb 512` | elapsed 74.4 s on the merged tree, 1024 tests, matched 375, refused 0, differ 649; protected count 340, matched **340**, regressed `[]`, problems `[]` |
-| Full strict sweep (no `--baseline`) | `python3 scripts/frontier.py run --candidate .work/chain/out/xsht --candidate-xsh .work/chain/out/xsh --source <MAIN>/.work/xsh-ref --out-dir .work/frontier/ident-full --jobs 8 --timeout 10 --memory-mb 512` | merged-tree full sweep: elapsed 1466.3 s under host load, 1,235 files / 17,829 tests; matched **664** (all passed), refused 14,370, differ 2,795, problems `[]`; all 340 baseline protected ids present as `match` |
+| Protected scoped sweep | `python3 scripts/frontier.py run --candidate .work/chain/out/xsht --candidate-xsh .work/chain/out/xsh --source <MAIN>/.work/xsh-ref --file <each of the 100 protected files> --baseline apps/bxsh/compat/frontier/baseline.json --out-dir .work/frontier/ident-protected --jobs 4 --timeout 10 --memory-mb 512` | on `99880370`/`ccb851d0`: 1024 tests, matched 379, refused 0, differ 645; protected count 340, matched **340**, regressed `[]`, problems `[]` (first attempt hit only the known boot-clock millisecond flake; clean retry elapsed 333.7 s) |
+| Full strict sweep (no `--baseline`) | `python3 scripts/frontier.py run --candidate .work/chain/out/xsht --candidate-xsh .work/chain/out/xsh --source <MAIN>/.work/xsh-ref --out-dir .work/frontier/ident-full --jobs 8 --timeout 10 --memory-mb 512` | not re-run on `99880370`; previous merged tree (`fe69c4f1`, `92ffa2c5`): elapsed 1466.3 s, 1,235 files / 17,829 tests, matched **664** (all passed), refused 14,370, differ 2,795, problems `[]`, all 340 protected ids `match` |
 
-The earlier protected run hit one pre-existing timing flake,
+On the `99880370` merge the first protected attempt hit only the known
+pre-existing timing flake,
 `core/tests/test-boot-clock.xsh::test_the_live_boot_clock_is_ahead_of_the_process_monotonic_origin`
 (`assert boot.ns > stamp.ns`; candidate `time.monotonic`/`boottime` in
 `evaluator.blood` reads millisecond file mtimes, so the two probes can land in
 the same millisecond; reproduced in direct runs). Retrying the protected sweep
-was clean (340/340, regressed `[]`). Oracles were also rerun alone after
-transient `candidate-setup-error`/`reference-setup-error` under concurrent
-host load; the clean reruns are the results above.
+(clean retry 340/340, regressed `[]`). Oracles on `99880370` passed on the
+first attempt (S1 7/7, x12a 2/2, argv 12/12).
 
 ## Before / after
 
 | Metric | Before (main `5d8e47a6` baseline) | After (final full sweep) |
 | --- | ---: | ---: |
-| strict matched (merged tree) | 340 | 664 |
+| strict matched (full sweep, `fe69c4f1`) | 340 | 664 |
 | `NK_IDENT: identifier was not resolved by the checker` | 1,690 | 34 on merged tree (4 on pre-merge lane `3cb609e3`) |
 | all `NK_IDENT` detail rows | 1,693 | 40 on merged tree (5 pre-merge) |
 | `refused/lower.unsupported` | 5,498 | 8,530 (merged tree; other lanes changed lowering/checker reachability) |
