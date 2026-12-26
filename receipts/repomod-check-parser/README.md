@@ -6,9 +6,16 @@
   kernel `27.3.0`, Apple clang 21.0.0). Linux, musl and ELF are unrun and
   unqualified.
 - Lane `lane/repomod-check-parser` on base `origin/main`
-  `a80742589555499fc385b98dad6992ddac97851a`. No source or semantic pin
-  changed; no `TODO.md`, `docs/roadmap.md`, `locks/`, `provenance/`,
-  `upstream/`, `bootstrap/`, `scripts/`, `build.xsh` or existing receipt edit.
+  `a80742589555499fc385b98dad6992ddac97851a`, merged with `origin/main`
+  `92ffa2c5` (PR #57 frontier-lower-b) at merge commit `d0b452b6`. The merge
+  auto-combined without textual conflicts, keeping both sides: this lane's
+  `NK_UNIT` unit literal, `Ok()`/`Ok(())` unit tails, `fail (expr)` keyword and
+  guarded `return`/`yield` `{record}` expressions, and lower-b's
+  `test.expect`/`test.run_script` option lowering, `system`/`shlex`/`json` std
+  modules, `CK_CALL_FNVAL`, Path method arg walking, and `ir`/`evaluator`
+  changes. No source or semantic pin changed; no `TODO.md`, `docs/roadmap.md`,
+  `locks/`, `provenance/`, `upstream/`, `bootstrap/`, `scripts/`, `build.xsh`
+  or existing receipt edit.
 
 ## Files changed
 
@@ -54,10 +61,14 @@
   `345972e6124c3c35dcfa9df5095890a7af920673349419a5362148a933efc83d`;
   `sysroot.k2` 9,295 B sha256
   `76653b87d6afc0ea716b385377d17257d6b012ccf1c10673d25b5f5ae229786a`.
-- Candidate `xsh`: 1,879,392 B sha256
-  `49d8ad1a4c24b8e392a8fe1cf6be4844963b953830facbe42693ba9c60cae234`.
-  Candidate `xsht`: 2,127,633 B sha256
+- Pre-merge candidate (commit `3a5ddd46`): `xsh` 1,879,392 B sha256
+  `49d8ad1a4c24b8e392a8fe1cf6be4844963b953830facbe42693ba9c60cae234`;
+  `xsht` 2,127,633 B sha256
   `9e9ee0c0063c337c85d7e93cd0312bdc1bbef38255e48ef83f7bbd0aaabb2338`.
+- Merged-tree candidate (merge commit `d0b452b6`): `xsh` 1,962,176 B sha256
+  `82bccc7fc339830c0206f3c39ecd0c1944387f86c4bde61ce4eb177f975ca691`;
+  `xsht` 2,210,433 B sha256
+  `576a3ff65f6c39f9a3589c2d06d6cee14e68315eb14c050dcb66338a743c1048`.
 - Reference Rust XSH `xsh` 48,232,880 B sha256
   `8e73634a55cc904b7373f4cebe94939064c84646c6436ae6e8dfac010259352c`.
 - Pinned Repomod inputs exported offline with `git archive` into `<WT>/.work/tmp`:
@@ -107,26 +118,39 @@ python3 scripts/oracle.py verify --selection apps/bxsh/parity/x10cli-argv-select
 
 Results:
 
-- `dev-apps-build`: dev-store HIT identity `5e9418e7...`, `rc=0`, total 118 s,
-  built `xsh` and `xsht`.
-- stage4 `--json check` (fresh DB): `ok: true`, 0 diagnostics.
-- stage4 `--json test bxsh` (fresh DB, `BLOOD_OBJ_CACHE=0`): `executed 116,
-  passed 116, failed 0, skipped 0, refused 0, omitted 0, ok true, exit_code 0`
-  (112 existing + 4 new `repomod_check_parser_tests.blood` tests).
-- S1 oracle: `pass: true`, `problems: []`, `warnings: []`, 7/7 `match`.
-- x12a parity selection: `pass: true`, `problems: []`, 2/2 `match`.
-- x10cli argv selection: first attempt returned 11/12 with one
-  `invalid-reference` (`reference-drift`, `reference-setup-error`) on
-  `x10cli-argv-dashdash-ab`; retried once: `pass: true`, `problems: []`, 12/12
+- `dev-apps-build` (merged tree `d0b452b6`): dev-store HIT identity
+  `5e9418e7...`, `rc=0`, total 23 s, built `xsh` and `xsht`.
+  (Pre-merge `3a5ddd46` build: same HIT, 118 s.)
+- stage4 `--json check` (fresh DB, merged tree): `ok: true`, 0 diagnostics.
+- stage4 `--json test bxsh` (fresh DB, `BLOOD_OBJ_CACHE=0`, merged tree):
+  `executed 123, passed 123, failed 0, skipped 0, refused 0, omitted 0, ok
+  true, exit_code 0` (119 existing incl. lower-b + 4 new
+  `repomod_check_parser_tests.blood` tests). Pre-merge `3a5ddd46` run was
+  116/116.
+- S1 oracle (merged tree): `pass: true`, `problems: []`, `warnings: []`, 7/7
   `match`.
+- x12a parity selection (merged tree): `pass: true`, `problems: []`, 2/2
+  `match`.
+- x10cli argv selection (merged tree): `pass: true`, `problems: []`, 12/12
+  `match`. Pre-merge `3a5ddd46` first attempt returned 11/12 with one
+  `invalid-reference` (`reference-drift`, `reference-setup-error`) on
+  `x10cli-argv-dashdash-ab`; retried once: 12/12 `match`.
 - Strict protected-340 sweep (`scripts/frontier.py run --candidate
   .work/chain/out/xsht --candidate-xsh .work/chain/out/xsh --source
   <MAIN>/.work/xsh-ref --reference-dir apps/bxsh/compat/reference/native
   --timeout 10 --memory-mb 512 --jobs 4 --baseline
   apps/bxsh/compat/frontier/baseline.json` with 100 `--file` flags derived from
-  the baseline protected ids): strict-v1, 100 files, 1,024 tests in scope,
-  elapsed 733.13 s, `matched 372`, `differ 652`, `refused 0`, `problems []`;
-  **`protected 340/340 matched, regressed []`**.
+  the baseline protected ids):
+  - merged tree `d0b452b6`: strict-v1, 100 files, 1,024 tests in scope,
+    `matched 372`, `differ 652`, `refused 0`, `problems []`;
+    **`protected 339/340 matched, regressed [`
+    `core/tests/test-boot-clock.xsh::test_the_live_boot_clock_is_ahead_of_the_process_monotonic_origin`
+    `]`** — the only regression is the known live boot-clock timing flake
+    (`assertion failed: boot.ns > stamp.ns`, owned by the time-clocks lane),
+    matching the captain's verified pre-merge result.
+  - pre-merge `3a5ddd46`: 100 files, 1,024 tests, elapsed 733.13 s,
+    `matched 372`, `differ 652`, `refused 0`, `problems []`; `protected
+    340/340 matched, regressed []` (flake did not fire).
 
 ## Repomod probe before/after
 
@@ -138,8 +162,12 @@ Results:
   --checkout <buildlib> --tag python` command in the same `sandbox-exec` cell
   and env as `run_repomod.py`): exit 2, **596 diagnostics**, first
   `check.cli-entry` at `cli.xsh:3:1`.
-- After this lane (same command/cell): exit 2, **581 diagnostics**, first
-  `check.cli-entry` at `cli.xsh:3:1`.
+- After this lane on the merged tree `d0b452b6` (candidate `xsh` sha256
+  `82bccc7f...`, vs main tip `92ffa2c5` build sha256 `a9a5c742...` measured in
+  the same `sandbox-exec` cell/env): both exit 2, first `check.cli-entry` at
+  `cli.xsh:3:1`; main tip **596** diagnostics -> merged **581** diagnostics
+  (same delta as pre-merge; lower-b's checker changes did not alter the
+  `cli.xsh` profile).
   Codes before -> after: `check.display-conversion` 323 -> 323,
   `check.type-mismatch` 167 -> 164, `check.cli-entry` 31 -> 31,
   `check.unknown-field` 25 -> 13, `check.unknown-type` 23 -> 25,
