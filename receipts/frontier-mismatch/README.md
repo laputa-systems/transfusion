@@ -9,12 +9,12 @@ builds under `<MAIN>/.work/ref`. No BPOZ source or harness file was copied.
 
 | Input | Value |
 | --- | --- |
-| Branch / merge | `lane/frontier-mismatch`; base `origin/main` `41319c2`; merged `origin/main` `4406da8e` at `dd39f103`, `origin/main` `cbe2fa20` at `a926e24b`, comment cleanup commit `c4f769e8`, `origin/main` `93e50957` at `f0d1214a`, protected-outcome repair `97ce407d`, then `origin/main` `1d51c132` (PRs #47-#52) at `38c12e13`; merged-tree repair `f9a17d5b` |
+| Branch / merge | `lane/frontier-mismatch`; base `origin/main` `41319c2`; merged `origin/main` `4406da8e` at `dd39f103`, `origin/main` `cbe2fa20` at `a926e24b`, comment cleanup commit `c4f769e8`, `origin/main` `93e50957` at `f0d1214a`, protected-outcome repair `97ce407d`, `origin/main` `1d51c132` (PRs #47-#52) at `38c12e13`, merged-tree repair `f9a17d5b`, then `origin/main` `f0ff3609` (PR #53 repomod-runtime + strict 340 baseline) at `035134a2` |
 | Verified dev-store entry | identity `5e9418e7aad93f581ccfa2e62e9f1ac3c62b936e1dc39af84679fa0d7eeedb1c`, HIT (Blood v0.0.22 pin; prior lane build used identity `6b2ddd24…`) |
 | `stage4` compiler | 45,679,059 B, SHA-256 `c3ee21e946aedfb12469d5bb210bc942593ff98e915c6a04df65faba6e66e348` |
 | Sealed std-store manifest | SHA-256 `345972e6124c3c35dcfa9df5095890a7af920673349419a5362148a933efc83d`; `sysroot.k2` 9,295 B SHA-256 `76653b87d6afc0ea716b385377d17257d6b012ccf1c10673d25b5f5ae229786a` |
-| Candidate `xsh` (`f9a17d5b`, final) | 1,614,544 B, SHA-256 `a25acafca91dd8d77e4834e9e9c99f71b23276ae07f3bc707a758baff058f27d` |
-| Candidate `xsht` (`f9a17d5b`) | 1,846,033 B, SHA-256 `fd49c07493d16fe005c01ff09d26c2da0c0be18df8b118a74415239af8bf95f0` |
+| Candidate `xsh` (`035134a2`, final) | 1,879,408 B, SHA-256 `5555a2c74f5270d77ffaeb47c0dfc4a30ad217ee4aa141eed75ea95364c36dbe` |
+| Candidate `xsht` (`035134a2`) | 2,127,633 B, SHA-256 `c7a4e84cc63e1b0798919d2662494473068f1c7435acc8c080a8887e40e13dd9` |
 | Host | macOS arm64 (Darwin), dev build |
 
 All commands ran from `<WT>` with the shared offline cache:
@@ -105,6 +105,45 @@ protected baseline to 340, runs 15-16) after this merge; this lane stays based
 on the requested `1d51c132` and reports raw strict first-cause counts rather than
 the stale 610 protected baseline.
 
+## Merge with `origin/main` `f0ff3609` (`035134a2`)
+
+`origin/main` `f0ff3609` carries PR #53 (repomod-runtime: host/std runtime,
+cli main dispatch, copied-storage requirement inference) and the strict 340
+baseline re-anchor (`5d8e47a6`). Only `apps/bxsh/src/checker.blood` conflicted
+(11 conflict blocks); `evaluator.blood`, `lower.blood`, `x12a_std.blood`,
+`repomod_runtime_tests.blood`, the `frontier_methods_tests` change
+(`process.which("sh")?.is_file() ?? false`), and the `ownership_tests`
+message update auto-merged.
+
+Resolution:
+
+- kept main's repomod-runtime stdlib and host surfaces: `FsEntry` for
+  `fs.children`, `regex.compile`, `codec`/`toml` module results and runtime
+  flags, method-call `Set` `XM_SET_*` dispatch and Path `relative_to`/
+  `strip_prefix`/`ext`/`ext_or`/`glob`; kept the copied-storage requirement
+  helpers (`copied_storage_walk`, `storage_req_ok`, `check_arg_for_param`);
+- merged overlap with lane's tables: `is_displayable_type` accepts both
+  `TY_OPTION` (main) and `TY_INFER` (lane); `std_method_result` returns
+  `Result[Bool, Error]` for `Path` predicates (`exists`/`is_dir`/`is_file`/
+  `is_symlink`/`executable`) and `Bool` for `RelPath`/other receivers;
+  `Status` `exit_code`/`signal_number`/`shell_code` return
+  `Result[Int, Error]` while `exited`/`signaled`/`exited_with` stay `Bool`;
+  `std_module_result` uses the lane table plus main's `fs.children` and
+  `regex.compile`; `record_lit_expr` includes main's comprehension clause
+  typing ahead of the lane computed-key map branch; `let` keeps the lane's
+  `ty_ctx_ok` acceptance;
+- `check_arg_for_param` returns the checked argument type and applies the
+  copied-storage requirements to both `TY_ANY` and lane's `TY_INFER` unannotated
+  parameters (accepting `TY_INFER` params as untyped candidates in
+  `copied_storage_reqs`/`copied_storage_walk`/`storage_req_expr_type`); the
+  lane's assignment guard that rejected a concrete value assigned to a
+  `TY_INFER` local was relaxed so the protected
+  `test_guarded_copied_storage_rejects_an_incompatible_replacement` and main's
+  `repomod_runtime_copied_storage_requirement` both pass (mismatch is reported
+  at the call site);
+- kept lane's mismatch/display typing (`check_arg_type` refinement and
+  `NK_INDEX` guard, `arg_tys`, source/display tables) and main's test changes.
+
 ## Protected-outcome repair (`97ce407d`)
 
 After the merge, the full sweep found 47 protected regressions: the lane's
@@ -143,13 +182,13 @@ python3 scripts/oracle.py verify --reference-dir <MAIN>/.work/ref \
   --path-receipts-dir .work/tmp/s1-verify/path --out .work/tmp/s1-verify.json --sanitize-receipts
 ```
 
-Results on the merged build (HEAD `f9a17d5b`, dev-store HIT identity `5e9418e7…`):
+Results on the merged build (HEAD `035134a2`, dev-store HIT identity `5e9418e7…`):
 
 - stage4 check: `ok: true`, 0 diagnostics.
-- stage4 test bxsh (uncached, fresh DB, `BLOOD_OBJ_CACHE=0`): `picked 104,
-  executed 104, cached 0, passed 104, failed 0, skipped 0, refused 0, omitted 0`
-  (91 tests from main including fail-closed, check2, eval, methods,
-  repomod-cli and the 13 new seeded tests in `frontier_mismatch_tests.blood`).
+- stage4 test bxsh (uncached, fresh DB, `BLOOD_OBJ_CACHE=0`): `picked 112,
+  executed 112, cached 0, passed 112, failed 0, skipped 0, refused 0, omitted 0`
+  (99 tests from main including repomod-runtime and the 13 new seeded tests in
+  `frontier_mismatch_tests.blood`).
 - S1 oracle (`--sanitize-receipts`): `pass: true`, `problems: []`,
   `warnings: []`, all 7 cases `match`.
 - x12a parity selection (`apps/bxsh/parity/x12a-selection.tsv`, reference record
@@ -159,8 +198,18 @@ Results on the merged build (HEAD `f9a17d5b`, dev-store HIT identity `5e9418e7�
   record `receipts/TRF-39/argv-reference-set.json`): `pass: true`,
   `problems: []`, 12/12 `match`.
 
-Prior build `97ce407d` (main `93e50957` base, identity `6b2ddd24…`) recorded
-stage4 test bxsh 80/80, S1 7/7 and x12a 2/2.
+Prior builds: `f9a17d5b` (main `1d51c132` base, identity `5e9418e7…`) recorded
+stage4 test bxsh 104/104 (91 main + 13 lane), S1 7/7, x12a 2/2, argv 12/12 and
+strict matched 383 (340/340 main matches kept); `97ce407d` (main `93e50957` base,
+identity `6b2ddd24…`) recorded stage4 test bxsh 80/80, S1 7/7 and x12a 2/2.
+
+Strict protected sweep on the merged `035134a2` tree (100 sorted unique files
+derived from the strict 340 baseline ids, 1,024 tests in scope, strict judge,
+`.work/frontier/m53-protected`, `--baseline apps/bxsh/compat/frontier/baseline.json`,
+`--timeout 10 --memory-mb 512 --jobs 4`, elapsed 459.1 s, `problems: []`):
+`matched 371` (all passed), `refused 0`, `differ 653`; **protected 340/340
+matched, `regressed []`**. The known `test-boot-clock` live-clock timing flake
+did not fire on this run (no retry needed).
 
 ## Seeded tests and negative controls
 
@@ -198,6 +247,11 @@ for history: full sweep `.work/frontier/mismatch-full` matched 940, refused 6,82
 differ 10,061, protected 610/610; type-mismatch 5,246→1,138 and
 display-conversion 2,041→364. That baseline was the pre-strict-judge set and is
 superseded by main's strict re-anchor.
+
+Strict protected check on main `f0ff3609` + this lane (HEAD `035134a2`):
+100-file scope from the strict baseline, 1,024 tests, `protected 340/340
+matched, regressed []` (see Gates). No full 17,829-test sweep was rerun for
+this merge; the last full strict sweep was on `f9a17d5b` below.
 
 Strict result on main `1d51c132` + this lane (HEAD `f9a17d5b`): one full sweep
 without `--baseline` into `.work/frontier/mismatch-full2`
@@ -255,13 +309,18 @@ earlier type-mismatch refusal.
 
 - `apps/bxsh/src/checker.blood` — mismatch/display typing, facts, patterns,
   constructor/return inference (`97ce407d`), merge with main #47-#52 and
-  strict-match repairs (`38c12e13`, `f9a17d5b`).
+  strict-match repairs (`38c12e13`, `f9a17d5b`), merge with main #53
+  repomod-runtime (`035134a2`).
 - `apps/bxsh/src/core.blood` — `TY_INFER`, span helpers, diagnostic truncation,
   `fn_ret_missing`, `rec_phantom`, `fn_iter_mask` (auto-merged with main).
 - `apps/bxsh/tests/frontier_mismatch_tests.blood` — 13 seeded tests/negatives.
 - `receipts/frontier-mismatch/README.md` — this sanitized receipt.
 
 ## Gaps / deferred (honest)
+
+- Merged `f0ff3609` (PR #53 repomod-runtime and strict 340 baseline): checked
+  gates and the 100-file strict-340 protected sweep (`340/340`, no regressions);
+  full 17,829-test sweep was not rerun for this merge.
 
 - Old-main-only gaps now covered by merged main: frontier-check2 (#47)
   membership/slice/iteration/pipeline checks, frontier-eval (#48)
