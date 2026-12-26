@@ -24,6 +24,48 @@ shared cache.
 | Built `xsht` | 2,243,537 B, SHA-256 `cc079fbb151105789df235918ea0227aeedf26a9313b5eb54edd28837f21a9e6` (normalized `b7e595c6008e704a1fd930d46214b2c24cf8f5a5f61e906987188622d9965dbf`, content `93b28908f5273631d8262a041e5bd5e090a2c654b0e77805433dbeb6721ce99b`) |
 | Frontier baseline | `apps/bxsh/compat/frontier/baseline.json` (strict-v1, protected 340 over 100 files) |
 
+## Merged tree (origin/main `d42c4fca`)
+
+`origin/main` advanced to `d42c4fca` (`chore(frontier): ratchet strict
+protected baseline to 882 (runs 17-18)`), carrying `0d112410` (frontier-lower-a
+merged with time-clocks) and `e6f6b996`. Merged `d42c4fca` into
+`lane/spawn-postfix` in merge commit `de759680`; the merge had no conflict
+regions (git auto-merged `checker.blood`; both sides verified intact:
+`parse_postfix_after`/`parse_postfix_operand_without_question`, ProcessHandle
+fields, `cancel` result, removed `NK_WAIT` `NK_QUESTION` shortcut, and
+lower-a's `NK_TRY`/checker changes plus time-clocks evaluator/clock changes).
+A follow-up commit adjusts the new lane test: after lower-a's `Result` inner
+method dispatch, `let handle = spawn c; handle.cancel(...)` checks cleanly
+(matching the reference) instead of `check.unknown-method`, so the test now
+asserts that acceptance and keeps a `handle.nope` `check.unknown-field`
+negative control.
+
+Merged-tree inputs:
+
+| Input | Value |
+| --- | --- |
+| Merged main | `d42c4fca` (merge commit `de759680`) |
+| Compiler identity | `5e9418e7aad93f581ccfa2e62e9f1ac3c62b936e1dc39af84679fa0d7eeedb1c` (`dev-store HIT`) |
+| `stage4` SHA-256 | `c3ee21e946aedfb12469d5bb210bc942593ff98e915c6a04df65faba6e66e348` (45,679,059 B) |
+| Built `xsh` | 2,144,208 B, SHA-256 `87469bed227ef1f1c1ea8f9ee98368ed5e041c4554f28a7739a3989f1a968a13` (normalized `5d75d15e32388f5838c6b85ec73e5ea53332c09cc1d9bcae44278f51f3dc99d1`, content `617afa55c120a66e1005ba7f59c60dfd9ba6d97a10b30eac8b0e23f6f83dd324`) |
+| Built `xsht` | 2,392,449 B, SHA-256 `f120474df180d96459002065f403007e71fb28a66ff8ee792304cb4a52b807b5` (normalized `1a38edaa90bf546ad101c7b4fe3eaac06a91a41cfa87b442aa6a49074f8f4f60`, content `197bfcf58aa3e949410e3dd1f264e744115594627c48685bde0f98bc2661ca2f`) |
+| Frontier baseline | `apps/bxsh/compat/frontier/baseline.json` (strict-v1, protected **882** over **231** files, up from 340 over 100) |
+
+Merged-tree gates:
+
+| Gate | Command | Result |
+| --- | --- | --- |
+| Build | `sh bootstrap/buildlib-tasks build.xsh run apps/build` | `dev-store HIT 5e9418e7...`, `bxsh.main` and `bxsht.main` `ok:true`, wrapper ok (33 s total) |
+| Workspace check | `stage4 --db <WT>/.work/chain/db-spawn-merged-check2 --json check` in `.work/chain/apps-ws` with `BLOOD_STD_STORE=<WT>/.work/chain/dev-std-store BLOOD_OBJ_CACHE=0` | `ok: true`, `diagnostics: []` (0 diagnostics), rc 0 |
+| bxsh tests | `stage4 --db <WT>/.work/chain/db-spawn-merged-test2 --json test bxsh` with `BLOOD_NO_VERDICT_CACHE=1 BLOOD_OBJ_CACHE=0` | picked 167, executed 167, cached 0, passed 167, failed 0, skipped 0, refused 0, exit 0 (162 base + 5 new `frontier_spawn_postfix_*`) |
+| S1 oracle | `python3 scripts/oracle.py verify --reference-dir <MAIN>/.work/ref --candidate-dir .work/chain/out --reference-record apps/bxsh/compat/reference/reference-set.json --build-record receipts/oracle/build/reference-build.json --receipt-dir .work/tmp/ov-m2-s1 --path-receipts-dir .work/tmp/ov-m2-s1/path --out .work/tmp/ov-m2-s1.json` | `pass: true`, `problems: []`, verdicts `{"match": 7}`, warnings `[]` |
+| x12a oracle | same with `--selection apps/bxsh/parity/x12a-selection.tsv --reference-record receipts/TRF-23/reference-set.json` | `pass: true`, `problems: []`, verdicts `{"match": 2}` |
+| x10cli argv oracle | same with `--selection apps/bxsh/parity/x10cli-argv-selection.tsv --reference-record receipts/TRF-39/argv-reference-set.json` | `pass: true`, `problems: []`, verdicts `{"match": 12}` |
+| Protected strict-882 sweep | `python3 scripts/frontier.py run --candidate .work/chain/out/xsht --candidate-xsh .work/chain/out/xsh --source <MAIN>/.work/xsh-ref --reference-dir apps/bxsh/compat/reference/native --file <each of the 231 files from the 882 baseline> --baseline apps/bxsh/compat/frontier/baseline.json --jobs 4 --timeout 10 --memory-mb 512 --out-dir .work/frontier/spawn-postfix-protected-882` | 231 files / 2,561 tests, elapsed 79.4 s; matched **882**, refused 0, differ 1,679; protected count 882, matched **882**, regressed `[]`, problems `[]` |
+
+The initial base (`42213ad9`) snapshot below is kept as recorded; the merged
+tree above supersedes its gate numbers.
+
 ## Root cause and fix
 
 Measured on main `42213ad9` (captain sweep `main-422-run-a`): 1,610 rows
@@ -320,12 +362,13 @@ changed diff as a delegated lane worker:
 - Reference `check.redundant-parens` is not implemented in the candidate:
   `(spawn c)?` and `spawn (c)?` are accepted by the candidate (and reach
   `lower.unsupported`) while the reference reports only that rule for them.
-- Reference implicit `Result` field/method propagation is not implemented:
-  the reference accepts `(spawn c).pid` / `(wait h).exited_with(0)` without
-  `?` by propagating the Result, while the candidate requires the explicit
-  `?` (or parens around the operand). No frozen test in the targeted 48 files
-  needs it; a follow-up could extend the existing `Result[Path]`/`Result[Regex]`
-  method forwarding in `Checker.method_call`.
+- Reference implicit `Result` method propagation on merged main (`d42c4fca`)
+  now matches for methods via lower-a's inner-method dispatch (`(spawn
+  c).cancel()`, `(wait h).exited_with(0)` check like the reference).
+  Implicit `Result` *field* propagation remains a gap: candidate reports
+  `check.unknown-field` (`pid` on `Result[ProcessHandle, ProcessError]`),
+  while reference propagates and accepts `(spawn c).pid`. No frozen test in
+  the targeted 48 files needs it.
 - `Status.usage()` still returns `Any` in the candidate (the reference types it
   `Result[ChildUsage, Error]`); `ChildUsage` field typing is not in this slice.
 - A field-style `Status` method access is rejected as `check.unknown-field`
