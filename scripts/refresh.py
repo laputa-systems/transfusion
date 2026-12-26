@@ -1538,7 +1538,7 @@ def read_columns_1_7(path):
         raise RefreshError("frontier rows file is empty: %s" % path.name)
     header = lines[0].split("\t")
     expected_header = ["test_id", "root", "path", "reference_outcome", "candidate_outcome",
-                       "verdict", "first_cause", "detail"]
+                       "verdict", "first_cause", "detail", "candidate_reason_kind"]
     if header != expected_header:
         raise RefreshError("unexpected frontier TSV header in %s" % path.name)
     digest = hashlib.sha256()
@@ -1766,7 +1766,7 @@ def build_current_baseline_record(root, baseline_path, ratchet_run_paths, preser
     preserved_protection, preserved_items = baseline_entries(preserved, "preserved baseline")
     if preserved["reference"].get("inputs_sha256") != baseline["reference"].get("inputs_sha256"):
         raise RefreshError("preserved baseline used different reference inputs")
-    strict = baseline.get("strict") is True and baseline.get("judge") == "strict-v1"
+    strict = baseline.get("strict") is True and baseline.get("judge") in ("strict-v1", "strict-v2")
     if strict:
         for item in protected:
             if item.get("outcome") != "passed":

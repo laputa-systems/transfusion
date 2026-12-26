@@ -733,3 +733,21 @@ First-cause distribution (non-matching rows):
 | `match` | 882 | 5.2% |
 
 `scripts/refresh.py` `DEFAULT_RATCHET_RUNS` now points at `run-17`/`run-18`.
+
+## Strict re-anchor — judge strict-v2 (timeouts excluded, candidate reasons recorded)
+
+Principal review 24ee305f closed two measurement loopholes in `scripts/frontier.py`:
+timed-out outcomes on either side never match or protect, and `judge_row` reads the
+candidate reason category from independently recorded `candidate_reason_kind` row data
+instead of substituting the reference reason. `JUDGE_VERSION` is now `strict-v2`; the
+run TSV has a ninth column `candidate_reason_kind`, protected baseline entries record
+`candidate_outcome`/`candidate_reason_kind` as independent evidence, `verify`
+re-judges every match row, and `ratchet` refuses match rows without recorded candidate
+reason. Self-test is 30 controls (7 new controls in
+[`judge-strict-v2/`](judge-strict-v2/README.md)).
+
+The strict-v1 882 baseline was re-validated under strict-v2
+([`judge-strict-v2/revalidation.json`](judge-strict-v2/revalidation.json)): **882/882
+still match, 0 drops** (all 882 protected outcomes are `passed`; no row relied on a
+timeout or a reconstructed reason). The old baseline and rows are preserved under
+[`judge-strict-v2/`](judge-strict-v2/). The next ratchet re-anchors under strict-v2.
