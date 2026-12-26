@@ -1,0 +1,224 @@
+namespace bxsh
+
+// ---------------------------------------------------------------------------
+// Fail-closed lowering controls.
+//
+// Unsupported AST constructs must fail lowering with a lower.unsupported
+// diagnostic and a false return, never lower to Unit and let a script or test
+// pass vacuously. Runtime assertion controls pin that assertions inside loops
+// and branches actually execute, and that test.expect checks status and output
+// fragments instead of silently succeeding.
+// ---------------------------------------------------------------------------
+
+fn fail_closed_lower_rejects(src: view str, detail: view str) {
+    let p = program_new()
+    let loaded = load_source(mut p, "fail-closed.xsh", src)
+    assert loaded
+    if p.has_errors() {
+        let d = p.render_diags()
+        assert d == ""
+    }
+    check_program(mut p)
+    if p.has_errors() {
+        let d = p.render_diags()
+        assert d == ""
+    }
+    let lowered = lower_program(mut p)
+    assert !lowered
+    assert p.has_errors()
+    assert p.text(p.diag_code[0u64]) == "lower.unsupported"
+    let rendered = p.render_diags()
+    assert std.text.starts_with(rendered, "err[lower.unsupported]: unsupported construct NK_")
+    if detail.len() > 0u64 {
+        assert std.text.contains(rendered, detail)
+    }
+}
+
+fn fail_closed_eval(src: view str) -> Outcome needs { std.sys.Fs, std.sys.Stdio, std.os.Libc } {
+    let p = program_new()
+    let loaded = load_source(mut p, "fail-closed-run.xsh", src)
+    assert loaded
+    if p.has_errors() {
+        let d = p.render_diags()
+        assert d == ""
+    }
+    check_program(mut p)
+    if p.has_errors() {
+        let d = p.render_diags()
+        assert d == ""
+    }
+    let lowered = lower_program(mut p)
+    assert lowered
+    if p.has_errors() {
+        let d = p.render_diags()
+        assert d == ""
+    }
+    assert verify_program(mut p)
+    eval_program(mut p, default_limits())
+}
+
+test "fail_closed_lowering_rejects_unsupported_constructs" {
+    fail_closed_lower_rejects("let x = 1.5\n", "NK_FLOAT")
+    fail_closed_lower_rejects("let x = .foo\n", "NK_PLACEHOLDER")
+    fail_closed_lower_rejects("let xs = [1, 2]\nlet y = xs |> map { |v| v } |> collect()\n", "NK_PIPE")
+    fail_closed_lower_rejects("proc f() { errdefer { print \"x\" } }\nf()\n", "errdefer is not implemented")
+    fail_closed_lower_rejects("proc f() { with x = 1 { print \"x\" } }\nf()\n", "NK_WITH")
+    fail_closed_lower_rejects("proc g() {}\nproc f() { spawn g() }\nf()\n", "NK_SPAWN")
+    fail_closed_lower_rejects("proc f() { let x = try { 1 } }\nf()\n", "NK_TRY")
+    fail_closed_lower_rejects("proc g() -> Int { 1 }\nproc f() { let x = wait g() }\nf()\n", "NK_WAIT")
+}
+
+test "fail_closed_unknown_ast_node_diagnostic" {
+    let p = program_new()
+    let loaded = load_source(mut p, "fail-closed-unknown.xsh", "let x = 1\n")
+    assert loaded
+    if p.has_errors() {
+        let d = p.render_diags()
+        assert d == ""
+    }
+    check_program(mut p)
+    if p.has_errors() {
+        let d = p.render_diags()
+        assert d == ""
+    }
+    let root = p.mod_root[0u64]
+    assert p.child_count(root) > 0u32
+    let first = p.child(root, 0u32)
+    p.ast_kind[first.to_u64()] = 200u8
+    let lowered = lower_program(mut p)
+    assert !lowered
+    assert p.has_errors()
+    assert p.text(p.diag_code[0u64]) == "lower.unsupported"
+    let rendered = p.render_diags()
+    assert std.text.contains(rendered, "unsupported construct NK_UNKNOWN")
+}
+
+test "fail_closed_unsupported_diagnostic_is_distinct_from_check_error" {
+    let unsupported = program_new()
+    let loaded = load_source(mut unsupported, "fail-closed-unsupported.xsh", "let x = 1.5\n")
+    assert loaded
+    check_program(mut unsupported)
+    assert !unsupported.has_errors()
+    let lowered = lower_program(mut unsupported)
+    assert !lowered
+    assert unsupported.has_errors()
+    let unsupported_code = unsupported.text(unsupported.diag_code[0u64]).to_owned()
+    assert unsupported_code == "lower.unsupported"
+
+    let rejected = program_new()
+    let loaded2 = load_source(mut rejected, "fail-closed-check.xsh", "let x: Int = \"not an int\"\n")
+    assert loaded2
+    check_program(mut rejected)
+    assert rejected.has_errors()
+    let check_code = rejected.text(rejected.diag_code[0u64]).to_owned()
+    assert check_code != ""
+    assert check_code != unsupported_code
+}
+
+test "fail_closed_assertions_and_loop_negative_controls" {
+    provide { std.sys.Stdio.Capture, std.sys.MemFs, std.os.Libc } {
+        let top_fail = fail_closed_eval("assert false\n")
+        assert top_fail.status == EVAL_TRAP && top_fail.exit_code == 3u8
+        assert std.text.contains(top_fail.message, "assertion failed")
+
+        let top_ok = fail_closed_eval("assert true\n")
+        assert top_ok.status == EVAL_OK && top_ok.exit_code == 0u8
+
+        let loop_fail = fail_closed_eval("for x in [1, 2] { assert false }\n")
+        assert loop_fail.status == EVAL_TRAP && loop_fail.exit_code == 3u8
+        assert std.text.contains(loop_fail.message, "assertion failed")
+
+        let loop_ok = fail_closed_eval("var total = 0\nfor x in [1, 2] { total += x }\nassert total == 3\n")
+        assert loop_ok.status == EVAL_OK && loop_ok.exit_code == 0u8
+
+        let while_ok = fail_closed_eval("var i = 0\nwhile i < 3 { i += 1 }\nassert i == 3\n")
+        assert while_ok.status == EVAL_OK && while_ok.exit_code == 0u8
+
+        let while_fail = fail_closed_eval("while true { assert false }\n")
+        assert while_fail.status == EVAL_TRAP && while_fail.exit_code == 3u8
+        assert std.text.contains(while_fail.message, "assertion failed")
+
+        let if_fail = fail_closed_eval("if true { assert false }\n")
+        assert if_fail.status == EVAL_TRAP && if_fail.exit_code == 3u8
+        assert std.text.contains(if_fail.message, "assertion failed")
+
+        let if_skip = fail_closed_eval("if false { assert false }\n")
+        assert if_skip.status == EVAL_OK && if_skip.exit_code == 0u8
+
+        let match_fail = fail_closed_eval("match 1 { 1 => { assert false }\n else => {} }\n")
+        assert match_fail.status == EVAL_TRAP && match_fail.exit_code == 3u8
+        assert std.text.contains(match_fail.message, "assertion failed")
+
+        let match_skip = fail_closed_eval("match 1 { 2 => { assert false }\n else => { print \"ok\" } }\n")
+        assert match_skip.status == EVAL_OK && match_skip.exit_code == 0u8
+
+        let helper_fail = fail_closed_eval("proc helper(x: Int) { assert x == 1 }\nhelper(2)\n")
+        assert helper_fail.status == EVAL_TRAP && helper_fail.exit_code == 3u8
+        assert std.text.contains(helper_fail.message, "assertion failed")
+        let helper_ok = fail_closed_eval("proc helper(x: Int) { assert x == 1 }\nhelper(1)\n")
+        assert helper_ok.status == EVAL_OK && helper_ok.exit_code == 0u8
+        let nested_helper_fail = fail_closed_eval("proc helper(x: Int) { assert x == 1 }\nproc outer() { let y = 2\n let _ = helper(y) }\nouter()\n")
+        assert nested_helper_fail.status == EVAL_TRAP && nested_helper_fail.exit_code == 3u8
+
+        let fake_unsupported = fail_closed_eval("proc main() [error] { let _ = test.linux_fake(0, {}) }\nmain()\n")
+        assert fake_unsupported.status == EVAL_UNSUPPORTED && fake_unsupported.exit_code == 4u8
+    }
+}
+
+test "fail_closed_is_type_test_controls" {
+    provide { std.sys.Stdio.Capture, std.sys.MemFs, std.os.Libc } {
+        let typed = fail_closed_eval("assert 1 is Int\nassert !(\"x\" is Int)\nassert \"x\" is Str\n")
+        assert typed.status == EVAL_OK && typed.exit_code == 0u8
+        let failed = fail_closed_eval("assert 1 is Str\n")
+        assert failed.status == EVAL_TRAP && failed.exit_code == 3u8
+        assert std.text.contains(failed.message, "assertion failed")
+        let pattern = fail_closed_eval("let r = Ok(1)\nassert r is Ok(_)\nassert !(r is Err(_))\n")
+        assert pattern.status == EVAL_OK && pattern.exit_code == 0u8
+        let err_pattern = fail_closed_eval("error TestFail = Bad(message: Str)\nlet e = Err(TestFail.Bad(message: \"x\"))\nassert e is Err(_)\nassert !(e is Ok(_))\n")
+        assert err_pattern.status == EVAL_OK && err_pattern.exit_code == 0u8
+    }
+}
+
+test "fail_closed_test_expect_controls" {
+    provide { std.sys.Stdio.Capture, std.sys.MemFs, std.os.Libc } {
+        let matched = fail_closed_eval("proc main() [error] { let _ = test.expect(0, \"assert true\\n\", status: 0)? }\nmain()\n")
+        assert matched.status == EVAL_OK && matched.exit_code == 0u8
+
+        let status_bad = fail_closed_eval("proc main() [error] { let _ = test.expect(0, \"assert true\\n\", 1)? }\nmain()\n")
+        assert status_bad.status != EVAL_OK
+        assert std.text.contains(status_bad.message, "test.expect: the script did not behave as expected")
+        assert std.text.contains(status_bad.message, "expected status 1")
+
+        let bare_status_bad = fail_closed_eval("proc main() [error] { test.expect(0, \"assert true\\n\", 1)\n print \"after\" }\nmain()\n")
+        assert bare_status_bad.status != EVAL_OK
+
+        let stdout_bad = fail_closed_eval("proc main() [error] { let _ = test.expect(0, \"print \\\"hi\\\"\\n\", status: 0, stdout: [\"missing\"])? }\nmain()\n")
+        assert stdout_bad.status != EVAL_OK
+        assert std.text.contains(stdout_bad.message, "stdout does not contain")
+
+        let stdout_ok = fail_closed_eval("proc main() [error] { let _ = test.expect(0, \"print \\\"hi\\\"\\n\", status: 0, stdout: [\"hi\"])? }\nmain()\n")
+        assert stdout_ok.status == EVAL_OK && stdout_ok.exit_code == 0u8
+
+        let nested_bad = fail_closed_eval("proc main() [error] { let _ = test.expect(0, \"let x = 1.5\\n\", status: 0)? }\nmain()\n")
+        assert nested_bad.status != EVAL_OK
+        assert std.text.contains(nested_bad.message, "lower.unsupported")
+
+        let nested_status = fail_closed_eval("proc main() [error] { let _ = test.expect(0, \"assert false\\n\", status: 3)? }\nmain()\n")
+        assert nested_status.status == EVAL_OK && nested_status.exit_code == 0u8
+    }
+}
+
+test "fail_closed_ir_verifier_rejects_malformed_ir" {
+    let p = program_new()
+    let loaded = load_source(mut p, "fail-closed-badir.xsh", "print \"never\"\n")
+    assert loaded && !p.has_errors()
+    check_program(mut p)
+    assert !p.has_errors()
+    let lowered = lower_program(mut p)
+    assert lowered && !p.has_errors()
+    assert verify_program(mut p)
+    p.ir_op[0u64] = 250u8
+    assert !verify_program(mut p)
+    assert p.has_errors()
+    assert p.text(p.diag_code[0u64]) == "verify.invalid-ir"
+}
