@@ -10,9 +10,9 @@ the pinned native Rust XSH at `<MAIN>/.work/ref/xsh` (and the frozen source tree
 | Input | Value |
 | --- | --- |
 | Branch | `lane/frontier-lower-a` from `origin/main` `5d8e47a6` |
-| Commits | `0c0c34d7` feat(bxsh): lower frontier-lower-a constructs with reference semantics; `5c539a45` chore(bxsh): merge origin/main into frontier-lower-a (merged `origin/main` `745b22cf`: frontier-lower-b #57, frontier-mismatch #54, repomod-runtime #53, repomod-check-parser #56, D10 receipts #55); receipts commit |
-| Candidate `xsh` | 2,127,648 B, SHA-256 `814c8830d165a22ee2386cbf521b7e03eec70535b2dcc37b4e329a5f56f3f1c5` |
-| Candidate `xsht` | 2,375,873 B, SHA-256 `185fc1a317cdfbbf3c243528498e4fc9421974c7881ba5ccdea7845653354beb` |
+| Commits | `0c0c34d7` feat(bxsh): lower frontier-lower-a constructs with reference semantics; `5c539a45` chore(bxsh): merge origin/main into frontier-lower-a (merged `origin/main` `745b22cf`: frontier-lower-b #57, frontier-mismatch #54, repomod-runtime #53, repomod-check-parser #56, D10 receipts #55); `2d4bcdcb` chore(bxsh): merge origin/main `8391ecde` (repomod-check-typing #58, repomod-check-pipeline, frontier-ident); receipts commits |
+| Candidate `xsh` | 2,144,192 B, SHA-256 `7d1daea87f5f1aedd609c15f0d6d087f81f2021e79cab0478179431c20505cfd` |
+| Candidate `xsht` | 2,392,481 B, SHA-256 `0589c6e9ba43f63f2cf2ff833d2bfc7e6c59ffa86ff3b911479320ba4d218298` |
 | Dev-store entry | identity `5e9418e7aad93f581ccfa2e62e9f1ac3c62b936e1dc39af84679fa0d7eeedb1c` (HIT) |
 | Host | macOS arm64 (Darwin), dev build |
 
@@ -75,7 +75,7 @@ sh bootstrap/buildlib-tasks build.xsh run apps/build
 - `stage4 --json check` (fresh DB `db-libs-check`, `BLOOD_OBJ_CACHE=0`): `ok: true`, 0
   diagnostics (`check.log`).
 - `stage4 --json test bxsh` uncached (`BLOOD_NO_VERDICT_CACHE=1 BLOOD_OBJ_CACHE=0`):
-  picked 132, executed 132, cached 0, passed 132, failed 0, skipped 0, refused 0
+  picked 156, executed 156, cached 0, passed 156, failed 0, skipped 0, refused 0
   (91 main tests + origin lane tests + 9 frontier_lower_a tests).
 - S1 oracle (`scripts/oracle.py verify`, `--sanitize-receipts`): `pass: true`,
   problems `[]`, warnings `[]`, 7/7 verdicts `match`.
@@ -85,11 +85,12 @@ sh bootstrap/buildlib-tasks build.xsh run apps/build
   `receipts/TRF-39/argv-reference-set.json`): `pass: true`, problems `[]`, 12/12 `match`.
 - Protected scoped sweep (`--baseline apps/bxsh/compat/frontier/baseline.json`, 100
   protected-baseline files, 1,024 tests, jobs 8, `.work/frontier/lower-a-protected-final`):
-  `problems: []`, matched 402 (all passed), refused 0, differ 622; **protected 340/340
-  matched, `regressed: []`**.
+  `problems: []`, matched 409 (all passed), refused 0, differ 615; **protected 340/340
+  matched, `regressed: []`** (`protected-final2`, after the first rerun hit the known
+  boot-clock live-clock timing flake).
 - Full strict sweep without `--baseline` (`.work/frontier/lower-a-full`, 1,235 files /
   17,829 tests, jobs 8, timeout 10 s, memory-mb 512): complete, `problems: []`;
-  **matched 838** (all 838 `passed`), refused 13,398, differ 3,593. All 340 baseline
+  **matched 880** (all 880 `passed`), refused 13,278, differ 3,671. All 340 baseline
   protected ids are present; 339/340 appear as `match`. The single non-match is the
   known live-clock timing flake
   `core/tests/test-boot-clock.xsh::test_the_live_boot_clock_is_ahead_of_the_process_monotonic_origin`
@@ -113,7 +114,7 @@ outcome of the same test id in the merged full sweep (`match` / `refused` / `dif
 | index/dot assignment targets | 110 | 32 | 0 | 78 | list/record/index assignments work; remaining failing rows are runtime test blockers (e.g. `push` method, unsupported module calls) |
 | compound assignment | 37 | 0 | 37 | 0 | core/tests/test-uu-du-2.xsh still refuses earlier on `spawn`; compound semantics covered by seeded tests |
 
-Merged-tree total matches rose 340 → 838; this includes gains from the merged
+Merged-tree total matches rose 340 → 880; this includes gains from the merged
 frontier-lower-b, frontier-mismatch, repomod-runtime and repomod-check-parser lanes as
 well as this lane's lowering (for example parser-forms, try-capture, type/condition
 propagation and assignment/compound seeded tests).
