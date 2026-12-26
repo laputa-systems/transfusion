@@ -6,7 +6,8 @@ macOS arm64 (`aarch64-apple-darwin`) only. No Linux, musl or ELF qualification i
 
 ## Inputs
 
-- Base main: `ec0c5d4947a6f87608d882816811ea366a1b4e1e` (branch `lane/test-expect-parity`).
+- Base main: `ec0c5d4947a6f87608d882816811ea366a1b4e1e` (branch `lane/test-expect-parity`);
+  merged `origin/main` `8349c5f129589e18e989fb32782bb1c245bcfc37` before push (merge commit in branch).
 - Shared verified dev store entry:
   `5e9418e7aad93f581ccfa2e62e9f1ac3c62b936e1dc39af84679fa0d7eeedb1c`
   (`<MAIN>/.work/cache/devbuild/entries/...`).
@@ -14,8 +15,8 @@ macOS arm64 (`aarch64-apple-darwin`) only. No Linux, musl or ELF qualification i
   - `manifest.tsv` sha256 `7236e6d11d820ddc56d0ebd86547eae91bc05d21c0ad98357b74f7904e019274`.
 - Reference source and pinned binaries: `<MAIN>/.work/xsh-ref`, `<MAIN>/.work/ref/{xsh,xsht}`.
 - Host: Darwin 27.3.0 arm64.
-- Final candidate binaries: `xsh` sha256 `7b13e8e042618b8190fe542af342b337295352ff5b7d1683886912f0946e1847`,
-  `xsht` sha256 `be3df6a0e98f9fda791f6b59725b2604621bef66c0f2f7aaf44cd6e7c00e5f87`.
+- Final candidate binaries: `xsh` sha256 `59e731fe2d5ff52e85b256dd48713415bb460c09cfee4e0e30becf99a7c0c780`,
+  `xsht` sha256 `4e8761320edc604923a19fb54524140b7b6d64cf6d447c5d644c082bfd4072a1`.
 
 ## Reference evidence read
 
@@ -122,10 +123,11 @@ Sanitized from `.work/tmp/evidence/` probes on the final build:
   `XDG_CACHE_HOME=<MAIN>/.work/cache`, `TRANSFUSION_CACHE=<MAIN>/.work/cache`,
   isolated `HOME`/`TMPDIR`, `BLOOD_COLOR=never`: `dev-store HIT 5e9418e7…`, wrapper rc 0,
   both `bxsh.main` and `bxsht.main` built.
-- `stage4 --json check` (fresh DB `db-official-check`, `BLOOD_OBJ_CACHE=0`): `ok: true`,
+- `stage4 --json check` (fresh DB `db-merged-check`, `BLOOD_OBJ_CACHE=0`): `ok: true`,
   0 diagnostics.
-- `stage4 --json test bxsh` (fresh DB `db-official-test`, uncached): picked 204,
-  executed 204, passed **204**, failed 0, skipped 0, refused 0 (196 main + 8 new).
+- `stage4 --json test bxsh` (fresh DB `db-merged-test`, uncached): picked 212,
+  executed 212, passed **212**, failed 0, skipped 0, refused 0 (196 main + 8 new; merged
+  `frontier-lower-b2` added 8 tests to the tree).
 - S1 oracle (`verify-s1.json`): `pass: true`, verdicts `{"match": 7}`, problems `[]`,
   warnings `[]` (first attempt hit transient `invalid-reference` setup; retry clean).
 - x12a oracle (`verify-x12a.json`, `x12a-selection.tsv`): `pass: true`, verdicts
@@ -133,27 +135,24 @@ Sanitized from `.work/tmp/evidence/` probes on the final build:
   `ProcessLookupError` setup; retry clean).
 - x10cli argv oracle (`verify-argv.json`, `x10cli-argv-selection.tsv`): `pass: true`,
   verdicts `{"match": 12}`, problems `[]`.
-- Protected strict sweep over 231 protected baseline files (`--baseline
-  apps/bxsh/compat/frontier/baseline.json`, `--jobs 8 --timeout 60`):
-  231 protected files (2561 reference tests in scope), matched 967, refused 0, differ
-  1594; **protected 882/882 matched, `regressed: []`, `problems: []`**, timed_out 1
-  (non-protected), problems `[]`.
+- Protected strict sweep over 231 protected baseline files on the merged tree
+  (`--baseline apps/bxsh/compat/frontier/baseline.json`, `--jobs 8 --timeout 20`):
+  2561 reference tests in scope, matched 992, refused 0, differ 1569, problems `[]`;
+  **protected 882/882 matched, `regressed: []`**.
 - Targeted strict sweep on 28 top-affected files (539 reference tests, jobs 8, 10s
-  watchdog): before (base `ec0c5d49`) matched 166, refused 0, differ 373
-  (`outcome/passed-to-failed` 372, `error/trap-integer_overflow` 1); after matched **172**,
-  refused 0, differ **367** (`outcome/passed-to-failed` 366, `error/trap-integer_overflow`
-  1); fixed 6, regressed 0; `test.expect` detail rows 270 -> 265.
+  watchdog), isolated against merged `origin/main` `8349c5f1` binaries:
+  before matched 175, refused 0, differ 364 (`outcome/passed-to-failed` 363,
+  `error/trap-integer_overflow` 1; `test.expect` detail rows 261); after matched **181**,
+  refused 0, differ **358** (`outcome/passed-to-failed` 357,
+  `error/trap-integer_overflow` 1; `test.expect` detail rows 256); fixed 6, regressed 0.
+  Against the brief's original `ec0c5d49` base the same 28-file set was 166 -> 172
+  matched (also fixed 6, regressed 0).
   Fixed ids: `core/tests/test-boot-clock.xsh::test_a_boot_reading_is_neither_a_stamp_nor_wall_time`,
   `tests/xsh/assertions.xsh::test_boolean_literals_names_and_statement_match_tails`,
   `tests/xsh/assertions.xsh::test_status_and_optional_statements_have_no_truthiness`,
   `tests/xsh/statement-value-contracts.xsh::annotated_value_result_statement_rejected`,
   `tests/xsh/stdlib/test_expect.xsh::test_expect_returns_the_output_of_a_matching_run`,
   `tests/xsh/stdlib/test_expect.xsh::test_expect_unpropagated_statement_is_an_ignored_result`.
-
-- Old main-0d1 `test.expect`-detail cohort (681 test ids, same 681 measured on base
-  `ec0c5d49` and final binaries): passing tests 6 -> 15, outputs containing
-  `test.expect: the script did not behave as expected` 672 -> 661, pass regressions 0.
-
 ## Deferred / gaps
 
 - Full complete strict sweep was not run; host load stayed ~50 and the targeted 28-file /
