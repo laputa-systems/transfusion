@@ -1261,6 +1261,201 @@ fn Checker.check_arg_type(mut c: Checker, mut p: Program, val: u32, pty: u32) {
     }
 }
 
+struct CopyScan {
+    copies: Vec<u32>,
+    reqs: Vec<u32>,
+}
+
+fn storage_req_expr_type(mut p: Program, node: u32, pbase: u32, nparams: u32) -> u32 {
+    if node == NONE { return NONE }
+    let k = p.ast_kind[node.to_u64()]
+    if k == NK_STR || k == NK_WORD || k == NK_FSTR { return p.ty_str() }
+    if k == NK_INT || k == NK_DURATION { return p.ty_int() }
+    if k == NK_UNARY {
+        let op = p.ast_a[node.to_u64()]
+        if op == SYM_MINUS.to_u32() { return p.ty_int() }
+        return NONE
+    }
+    if k == NK_BOOL { return p.ty_bool() }
+    if k == NK_PATH || k == NK_PATHFMT { return p.ty_path() }
+    if k == NK_IDENT {
+        let nid = p.ast_a[node.to_u64()]
+        let i: u32 = 0u32
+        while i < nparams {
+            if p.text(p.fn_param_name[(pbase + i).to_u64()]) == p.text(nid) {
+                let pt = p.fn_param_type[(pbase + i).to_u64()]
+                if ty_kind_is(p, pt, TY_ANY) || ty_kind_is(p, pt, TY_ERROR) { return NONE }
+                return pt
+            }
+            i = i + 1u32
+        }
+        return NONE
+    }
+    if k == NK_LIST {
+        let n = p.child_count(node)
+        let elem: u32 = NONE
+        let i: u32 = 0u32
+        while i < n {
+            let ch = p.child(node, i)
+            let et = storage_req_expr_type(mut p, ch, pbase, nparams)
+            if et == NONE { return NONE }
+            if elem == NONE { elem = et } else if !ty_eq(p, elem, et) { elem = p.ty_any() }
+            i = i + 1u32
+        }
+        let inner: u32 = if elem == NONE { p.ty_any() } else { elem }
+        return p.ty_list(inner)
+    }
+    if k == NK_RECORD {
+        let rec = p.add_record("Record", NONE)
+        let n = p.child_count(node)
+        let i: u32 = 0u32
+        while i < n {
+            let f = p.child(node, i)
+            if p.ast_kind[f.to_u64()] == NK_FIELDINIT && p.ast_b[f.to_u64()] != 1u32 {
+                let fc = p.child_count(f)
+                if fc >= 1u32 {
+                    let fname = p.ast_a[f.to_u64()]
+                    if fname != 0u32 {
+                        let val = p.child(f, if fc > 1u32 { 1u32 } else { 0u32 })
+                        let ft = storage_req_expr_type(mut p, val, pbase, nparams)
+                        if ft != NONE {
+                            let nm = p.text(fname).to_owned()
+                            p.add_record_field(rec, nm, ft)
+                        }
+                    }
+                }
+            }
+            i = i + 1u32
+        }
+        return p.ty_record(rec)
+    }
+    NONE
+}
+
+fn copied_storage_walk(mut p: Program, node: u32, pbase: u32, nparams: u32, pname: u32, mut sc: CopyScan) {
+    if node == NONE { return }
+    let k = p.ast_kind[node.to_u64()]
+    if k == NK_FN || k == NK_TEST { return }
+    if k == NK_LET && (p.ast_flags[node.to_u64()] & 1u8) != 0u8 {
+        let lname = p.ast_a[node.to_u64()]
+        let init = p.child(node, 0u32)
+        if lname != 0u32 && init != NONE && p.ast_kind[init.to_u64()] == NK_IDENT {
+            let iname = p.ast_a[init.to_u64()]
+            if p.text(iname) == p.text(pname) {
+                let found = false
+                let pi: u32 = 0u32
+                while pi < nparams {
+                    if p.text(p.fn_param_name[(pbase + pi).to_u64()]) == p.text(pname) {
+                        if ty_kind_is(p, p.fn_param_type[(pbase + pi).to_u64()], TY_ANY) { found = true }
+                        break
+                    }
+                    pi = pi + 1u32
+                }
+                if found { sc.copies.push(lname) }
+            }
+        }
+    }
+    if k == NK_ASSIGN && p.ast_a[node.to_u64()] == SYM_EQ.to_u32() {
+        let lhs = p.child(node, 0u32)
+        let rhs = p.child(node, 1u32)
+        if lhs != NONE && rhs != NONE && p.ast_kind[lhs.to_u64()] == NK_IDENT {
+            let lname = p.ast_a[lhs.to_u64()]
+            let matched = false
+            let ci: u64 = 0u64
+            while ci < sc.copies.len() {
+                if p.text(sc.copies[ci]) == p.text(lname) { matched = true }
+                ci = ci + 1u64
+            }
+            if matched {
+                let req = storage_req_expr_type(mut p, rhs, pbase, nparams)
+                if req != NONE { sc.reqs.push(req) }
+            }
+        }
+    }
+    let n = p.child_count(node)
+    let i: u32 = 0u32
+    while i < n {
+        let ch = p.child(node, i)
+        copied_storage_walk(mut p, ch, pbase, nparams, pname, mut sc)
+        i = i + 1u32
+    }
+}
+
+fn copied_storage_reqs(mut p: Program, f: u32, pindex: u32) -> Vec<u32> {
+    let out: Vec<u32> = Vec.new()
+    let nparams = p.fn_param_len[f.to_u64()]
+    if pindex >= nparams { return out }
+    let pbase = p.fn_param_start[f.to_u64()]
+    if !ty_kind_is(p, p.fn_param_type[(pbase + pindex).to_u64()], TY_ANY) { return out }
+    let body = p.fn_body[f.to_u64()]
+    if body == NONE { return out }
+    let pname = p.fn_param_name[(pbase + pindex).to_u64()]
+    let sc = CopyScan { copies: Vec.new(), reqs: Vec.new() }
+    copied_storage_walk(mut p, body, pbase, nparams, pname, mut sc)
+    sc.reqs
+}
+
+fn storage_record_fields_ok(p: Program, got_rec: u32, req_rec: u32) -> bool {
+    if got_rec == req_rec { return true }
+    let rstart = p.rec_field_start[req_rec.to_u64()]
+    let rlen = p.rec_field_len[req_rec.to_u64()]
+    let i: u32 = 0u32
+    while i < rlen {
+        let rname = p.rec_field_name[(rstart + i).to_u64()]
+        let rty = p.rec_field_type[(rstart + i).to_u64()]
+        let gidx = find_record_field(p, got_rec, rname)
+        if gidx == NONE { return false }
+        let gty = p.rec_field_type[(p.rec_field_start[got_rec.to_u64()] + gidx).to_u64()]
+        if !storage_req_ok(p, gty, rty) { return false }
+        i = i + 1u32
+    }
+    true
+}
+
+fn storage_req_ok(p: Program, got: u32, req: u32) -> bool {
+    if req == NONE { return true }
+    if ty_eq(p, got, req) { return true }
+    if ty_kind_is(p, got, TY_ERROR) || ty_kind_is(p, got, TY_ANY) { return true }
+    if ty_kind_is(p, req, TY_ERROR) || ty_kind_is(p, req, TY_ANY) { return true }
+    if ty_kind_is(p, got, TY_OPTION) {
+        let inner = p.ty_a[got.to_u64()]
+        if ty_kind_is(p, inner, TY_ANY) { return true }
+        return storage_req_ok(p, inner, req)
+    }
+    if ty_kind_is(p, req, TY_OPTION) {
+        let inner = p.ty_a[req.to_u64()]
+        return storage_req_ok(p, got, inner)
+    }
+    if ty_kind_is(p, req, TY_RECORD) && ty_kind_is(p, got, TY_RECORD) {
+        let rr = p.ty_a[req.to_u64()]
+        let rg = p.ty_a[got.to_u64()]
+        if p.rec_field_len[rr.to_u64()] == 0u32 { return true }
+        return storage_record_fields_ok(p, rg, rr)
+    }
+    false
+}
+
+fn Checker.check_arg_for_param(mut c: Checker, mut p: Program, val: u32, f: u32, pindex: u32, pty: u32) {
+    if !ty_kind_is(p, pty, TY_ANY) {
+        c.check_arg_type(mut p, val, pty)
+        return
+    }
+    let reqs = copied_storage_reqs(mut p, f, pindex)
+    if reqs.len() == 0u64 {
+        let _ = c.expr(mut p, val, NONE)
+        return
+    }
+    let at = c.expr(mut p, val, NONE)
+    let i: u64 = 0u64
+    while i < reqs.len() {
+        if !storage_req_ok(p, at, reqs[i]) {
+            c.type_mismatch(mut p, val, reqs[i], at)
+            return
+        }
+        i = i + 1u64
+    }
+}
+
 fn Checker.check_call_fn(mut c: Checker, mut p: Program, call: u32, f: u32) -> u32 {
     let want = p.fn_param_len[f.to_u64()]
     let min_want = p.fn_min_arity[f.to_u64()]
@@ -1307,7 +1502,7 @@ fn Checker.check_call_fn(mut c: Checker, mut p: Program, call: u32, f: u32) -> u
                             } else {
                                 bound[pindex.to_u64()] = 1u8
                                 let pty = p.fn_param_type[(pbase + pindex).to_u64()]
-                                c.check_arg_type(mut p, fval, pty)
+                                c.check_arg_for_param(mut p, fval, f, pindex, pty)
                             }
                         } else {
                             let _ = c.expr(mut p, fval, NONE)
@@ -1327,7 +1522,7 @@ fn Checker.check_call_fn(mut c: Checker, mut p: Program, call: u32, f: u32) -> u
             if variadic && pos_idx + 1u32 >= want {
                 let pty0 = p.fn_param_type[(pbase + want - 1u32).to_u64()]
                 let ety: u32 = if ty_kind_is(p, pty0, TY_LIST) { p.ty_a[pty0.to_u64()] } else { pty0 }
-                c.check_arg_type(mut p, val, ety)
+                c.check_arg_for_param(mut p, val, f, want - 1u32, ety)
             } else if pos_idx >= want {
                 extra_pos = extra_pos + 1u32
                 let _ = c.expr(mut p, val, NONE)
@@ -1337,7 +1532,7 @@ fn Checker.check_call_fn(mut c: Checker, mut p: Program, call: u32, f: u32) -> u
             } else {
                 bound[pos_idx.to_u64()] = 1u8
                 let pty = p.fn_param_type[(pbase + pos_idx).to_u64()]
-                c.check_arg_type(mut p, val, pty)
+                c.check_arg_for_param(mut p, val, f, pos_idx, pty)
             }
             if !(variadic && pos_idx + 1u32 >= want) { pos_idx = pos_idx + 1u32 }
         } else {
@@ -1366,7 +1561,7 @@ fn Checker.check_call_fn(mut c: Checker, mut p: Program, call: u32, f: u32) -> u
                 let ety: u32 = if variadic && pindex + 1u32 == want {
                     if ty_kind_is(p, pty, TY_LIST) { p.ty_a[pty.to_u64()] } else { pty }
                 } else { pty }
-                c.check_arg_type(mut p, val, ety)
+                c.check_arg_for_param(mut p, val, f, pindex, ety)
             }
         }
         i = i + 1u32
