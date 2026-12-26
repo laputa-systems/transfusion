@@ -16,6 +16,12 @@ exact same candidate artifacts, matched outcomes become protected; a protected
 outcome that stops matching fails the ratchet. This is a compatibility
 frontier measurement, not qualification.
 
+The failure judge (strict-v1) compares failure detail, not only the failure
+classification: reference `failed` outcomes carry `blocked_reason` and their
+normalized detail; host-blocked reference failures never match a candidate
+failure and are never protectable (reported as classification-only), and any
+other reference failure matches only when the normalized details are equal.
+
 Subcommands:
   run        run candidate xsht over the frozen native test receipts
   ratchet    confirm two agreeing complete runs and update the protected baseline
@@ -54,6 +60,7 @@ RUN_SCHEMA = "transfusion.compat.frontier-run/v1"
 BASELINE_SCHEMA = "transfusion.compat.frontier-baseline/v1"
 SUMMARY_SCHEMA = "transfusion.compat.frontier-summary/v1"
 SELFTEST_SCHEMA = "transfusion.compat.frontier-self-test/v1"
+JUDGE_VERSION = "strict-v1"
 
 TSV_COLUMNS = ("test_id", "root", "path", "reference_outcome", "candidate_outcome",
                "verdict", "first_cause", "detail")
@@ -67,6 +74,15 @@ SUMMARY_LINE = re.compile(r"^test result: ")
 TRAP_LINE = re.compile(r"^blood trap: (?P<reason>[a-z_]+) in (?P<frame>.*?)(?: at (?P<at>\S+))?$")
 # Refusals emitted before any test body runs cover the whole file.
 FILE_LEVEL_REFUSAL_PREFIXES = ("parse.", "check.", "lex.", "load.", "verify.")
+PATH_CHARS = r"[^\s'\"`,;:()]"
+XSH_TEMP_PATH_RE = re.compile(PATH_CHARS + r"*xsh-test-\d+-\d+-\d+-" + PATH_CHARS + r"*")
+PLACEHOLDER_NAMES = r"run|repo|lane-scratch|main-repo|source|work|home|host-tmp|case-root|wires"
+PLACEHOLDER_PATH_RE = re.compile(r"<(?:" + PLACEHOLDER_NAMES + r")>/" + PATH_CHARS + r"*")
+PLACEHOLDER_ROOT_RE = re.compile(r"<(?:" + PLACEHOLDER_NAMES + r")>")
+HOST_TMP_PATH_RE = re.compile(r"/(?:private/)?tmp/" + PATH_CHARS + r"*|/(?:private/)?var/folders/" + PATH_CHARS + r"*")
+PID_RE = re.compile(r"\bpid(?:[:=]\s*|\s+)\d+\b")
+TIMING_RE = re.compile(r"\bin \d+(?:\.\d+)?(?:ms|µs|us|ns|s)\b")
+WHITESPACE_RE = re.compile(r"\s+")
 
 
 def sha256_bytes(data):
@@ -89,6 +105,40 @@ def sanitize(text, limit=300):
     text = tr.normalize_host_paths_text(str(text)).replace("\t", " ").replace("\r", " ").replace("\n", " ")
     text = " ".join(text.split())
     return text[:limit]
+
+
+def normalize_failure_detail(text):
+    """Normalized failure detail for strict comparison.
+
+    Collapses host/worktree/temp paths and scratch temp directory names, PIDs
+    and timing suffixes to stable placeholders, collapses whitespace and
+    strips; assertion lines, messages and error text are retained.
+    """
+    text = tr.normalize_host_paths_text(str(text))
+    text = XSH_TEMP_PATH_RE.sub("<tmp>", text)
+    text = PLACEHOLDER_PATH_RE.sub("<tmp>", text)
+    text = PLACEHOLDER_ROOT_RE.sub("<tmp>", text)
+    text = HOST_TMP_PATH_RE.sub("<tmp>", text)
+    text = PID_RE.sub("pid <n>", text)
+    text = TIMING_RE.sub("in <time>", text)
+    return WHITESPACE_RE.sub(" ", text).strip()
+
+
+def reference_failure_detail(entry):
+    """Normalized detail from a failed reference outcome's `reason` JSON."""
+    reason = entry.get("reason")
+    if not isinstance(reason, str) or not reason:
+        return ""
+    try:
+        parsed = json.loads(reason)
+    except ValueError:
+        return ""
+    if not isinstance(parsed, dict):
+        return ""
+    detail = parsed.get("detail")
+    if not isinstance(detail, str):
+        return ""
+    return normalize_failure_detail(detail)
 
 
 def read_jsonl(path):
@@ -142,7 +192,14 @@ def load_reference(reference_dir, roots=(), files=()):
                     "outcome": outcome,
                     "reason_kind": entry.get("reason_kind"),
                     "disposition": entry.get("disposition", outcome),
+                    "blocked_reason": entry.get("blocked_reason"),
+                    "detail": "",
+                    "host_blocked": False,
                 }
+                if outcome == "failed":
+                    ref["detail"] = reference_failure_detail(entry)
+                    ref["host_blocked"] = (bool(ref["blocked_reason"])
+                                           or ref["disposition"] == "host-blocked")
                 by_id[test_id] = ref
                 by_file.setdefault(case_path, []).append(test_id)
     if not by_id:
@@ -249,6 +306,14 @@ def judge(reference, observed):
     ref_reason = reference["reason_kind"]
     cand_outcome = observed["outcome"]
     cand_reason = observed["reason_kind"]
+    if ref_outcome == "failed" and cand_outcome == "failed":
+        if reference.get("host_blocked"):
+            return "differ", "host-blocked/failed"
+        ref_detail = reference.get("detail") or ""
+        cand_detail = normalize_failure_detail(observed.get("detail") or "")
+        if cand_reason != ref_reason or not ref_detail or cand_detail != ref_detail:
+            return "differ", "failure-class-only"
+        return "match", "match"
     if cand_outcome == ref_outcome and cand_reason == ref_reason:
         return "match", "match"
     if cand_outcome == "refused":
@@ -260,6 +325,41 @@ def judge(reference, observed):
     if cand_outcome == ref_outcome:
         return "differ", "reason/%s-to-%s" % (ref_reason or "none", cand_reason or "none")
     return "differ", "outcome/%s-to-%s" % (ref_outcome, cand_outcome)
+
+
+def judge_row(reference, row):
+    """Re-judge a stored frontier.tsv row against its reference record."""
+    observed = {
+        "outcome": row["candidate_outcome"],
+        "reason_kind": reference["reason_kind"],
+        "detail": row.get("detail", ""),
+    }
+    return judge(reference, observed)
+
+
+def classification_only_entries(reference, rows):
+    """Failed classification-only rows (host-blocked or detail mismatch)."""
+    entries = []
+    for row in rows:
+        if row["candidate_outcome"] != "failed":
+            continue
+        ref = reference["by_id"].get(row["test_id"])
+        if ref is None or ref["outcome"] != "failed":
+            continue
+        verdict, _ = judge_row(ref, row)
+        if verdict == "match":
+            continue
+        entries.append({
+            "test_id": row["test_id"],
+            "reference_outcome": ref["outcome"],
+            "reference_reason_kind": ref["reason_kind"],
+            "reference_blocked_reason": ref["blocked_reason"],
+            "reference_detail_normalized": ref["detail"],
+            "candidate_outcome": row["candidate_outcome"],
+            "why": "host-blocked" if ref["host_blocked"] else "failure-class-only",
+        })
+    entries.sort(key=lambda item: item["test_id"])
+    return entries
 
 
 def row_for(reference, test_id, observed, problems):
@@ -451,6 +551,7 @@ def run_detail(args):
     tsv_path.write_text(data, encoding="utf-8")
     report = {
         "schema": RUN_SCHEMA,
+        "judge": JUDGE_VERSION,
         "candidate": candidates,
         "reference": {
             "inputs": reference["inputs"],
@@ -585,10 +686,12 @@ def cmd_ratchet(args):
         print(json.dumps({"ratchet": "refused", "problems": problems}, indent=2, sort_keys=True))
         return 1
     # Build the matched map from the rows, checking it against the recorded digest.
+    reference = load_reference(args.reference_dir)
     matched_maps = []
+    rows_by_run = []
     for path, run in zip(run_paths, runs):
         rows = read_rows(path.parent / run["rows"]["frontier_tsv"])
-        reference = load_reference(args.reference_dir)
+        rows_by_run.append(rows)
         match_map = {}
         for row in rows:
             if row["verdict"] != "match":
@@ -597,12 +700,21 @@ def cmd_ratchet(args):
             if ref is None:
                 problems.append("row test id not in reference: %s" % row["test_id"])
                 continue
+            if row["reference_outcome"] != ref["outcome"]:
+                problems.append("row reference outcome differs from reference: %s" % row["test_id"])
+            verdict, cause = judge_row(ref, row)
+            if verdict != "match":
+                problems.append("%s: non-strict match row %s (%s)" % (path.name, row["test_id"], cause))
             match_map[row["test_id"]] = {"outcome": ref["outcome"], "reason_kind": ref["reason_kind"]}
         if sha256_bytes(canonical_bytes(sorted(match_map.items()))) != run["matched_sha256"]:
             problems.append("%s: matched map digest does not match rows" % path.name)
         matched_maps.append(match_map)
     if matched_maps[0] != matched_maps[1]:
         problems.append("runs disagree on matched outcomes")
+    classification_lists = [classification_only_entries(reference, rows) for rows in rows_by_run]
+    if classification_lists[0] != classification_lists[1]:
+        problems.append("runs disagree on classification-only failures")
+    classification_only = classification_lists[0]
     new_map = matched_maps[0]
     baseline_path = Path(args.out_dir) / "baseline.json"
     old_map = {}
@@ -625,9 +737,15 @@ def cmd_ratchet(args):
         return 1
     out_dir = Path(args.out_dir).resolve()
     out_dir.mkdir(parents=True, exist_ok=True)
-    protected = [{"test_id": test_id, "outcome": new_map[test_id]["outcome"],
-                  "reason_kind": new_map[test_id]["reason_kind"]}
-                 for test_id in sorted(new_map)]
+    protected = []
+    for test_id in sorted(new_map):
+        item = {"test_id": test_id, "outcome": new_map[test_id]["outcome"],
+                "reason_kind": new_map[test_id]["reason_kind"]}
+        ref = reference["by_id"].get(test_id)
+        if item["outcome"] == "failed" and ref is not None:
+            item["reference_detail_normalized"] = ref["detail"]
+            item["reference_blocked_reason"] = ref["blocked_reason"]
+        protected.append(item)
     protection = Counter(item["outcome"] for item in protected)
     passing = "".join(item["test_id"] + "\n" for item in protected)
     (out_dir / "passing.txt").write_text(passing, encoding="utf-8")
@@ -640,6 +758,9 @@ def cmd_ratchet(args):
     frontier_sha = sha256_bytes(rows_bytes)
     baseline = {
         "schema": BASELINE_SCHEMA,
+        "judge": JUDGE_VERSION,
+        "strict": True,
+        "classification_only": classification_only,
         "scope": "native-test-body:all",
         "reference": {
             "inputs": runs[0]["reference"]["inputs"],
@@ -668,6 +789,12 @@ def cmd_ratchet(args):
     (out_dir / "baseline.json").write_text(json.dumps(baseline, indent=2, sort_keys=True) + "\n", encoding="utf-8")
     summary = {
         "schema": SUMMARY_SCHEMA,
+        "judge": JUDGE_VERSION,
+        "strict": True,
+        "classification_only": {
+            "count": len(classification_only),
+            "by_why": dict(sorted(Counter(item["why"] for item in classification_only).items())),
+        },
         "scope": "native-test-body:all; macOS arm64; compatibility frontier, not qualification",
         "reference": baseline["reference"],
         "candidate": baseline["candidate"],
@@ -699,7 +826,8 @@ def cmd_ratchet(args):
     }
     (out_dir / "summary.json").write_text(json.dumps(summary, indent=2, sort_keys=True) + "\n", encoding="utf-8")
     print(json.dumps({
-        "ratchet": "updated", "protected": len(protected), "added": added,
+        "ratchet": "updated", "judge": JUDGE_VERSION, "protected": len(protected), "added": added,
+        "classification_only": summary["classification_only"],
         "matched_by_outcome": summary["counts"]["matched_by_outcome"],
         "first_cause": summary["first_cause"], "out": str(out_dir),
     }, indent=2, sort_keys=True))
@@ -803,31 +931,59 @@ def cmd_verify(args):
     return 0 if not problems else 1
 
 
-def _write_wrapper(path, mapping):
-    path.write_text(
-        "#!/usr/bin/env python3\n"
-        "import json, sys\n"
-        "TABLE = json.loads(%r)\n"
-        "args = sys.argv[1:]\n"
-        "tid = args[args.index('--exact-id') + 1] if '--exact-id' in args else ''\n"
-        "outcome = TABLE.get(tid, 'refused')\n"
-        "if outcome == 'passed':\n"
-        "    sys.stdout.write(tid + ' ... ok\\n')\n"
-        "    sys.stdout.write('test result: ok. 1 passed; 0 failed; 0 skipped\\n')\n"
-        "    sys.exit(0)\n"
-        "if outcome == 'failed':\n"
-        "    sys.stdout.write(tid + ' ... FAILED\\n')\n"
-        "    sys.stdout.write('test result: FAILED. 0 passed; 1 failed; 0 skipped\\n')\n"
-        "    sys.stderr.write('  assertion failed\\n')\n"
-        "    sys.exit(1)\n"
-        "if outcome == 'skipped':\n"
-        "    sys.stdout.write(tid + ' ... skipped\\n')\n"
-        "    sys.stdout.write('test result: ok. 0 passed; 0 failed; 1 skipped\\n')\n"
-        "    sys.exit(0)\n"
-        "sys.stderr.write('err[parse.unexpected-token]: expected expression\\n  fixture:1:1\\n  ^\\n')\n"
-        "sys.exit(2)\n" % json.dumps(mapping, sort_keys=True),
-        encoding="utf-8",
-    )
+def _sh_quote(text):
+    return "'" + str(text).replace("'", "'\\''") + "'"
+
+
+def _write_wrapper(path, mapping, details=None):
+    details = details or {}
+    lines = [
+        "#!/bin/sh",
+        "tid=''",
+        "prev=''",
+        'for arg in "$@"; do',
+        '  if [ "$prev" = "--exact-id" ]; then tid="$arg"; break; fi',
+        '  prev="$arg"',
+        "done",
+        'case "$tid" in',
+    ]
+    for test_id in sorted(mapping):
+        outcome = mapping[test_id]
+        lines.append("  %s)" % _sh_quote(test_id))
+        if outcome == "passed":
+            lines.extend([
+                '    printf \'%s ... ok\\n\' "$tid"',
+                "    printf 'test result: ok. 1 passed; 0 failed; 0 skipped\\n'",
+                "    exit 0",
+            ])
+        elif outcome == "failed":
+            detail = details.get(test_id, "assertion failed")
+            lines.extend([
+                '    printf \'%s ... FAILED\\n\' "$tid"',
+                "    printf 'test result: FAILED. 0 passed; 1 failed; 0 skipped\\n'",
+                "    printf '  %%s\\n' %s >&2" % _sh_quote(detail),
+                "    exit 1",
+            ])
+        elif outcome == "skipped":
+            lines.extend([
+                '    printf \'%s ... skipped\\n\' "$tid"',
+                "    printf 'test result: ok. 0 passed; 0 failed; 1 skipped\\n'",
+                "    exit 0",
+            ])
+        else:
+            lines.extend([
+                "    printf 'err[parse.unexpected-token]: expected expression\\n  fixture:1:1\\n  ^\\n' >&2",
+                "    exit 2",
+            ])
+        lines.append("    ;;")
+    lines.extend([
+        "  *)",
+        "    printf 'err[parse.unexpected-token]: expected expression\\n  fixture:1:1\\n  ^\\n' >&2",
+        "    exit 2",
+        "    ;;",
+        "esac",
+    ])
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
     path.chmod(0o755)
 
 
@@ -857,7 +1013,8 @@ def cmd_self_test(args):
             "path": "tests/s/a.xsh", "root": "tests/s", "denominator": "native-test-body",
             "outcomes": [
                 {"test_id": "tests/s/a.xsh::t_pass", "outcome": "passed"},
-                {"test_id": "tests/s/a.xsh::t_fail", "outcome": "failed", "reason_kind": "test_failure"},
+                {"test_id": "tests/s/a.xsh::t_fail", "outcome": "failed", "reason_kind": "test_failure",
+                 "reason": json.dumps({"kind": "test_failure", "detail": "assertion failed"})},
                 {"test_id": "tests/s/a.xsh::t_skip", "outcome": "skipped", "reason_kind": "test_skip"},
             ],
         }
@@ -965,6 +1122,213 @@ def cmd_self_test(args):
                        "ok": capped.memory_capped and not capped.timed_out and hog.poll() is not None
                              and not any("left processes" in p for p in cap_problems),
                        "detail": cap_problems})
+        strict_source = scratch / "strict-source"
+        (strict_source / "tests" / "s").mkdir(parents=True)
+        (strict_source / "tests" / "s" / "c.xsh").write_text(
+            "test t_gmatch {}\ntest t_gdiff {}\ntest t_hb {}\n", encoding="utf-8")
+        strict_ref = scratch / "strict-reference"
+        strict_ref.mkdir()
+        c_record = {
+            "schema": "transfusion.compat.native-file-receipt/v1",
+            "record_kind": "test-file", "case_id": "native/tests/s/c.xsh",
+            "path": "tests/s/c.xsh", "root": "tests/s", "denominator": "native-test-body",
+            "outcomes": [
+                {"test_id": "tests/s/c.xsh::t_gmatch", "outcome": "failed",
+                 "reason_kind": "test_failure",
+                 "reason": json.dumps({"kind": "test_failure",
+                                       "detail": "AssertionError.Failed: assertion failed: x == 1\nleft: 0\nright: 1"})},
+                {"test_id": "tests/s/c.xsh::t_gdiff", "outcome": "failed",
+                 "reason_kind": "test_failure",
+                 "reason": json.dumps({"kind": "test_failure",
+                                       "detail": "AssertionError.Failed: assertion failed: expected zero"})},
+                {"test_id": "tests/s/c.xsh::t_hb", "outcome": "failed",
+                 "reason_kind": "test_failure", "blocked_reason": "sandbox-denied",
+                 "reason": json.dumps({"kind": "test_failure",
+                                       "detail": "AssertionError.Failed: assertion failed: x == 1\nleft: 0\nright: 1"})},
+            ],
+        }
+        (strict_ref / "tests__s.jsonl").write_text(
+            json.dumps(c_record, sort_keys=True) + "\n", encoding="utf-8")
+        strict_rows = load_reference(strict_ref)["by_id"]
+        gmatch_ref = strict_rows["tests/s/c.xsh::t_gmatch"]
+        hb_ref = strict_rows["tests/s/c.xsh::t_hb"]
+        same_detail = "AssertionError.Failed: assertion failed: x == 1 left: 0 right: 1"
+        hb_obs = {"outcome": "failed", "reason_kind": "test_failure", "detail": same_detail}
+        checks.append({
+            "name": "judge/host-blocked-never-matches",
+            "ok": hb_ref["host_blocked"] and hb_ref["blocked_reason"] == "sandbox-denied"
+                  and judge(hb_ref, hb_obs) == ("differ", "host-blocked/failed"),
+            "detail": judge(hb_ref, hb_obs),
+        })
+        disp_ref = scratch / "disp-reference"
+        disp_ref.mkdir()
+        disp_record = {
+            "schema": "transfusion.compat.native-file-receipt/v1",
+            "record_kind": "test-file", "case_id": "native/tests/s/d.xsh",
+            "path": "tests/s/d.xsh", "root": "tests/s", "denominator": "native-test-body",
+            "outcomes": [{"test_id": "tests/s/d.xsh::t_disp", "outcome": "failed",
+                          "reason_kind": "test_failure", "disposition": "host-blocked",
+                          "reason": json.dumps({"kind": "test_failure", "detail": "same detail"})}],
+        }
+        (disp_ref / "tests__s.jsonl").write_text(
+            json.dumps(disp_record, sort_keys=True) + "\n", encoding="utf-8")
+        disp = load_reference(disp_ref)["by_id"]["tests/s/d.xsh::t_disp"]
+        disp_obs = {"outcome": "failed", "reason_kind": "test_failure", "detail": "same detail"}
+        checks.append({
+            "name": "judge/host-blocked-disposition-never-matches",
+            "ok": disp["host_blocked"] and judge(disp, disp_obs) == ("differ", "host-blocked/failed"),
+            "detail": judge(disp, disp_obs),
+        })
+        checks.append({
+            "name": "judge/matching-normalized-detail-matches",
+            "ok": gmatch_ref["detail"] == same_detail and not gmatch_ref["host_blocked"]
+                  and judge(gmatch_ref, hb_obs) == ("match", "match"),
+            "detail": gmatch_ref["detail"],
+        })
+        diff_obs = {"outcome": "failed", "reason_kind": "test_failure",
+                    "detail": "AssertionError.Failed: assertion failed: unrelated lowering trap"}
+        checks.append({
+            "name": "judge/differing-detail-failure-class-only",
+            "ok": judge(gmatch_ref, diff_obs) == ("differ", "failure-class-only"),
+            "detail": judge(gmatch_ref, diff_obs),
+        })
+        missing_ref = scratch / "missing-reference"
+        missing_ref.mkdir()
+        missing_record = {
+            "schema": "transfusion.compat.native-file-receipt/v1",
+            "record_kind": "test-file", "case_id": "native/tests/s/m.xsh",
+            "path": "tests/s/m.xsh", "root": "tests/s", "denominator": "native-test-body",
+            "outcomes": [{"test_id": "tests/s/m.xsh::t_missing", "outcome": "failed",
+                          "reason_kind": "test_failure"}],
+        }
+        (missing_ref / "tests__s.jsonl").write_text(
+            json.dumps(missing_record, sort_keys=True) + "\n", encoding="utf-8")
+        missing = load_reference(missing_ref)["by_id"]["tests/s/m.xsh::t_missing"]
+        missing_obs = {"outcome": "failed", "reason_kind": "test_failure", "detail": ""}
+        checks.append({
+            "name": "judge/missing-reference-detail-fails-closed",
+            "ok": missing["detail"] == "" and judge(missing, missing_obs) == ("differ", "failure-class-only"),
+            "detail": judge(missing, missing_obs),
+        })
+        norm_ref = normalize_failure_detail(
+            "AssertionError.Failed: assertion failed: open <run>/tmp/xsh-test-111-222-3337-t/probe: Operation not permitted\nleft: 1")
+        norm_cand = normalize_failure_detail(
+            "AssertionError.Failed: assertion failed: open <repo>/.work/frontier/frontier-run-abc/work/tmp/xsh-test-999-888-777-t/probe: Operation not permitted  left: 1")
+        checks.append({
+            "name": "normalize/paths-pids-whitespace",
+            "ok": norm_ref == norm_cand
+                  and norm_ref == "AssertionError.Failed: assertion failed: open <tmp>: Operation not permitted left: 1",
+            "detail": norm_ref,
+        })
+        checks.append({
+            "name": "normalize/retains-message-difference",
+            "ok": normalize_failure_detail("assertion failed: x == 1")
+                  != normalize_failure_detail("assertion failed: x == 2"),
+            "detail": "",
+        })
+        strict_mapping = {
+            "tests/s/c.xsh::t_gmatch": "failed",
+            "tests/s/c.xsh::t_gdiff": "failed",
+            "tests/s/c.xsh::t_hb": "failed",
+        }
+        strict_details = {
+            "tests/s/c.xsh::t_gmatch": same_detail,
+            "tests/s/c.xsh::t_gdiff": "AssertionError.Failed: assertion failed: unrelated lowering trap",
+            "tests/s/c.xsh::t_hb": same_detail,
+        }
+        strict_candidate = scratch / "strict-candidate"
+        _write_wrapper(strict_candidate, strict_mapping, strict_details)
+        srun1 = scratch / "strict-run1"
+        srun2 = scratch / "strict-run2"
+        src1 = _self_run(strict_source, strict_ref, strict_candidate, srun1)
+        src2 = _self_run(strict_source, strict_ref, strict_candidate, srun2)
+        sr1 = json.loads((srun1 / "run.json").read_text())
+        sr2 = json.loads((srun2 / "run.json").read_text())
+        checks.append({
+            "name": "run/strict-failure-judge",
+            "ok": src1 == 0 and src2 == 0
+                  and sr1.get("judge") == JUDGE_VERSION
+                  and sr1["counts"]["matched"] == 1
+                  and sr1["counts"]["differ"] == 2
+                  and sr1["counts"]["matched_by_outcome"]["failed"] == 1
+                  and sr1["first_cause"].get("failure-class-only") == 1
+                  and sr1["first_cause"].get("host-blocked/failed") == 1
+                  and sr1["matched_sha256"] == sr2["matched_sha256"],
+            "detail": sr1["first_cause"],
+        })
+        strict_out = scratch / "strict-baseline"
+        strict_ratchet_ok = _ratchet(
+            scratch, [srun1 / "run.json", srun2 / "run.json"], strict_out, strict_ref) == 0
+        strict_baseline = json.loads((strict_out / "baseline.json").read_text())
+        classification = strict_baseline.get("classification_only", [])
+        checks.append({
+            "name": "ratchet/strict-protects-only-matching-detail",
+            "ok": strict_ratchet_ok
+                  and strict_baseline.get("judge") == JUDGE_VERSION
+                  and strict_baseline.get("strict") is True
+                  and [item["test_id"] for item in strict_baseline["protected"]]
+                  == ["tests/s/c.xsh::t_gmatch"]
+                  and sorted((item["test_id"], item["why"]) for item in classification)
+                  == [("tests/s/c.xsh::t_gdiff", "failure-class-only"),
+                      ("tests/s/c.xsh::t_hb", "host-blocked")],
+            "detail": {"protected": len(strict_baseline["protected"]),
+                       "classification_only": len(classification)},
+        })
+        checks.append({
+            "name": "verify/strict-baseline-consistent",
+            "ok": _verify(strict_ref, strict_out) == 0,
+            "detail": "",
+        })
+
+        def _claim_all_matches(src_run, dst_run):
+            dst_run.mkdir(parents=True)
+            run_data = json.loads((src_run / "run.json").read_text())
+            lines = (src_run / "frontier.tsv").read_text(encoding="utf-8").splitlines()
+            columns = lines[0].split("\t")
+            out_lines = [lines[0]]
+            for line in lines[1:]:
+                row = dict(zip(columns, line.split("\t")))
+                if row["candidate_outcome"] == "failed":
+                    row["verdict"] = "match"
+                    row["first_cause"] = "match"
+                out_lines.append("\t".join(row[column] for column in columns))
+            data = ("\n".join(out_lines) + "\n").encode("utf-8")
+            (dst_run / "frontier.tsv").write_bytes(data)
+            run_data["rows"] = {"frontier_tsv": "frontier.tsv",
+                                "sha256": sha256_bytes(data), "bytes": len(data)}
+            matched = {}
+            for line in out_lines[1:]:
+                row = dict(zip(columns, line.split("\t")))
+                if row["verdict"] == "match":
+                    ref = strict_rows[row["test_id"]]
+                    matched[row["test_id"]] = {"outcome": ref["outcome"],
+                                               "reason_kind": ref["reason_kind"]}
+            run_data["matched_sha256"] = sha256_bytes(canonical_bytes(sorted(matched.items())))
+            run_data["counts"] = {
+                "reference": len(out_lines) - 1,
+                "matched": len(matched),
+                "unmatched": len(out_lines) - 1 - len(matched),
+                "refused": 0,
+                "differ": 0,
+                "matched_by_outcome": {"cancelled": 0, "failed": len(matched),
+                                       "not_executed": 0, "passed": 0,
+                                       "skipped": 0, "timed_out": 0},
+            }
+            (dst_run / "run.json").write_text(
+                json.dumps(run_data, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+
+        old1 = scratch / "old-judge-run1"
+        old2 = scratch / "old-judge-run2"
+        _claim_all_matches(srun1, old1)
+        _claim_all_matches(srun2, old2)
+        refused_out = scratch / "old-judge-baseline"
+        refused_ratchet = _ratchet(scratch, [old1 / "run.json", old2 / "run.json"],
+                                   refused_out, strict_ref)
+        checks.append({
+            "name": "ratchet/refuses-non-strict-matches",
+            "ok": refused_ratchet == 1 and not (refused_out / "baseline.json").exists(),
+            "detail": "exit %d" % refused_ratchet,
+        })
         passed = all(check["ok"] for check in checks)
     finally:
         shutil.rmtree(scratch, ignore_errors=True)

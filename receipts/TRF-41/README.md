@@ -1,82 +1,272 @@
-# TRF-41 — repeated-build reconfirmation of the dev-store isolation fix
+# TRF-41: R10 refresh-plan / refresh-verify automation (Blood v0.0.22 state)
 
-Ticket: TRF-41 (P1). Fix landed in `c349798` ("copy sealed std-store before dev
-builds"). This receipt revalidates that fix with repeated warm builds on macOS
-arm64 and closes the ticket.
+Scope: **macOS arm64 (`aarch64-apple-darwin`) only**. No Linux/musl/ELF qualification;
+the Linux seed assets in `locks/blood.json` remain deferred and unacquired. Everything
+below ran offline with `git version 2.54.0 (Apple Git-157)` and Python 3.9.6 on the
+macOS 27.3 arm64 host (`Darwin 27.3.0`, Apple clang 21.0.0). No source pin, semantic pin,
+lock, provenance file, pristine snapshot, bootstrap script behavior, frontier baseline,
+`TODO.md` or `docs/roadmap.md` was changed.
 
-## What was reconfirmed
+Lane: `lane/refresh-plan`, worktree `<WT>`, merged `origin/main` `93e50957` (frontier
+ratchet to 610 protected) into the lane at merge commit `5dc8c67e`. The prior TRF-41
+dev-store repeated-build reconfirmation receipt (a different, closed ticket that reused
+this ticket number) is preserved at [`devbuild-reconfirmation.md`](devbuild-reconfirmation.md);
+its `runs/`, `controls.log` and `trf41-*.sh` scripts remain in place and still resolve
+`ROOT=receipts/TRF-41`'s `../..`.
 
-Chief of Staff asked for the 15-second warm-build result to be reconfirmed with
-repeated builds before TRF-41 is closed. All runs below use the committed fix on
-main and the single sealed shared dev-store entry:
+## What changed
 
-    identity c580e06dc39b6550c04071477f3f0db493c24fd50b55a7bf7194e15fa868c770
+| File | Change |
+| --- | --- |
+| `scripts/refresh.py` | New offline, stdlib-only `plan` / `verify` / `selftest`: pure-Python Git tree-hash verification, full Git diff inventory, drift classes, input digests, bootstrap closure inputs, rollback pointer, recomputed current-tree dev-build identity, sealed dev-store entry verification (current tree, promotion and rollback entries), TRF-33 promotion gate consistency checks against the preserved 486 baseline, current 610 baseline + ratchet receipt checks, and negative controls. |
+| `build.xsh` | Task wiring only: `refresh-plan` → `python3 scripts/refresh.py plan`, `refresh-verify` → `python3 scripts/refresh.py verify` (effects `.Write`, summaries updated). No other step or task changed. |
+| `docs/blood-corpus.md` | Brief R10 refresh-plan/refresh-verify automation paragraph; existing R10 text kept. |
+| `docs/toolchain.md` | Refresh tasks listed as implemented (pointing at `scripts/refresh.py` and these receipts); stale v0.0.19 dev-store digest sentence updated to the v0.0.22 constants and shared-store entries. |
+| `receipts/TRF-41/` | This receipt, sanitized v0.0.22 plan/verify samples, selftest, `controls.sh` + `control-mutations.py`, negative controls, task logs, `dev-populate.log`, warm-HIT and dev-store-check logs; prior README renamed `devbuild-reconfirmation.md`. |
 
-Environment for every run:
+## Refresh after scripts/frontier.py changed (PR #50)
 
-    XDG_CACHE_HOME=<WT>/.work/cache HOME=<WT>/.work/home TMPDIR=<WT>/.work/tmp BLOOD_COLOR=never
+`scripts/frontier.py` is one of the 35 working-tree inputs; PR #50 (strict failure
+judge, 2026-12-26T00:32Z) changed it, so the sample plan/verify receipts were
+regenerated on main at `--recorded-utc 2026-12-26T00:36:00Z` with the same flags
+(plan sha256 `ac862e81d77798f474d613a6f875e62bf6b0ad9a5a1b6f4e86649476c5e35ddf`; `verify` 17/17 pass, receipt
+[`verify-v0.0.22.json`](verify-v0.0.22.json) sha256
+`2ad1421a6fed579571ab6a6eb12b83efdd796a0a9c45ba04889540ab1b5b80b9`). The previous
+samples remain in git history.
 
-## Repeated warm builds
+## Inputs
 
-Five consecutive `sh scripts/bootstrap-chain.sh dev-apps-build` invocations, each
-followed by `sh scripts/bootstrap-chain.sh dev-store-check` and a writability scan
-of the sealed entry and of the per-worktree std-store pack copies. Raw logs are in
-[`runs/`](runs/); the table is [`runs/summary.tsv`](runs/summary.tsv).
+| Input | Value |
+| --- | --- |
+| Base | `origin/main` `93e50957` (merged with lane at `5dc8c67e`) |
+| Promoted pin | `anomalyco/blood@8b39d92952b9cbf980d6fa9e0684d8e3df0d76fe`, tree `e433279a5724ed89b2e9dec4590b3aa63919412c` (7441 files) |
+| Seed | `v0.0.22`, `blood-0.0.22-macos-arm64.tar.gz`, 128252662 B, sha256 `c25990eff1787df0a1be04a66173f5f46c32d0c9c90766ec3b28a70d6f17d5c4` |
+| Current tree dev-build identity (sealed) | `5e9418e7aad93f581ccfa2e62e9f1ac3c62b936e1dc39af84679fa0d7eeedb1c` (wired `build.xsh` sha256 `92fea2d2…`, `scripts/bootstrap-chain.sh` `6532ce0d…`) |
+| Promotion dev-store entry (preserved) | identity `6b2ddd248b46432b8963289ab38ba552fe9b0e332ca375b7b29b043523e1a7b5`; stage4 45679059 B sha256 `c3ee21e9…`; sealed std-store manifest `345972e6…`, `sysroot.k2` 9295 B `76653b87…` |
+| Rollback entry (preserved) | identity `c580e06dc39b6550c04071477f3f0db493c24fd50b55a7bf7194e15fa868c770` (v0.0.19); stage4 41742035 B `fc7812ca…`; std-store manifest `f644ab0b…`; seed `blood-0.0.19-macos-arm64.tar.gz` 121604720 B sha256 `7cbb55da…` |
+| Working-tree input digest | 35 files (`locks/`, `provenance/`, `scripts/`, `bootstrap/`, `build.xsh`), `9c79d5f32377d44f117e9c0a1bf844e1ae434578e166e21608ec2566e0c73693` (refreshed 2026-12-26T00:36Z after PR #50 changed `scripts/frontier.py`; original sample digest `2d8adc8c…`) |
+| Bootstrap closure | 6 packages (`std`, `compiler`, `pkg/{binfmt,core,diff,verify}`), 2984 files, digest `ddbc23fddfa7934b2c87725b0547558350e6ee2fb0144792426f086be9ad3823` |
+| Current tree baseline | `apps/bxsh/compat/frontier/baseline.json` sha256 `8fcc21adecd0f15918acc19c800a6e2008d8fdb8f6bfb6c836314b84ffc365e1`; 610 protected (579 passed + 31 failed); `frontier.tsv.gz` sha256 `8577ef47…` |
+| Preserved promotion baseline | `receipts/frontier/baseline-protected-486.json` sha256 `cd3f245b375dff69c5e4d4b2718576d29a4cd82015fd2ea5bf87d3ea6b24dfd0`; 486 protected (469 passed + 17 failed) |
 
-| run | rc | elapsed s | xsh sha256 | xsht sha256 | entry verify | writable sealed files | writable std-copy packs | HIT | std-copy | post-build-verify |
-|---|---|---|---|---|---|---|---|---|---|---|
-| 1 | 0 | 27 | 9eac94fb…31de | 8fbf4a75…f96e | OK | 0 | 0 | yes | yes | yes |
-| 2 | 0 | 23 | 9eac94fb…31de | 8fbf4a75…f96e | OK | 0 | 0 | yes | yes | yes |
-| 3 | 0 | 17 | 9eac94fb…31de | 8fbf4a75…f96e | OK | 0 | 0 | yes | yes | yes |
-| 4 | 0 | 17 | 9eac94fb…31de | 8fbf4a75…f96e | OK | 0 | 0 | yes | yes | yes |
-| 5 | 0 | 20 | 9eac94fb…31de | 8fbf4a75…f96e | OK | 0 | 0 | yes | yes | yes |
+## Dev-store re-seal for the wired `build.xsh`
 
-- Full digests are in `runs/summary.tsv`: `xsh` is
-  `9eac94fbcdc142d810e1fa30167bacb184410570d85be2e22a1453992bfe31de` and `xsht` is
-  `8fbf4a7560568bb7d3101de6af82ba07d2d143b9c44425eb87c6070a7f5f96e1`, byte-identical to
-  the canonical T06 chain output on every run.
-- Every run took the verified store HIT, copied the sealed std-store into the
-  per-worktree `dev-std-store` before building, and re-verified the sealed shared
-  store after the build (`post-build-verify OK`). The sealed entry stayed
-  read-only and unmodified (0 writable files), and Blood's compiler cache did not
-  modify the per-worktree copies either (0 writable `.pack` files).
-- Timings are wall clock of `dev-apps-build` (integer seconds) including both app
-  builds, with campaign lanes active on the shared host. Versus the recorded
-  965 s cold chain they are 36–57× faster, and the previously reported 15 s warm
-  build is consistent.
-
-## Tamper and negative controls
-
-Seven controls on a disposable copy of the sealed entry
-([`controls.log`](controls.log), script
-[`trf41-controls.sh`](trf41-controls.sh)), each run through
-`dev-store-check` with `TRANSFUSION_DEV_STORE` pointing at the copy:
-
-| control | expected | observed |
-|---|---|---|
-| 1 pristine copy | accept | rc=0 OK |
-| 2 `chmod u+w` on `intern.pack` | reject (store entry is writable) | rc=1 REJECT |
-| 3 read-only mode restored | accept | rc=0 OK |
-| 4 content tamper (append one byte) | reject (std-store manifest sha256 mismatch) | rc=1 REJECT |
-| 5 content restored | accept | rc=0 OK |
-| 6 symlinked entry directory | reject (entry directory is missing or a symlink) | rc=1 REJECT |
-| 7 restored entry | accept | rc=0 OK |
-
-The real shared entry and the per-worktree `dev-std-store` were never modified by
-the controls.
-
-## Reproduce
+The task-wiring change to `build.xsh` changes the dev-build identity from `6b2ddd24…`
+to `5e9418e7aad93f581ccfa2e62e9f1ac3c62b936e1dc39af84679fa0d7eeedb1c`. No exemption: the
+new entry was sealed with the documented full-chain fallback for the current tree
+(rendered here as the `dev-populate` path via `dev-apps-build`; `scripts/bootstrap-chain.sh`
+itself has no standalone `dev-populate` case):
 
 ```sh
-sh receipts/TRF-41/trf41-repeated-warm-builds.sh   # 5 warm builds + dev-store-check
-sh receipts/TRF-41/trf41-controls.sh               # 7 tamper controls
+export XDG_CACHE_HOME=<COMMON>/.work/cache TRANSFUSION_CACHE=<COMMON>/.work/cache \
+       HOME=<WT>/.work/home TMPDIR=<WT>/.work/tmp BLOOD_COLOR=never
+sh scripts/bootstrap-chain.sh dev-apps-build   # store miss -> full chain -> verify -> seal -> build
+sh scripts/bootstrap-chain.sh dev-store-check
+sh scripts/bootstrap-chain.sh dev-apps-build   # warm verified HIT on the new entry
 ```
 
-Both scripts rewrite `runs/summary.tsv` / `controls.log` in place; paths in
-logged output are sanitized to `<WT>` and `<HOME>`.
+- Seal run: rc=0. Chain steps: seed-extract 6 s, closure-ws 8 s, load 11 s, stage1-build
+  303 s, stage1-check 314 s, stage1-std-store 90 s, stage2-gate 419 s, stage2-check 69 s,
+  stage2-check-fresh 66 s, stage3-build 52 s, stage3-std-store 26 s, stage4-build 46 s,
+  reproduce 4 s; **full chain finished in 1414 s**, artifacts verified against the pinned
+  v0.0.22 expected digests and **sealed in 8 s**; `dev-apps-build` total elapsed
+  **1485 s** (24m45s) under heavy campaign host load; `post-build-verify OK` on entry
+  `5e9418e7…`. Excerpt: [`dev-populate.log`](dev-populate.log).
+- Sealed entry manifest: identity `5e9418e7…`, stage3/stage4 45679059 B
+  `0436d962…`/`c3ee21e9…`, std-store manifest `345972e6…`, `sysroot.k2` 9295 B
+  `76653b87…`; mode `dr-xr-xr-x` entry/std-store dir, `-r-xr-xr-x` stage4, `-r--r--r--`
+  manifest; identity record `identities/5e9418e7….tsv` sha256 `5e9418e7…`.
+- `dev-store-check`: rc=0 `OK identity=5e9418e7… entry=<CACHE>/entries/5e9418e7…`
+  ([`dev-store-check-wired.log`](dev-store-check-wired.log),
+  [`dev-store-check-wired.out`](dev-store-check-wired.out)).
+- Warm `dev-apps-build`: rc=0 **verified store HIT** `5e9418e7…` in 39 s under load,
+  `post-build-verify OK`; built `out/xsh` 1233280 B sha256
+  `bec7121f299646f9f7b4312efea891d1e82b481eb311ea3cd529408b3210ec8b` and `out/xsht`
+  1481505 B sha256 `ad3abfa0989ee3a62fdca1b47d58880cf37471ea7fbfa4cdcf6fa3f88e421a86`
+  (same binaries as the pre-merge build and as `receipts/frontier/run-13`/`run-14`
+  candidate; `build.xsh` does not alter app outputs). Logs:
+  [`dev-apps-build-hit.log`](dev-apps-build-hit.log),
+  [`dev-apps-build-hit.out`](dev-apps-build-hit.out).
+- Old entries `6b2ddd24…` (promotion) and `c580e06d…` (rollback) remain sealed and
+  untouched; no store lock was removed.
 
-## Outcome
+## Commands and results
 
-The shared-store isolation fix holds across repeated builds: warm build HIT with
-identical output digests, no write into the sealed shared store, and every tamper
-control rejected. TRF-41 is closed.
+### Sample v0.0.22 plan and verify on the merged tree
+
+```sh
+python3 scripts/refresh.py plan \
+  --out receipts/TRF-41/plan-v0.0.22.json \
+  --inventory-out receipts/TRF-41/plan-v0.0.22-inventory.tsv \
+  --preserved-tag v0.0.19 \
+  --preserved-commit 06a10fe07f89afd88bc2e7619cfab16b74f80ce7 \
+  --preserved-identity c580e06dc39b6550c04071477f3f0db493c24fd50b55a7bf7194e15fa868c770 \
+  --preserved-seed-name blood-0.0.19-macos-arm64.tar.gz \
+  --preserved-seed-size 121604720 \
+  --preserved-seed-sha256 7cbb55dae59d7224e2d1fb1c6a204a4d360105c258f7a8a0e463637ced922128 \
+  --recorded-utc 2026-12-25T23:10:33Z
+python3 scripts/refresh.py verify --plan receipts/TRF-41/plan-v0.0.22.json \
+  --out receipts/TRF-41/verify-v0.0.22.json --recorded-utc 2026-12-25T23:10:33Z
+```
+
+- `refresh-plan`: rc=0, `kind: noop` (candidate commit/tree/tag/seed metadata equal the
+  promoted lock pin), diff 0 changed paths, all drift classes 0, notices unchanged.
+  Plan [`plan-v0.0.22.json`](plan-v0.0.22.json) sha256
+  `a754727dcb09f7fff52a2cc165bbded3ba0224be7128111e131e862c4be54999`;
+  inventory [`plan-v0.0.22-inventory.tsv`](plan-v0.0.22-inventory.tsv) sha256
+  `e32ed26157e5a80e2b955ad2d888adef50cbfa71f844cd3df9b7075fe8c9b32a` (25 bytes, header
+  only, 0 entries). Records the current tree identity `5e9418e7…`, rollback pointer
+  (current v0.0.22 promotion identity `6b2ddd24…` plus preserved v0.0.19 `c580e06d…`),
+  five oracle receipts, TRF-33 promotion frontier evidence against the preserved 486
+  baseline (`matched_sha256`
+  `9d10d1251b76cc6380084729d229206bd52b40ea0508fcd678f25eb420e7896d`, protected 486/486,
+  baseline sha256 `cd3f245b…`), current baseline evidence (`apps/bxsh/compat/frontier/baseline.json`
+  sha256 `8fcc21adecd0f15918acc19c800a6e2008d8fdb8f6bfb6c836314b84ffc365e1`, 610
+  protected 579 passed + 31 failed, `frontier.tsv.gz` sha256 `8577ef47…`), ratchet
+  receipts `receipts/frontier/run-13`/`run-14` agreeing on counts and `matched_sha256`
+  `cac505b8006cf92dff8460d43471378b7484891e24ba425be9ead70fc32ae877`, matched
+  `confirmed_by` run/rows digests, preserved 486 baseline sha256 `cd3f245b…`, protected
+  subset 8/8, bootstrap/dev-store/app logs, check and bxsh test receipts. Log:
+  [`logs/sample-plan.log`](logs/sample-plan.log).
+- Ratchet note: `run-13`/`run-14` `run.json` agree on `counts` (matched 610, refused
+  11394, differ 5825), `matched_sha256`, protected outcomes (486/486 preserved,
+  `regressed: []`), candidate binaries and per-root totals; their `first_cause`
+  dictionaries differ by one test (`error/memory-limit` 11 vs 12,
+  `outcome/passed-to-failed` 5688 vs 5687), so `refresh-verify` requires agreement on
+  counts/matched digest/protected/per-root totals and records each run's own
+  `first_cause` and `by_root` digests; it does not require first-cause equality across
+  runs. The committed 610 baseline itself is verified against its `confirmed_by` run.json
+  and rows digests and its committed `frontier.tsv.gz` digests; per-run TSV rows for
+  run-13/14 are not committed (README note in `receipts/frontier/README.md`).
+- `refresh-verify`: rc=0 `PASS`, **17/17 checks**, receipt
+  [`verify-v0.0.22.json`](verify-v0.0.22.json) sha256
+  `8a3456eec0510521dc3519d838c2eedf7f56d3e19e1273d7bec18848545a47cc`; checks include
+  `dev-store/current-tree` (identity recomputed from the working tree
+  `5e9418e7…`, entry and identity record sealed and verified), `dev-store/entry`
+  (promotion `6b2ddd24…` sealed), `rollback/current` and `rollback/preserved`
+  (`c580e06d…` + v0.0.19 seed archive), `gates/receipts` (oracles + promotion 486
+  frontier + current 610 baseline + ratchet receipts re-derived from disk and compared),
+  input digests, upstream tree, provenance, bootstrap closure, inventory and notices.
+  Log: [`logs/sample-verify.log`](logs/sample-verify.log).
+- `python3 scripts/refresh.py selftest --out receipts/TRF-41/selftest.json`: rc=0,
+  **31/31 checks pass** ([`selftest.json`](selftest.json) sha256 `16c0587a…`). Fixture
+  candidate plans (synthetic local Git repo and extracted source tree: 13 changed paths,
+  6 added, 5 modified, 1 removed, 1 renamed; per-class drift counts; notices change;
+  closure drift) agree between Git and source modes and are byte-deterministic; same-pin
+  metadata mismatch, missing local source, seed-manifest mismatch, tampered source tree
+  and candidate-plan verify all fail closed; fixture dev-store entries accept pristine
+  and reject writable, tampered stage4, extra file, tampered std-store, symlink, missing
+  identity record, tampered identity record and missing entry; real-root tampered plan
+  input/gate/frontier/current-baseline/current-tree-identity/promotion-identity and
+  missing-rollback controls all exit 1.
+
+### Buildlib tasks
+
+```sh
+export XDG_CACHE_HOME=<COMMON>/.work/cache TRANSFUSION_CACHE=<COMMON>/.work/cache \
+       HOME=<WT>/.work/home TMPDIR=<WT>/.work/tmp BLOOD_COLOR=never
+sh bootstrap/buildlib-tasks build.xsh tasks --json
+sh bootstrap/buildlib-tasks build.xsh plan refresh-plan --json
+sh bootstrap/buildlib-tasks build.xsh run refresh-plan
+sh bootstrap/buildlib-tasks build.xsh run refresh-verify
+TRANSFUSION_REFRESH_PLAN=.work/tmp/refresh-neg/plan-tampered-input.json \
+  TRANSFUSION_REFRESH_VERIFY_OUT=.work/tmp/refresh-neg/task-tampered-verify.json \
+  sh bootstrap/buildlib-tasks build.xsh run refresh-verify
+TRANSFUSION_REFRESH_PLAN=.work/tmp/refresh-neg-missing.json \
+  sh bootstrap/buildlib-tasks build.xsh run refresh-verify
+```
+
+- `tasks --json` lists both refresh tasks with effect `write`; `plan refresh-plan --json`
+  selects `argv: ["python3","scripts/refresh.py","plan"]`.
+- `run refresh-plan`: rc=0, no-op plan written to `.work/refresh/plan.json` with the
+  current tree identity `5e9418e7…` and current 610 baseline; default task invocation has
+  no `--preserved-*` flags, so the sample receipt above is the one that records the
+  v0.0.19 rollback seed (`logs/task-refresh-plan.log`).
+- `run refresh-verify`: rc=0 `PASS`, 17/17 checks, `.work/refresh/verify.json` sha256
+  `b39fd750bd0dabf54103fea1738a428bee6f44d5b48c50244fa47f2e06df4e28`
+  ([`logs/task-refresh-verify.log`](logs/task-refresh-verify.log)).
+- Tampered plan through the task: rc=1, `inputs/working-tree` mismatch
+  ([`logs/task-refresh-verify-tampered.log`](logs/task-refresh-verify-tampered.log));
+  missing plan: rc=1, `plan receipt is missing or a symlink`
+  ([`logs/task-refresh-verify-missing.log`](logs/task-refresh-verify-missing.log)).
+
+### Negative controls (end to end)
+
+`sh receipts/TRF-41/controls.sh` rc=0: **10/10 controls exit 1**; sanitized verify
+receipts and logs are in [`negative/`](negative/) and
+[`negative/controls.log`](negative/controls.log). `controls.sh` is POSIX `sh`
+(`shellcheck --shell=sh --enable=check-extra-masked-returns` clean) and calls
+`control-mutations.py` for disposable JSON/source mutations, so it carries no inline
+interpreter code.
+
+| Control | Mutation | Observed failure |
+| --- | --- | --- |
+| `tampered-plan-input` | `plan.inputs.digest` zeroed | `inputs/working-tree` digest mismatch |
+| `tampered-plan-gate` | oracle receipt sha256 zeroed in plan | `gates/receipts` record differs (oracles) |
+| `tampered-plan-frontier` | promotion frontier `expected_matched_sha256` zeroed | `gates/receipts` record differs (frontier) |
+| `tampered-plan-current-baseline` | current 610 ratchet `expected_matched_sha256` zeroed | `gates/receipts` record differs (current_baseline) |
+| `tampered-plan-current-tree` | `dev_store.current_tree_identity` zeroed | `dev-store/current-tree` identity mismatch |
+| `tampered-plan-identity` | promotion identity zeroed | identity-record/entry/gates/rollback failures |
+| `missing-rollback-entry` | preserved v0.0.19 identity zeroed | `rollback/preserved` entry missing |
+| `missing-store-entry` | `--dev-store <empty dir>` | `dev-store/current-tree`, `dev-store/entry` and `rollback/preserved` missing |
+| `tampered-tree-locks` | clone copy with `locks/blood.json` newline appended | `inputs/working-tree` mismatch |
+| `tampered-tree-gate` | clone copy with oracle receipt case verdict/pass mutated | `gates/receipts` failure |
+
+The selftest above adds the independent fixture controls (source/Git candidate
+differences, no-source fail closed, store tamper/writable/symlink/identity-record and
+candidate-plan rejection).
+
+## Gates
+
+| Gate | Status | Evidence |
+| --- | --- | --- |
+| Plan on merged promoted v0.0.22 state is a clean no-op | PASS | `plan-v0.0.22.json`, `logs/sample-plan.log`, `logs/task-refresh-plan.log` |
+| Verify passes on current merged state (610 baseline + 486 promotion evidence + three sealed entries) | PASS 17/17 | `verify-v0.0.22.json`, `logs/sample-verify.log`, `logs/task-refresh-verify.log` |
+| Verify fails closed on tampered copy | PASS 10/10 rc=1 | `negative/*`, `logs/task-refresh-verify-tampered.log`, `selftest.json` |
+| New identity `5e9418e7…` sealed with full chain, old entries preserved | PASS | `dev-populate.log` (rc=0, sealed), `dev-store-check-wired.*`, entry manifest |
+| Warm `dev-apps-build` verified store HIT on new identity, same binaries | PASS | `dev-apps-build-hit.log` rc=0 HIT, `post-build-verify OK`, `xsh`/`xsht` digests |
+| Build.xsh task wiring tested through Buildlib | PASS | `tasks --json`, `run refresh-plan`, `run refresh-verify` |
+
+## Limits, deferrals and gaps
+
+- macOS arm64 only. Linux x86-64/arm64 musl seeds stay deferred and unacquired.
+- `refresh-verify` is offline and requires the shared dev store (entries `5e9418e7…`,
+  `6b2ddd24…` and `c580e06d…`) and the shared seed cache; a missing store/entry/archive
+  fails closed. It never reaches the network.
+- `refresh-plan` candidate mode requires a local `--candidate-git` clone containing the
+  current pin and candidate commits, or an extracted `--candidate-source` tree whose Git
+  tree hash matches the supplied tree; a missing local source fails closed. The capped
+  GitHub API file list is refused, and no network fetch or tarball extraction is built in.
+- Pre-promotion candidate plans are planning receipts; `refresh-verify` rejects
+  `kind: candidate`. Post-promotion verification needs a no-op plan regenerated on the
+  promoted tree with `--identity-record` and `--preserved-*` flags for the rollback entry.
+  Automating that hand-off (and a Blood metadata observation receipt producer) is not
+  done here; the `transfusion.refresh.observation/v1` input is accepted but no producer
+  exists yet.
+- Drift classes are path-based review signals, not semantic ABI/ownership/effect analysis;
+  semantic review remains reviewer work.
+- TRF-33 promotion receipts (`receipts/TRF-33/frontier-final2/`) remain the historical
+  486-baseline evidence; the current 610-protected baseline is validated through
+  `receipts/frontier/run-13`/`run-14` and `baseline-protected-486.json`. The current
+  baseline's `frontier.tsv.gz` is committed, while run-13/14 per-run TSV rows are not
+  (only their `run.json` digests/rows digests, recorded in `confirmed_by`). Pre-merge
+  486 gate receipts' `protected.baseline` field names `apps/bxsh/compat/frontier/baseline.json`
+  (the path used when those runs executed); verify accepts that historical path only for
+  the promotion runs while hashing the preserved 486 baseline copy `cd3f245b…`.
+- `run-13`/`run-14` first-cause dicts differ by one memory-limit/passed-to-failed test
+  (documented above); counts, matched-outcome digest, protected set and per-root totals
+  agree and are enforced.
+- `scripts/bootstrap-chain.sh` has no standalone `dev-populate` case; the documented
+  full-chain + seal entry point is `dev-apps-build` on a store miss (the internal
+  `dev_populate` function is reached that way). `scripts/bootstrap-chain.sh` itself was
+  not modified.
+- `TODO.md`/`docs/roadmap.md` were not edited per brief; no PR opened.
+- The old TRF-41 receipt README was renamed to `devbuild-reconfirmation.md` (files kept
+  in place); no content of that prior receipt was changed.
+- Standards gate (`standards select --base daf342f6`): applied atomic receipt writes,
+  explicit symlink/non-writable policies, macOS arm64 host guard, signal-death interrupt
+  handling, POSIX `sh` with no inline interpreter code in `controls.sh` (`shellcheck`
+  clean). Not adopted in this narrow lane: repository-wide Python annotations/ty/ruff
+  (tools absent, Python 3.9 floor), full `design-cli` help examples/version/footer and
+  enum-typed JSON wire keys, matching existing `scripts/{frontier,oracle,corpus}.py`
+  conventions; no formatters or CI changes were run.
