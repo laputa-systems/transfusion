@@ -7,7 +7,104 @@ modified. Pins, locks, provenance, scripts, libraries, compatibility baselines
 and other lanes' files were not modified. Paths are sanitized: `<WT>` is the
 lane worktree, `<MAIN>` the main checkout, `<CACHE>` the shared cache.
 
-## Inputs
+## Merged-tree update (`origin/main` `f0ff3609`, merge `99ccb729`)
+
+The lane was merged with `origin/main` `f0ff3609` (PR #53 repomod-runtime) in
+merge commit `99ccb729`. Conflict resolution kept both sides:
+
+- `checker.blood` `std_module_has_runtime`: main's `codec`/`toml`/`set` plus the
+  lane's `system`/`shlex` and main's `json`.
+- `checker.blood` Path methods: main's `Result[Bool, Error]` for
+  `exists/executable/is_dir/is_file/is_symlink`, `relative_to/strip_prefix`,
+  `ext/ext_or`, and `glob`, with `method_args_plain` argument walking added to
+  `ext/ext_or` (and kept on `remove`/`write_atomic`/`chmod`/`symlink`/
+  `metadata`/`stat`/`du`).
+- `evaluator.blood` nested `test.run_script` runner: kept the lane's stdin/env
+  overlay setup and added main's `cli_has_entries`/`x12a_cli_prevalidate`
+  dispatch; removed the now-dead duplicate `json.encode` branch so the lane's
+  `json.encode/encode_lines/get/read/write` implementation is the only one
+  (main's `codec.encode` still uses `x12a_json_encode`).
+- `lower.blood`, `ir.blood`, `x12a_std.blood` auto-merged; main's new lowering
+  and runtime helpers are preserved.
+- Main's test adjustments (`ownership_tests`, `fail_closed_tests`,
+  `frontier_methods_tests`, new `repomod_runtime_tests`) are kept alongside
+  `frontier_lower_b_tests`.
+
+Merged-tree identities and gates:
+
+| Input | Value |
+| --- | --- |
+| Merged main | `f0ff3609fc8b867b24331cc6cbd5ee80b9a19299` (PR #53; `origin/main` later moved to `a8074258`, not merged here) |
+| Merge commit | `99ccb729` (branch commits `e8a5d32d`, `99ccb729`, receipt update) |
+| Compiler | Blood v0.0.22 dev-store identity `5e9418e7aad93f581ccfa2e62e9f1ac3c62b936e1dc39af84679fa0d7eeedb1c` (`HIT`) |
+| Merged `xsh` | `1,846,544 B`, SHA-256 `c844303c53f3fff39647ac0cb4164a77b92a162294e7d74e159cd2cd428f54fc` |
+| Merged `xsht` | `2,111,201 B`, SHA-256 `48f825d062ed95b971a7949c04adb5c73304c4176af15a4056cd62303490863c` |
+
+Merged-tree gates (same commands as below):
+
+- Build: `dev-store HIT 5e9418e7...`, wrapper `rc=0`, both `bxsh.main` and
+  `bxsht.main` `ok:true` with 0 diagnostics.
+- `stage4 --json check` (fresh DB `db-lower-b-check`): `ok: true`, 0
+  diagnostics.
+- `stage4 --json test bxsh` uncached (fresh DB `db-lower-b-test`,
+  `BLOOD_NO_VERDICT_CACHE=1 BLOOD_OBJ_CACHE=0`): picked 106, executed 106,
+  cached 0, passed 106, failed 0, skipped 0, refused 0 (99 main + 7
+  `frontier_lower_b_*`).
+- S1 oracle: `pass: true`, problems `[]`, verdicts `{"match": 7}` (earlier
+  attempts hit the known transient oracle `ProcessLookupError` setup error).
+- x12a oracle: `pass: true`, problems `[]`, verdicts `{"match": 2}`.
+- argv oracle (`x10cli-argv-selection.tsv`, `receipts/TRF-39/argv-reference-set.json`):
+  `pass: true`, problems `[]`, verdicts `{"match": 12}` (earlier attempt hit
+  one transient `invalid-reference` setup error).
+- Protected scoped strict-340 sweep (`--baseline
+  apps/bxsh/compat/frontier/baseline.json`, 100 protected files, 1,024 tests,
+  `--jobs 4`): protected count 340, matched 340, `regressed: []`,
+  `problems: []` (350 matched total).
+- Full strict sweep without `--baseline` into `.work/frontier/lower-b-full2`
+  (`--jobs 8 --timeout 10 --memory-mb 512`): complete full scope 1,235 files /
+  17,829 tests, `problems: []`; matched **573** (all passed), refused 14,879,
+  differ 2,377; all 340 baseline protected ids appear as `match` (missing 0,
+  notmatch 0).
+
+Merged first-cause distribution (non-matching rows):
+
+| first cause | merged | lower-b alone | baseline |
+| --- | ---: | ---: | ---: |
+| `refused/check.type-mismatch` | 10,146 | 7,824 | 7,833 |
+| `refused/lower.unsupported` | 1,900 | 4,591 | 5,498 |
+| `outcome/passed-to-failed` | 2,355 | 2,414 | 1,686 |
+| `refused/check.display-conversion` | 2,299 | 2,130 | 2,140 |
+| `matched` | 573 | 500 | 340 |
+| `refused/check.slice-type` | 209 | 27 | 27 |
+| `refused/check.unresolved-call` | 145 | 145 | 145 |
+| `refused/check.unresolved-name` | 92 | 77 | 77 |
+| `refused/check.unknown-type` | 46 | 46 | 46 |
+| `refused/check.unknown-method` | 19 | 0 | 0 |
+| `outcome/skipped-to-failed` | 18 | 37 | 2 |
+| `refused/check.named-arg` | 14 | 14 | 14 |
+| `refused/check.unknown-field` | 9 | 9 | 9 |
+| `error/memory-limit` | 3 | 5 | 3 |
+| `signaled/signal-11` | 1 | 1 | 0 |
+
+Merged per-family before → after (committed baseline → merged sweep):
+
+| detail | baseline | lower-b alone | merged |
+| --- | ---: | ---: | ---: |
+| `standard module call is not lowered` | 1,326 | 2,877 | 645 |
+| `test.expect option is not lowered` | 794 | 0 | 0 |
+| `test.run_script option is not lowered` | 166 | 0 | 0 |
+| `test.run_script positional option is not lowered` | 139 | 0 | 0 |
+| `call target is not resolved by the checker` | 58 | 0 | 0 |
+| all `refused/lower.unsupported` | 5,498 | 4,591 | 1,900 |
+| strict matched total | 340 | 500 | 573 |
+
+The remaining 645 `standard module call is not lowered` rows (45 files) are
+mostly `unix.*` (289 call sites), `cli.*` (232), `linux.*` (141), `mime.*`,
+`ini.*`, `yaml.*`, `toml.*`, `codec.*`, `csv.*`, `module.load`, `user.*`,
+`system.*`, `compression.*`, `dns.*`, `crypto.*`, `net.*`, `elf.*`, `archive.*`,
+`applet.*`, all still failing closed.
+
+## Earlier lane-only inputs (`origin/main` `5d8e47a6`)
 
 | Input | Value |
 | --- | --- |
@@ -168,12 +265,17 @@ none are protected ids.
   paths) leaves `b"\xff\x00a"` as nine literal bytes, which blocks
   `tests/xsh/stdlib/test.xsh::test_run_script_captures_status_env_args_and_bytes`
   even though nested capture now records `io.write_stdout_bytes`.
-- Standard modules still failing closed at lowering when not implemented:
-  `unix.*`, `cli.*`, `linux.*`, `module.load`, `mime.*`, `yaml.*`, `toml.*`,
-  `ini.*`, `user.*`, `compression.*`, `crypto.*`, `dns.*`, `elf.*`, `net.*`,
-  `archive.*`, `csv.*`, `diff.*`, `hash.*`, `applet.*`, `patch.*`, `shlex`
-  coverage is limited to `quote`/`join`/`split`. Within new runtime modules,
-  unimplemented members still return `EVAL_UNSUPPORTED`: `system.parse_long_double`,
+- Standard modules still failing closed at lowering when not implemented
+  (645 rows / 45 files on the merged tree): mostly `unix.*`, `cli.*`,
+  `linux.*`, `module.load`, `mime.*`, `ini.*`, `yaml.*`, `toml.*`, `codec.*`,
+  `csv.*`, `user.*`, `system.*`, `compression.*`, `dns.*`, `crypto.*`, `net.*`,
+  `elf.*`, `archive.*`, `applet.*`, `patch.*`, `hash.*`, `diff.*`.
+  Main's merged work covers `codec`/`toml`/`set`/`fs.children`/IO stdin and
+  main's pipelines/cli dispatch. The lane's `shlex` covers
+  `quote`/`join`/`split`; `system` covers `uname`/`hostname`/`memory`/
+  `os_release`/`execution_units`/`long_double_precision`; `json` covers
+  `encode`/`encode_lines`/`get`/`read`/`write`. Unimplemented members still
+  return `EVAL_UNSUPPORTED`: `system.parse_long_double`,
   `system.format_long_double`, `system.locale_numeric_info`,
   `system.locale_time_info`, `system.test_host`, and JSON
   `remove`/`set`/`write_lines`/`declared_keys`; `json.encode` ignores
@@ -183,3 +285,7 @@ none are protected ids.
   `EVAL_UNSUPPORTED`; `test.mock`/`test.calls`/`test.timeout` remain
   unimplemented.
 - `process.argv_words` remains unsupported at runtime.
+- One non-protected `signaled/signal-11` (stack overflow in
+  `tests/xsh/defer-blocks.xsh`) remains; `refused/check.unknown-method` 19 and
+  `refused/check.slice-type` 209 come from main's newer checker surface, not
+  this lane.
