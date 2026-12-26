@@ -110,17 +110,16 @@ run_xsht_expect_ok() {
 }
 
 # Unsupported constructs: xsh must exit 4 with lower.unsupported and no output.
-printf '%s\n' 'proc f() { defer { print "x" } }' 'f()' > "$work/tests/unsupported_defer.xsh"
+printf '%s\n' 'proc f() { errdefer { print "x" } }' 'f()' > "$work/tests/unsupported_defer.xsh"
 printf '%s\n' 'let x = 1.5' > "$work/tests/unsupported_float.xsh"
 printf '%s\n' 'let y = [1, 2] |> collect()' > "$work/tests/unsupported_pipe.xsh"
-printf '%s\n' 'let x = "1" as Int' > "$work/tests/unsupported_cast.xsh"
 printf '%s\n' 'proc f() { with x = 1 { print "x" } }' 'f()' > "$work/tests/unsupported_with.xsh"
 printf '%s\n' 'let x = .foo' > "$work/tests/unsupported_placeholder.xsh"
 printf '%s\n' 'proc g() {}' 'proc f() { spawn g() }' 'f()' > "$work/tests/unsupported_spawn.xsh"
 printf '%s\n' 'proc f() { let x = try { 1 } }' 'f()' > "$work/tests/unsupported_try.xsh"
 printf '%s\n' 'proc g() -> Int { 1 }' 'proc f() { let x = wait g() }' 'f()' > "$work/tests/unsupported_wait.xsh"
 
-for kind in defer float pipe cast with placeholder spawn try wait; do
+for kind in defer float pipe with placeholder spawn try wait; do
     rc=0
     "$XSH" "$work/tests/unsupported_$kind.xsh" >"$work/out" 2>"$work/err" || rc=$?
     out=$(cat "$work/out")
@@ -169,21 +168,21 @@ printf '%s\n' 'proc helper(x: Int) { assert x == 1 }' 'test helper_assert_fails 
 printf '%s\n' 'proc helper(x: Int) { assert x == 1 }' 'test helper_assert_ok {' '  helper(1)' '}' > "$work/tests/helper_assert_ok.xsh"
 printf '%s\n' 'test expect_bare_mismatch { |ctx|' '  test.expect(ctx, "assert true\n", status: 0)' '  test.expect(ctx, "assert true\n", status: 1)' '}' > "$work/tests/expect_bare_mismatch.xsh"
 printf '%s\n' 'test run_xsh_ok { |ctx|' '  let out = test.run_xsh(ctx, "print \"hi\"\n")?' '  assert out.stdout == "hi\n"' '}' > "$work/tests/run_xsh_ok.xsh"
-printf '%s\n' 'test run_xsh_optioned { |ctx|' '  let out = test.run_xsh(ctx, "print \"hi\"\n", args: [])?' '  assert out.stdout == "hi\n"' '}' > "$work/tests/run_xsh_optioned.xsh"
+printf '%s\n' 'test run_xsh_optioned { |ctx|' '  let out = test.run_xsh(ctx, "print \"hi\"\n", env: {})?' '  assert out.stdout == "hi\n"' '}' > "$work/tests/run_xsh_optioned.xsh"
 run_xsht_expect_fail helper-assert-fails "tests/helper_assert_fails.xsh::helper_assert_fails" "assertion failed"
 run_xsht_expect_ok helper-assert-ok "tests/helper_assert_ok.xsh::helper_assert_ok"
 run_xsht_expect_fail expect-bare-mismatch "tests/expect_bare_mismatch.xsh::expect_bare_mismatch" "test.expect: the script did not behave as expected"
 run_xsht_expect_ok run-xsh-option-free "tests/run_xsh_ok.xsh::run_xsh_ok"
 
 # A test module containing an unsupported construct must fail to prepare, not pass.
-printf '%s\n' 'test unsupported_defer_test {' '  defer { print "x" }' '}' > "$work/tests/test_unsupported.xsh"
+printf '%s\n' 'test unsupported_defer_test {' '  with x = 1 { print "x" }' '}' > "$work/tests/test_unsupported.xsh"
 rc=0
 (cd "$work" && "$XSHT" test --exact-id "tests/test_unsupported.xsh::unsupported_defer_test" >"$work/out" 2>"$work/err") || rc=$?
 out=$(cat "$work/out")
 err=$(cat "$work/err")
 if [ "$rc" != 2 ]; then
     bad "xsht-unsupported-module" "exit $rc, want 2 (stdout: $out stderr: $err)"
-elif ! contains "$err" "err[lower.unsupported]: unsupported construct NK_DEFER"; then
+elif ! contains "$err" "err[lower.unsupported]: unsupported construct NK_WITH"; then
     bad "xsht-unsupported-module" "missing lower.unsupported diagnostic: $err"
 elif contains "$out" " ... ok"; then
     bad "xsht-unsupported-module" "stdout reported ok: $out"

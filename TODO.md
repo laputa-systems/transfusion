@@ -148,16 +148,6 @@ Transfusion campaign backlog (macOS arm64 pass, 2026-12-22). Tickets mirror docs
 - **Effort:** L
 - **Blocked by:** TRF-24, TRF-19
 
-### TRF-41 · P2 · R10 refresh planner automation: refresh-plan/refresh-verify scripts and candidate cadence
-
-- **Area:** Campaign R10
-- **Where:** scripts/, build.xsh, docs/blood-corpus.md
-- **Problem:** The v0.0.22 refresh and promotion (receipts/TRF-33/promotion/) ran through manual, receipted steps; there are no refresh-plan/refresh-verify scripts that record the full Git diff inventory, drift classes, locks and changed-test inventory, or a durable candidate cadence beyond corpus discovery.
-- **Recommendation:** Implement the refresh-plan/refresh-verify procedure described in docs/blood-corpus.md on top of the proven TRF-33 manual steps, keeping the promotion gates and rollback proof unchanged.
-- **Fix with:** architect
-- **Effort:** M
-
-
 ### TRF-34 · P3 · R11 XSH drift review and separately qualified target update
 
 - **Area:** Campaign R11
