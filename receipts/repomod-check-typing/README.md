@@ -4,13 +4,64 @@
 
 - Host and target: macOS arm64 (`Darwin arm64`, macOS 27.3) only. Linux, musl
   and ELF are unrun and unqualified.
-- Lane `lane/repomod-check-typing`, base `origin/main`
-  `a8074258` (`fix(bxsh): align mismatch and display typing with XSH`).
+- Lane `lane/repomod-check-typing`, based on `origin/main` `a8074258`
+  (`fix(bxsh): align mismatch and display typing with XSH`) and merged with
+  `origin/main` `92ffa2c5` at `924b01c3`.
 - Implements the check-stage flow/type slice: `try`/`spawn`/`wait` typing,
   `Result[Bool, Error]` condition contexts, `T -> Option[T]` coercion, Option
   narrowing, and proc-typed callback calls. No roadmap/TODO/pin edits; no PR.
 - Production XSH is unchanged. The pinned Rust XSH reference under
   `<MAIN>/.work/ref` is used only for probes.
+
+## Merge with `origin/main` `92ffa2c5` (`924b01c3`)
+
+`origin/main` `92ffa2c5` (PR #57, frontier-lower-b) advanced after the lane
+commit `232d1a4a`. It was merged into `lane/repomod-check-typing` at
+`924b01c3f6f7485e515f84bd9316464850a326ba` (parents `232d1a4a`,
+`92ffa2c5`). The merge was textually conflict-free; both sides were kept:
+
+- `apps/bxsh/src/checker.blood`: main's #57 additions (`CK_CALL_TEST_RUN_XSH`,
+  `shlex` module result, `system`/`shlex` runtime, `json.get` 3-arg `Any`,
+  `method_args_plain` on Path/fs methods, record-field callable calls tagged
+  `CK_CALL_FNVAL`) sit beside the lane's flow typing (`try`/`spawn`/`wait`,
+  Option coercion/narrowing, `is`/`null` patterns, if-let patterns,
+  proc-alias return recovery, `Map.set` coercion/inference, diverging-block
+  early-return narrowing, `null`-branch joins, effect-bound local `TY_FN`).
+- `apps/bxsh/src/lower.blood`: main's #57 lower-b changes plus the lane's
+  `CK_CALL_FNVAL` operand-order hunk (no hunk overlap; both preserved).
+- Main's #57 evaluator/ir changes, `frontier_lower_b_tests.blood` and
+  `receipts/frontier-lower-b/` merged unchanged.
+
+Merged-tree inputs and gates (all on `924b01c3`, dev-store HIT `5e9418e7…`):
+
+| Input | Value |
+| --- | --- |
+| Merged commit | `924b01c3f6f7485e515f84bd9316464850a326ba` |
+| Candidate `xsh` | 1,962,240 B, SHA-256 `9142787b6bffdb0d8bc445f15fc9039aadc27dbd363b36be27f45123f5d0b3dd` |
+| Candidate `xsht` | 2,210,497 B, SHA-256 `bbd647ce1dba6968311b44cbd31a696866739a4f832257207703abb36bb92785` |
+
+- stage4 `--json check`: `ok: true`, 0 diagnostics.
+- stage4 `--json test bxsh` (fresh DB, `BLOOD_OBJ_CACHE=0`): `picked 127,
+  executed 127, cached 0, passed 127, failed 0, skipped 0, refused 0, omitted
+  0` (119 main incl. 13 new `frontier_lower_b_tests` + 8 lane).
+- S1 oracle: `pass: true`, 7/7, `problems: []`.
+- x12a parity selection: `pass: true`, 2/2.
+- x10cli argv selection: `pass: true`, 12/12. Two earlier attempts hit the
+  known transient reference-run `ProcessLookupError` setup flake
+  (`invalid-reference`, `reference-setup-error`) while other lanes ran
+  concurrent builds/sweeps; third run clean.
+- Protected strict-340 sweep (100 files, 1,024 tests, strict judge,
+  `--baseline apps/bxsh/compat/frontier/baseline.json --timeout 10
+  --memory-mb 512 --jobs 4`): `problems: []`, `matched 375` (all passed),
+  `differ 649`, `refused 0`; **protected 340/340 matched, `regressed []`**.
+- Repomod `cli.xsh` check probe: 475 diagnostics, 121 removed vs base `a8074258`,
+  0 added (same per-code split as the lane run: 302 display-conversion, 109
+  type-mismatch, 31 cli-entry, 13 slice-type, 13 unknown-field, 3
+  unknown-method, 2 require-target, 2 unresolved-call). First non-entry block
+  `check.type-mismatch` at `cli.xsh:920:30` (`collector / "src" / "cli.mts"`).
+- Flow typing probes on the merged binary match the lane run (`proc_cb` prints
+  `2`, `try_ann`/`spawn_run`/`wait_list` types, `is_opt_run`
+  `false true false true false`, `is_null` `true false false true`).
 
 ## Files changed
 
