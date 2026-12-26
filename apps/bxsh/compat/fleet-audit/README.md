@@ -334,6 +334,46 @@ set, `scripts/bootstrap-chain.sh` defaulted its cache to the worktree
 - No `apps/bxsh/src/` changes, so the full S1/x12a/argv/protected strict-882
   sweep was not rerun (deferred; prior baseline in `results/gates.json`).
 
+### Standards gate (lane fleet-audit-rust)
+
+`standards select --base 7bea17a7` selected `cli-interrupt`, `design-cli`,
+`durable-state`, `executable-contracts`, `lifecycle-concurrency`, `python`,
+`typed-values`. The gate brief for committed change `44ab3fab` was reviewed
+directly (delegated worker; review worktree retired). Disposition:
+
+- **typed-values — fixed:** removed the free-form stderr text branch from
+  `check_one`; a diagnostic-free exit 2 now maps to `check_error` with code
+  `stderr.unclassified` instead of inspecting stderr text. The external
+  `xsht` status/diagnostic-code fields are validated/centralized at the
+  extractor boundary; remaining string status comparisons are the external
+  `xsht` protocol fields in an untyped audit script (consistent with the
+  existing fleet-audit scripts). The fleet results had no diagnostic-free
+  exit-2 rows, so regenerated results are unchanged.
+- **python — consider, not applied:** the audit scripts keep the existing
+  unannotated Python 3.9 style of `apps/bxsh/compat/fleet-audit/*.py`; no
+  formatter was run. `ty`/`ruff` are not pinned in this repository and were not
+  run (missing gate reported); `python3 -m py_compile` verifies 3.9 syntax and
+  the scripts ran end to end on the system Python 3.9.
+- **cli-interrupt / design-cli — consider, not applied:** these are
+  deterministic, disposable-scratch, re-runnable research drivers with
+  argparse defaults/choices and usage exit 2, not shipped CLIs; they do not
+  install a SIGINT handler or per-command help example/version. Interrupted
+  runs may leave partial files under disposable `results-rust/` that a rerun
+  overwrites (no durable state is mutated), matching the prior
+  `fleet-surface-audit` gate disposition.
+- **durable-state — skip:** the trigger is the `schema_version` field read
+  from the `xsht api summary` JSON boundary and versioned audit JSON outputs;
+  the lane writes no migration, transaction, lease, database or durable job
+  state.
+- **executable-contracts — skip:** the docs record audit evidence and a
+  reproduction recipe; manifest verification and driver behavior are executed
+  by `rust_surface_inventory.py` and were exercised by the fallback run,
+  negative control and mock surface test. No prose-only behavioral guarantee
+  was added.
+- **lifecycle-concurrency — skip:** subprocess calls are owned with bounded
+  timeouts and joined by `ThreadPoolExecutor`/`as_completed` in a `with`
+  block; there are no orphaned background tasks, queues or locks.
+
 ## Branch / tree
 
 - Base: `origin/main` `052413b3` initially, merged with `origin/main` `7efd6b0e`

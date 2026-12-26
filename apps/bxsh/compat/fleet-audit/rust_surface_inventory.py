@@ -642,9 +642,8 @@ def check_one(xsht, source, rel, env, timeout, replacements):
         elif codes:
             status = "check_error"
         else:
-            code = "stderr.unreadable" if stderr else "stderr.empty"
-            codes = [code]
-            status = "parse_error" if ("read" in stderr.lower() or "decode" in stderr.lower()) else "check_error"
+            codes = ["stderr.unclassified"]
+            status = "check_error"
             message = sanitize_text(stderr.splitlines()[0] if stderr else "", replacements)[:200]
     else:
         status = "tool_error"
