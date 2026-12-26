@@ -489,18 +489,17 @@ set, `scripts/bootstrap-chain.sh` defaulted its cache to the worktree
 ### Standards gate (lane fleet-audit-rust-surface)
 
 `standards select --base 84c2208b` selected `cli-interrupt`, `design-cli`,
-`durable-state`, `executable-contracts`, `lifecycle-concurrency`, `python`,
-`typed-values`. The gate brief for the committed change was reviewed directly
-(delegated worker; the review worktree was retired). Disposition is recorded
-in `results-rust/gates.json` and mirrors the earlier lane: `typed-values` is
+`executable-contracts`, `lifecycle-concurrency`, `python`, `typed-values`.
+The gate brief for the committed change was reviewed directly (delegated
+worker; the review worktree was retired). Disposition is recorded in
+`results-rust/gates.json` and mirrors the earlier lane: `typed-values` is
 handled at the external `xsht` protocol boundary in the untyped audit scripts;
 `python` keeps the existing unannotated Python 3.9 style (no formatter; no
 `ty`/`ruff` pinned; `python3 -m py_compile` and end-to-end runs verify
 syntax); `cli-interrupt`/`design-cli` apply as considerations only (research
-drivers with disposable scratch); `durable-state`,
-`executable-contracts`, `lifecycle-concurrency` are skips (no durable
-storage, prose is evidence/recipe backed by executed checks, subprocesses are
-bounded and joined in a context manager).
+drivers with disposable scratch); `executable-contracts` and
+`lifecycle-concurrency` are skips (prose is evidence/recipe backed by executed
+checks; subprocesses are bounded and joined in a context manager).
 
 ## Branch / tree
 
