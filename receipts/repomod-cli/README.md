@@ -5,7 +5,9 @@
 - Host/target: macOS arm64 (`Darwin arm64`, Darwin 27.3.0, macOS 27.3 build
   26C62) only. Linux/musl/ELF are unrun and unqualified.
 - Branch: `lane/repomod-cli`; base `origin/main` `d9d5dbbb` (merged
-  `origin/main` `eb693f6b`, docs-only audit receipts #46, before push).
+  `origin/main` `eb693f6b` for the feature commit `0d9f6a2b`, then merged
+  `origin/main` `4478606c` in merge commit `283243f6`, keeping PR #47
+  frontier-check2 and PR #48 frontier-eval checker/evaluator/IR/stdlib work).
 - Task: the `cli main` declaration grammar and the Repomod script language
   surface, driven by the five unchanged Repomod workloads' parse diagnostics.
   Evaluator/lowering/host runtime gaps stay owned by `lane/repomod-runtime`.
@@ -21,12 +23,19 @@
 | `stage4` compiler | 45,679,059 B, SHA-256 `c3ee21e946aedfb12469d5bb210bc942593ff98e915c6a04df65faba6e66e348` |
 | Sealed std-store manifest | SHA-256 `345972e6124c3c35dcfa9df5095890a7af920673349419a5362148a933efc83d`; `sysroot.k2` 9,295 B SHA-256 `76653b87d6afc0ea716b385377d17257d6b012ccf1c10673d25b5f5ae229786a` |
 | Reference `xsh` / `xsht` (copied to `<WT>/.work/ref`) | `8e73634a55cc904b7373f4cebe94939064c84646c6436ae6e8dfac010259352c` / `8e283d2be24ab41e2c4bc2ed97039bfe984a869a0e83be0e69e8179a3eaecce7` |
-| Candidate `xsh` (`out/xsh`) | 1,233,344 B, SHA-256 `041f720c4a12ae98f8a02c014c29859fa53be7192519d52ab217337b2f2bd1ee` |
-| Candidate `xsht` (`out/xsht`) | 1,498,081 B, SHA-256 `7e4ee70e443c29f282a95054517d6397a75ef320094db905024b152466df6869` |
+| Candidate `xsh` (`out/xsh`, merged tree) | 1,449,264 B, SHA-256 `c91ece5391e2014a69f4477e5293bcfc569dab3417ae5defa3e495b2998b9302` |
+| Candidate `xsht` (`out/xsht`, merged tree) | 1,697,281 B, SHA-256 `55dafbd483cac91f4ea69cea263db55be8c80637536dee78442cee630648188d` |
 | Baseline candidate (`xsh-before`, main `bec7121f…`) | 1,233,280 B, SHA-256 `bec7121f299646f9f7b4312efea891d1e82b481eb311ea3cd529408b3210ec8b` |
 
 ## Changes
 
+- Merge `283243f6` (origin/main `4478606c`): one conflict in
+  `checker.blood` between this lane's CLI validation functions and main's
+  `default_param_type`; resolved by keeping both (`validate_cli_entries`
+  closed, then main's `default_param_type` unchanged before
+  `register_function_node`), with main's `default_param_type` parameter
+  inference and all frontier-check2/eval changes preserved. `parser.blood`
+  auto-merged (no main changes in the extracted parameter/capability clauses).
 - `apps/bxsh/src/parser.blood`
   - `FN_CLI` flag; shared `parse_param_clause` / `parse_cap_clause` extracted
     from `parse_fn` (unchanged behavior) and reused by `parse_cli`.
@@ -74,7 +83,8 @@ No edits were made to `evaluator.blood`, `lower.blood`, `ir.blood`,
 `x12a_std.blood`, `x12a_proc.blood`, `main.blood`, `x10cli_args.blood`,
 `bxsht_runner.blood`, `libs/`, `scripts/`, `locks/`, `provenance/`,
 `upstream/`, `TODO.md`, `docs/`, `apps/bxsh/parity/` or
-`apps/bxsh/compat/`.
+`apps/bxsh/compat/`. Main's merged `evaluator.blood`, `lower.blood`, `ir.blood`,
+`x12a_std.blood`, and new tests/receipts are untouched by this lane.
 
 ## Commands and gates
 
@@ -84,7 +94,7 @@ Environment: `<CACHE>` is the shared main-checkout cache
 ```sh
 export XDG_CACHE_HOME=<CACHE> TRANSFUSION_CACHE=<CACHE>
 export HOME="$PWD/.work/home" TMPDIR="$PWD/.work/tmp" BLOOD_COLOR=never
-sh bootstrap/buildlib-tasks build.xsh run apps/build
+sh scripts/bootstrap-chain.sh dev-apps-build
 ```
 
 - `dev-apps-build`: `verified store HIT` identity
@@ -104,9 +114,10 @@ STAGE4=<CACHE>/devbuild/entries/5e9418e7…/stage4
 
 - Fresh-DB `stage4 --json check`: `ok: true`, `diagnostics: []`
   ([`check.json`](check.json)).
-- Fresh-DB uncached `stage4 --json test bxsh`: `picked 72`, `executed 72`,
-  `passed 72`, `failed 0`, `cached 0`, `exit_code 0`
-  ([`test-bxsh.json`](test-bxsh.json)); the 5 new tests all ran.
+- Fresh-DB uncached `stage4 --json test bxsh`: `picked 79`, `executed 79`,
+  `passed 79`, `failed 0`, `cached 0`, `exit_code 0`
+  ([`test-bxsh.json`](test-bxsh.json)); the 5 `repomod_cli` tests and main's 7
+  new frontier-check2/eval tests all ran.
 
 ```sh
 python3 scripts/oracle.py verify --reference-dir .work/ref \
@@ -138,7 +149,9 @@ python3 scripts/oracle.py verify --selection apps/bxsh/parity/x10cli-argv-select
 - S1: `pass: true`, `{"match": 7}` ([`verify-s1.json`](verify-s1.json)).
 - x12a: `pass: true`, `{"match": 2}` ([`verify-x12a.json`](verify-x12a.json)).
 - x10cli argv: `pass: true`, `{"match": 12}`
-  ([`verify-argv.json`](verify-argv.json)).
+  ([`verify-argv.json`](verify-argv.json)); one `invalid-reference`
+  `reference-setup-error` drift on `x10cli-argv-dashdash-x` on the first
+  attempt (transient reference setup flake), clean on retry.
 
 Scoped protected check (199 sorted unique file prefixes derived from
 `apps/bxsh/compat/frontier/baseline.json` protected ids; 2,477 reference tests
@@ -150,14 +163,16 @@ while IFS= read -r f; do args="$args --file $f"; done < .work/tmp/protected-file
 eval python3 scripts/frontier.py run \
   --candidate .work/chain/out/xsht --candidate-xsh .work/chain/out/xsh \
   --source .work/xsh-ref --reference-dir apps/bxsh/compat/reference/native \
-  --out-dir .work/frontier/repomod-cli-protected-final \
+  --out-dir .work/frontier/repomod-cli-merged-protected \
   --timeout 10 --jobs 4 --memory-mb 512 $args \
   --baseline apps/bxsh/compat/frontier/baseline.json
 ```
 
 - `count: 610`, `matched: 609`, `problems: []`, `regressed:
   ["tests/xsh/signature-cli-subcommands.xsh::test_missing_or_unknown_subcommand_is_a_usage_error"]`
-  ([`protected-summary.json`](protected-summary.json)).
+  ([`protected-summary.json`](protected-summary.json)). Overall in-filter run:
+  741 matched of 2,477 (`passed` 710, `failed` 31), 0 refused, `problems: []`.
+  No other protected id regressed.
 
 ## Reproduce probe
 
@@ -175,11 +190,11 @@ export HOME="$PWD/.work/home" TMPDIR="$PWD/.work/tmp" \
 <binary> .work/tmp/stuff/xsh/repomod/<file>.xsh < /dev/null
 ```
 
-| Probe | Before (`bec7121f…`) | After (`041f720c…`) |
+| Probe | Before (`bec7121f…`) | After (`c91ece53…`, merged tree) |
 | --- | --- | --- |
 | `cli.xsh rule workflows` exit | 2 | 2 |
-| parse errors / check errors | 597 / 0 | 0 / 4974 |
-| stderr bytes / SHA-256 | 81,554 / `ddf3038dd06176cc1776e4440a942c7149503833832102f7075743078006da79` | 1,172,707 / `107c27888fe186833d89c0bf4e3177d7cb14be96711a3160e45e6dc94ce98ac5` |
+| parse errors / check errors | 597 / 0 | 0 / 4616 |
+| stderr bytes / SHA-256 | 81,554 / `ddf3038dd06176cc1776e4440a942c7149503833832102f7075743078006da79` | 1,067,695 / `7b2559e93ad44f9d5f2634a5e6331ba469f4b4ce203b1cdd2a35618b50f65f3d` |
 | first diagnostic | `err[parse.unexpected-token]: expected ')'` at `cli.xsh:51:22` | `err[check.display-conversion]: value of type Any cannot be displayed by print` at `cli.xsh:47:10` |
 
 Per file (parse errors before → after; all six `xsh/repomod/*.xsh` parse with 0
@@ -222,8 +237,8 @@ for every file is a pre-existing module/checker gap (`check.display-conversion`
   functions named `cli.main...`, metadata records are represented as AST child
   records but not lowered or dispatched, and `xsh` does not yet parse argv,
   evaluate lazy defaults, or print usage/help. The five Repomod workloads now
-  reach the checker (exit 2, 0 parse errors, 4974 check diagnostics) instead
-  of dying at parse time.
+  reach the checker (exit 2, 0 parse errors, 4616 check diagnostics on cli.xsh
+  with the merged checker) instead of dying at parse time.
 - Metadata validation is partial: metadata field/form shapes, unknown keys,
   form collisions, `min` constraints and default-effect checks are not
   validated in this lane (checker only validates the declaration interface
@@ -231,7 +246,9 @@ for every file is a pre-existing module/checker gap (`check.display-conversion`
 - `cli` declarations are accepted at module top level only (nested ones report
   `parse.cli-entry-scope`); imported-module entries report `check.cli-entry`.
 - Protected regression: `tests/xsh/signature-cli-subcommands.xsh::test_missing_or_unknown_subcommand_is_a_usage_error`
-  (609/610 protected ids match). Before this change every `cli main` script
+  (609/610 protected ids match on the merged tree; the captain accepted it as
+  a known vacuous/`test.expect` partial-vacuous match and asked not to hack it
+  back). Before this change every `cli main` script
   died at parse time with exit 2, so the test's `test.expect(..., status: 2)`
   matched without running anything; its embedded `TOOL` script is valid and
   now parses and checks cleanly (matching the reference). The nested run needs
@@ -245,7 +262,7 @@ for every file is a pre-existing module/checker gap (`check.display-conversion`
   lands (or the fail-closed strict baseline ratchet is applied) this id passes.
   The initial full run also hit a transient `xsht: missing exact test ID`
   refusal on `showcase/tests/test-flamegraph.xsh::test_flamegraph_rejects_non_integer_sample_counts`;
-  exact-id direct rerun and both scoped reruns pass, so it is not a
+  exact-id direct rerun and the merged-tree scoped run pass, so it is not a
   source regression.
 - Unrun/deferred: Linux/musl/ELF qualification; the optional D10 `substitute`,
   `missing` and `titles` cases still stop at runtime/check gaps (same
