@@ -12,16 +12,16 @@ edits. All evidence is from the native macOS arm64 host.
 
 | Input | Value |
 | --- | --- |
-| Base main | `d4b4350b88be40b679c6612c40ec6b43e6589bb7` (`origin/main`, did not move during the lane) |
-| Lane branch | `lane/tier-a-cli-args` |
+| Base main | `d4b4350b88be40b679c6612c40ec6b43e6589bb7` at lane start; merged `origin/main` `af65d8e9` (`af65d8e94d1827d16ebc0b9227c034acce104e3f`, one-line `Checker.name_is_unbound` fix) in merge commit `0ea9dfa9` |
+| Lane branch | `lane/tier-a-cli-args` (lane commit `640d787b`, merge commit `0ea9dfa9`) |
 | Base binaries | xsh `ddba7ca3eabe295574f7ab493574c6a1c6235115ce44edbe0dec1a7840826384`, xsht `9c69d10b502d34df385c254d89a88b9d2f96e9b0acc1048ed32481dbc512ccb3` |
 | Compiler identity | `5e9418e7aad93f581ccfa2e62e9f1ac3c62b936e1dc39af84679fa0d7eeedb1c` (`dev-store HIT`) |
 | Shared dev store entry | `<CACHE>/devbuild/entries/5e9418e7aad93f581ccfa2e62e9f1ac3c62b936e1dc39af84679fa0d7eeedb1c` |
 | `stage4` SHA-256 | `c3ee21e946aedfb12469d5bb210bc942593ff98e915c6a04df65faba6e66e348` |
 | Entry manifest SHA-256 | `7236e6d11d820ddc56d0ebd86547eae91bc05d21c0ad98357b74f7904e019274` |
 | Sealed std-store manifest SHA-256 | `345972e6124c3c35dcfa9df5095890a7af920673349419a5362148a933efc83d` |
-| Built `xsh` | 3,121,168 B, SHA-256 `36876966c188d896ccadada4ad63a36c3858dbcd12fa778c2646cec75e406d16` |
-| Built `xsht` | 3,700,321 B, SHA-256 `b64e23418d77d9f92b0583adbc56fdf9651d48dc329c5b13ac50112e3eafd9f6` |
+| Built `xsh` (merged tree) | SHA-256 `33a3f11ca2cc597ae5a8812d9d7326f5e5322fcd1d5dcd3a33504dda3c47faae` |
+| Built `xsht` (merged tree) | SHA-256 `745d46cb7ca50b2f0f4680f09f4b5283e7a32640e0ac9bdb9b0b70a106f2f311` |
 | Host | macOS arm64 (Darwin/arm64) |
 | Frontier baseline | `apps/bxsh/compat/frontier/baseline.json` (strict-v1, protected **882** over **231** files) |
 
@@ -99,8 +99,8 @@ returned `bxsh.unsupported: unsupported module call cli.*` and, for `cli.xsh`, t
 
 ## Reference evidence
 
-`probes.txt` (in this directory) compares `<MAIN>/.work/ref/xsh` and the final
-candidate `xsh` on the sanitized scripts under `probes/`:
+`probes.txt` (in this directory) compares `<MAIN>/.work/ref/xsh` and the merged-tree
+candidate `xsh` (`33a3f11c...`) on the sanitized scripts under `probes/`:
 
 - `usage.xsh`, `parse_flags.xsh`, `duration.xsh`, `commands.xsh`, `applet.xsh`:
   rc 0 and stdout byte-identical to reference (usage rendering incl. hidden and
@@ -125,7 +125,8 @@ Reference `xsht test --exact-id` checks happened through the frontier runner bel
 
 ## Affected-file strict sweep (41 rows: 13 cli + 17 cli_gnu + 11 args)
 
-Command (base-main before at 13:22, lane after at final binaries):
+Command (base-main before, lane after; re-run identically on the merged tree
+(`<WT>/.work/tmp/frontier-cli-merge`, 41/41 match) after merging `af65d8e9`):
 
 ```sh
 python3 scripts/frontier.py run \
@@ -167,16 +168,18 @@ STD_STORE="$PWD/.work/chain/dev-std-store"
 
 | Gate | Result |
 | --- | --- |
-| `dev-apps-build` | `dev-store HIT 5e9418e7...`, `bxsh.main`/`bxsht.main` `ok:true`, 0 diagnostics, build ok (55 s) |
+| `dev-apps-build` | `dev-store HIT 5e9418e7...`, `bxsh.main`/`bxsht.main` `ok:true`, 0 diagnostics, build ok (84 s, merged tree) |
 | `stage4 --json check` | `ok: true`, `diagnostics: []` (0 diagnostics) |
 | `stage4 --json test bxsh` uncached | picked **282**, executed 282, cached 0, passed **282**, failed 0, skipped 0, refused 0, exit 0 |
 | S1 oracle (`reference-set.json`) | `pass: true`, `problems: []`, `verdict_counts: {"match": 7}` |
 | x12a oracle (`x12a-selection.tsv`) | `pass: true`, `problems: []`, `verdict_counts: {"match": 2}` |
-| x10cli argv oracle (`x10cli-argv-selection.tsv`) | `pass: true`, `problems: []`, `verdict_counts: {"match": 12}` |
-| Protected strict-v2 sweep (231 files / 882 protected IDs, `--baseline apps/bxsh/compat/frontier/baseline.json --jobs 4 --timeout 10 --memory-mb 512`) | PENDING |
+| x10cli argv oracle (`x10cli-argv-selection.tsv`) | first attempt hit the known transient `invalid-reference: 1` reference-setup flake (`match: 11`); retry `pass: true`, `problems: []`, `verdict_counts: {"match": 12}` |
+| Protected strict-v2 sweep (231 files / 2,561 tests / 882 protected IDs, `--baseline apps/bxsh/compat/frontier/baseline.json --jobs 4 --timeout 10 --memory-mb 512`, elapsed 209.9 s) | matched **1,242** (882 protected + 360 extra), refused 0, differ 1,319; `protected: {count: 882, matched: 882, regressed: []}`, `problems: []`; candidate hashes match the merged binaries above |
 
-Oracle outputs were written under `<WT>/.work/tmp/oracle-final/` (disposable, sanitized);
-they are not committed.
+Oracle outputs were written under `<WT>/.work/tmp/oracle-final/` and (merged tree)
+`<WT>/.work/tmp/oracle-merge/` (disposable, sanitized); they are not committed.
+The merged-target sweep output is under `<WT>/.work/tmp/frontier-cli-merge/` and
+`<WT>/.work/tmp/frontier-protected/`.
 
 ## Native test controls (`runtime_cli_args_tests.blood`)
 
