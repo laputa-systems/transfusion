@@ -212,6 +212,8 @@ pub struct Machine {
     proc_live: Vec<u8>,
     proc_group: Vec<u8>,
     proc_deadline_ms: Vec<i64>,
+    root_next_id: i64,
+    root_closed: Vec<i64>,
 }
 
 
@@ -258,6 +260,8 @@ fn machine_new(limits: Limits) -> Machine {
         proc_live: Vec.new(),
         proc_group: Vec.new(),
         proc_deadline_ms: Vec.new(),
+        root_next_id: 0i64,
+        root_closed: Vec.new(),
     }
 }
 
@@ -1218,6 +1222,111 @@ fn xa_push_scalar_from(mut out: str, text: str, at: u64) -> u64 {
     e
 }
 
+struct XaArgvWords {
+    ok: bool,
+    message: str,
+    words: Vec<str>,
+}
+
+const XA_ARGV_CLASSES: str = ".........wwwww..................w.Q.d.sqsss................ss.ss...........................sbs..d..........................sss.."
+
+fn xa_argv_reject(message: str) -> XaArgvWords {
+    XaArgvWords { ok: false, message: message.clone(), words: Vec.new() }
+}
+
+fn xa_argv_syntax_char(at: u64, byte: u8) -> str {
+    let msg = "shell syntax character `"
+    std.text.push_byte(mut msg, byte)
+    msg.push("` is not accepted")
+    msg
+}
+
+fn xa_argv_class(byte: u8) -> u8 {
+    if byte >= 128u8 { return 46u8 }
+    std.text.byte(XA_ARGV_CLASSES, byte.to_u64())
+}
+
+fn xa_argv_words_split(text: str) -> XaArgvWords {
+    let words: Vec<str> = Vec.new()
+    let n = text.len()
+    let i: u64 = 0u64
+    while i < n {
+        while i < n && xa_argv_class(std.text.byte(text, i)) == 119u8 { i = i + 1u64 }
+        if i >= n { break }
+        let word = ""
+        let scanning = true
+        while scanning && i < n {
+            let b = std.text.byte(text, i)
+            let cls = xa_argv_class(b)
+            if cls == 119u8 {
+                scanning = false
+            } else if b == 39u8 {
+                i = i + 1u64
+                let closed = false
+                while i < n {
+                    if std.text.byte(text, i) == 39u8 {
+                        i = i + 1u64
+                        closed = true
+                        break
+                    }
+                    i = xa_push_scalar_from(mut word, text, i)
+                }
+                if !closed { return xa_argv_reject("unterminated single quote") }
+            } else if b == 34u8 {
+                i = i + 1u64
+                let closed = false
+                while i < n {
+                    let qb = std.text.byte(text, i)
+                    if qb == 34u8 {
+                        i = i + 1u64
+                        closed = true
+                        break
+                    }
+                    if qb == 92u8 {
+                        i = i + 1u64
+                        if i >= n { return xa_argv_reject("trailing escape") }
+                        i = xa_push_scalar_from(mut word, text, i)
+                    } else if qb == 36u8 || qb == 96u8 {
+                        return xa_argv_reject(xa_argv_syntax_char(i, qb))
+                    } else {
+                        i = xa_push_scalar_from(mut word, text, i)
+                    }
+                }
+                if !closed { return xa_argv_reject("unterminated double quote") }
+            } else if b == 92u8 {
+                i = i + 1u64
+                if i >= n { return xa_argv_reject("trailing escape") }
+                let eb = std.text.byte(text, i)
+                let ec = xa_argv_class(eb)
+                if ec == 115u8 || ec == 100u8 { return xa_argv_reject(xa_argv_syntax_char(i, eb)) }
+                i = xa_push_scalar_from(mut word, text, i)
+            } else if cls == 115u8 || cls == 100u8 {
+                return xa_argv_reject(xa_argv_syntax_char(i, b))
+            } else {
+                i = xa_push_scalar_from(mut word, text, i)
+            }
+        }
+        words.push(word.clone())
+    }
+    XaArgvWords { ok: true, message: "", words: words }
+}
+
+fn xa_argv_words_result(mut m: Machine, r: XaArgvWords) -> u32 {
+    if !r.ok { return m.store.x12a_make_err_kind(HOST_ERR_FAMILY, r.message, "argv-words") }
+    let items: Vec<u32> = Vec.new()
+    let i: u64 = 0u64
+    while i < r.words.len() {
+        items.push(m.store.new_str(r.words[i].clone()))
+        i = i + 1u64
+    }
+    let lh = m.store.new_list(items)
+    let ii: u64 = 0u64
+    while ii < items.len() { let _ = m.store.destroy(items[ii]); ii = ii + 1u64 }
+    let rr = m.store.new_result_ok(lh)
+    let _ = m.store.destroy(lh)
+    rr
+}
+
 struct XaShlexSplit {
     ok: bool,
     message: str,
@@ -1281,6 +1390,56 @@ fn xa_shlex_split(text: str) -> XaShlexSplit {
     }
     if active { words.push(word.clone()) }
     XaShlexSplit { ok: true, message: "", words: words }
+}
+
+fn xa_view_gt(a: view str, b: view str) -> bool {
+    let n = a.len()
+    let m = b.len()
+    let lim = if n < m { n } else { m }
+    let i: u64 = 0u64
+    while i < lim {
+        let x = std.text.byte(a, i)
+        let y = std.text.byte(b, i)
+        if x != y { return x > y }
+        i = i + 1u64
+    }
+    n > m
+}
+
+fn Machine.xa_map_sorted_list(mut m: Machine, recv: u32, want_keys: bool) -> u32 {
+    let khs: Vec<u32> = Vec.new()
+    let vhs: Vec<u32> = Vec.new()
+    let n = m.store.map_len(recv)
+    let i: u32 = 0u32
+    while i < n {
+        khs.push(m.store.map_key(recv, i))
+        vhs.push(m.store.map_val(recv, i))
+        i = i + 1u32
+    }
+    let swapped = true
+    while swapped {
+        swapped = false
+        let j: u32 = 0u32
+        while j + 1u32 < n {
+            if xa_view_gt(m.store.text(khs[j]), m.store.text(khs[j + 1u32])) {
+                let tk = khs[j]
+                khs[j] = khs[j + 1u32]
+                khs[j + 1u32] = tk
+                let tv = vhs[j]
+                vhs[j] = vhs[j + 1u32]
+                vhs[j + 1u32] = tv
+                swapped = true
+            }
+            j = j + 1u32
+        }
+    }
+    let out: Vec<u32> = Vec.new()
+    let q: u32 = 0u32
+    while q < n {
+        if want_keys { out.push(khs[q]) } else { out.push(vhs[q]) }
+        q = q + 1u32
+    }
+    m.store.new_list(out)
 }
 
 fn xa_str_gt(a: str, b: str) -> bool {
@@ -2047,6 +2206,1574 @@ fn xa_unix_id_value(mut m: Machine) -> u32 needs { std.sys.Process } {
     r
 }
 
+
+struct XaOptInt {
+    has: bool,
+    value: i64,
+}
+
+struct XaStatRead {
+    ok: bool,
+    code: i64,
+    st: std.sys.CStat,
+}
+
+fn xa_opt_int(m: Machine, h: u32) -> XaOptInt {
+    if h == 0u32 { return XaOptInt { has: false, value: 0i64 } }
+    let k = m.store.kind(h)
+    if k == VK_OPTION {
+        if m.store.option_tag(h) == 0u32 { return XaOptInt { has: false, value: 0i64 } }
+        let ph = m.store.result_payload(h)
+        let v: i64 = if ph != 0u32 && m.store.kind(ph) == VK_INT { m.store.int(ph) } else { 0i64 }
+        return XaOptInt { has: true, value: v }
+    }
+    if k == VK_INT { return XaOptInt { has: true, value: m.store.int(h) } }
+    XaOptInt { has: false, value: 0i64 }
+}
+
+fn xa_oserr_text(code: i64) -> str {
+    let out = xa_errno_message(code)
+    out.push(" (os error ")
+    out.push_i64(code)
+    out.push(")")
+    out
+}
+
+fn xa_path_oserr(mut m: Machine, path: str, kind: str, code: i64) -> u32 {
+    let msg = path.clone()
+    msg.push(": ")
+    msg.push(xa_oserr_text(code))
+    return m.host_result_err(msg, kind, code)
+}
+
+fn xa_oserr(mut m: Machine, kind: str, code: i64) -> u32 {
+    return m.host_result_err(xa_oserr_text(code), kind, code)
+}
+
+fn xa_read_stat(path: str, follow: bool) -> XaStatRead needs { std.os.Libc } {
+    let st: std.sys.CStat = std.sys.zero_stat()
+    let code: i64 = 0
+    let ok = false
+    if follow {
+        let pb: [u8] = path
+        ok = try { st = std.os.stat_bytes(pb)?; true } catch { std.os.Errno { code: c } => { code = c.to_i64(); false } }
+    } else {
+        ok = try { st = std.os.lstat(path)?; true } catch { std.os.Errno { code: c } => { code = c.to_i64(); false } }
+    }
+    XaStatRead { ok: ok, code: code, st: st }
+}
+
+fn xa_file_time_of(m: Machine, ns_h: u32, now_h: u32, sec_h: u32, nsec_h: u32) -> std.sys.FileTime {
+    if xa_bool_default(m, now_h, false) { return std.sys.FileTime.Now }
+    let ni = xa_opt_int(m, ns_h)
+    if ni.has { return std.sys.FileTime.At { value: std.time.Timestamp { ns: ni.value } } }
+    let sec = xa_opt_int(m, sec_h)
+    if sec.has {
+        let nsec = xa_opt_int(m, nsec_h)
+        let frac: i64 = if nsec.has { nsec.value } else { 0i64 }
+        return std.sys.FileTime.At { value: std.time.Timestamp { ns: sec.value * 1000000000i64 + frac } }
+    }
+    std.sys.FileTime.Omit
+}
+
+fn xa_stat_kind(mode: i64) -> str {
+    let fmt = mode & 61440i64
+    if fmt == 32768i64 { return "file" }
+    if fmt == 16384i64 { return "dir" }
+    if fmt == 40960i64 { return "symlink" }
+    if fmt == 4096i64 { return "fifo" }
+    if fmt == 8192i64 { return "char" }
+    if fmt == 24576i64 { return "block" }
+    if fmt == 49152i64 { return "socket" }
+    "other"
+}
+
+fn xa_make_filestat(mut m: Machine, st: std.sys.CStat) -> u32 {
+    let mode = std.sys.stat_mode(st)
+    let mid = mode.to_i64()
+    let at = std.sys.stat_atime(st)
+    let mt = std.sys.stat_mtime(st)
+    let ct = std.sys.stat_ctime(st)
+    let mut_mp = m.store.new_map()
+    mut_mp = xa_put_int(mut m, mut_mp, "atime_ns", at.sec * 1000000000i64 + at.nsec)
+    let bh: u32 = 0u32
+    match std.sys.stat_birth(st) {
+        std.Option.Some { value } => {
+            let ih = m.store.new_int(value.sec * 1000000000i64 + value.nsec)
+            bh = m.store.new_option_some(ih)
+            let _ = m.store.destroy(ih)
+        },
+        std.Option.None => { bh = m.store.new_option_none() },
+    }
+    mut_mp = xa_map_put_keep(mut m, mut_mp, "birth_ns", bh)
+    let _ = m.store.destroy(bh)
+    mut_mp = xa_put_int(mut m, mut_mp, "blksize", 4096i64)
+    mut_mp = xa_put_int(mut m, mut_mp, "blocks_512", std.sys.stat_blocks(st))
+    mut_mp = xa_put_int(mut m, mut_mp, "ctime_ns", ct.sec * 1000000000i64 + ct.nsec)
+    mut_mp = xa_put_int(mut m, mut_mp, "dev", std.sys.stat_dev(st).to_i64())
+    mut_mp = xa_put_int(mut m, mut_mp, "gid", std.sys.stat_gid(st).to_i64())
+    mut_mp = xa_put_int(mut m, mut_mp, "ino", std.sys.stat_ino(st).to_i64())
+    mut_mp = xa_put_str(mut m, mut_mp, "kind", xa_stat_kind(mid))
+    mut_mp = xa_put_int(mut m, mut_mp, "mode", mid)
+    mut_mp = xa_put_int(mut m, mut_mp, "mtime_ns", mt.sec * 1000000000i64 + mt.nsec)
+    mut_mp = xa_put_int(mut m, mut_mp, "nlink", std.sys.stat_nlink(st).to_i64())
+    mut_mp = xa_put_int(mut m, mut_mp, "rdev", std.sys.stat_rdev(st).to_i64())
+    mut_mp = xa_put_int(mut m, mut_mp, "size", std.sys.stat_size(st))
+    mut_mp = xa_put_int(mut m, mut_mp, "uid", std.sys.stat_uid(st).to_i64())
+    mut_mp
+}
+
+fn xa_path_chmod(path: str, mode: u32) -> i64 needs { std.os.Libc } {
+    let out: i64 = try {
+        let fd = std.os.open(path, std.os.O_RDONLY, 0u32)?
+        let raw = std.os.Fd.borrow(fd).raw_fd()
+        let r: i64 = try { std.os.fchmod(raw, mode)?; 0i64 } catch { std.os.Errno { code } => code.to_i64() }
+        let _ = try { std.os.close(move fd)?; true } catch { std.os.Errno { .. } => false }
+        r
+    } catch {
+        std.os.Errno { code } => code.to_i64(),
+    }
+    out
+}
+
+fn xa_path_truncate(path: str, size: i64) -> i64 needs { std.os.Libc } {
+    if size < 0i64 { return std.os.EINVAL.to_i64() }
+    let out: i64 = try {
+        let fd = std.os.open(path, std.os.O_RDWR, 0u32)?
+        let r: i64 = try { std.os.ftruncate(mut fd, size.to_u64())?; 0i64 } catch { std.os.Errno { code } => code.to_i64() }
+        let _ = try { std.os.close(move fd)?; true } catch { std.os.Errno { .. } => false }
+        r
+    } catch {
+        std.os.Errno { code } => code.to_i64(),
+    }
+    out
+}
+
+struct XaMimeHit {
+    found: bool,
+    mime: str,
+    exts: str,
+}
+
+struct XaMimeParse {
+    ok: bool,
+    ty: str,
+    keys: Vec<str>,
+    vals: Vec<str>,
+}
+
+struct XaStrRes {
+    ok: bool,
+    value: str,
+}
+
+struct XaDiffOut {
+    files: i64,
+    hunks: i64,
+    text: str,
+}
+
+fn xa_env_key_ok(name: str) -> bool {
+    if name.len() == 0u64 { return false }
+    let i: u64 = 0u64
+    while i < name.len() {
+        let b = std.text.byte(name, i)
+        if b == 0u8 || b == 61u8 { return false }
+        i = i + 1u64
+    }
+    true
+}
+
+fn xa_env_name_err(mut m: Machine) -> u32 {
+    m.store.x12a_make_err_kind(HOST_ERR_FAMILY, "environment names cannot be empty or contain NUL or `=`", "env-name")
+}
+
+fn xa_env_missing_err(mut m: Machine) -> u32 {
+    m.store.x12a_make_err_kind(HOST_ERR_FAMILY, "environment value is unset", "env-missing")
+}
+
+fn xa_env_bool_true(value: str) -> bool {
+    let v = xa_ascii_lower(xa_trim_ws(value))
+    v == "1" || v == "true" || v == "yes" || v == "on"
+}
+
+fn xa_env_parse_i64(text_in: str) -> XaIntParse {
+    let text = xa_trim_ws(text_in)
+    let n = text.len()
+    let okp = n > 0u64
+    let first = if n > 0u64 { std.text.byte(text, 0u64) } else { 0u8 }
+    let neg = first == 45u8
+    let plus = first == 43u8
+    let di: u64 = if neg || plus { 1u64 } else { 0u64 }
+    if di >= n { okp = false }
+    let limit: u64 = if neg { 9223372036854775808u64 } else { 9223372036854775807u64 }
+    let acc: u64 = 0u64
+    let i: u64 = di
+    while i < n && okp {
+        let b = std.text.byte(text, i)
+        if b < 48u8 || b > 57u8 {
+            okp = false
+        } else {
+            let d = (b - 48u8).to_u64()
+            if acc > (limit - d) / 10u64 {
+                okp = false
+            } else {
+                acc = acc * 10u64 + d
+            }
+        }
+        i = i + 1u64
+    }
+    let v: i64 = 0i64
+    if okp {
+        if neg {
+            if acc == 9223372036854775808u64 { v = -9223372036854775807i64 - 1i64 }
+            else { v = -acc.to_i64() }
+        } else {
+            v = acc.to_i64()
+        }
+    }
+    XaIntParse { ok: okp, value: v }
+}
+
+fn xa_trim_ws(text: str) -> str {
+    let n = text.len()
+    let i: u64 = 0u64
+    while i < n {
+        let b = std.text.byte(text, i)
+        if b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 { i = i + 1u64 } else { break }
+    }
+    let e: u64 = n
+    while e > i {
+        let b = std.text.byte(text, e - 1u64)
+        if b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 { e = e - 1u64 } else { break }
+    }
+    if e <= i { return "" }
+    let v: view str = text[i..e]
+    v.to_owned()
+}
+
+fn xa_ascii_lower(text: str) -> str {
+    let out = ""
+    let i: u64 = 0u64
+    while i < text.len() {
+        let b = std.text.byte(text, i)
+        if b >= 65u8 && b <= 90u8 { std.text.push_byte(mut out, b + 32u8) } else { std.text.push_byte(mut out, b) }
+        i = i + 1u64
+    }
+    out
+}
+
+fn xa_split_ws(text: str) -> Vec<str> {
+    let parts: Vec<str> = Vec.new()
+    let n = text.len()
+    let i: u64 = 0u64
+    while i < n {
+        let b = std.text.byte(text, i)
+        if b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 {
+            i = i + 1u64
+        } else {
+            let s = i
+            while i < n {
+                let c = std.text.byte(text, i)
+                if c == 32u8 || c == 9u8 || c == 10u8 || c == 13u8 { break }
+                i = i + 1u64
+            }
+            let v: view str = text[s..i]
+            parts.push(v.to_owned())
+        }
+    }
+    parts
+}
+
+fn xa_mime_normalize_ext(ext: str) -> str {
+    let start: u64 = 0u64
+    while start < ext.len() && std.text.byte(ext, start) == 46u8 { start = start + 1u64 }
+    if start >= ext.len() { return "" }
+    let v: view str = ext[start..ext.len()]
+    xa_ascii_lower(v.to_owned())
+}
+
+fn xa_mime_is_token(t: str) -> bool {
+    if t.len() == 0u64 { return false }
+    let i: u64 = 0u64
+    while i < t.len() {
+        let b = std.text.byte(t, i)
+        let ok = (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || b == 33u8 || b == 35u8 || b == 36u8 || b == 38u8 || b == 94u8 || b == 95u8 || b == 46u8 || b == 43u8 || b == 45u8
+        if !ok { return false }
+        i = i + 1u64
+    }
+    true
+}
+
+fn xa_mime_param_value(value: str) -> XaStrRes {
+    if std.text.starts_with(value, "\"") {
+        if value.len() < 2u64 || std.text.byte(value, value.len() - 1u64) != 34u8 { return XaStrRes { ok: false, value: "" } }
+        let out = ""
+        let i: u64 = 1u64
+        let last = value.len() - 1u64
+        let esc = false
+        while i < last {
+            let b = std.text.byte(value, i)
+            if esc {
+                std.text.push_byte(mut out, b)
+                esc = false
+            } else if b == 92u8 {
+                esc = true
+            } else if b == 34u8 {
+                return XaStrRes { ok: false, value: "" }
+            } else {
+                std.text.push_byte(mut out, b)
+            }
+            i = i + 1u64
+        }
+        if esc { return XaStrRes { ok: false, value: "" } }
+        return XaStrRes { ok: true, value: out }
+    }
+    if xa_mime_is_token(value) { return XaStrRes { ok: true, value: value.clone() } }
+    XaStrRes { ok: false, value: "" }
+}
+
+fn xa_mime_parse(value: str) -> XaMimeParse {
+    let keys: Vec<str> = Vec.new()
+    let vals: Vec<str> = Vec.new()
+    let parts = x12a_split_parts(value, ";")
+    if parts.len() == 0u64 { return XaMimeParse { ok: false, ty: "", keys: keys, vals: vals } }
+    let mime = xa_trim_ws(parts[0])
+    let slash = std.text.find_byte_in(mime, 0u64, mime.len(), 47u8)
+    if slash >= mime.len() { return XaMimeParse { ok: false, ty: "", keys: keys, vals: vals } }
+    let tyv: view str = mime[0u64..slash]
+    let subv: view str = mime[slash + 1u64..mime.len()]
+    let ty = tyv.to_owned()
+    let sub = subv.to_owned()
+    if !xa_mime_is_token(ty) || !xa_mime_is_token(sub) { return XaMimeParse { ok: false, ty: "", keys: keys, vals: vals } }
+    let ty_out = xa_ascii_lower(ty)
+    ty_out.push("/")
+    ty_out.push(xa_ascii_lower(sub))
+    let pi: u64 = 1u64
+    while pi < parts.len() {
+        let part = xa_trim_ws(parts[pi])
+        if part.len() > 0u64 {
+            let eq = std.text.find_byte_in(part, 0u64, part.len(), 61u8)
+            if eq >= part.len() { return XaMimeParse { ok: false, ty: "", keys: keys, vals: vals } }
+            let nv: view str = part[0u64..eq]
+            let name = xa_ascii_lower(xa_trim_ws(nv.to_owned()))
+            if !xa_mime_is_token(name) { return XaMimeParse { ok: false, ty: "", keys: keys, vals: vals } }
+            let rv: view str = part[eq + 1u64..part.len()]
+            let pv = xa_mime_param_value(xa_trim_ws(rv.to_owned()))
+            if !pv.ok { return XaMimeParse { ok: false, ty: "", keys: keys, vals: vals } }
+            let found = false
+            let k: u64 = 0u64
+            while k < keys.len() {
+                if keys[k] == name { vals[k] = pv.value.clone(); found = true; break }
+                k = k + 1u64
+            }
+            if !found { keys.push(name); vals.push(pv.value.clone()) }
+        }
+        pi = pi + 1u64
+    }
+    let swapped = true
+    while swapped {
+        swapped = false
+        let j: u64 = 0u64
+        while j + 1u64 < keys.len() {
+            if xa_str_gt(keys[j], keys[j + 1u64]) {
+                let tk = keys[j].clone()
+                keys[j] = keys[j + 1u64].clone()
+                keys[j + 1u64] = tk
+                let tv = vals[j].clone()
+                vals[j] = vals[j + 1u64].clone()
+                vals[j + 1u64] = tv
+                swapped = true
+            }
+            j = j + 1u64
+        }
+    }
+    XaMimeParse { ok: true, ty: ty_out, keys: keys, vals: vals }
+}
+
+fn xa_mime_find(ext_norm: str) -> XaMimeHit needs { std.sys.Fs } {
+    let keys: Vec<str> = Vec.new()
+    let mimes: Vec<str> = Vec.new()
+    let extss: Vec<str> = Vec.new()
+    let rows = x12a_lines_parts(X12A_MIME_BUILTINS)
+    let ri: u64 = 0u64
+    while ri < rows.len() {
+        let row = rows[ri]
+        let tab = std.text.find_byte_in(row, 0u64, row.len(), 9u8)
+        if tab < row.len() {
+            let mv: view str = row[0u64..tab]
+            let mime = mv.to_owned()
+            let rv: view str = row[tab + 1u64..row.len()]
+            let parts = x12a_split_parts(rv.to_owned(), ",")
+            let nparts: Vec<str> = Vec.new()
+            let exts = ""
+            let pi: u64 = 0u64
+            while pi < parts.len() {
+                let ne = xa_mime_normalize_ext(parts[pi])
+                if ne.len() > 0u64 {
+                    nparts.push(ne.clone())
+                    if exts.len() > 0u64 { exts.push("\n") }
+                    exts.push(ne)
+                }
+                pi = pi + 1u64
+            }
+            let xi: u64 = 0u64
+            while xi < nparts.len() {
+                keys.push(nparts[xi].clone())
+                mimes.push(mime.clone())
+                extss.push(exts.clone())
+                xi = xi + 1u64
+            }
+        }
+        ri = ri + 1u64
+    }
+    let mf = ""
+    let okf: bool = try { mf = std.sys.Fs.read_text("/etc/mime.types")?; true } catch { std.sys.IoError { .. } => false, std.Malformed { .. } => false }
+    if okf {
+        let hlines = x12a_lines_parts(mf)
+        let hi: u64 = 0u64
+        while hi < hlines.len() {
+            let line = hlines[hi]
+            let hash = std.text.find_byte_in(line, 0u64, line.len(), 35u8)
+            let raw = ""
+            if hash < line.len() {
+                let hv: view str = line[0u64..hash]
+                raw = hv.to_owned()
+            } else { raw = line.clone() }
+            let toks = xa_split_ws(raw)
+            if toks.len() >= 2u64 {
+                let mime_raw = toks[0]
+                let parsed = xa_mime_parse(mime_raw)
+                if parsed.ok {
+                    let mime = xa_ascii_lower(mime_raw)
+                    let nparts: Vec<str> = Vec.new()
+                    let exts = ""
+                    let ti: u64 = 1u64
+                    while ti < toks.len() {
+                        let ne = xa_mime_normalize_ext(toks[ti])
+                        if ne.len() > 0u64 {
+                            nparts.push(ne.clone())
+                            if exts.len() > 0u64 { exts.push("\n") }
+                            exts.push(ne)
+                        }
+                        ti = ti + 1u64
+                    }
+                    let xi: u64 = 0u64
+                    while xi < nparts.len() {
+                        keys.push(nparts[xi].clone())
+                        mimes.push(mime.clone())
+                        extss.push(exts.clone())
+                        xi = xi + 1u64
+                    }
+                }
+            }
+            hi = hi + 1u64
+        }
+    }
+    let i: u64 = keys.len()
+    while i > 0u64 {
+        i = i - 1u64
+        if keys[i] == ext_norm { return XaMimeHit { found: true, mime: mimes[i].clone(), exts: extss[i].clone() } }
+    }
+    XaMimeHit { found: false, mime: "", exts: "" }
+}
+
+struct XaBytesDec {
+    ok: bool,
+    text: str,
+}
+
+fn xa_b64_val(b: u8) -> i64 {
+    if b >= 65u8 && b <= 90u8 { return (b - 65u8).to_i64() }
+    if b >= 97u8 && b <= 122u8 { return (b - 97u8 + 26u8).to_i64() }
+    if b >= 48u8 && b <= 57u8 { return (b - 48u8 + 52u8).to_i64() }
+    if b == 43u8 { return 62i64 }
+    if b == 47u8 { return 63i64 }
+    -1i64
+}
+
+fn xa_base64_decode(text: str) -> XaBytesDec {
+    let vals: Vec<i64> = Vec.new()
+    let pad = 0i64
+    let started_pad = false
+    let i: u64 = 0u64
+    while i < text.len() {
+        let b = std.text.byte(text, i)
+        if b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 {
+            i = i + 1u64
+        } else if b == 61u8 {
+            started_pad = true
+            pad = pad + 1i64
+            i = i + 1u64
+        } else {
+            if started_pad { return XaBytesDec { ok: false, text: "invalid base64: padding before end" } }
+            let v = xa_b64_val(b)
+            if v < 0i64 { return XaBytesDec { ok: false, text: "invalid base64: invalid symbol" } }
+            vals.push(v)
+            i = i + 1u64
+        }
+    }
+    if pad > 2i64 { return XaBytesDec { ok: false, text: "invalid base64: invalid padding" } }
+    let nd = vals.len()
+    if nd % 4u64 == 1u64 { return XaBytesDec { ok: false, text: "invalid base64: invalid length" } }
+    if pad > 0i64 && (nd + pad.to_u64()) % 4u64 != 0u64 { return XaBytesDec { ok: false, text: "invalid base64: invalid length" } }
+    let out = ""
+    let acc: i64 = 0i64
+    let bits: i64 = 0i64
+    let j: u64 = 0u64
+    while j < nd {
+        acc = (acc << 6i64) | vals[j]
+        bits = bits + 6i64
+        if bits >= 8i64 {
+            bits = bits - 8i64
+            let byte = ((acc >> bits) & 255i64)
+            if byte < 128i64 { std.text.push_byte(mut out, byte.to_u8()) } else { std.text.push_scalar(mut out, byte.to_u32()) }
+        }
+        j = j + 1u64
+    }
+    XaBytesDec { ok: true, text: out }
+}
+
+fn xa_utf8_cp(text: str, at: u64) -> i64 {
+    let n = text.len()
+    let b = std.text.byte(text, at)
+    if b < 128u8 { return b.to_i64() }
+    if b < 224u8 && at + 1u64 < n {
+        let b1 = std.text.byte(text, at + 1u64) & 63u8
+        return ((b & 31u8).to_i64() * 64i64) + b1.to_i64()
+    }
+    if b < 240u8 && at + 2u64 < n {
+        let b1 = std.text.byte(text, at + 1u64) & 63u8
+        let b2 = std.text.byte(text, at + 2u64) & 63u8
+        return ((b & 15u8).to_i64() * 4096i64) + (b1.to_i64() * 64i64) + b2.to_i64()
+    }
+    if at + 3u64 < n {
+        let b1 = std.text.byte(text, at + 1u64) & 63u8
+        let b2 = std.text.byte(text, at + 2u64) & 63u8
+        let b3 = std.text.byte(text, at + 3u64) & 63u8
+        return ((b & 7u8).to_i64() * 262144i64) + (b1.to_i64() * 4096i64) + (b2.to_i64() * 64i64) + b3.to_i64()
+    }
+    65533i64
+}
+
+fn xa_utf8_clen(cp: i64) -> u64 {
+    if cp < 128i64 { return 1u64 }
+    if cp < 2048i64 { return 2u64 }
+    if cp < 65536i64 { return 3u64 }
+    4u64
+}
+
+fn xa_tui_zero_width(cp: i64) -> bool {
+    if cp == 0x200di64 || (cp >= 0x200bi64 && cp <= 0x200fi64) || (cp >= 0x202ai64 && cp <= 0x202ei64) || (cp >= 0x2060i64 && cp <= 0x206fi64) { return true }
+    if cp >= 0x0300i64 && cp <= 0x036fi64 { return true }
+    if cp >= 0x0483i64 && cp <= 0x0489i64 { return true }
+    if cp >= 0x0591i64 && cp <= 0x05bdi64 { return true }
+    if cp >= 0x0610i64 && cp <= 0x061ai64 { return true }
+    if cp >= 0x064bi64 && cp <= 0x065fi64 { return true }
+    if cp >= 0x06d6i64 && cp <= 0x06edi64 { return true }
+    if cp >= 0x0730i64 && cp <= 0x074ai64 { return true }
+    if cp >= 0x07a6i64 && cp <= 0x07b0i64 { return true }
+    if cp == 0x200ci64 || cp == 0x200di64 || cp == 0xfeffi64 { return true }
+    if cp >= 0xfe00i64 && cp <= 0xfe0fi64 { return true }
+    if cp >= 0xfe20i64 && cp <= 0xfe2fi64 { return true }
+    if cp >= 0x1f3fbi64 && cp <= 0x1f3ffi64 { return true }
+    if cp >= 0xe0100i64 && cp <= 0xe01efi64 { return true }
+    if cp >= 0x0900i64 && cp <= 0x0903i64 { return true }
+    if cp >= 0x093ai64 && cp <= 0x094fi64 { return true }
+    if cp >= 0x0951i64 && cp <= 0x0957i64 { return true }
+    if cp >= 0x0962i64 && cp <= 0x0963i64 { return true }
+    false
+}
+
+fn xa_tui_wide(cp: i64) -> bool {
+    if cp >= 0x1100i64 && cp <= 0x115fi64 { return true }
+    if cp >= 0x2e80i64 && cp <= 0x9fffi64 { return true }
+    if cp >= 0xa000i64 && cp <= 0xa4cfi64 { return true }
+    if cp >= 0xac00i64 && cp <= 0xd7a3i64 { return true }
+    if cp >= 0xf900i64 && cp <= 0xfaffi64 { return true }
+    if cp >= 0xfe10i64 && cp <= 0xfe19i64 { return true }
+    if cp >= 0xfe30i64 && cp <= 0xfe6fi64 { return true }
+    if cp >= 0xff00i64 && cp <= 0xff60i64 { return true }
+    if cp >= 0xffe0i64 && cp <= 0xffe6i64 { return true }
+    if cp >= 0x1f000i64 && cp <= 0x1faffi64 { return true }
+    if cp >= 0x20000i64 && cp <= 0x3fffdi64 { return true }
+    false
+}
+
+fn xa_tui_emoji_base(cp: i64) -> bool {
+    (cp >= 0x2300i64 && cp <= 0x23ffi64) || (cp >= 0x2600i64 && cp <= 0x27ffi64) || (cp >= 0x1f000i64 && cp <= 0x1faffi64)
+}
+
+fn xa_tui_emoji_mod(cp: i64) -> bool { cp >= 0x1f3fbi64 && cp <= 0x1f3ffi64 }
+fn xa_tui_regional(cp: i64) -> bool { cp >= 0x1f1e6i64 && cp <= 0x1f1ffi64 }
+
+fn xa_tui_width_cp(cp: i64) -> i64 {
+    if xa_tui_zero_width(cp) { return 0i64 }
+    if xa_tui_wide(cp) { return 2i64 }
+    1i64
+}
+
+fn xa_tui_is_control(cp: i64) -> bool {
+    cp < 32i64 || (cp >= 127i64 && cp <= 159i64)
+}
+
+fn xa_tui_is_bidi(cp: i64) -> bool {
+    cp == 0x061ci64 || (cp >= 0x200ei64 && cp <= 0x200fi64) || (cp >= 0x202ai64 && cp <= 0x202ei64) || (cp >= 0x2066i64 && cp <= 0x206fi64)
+}
+
+fn xa_tui_safe(text: str) -> str {
+    let out = ""
+    let i: u64 = 0u64
+    let n = text.len()
+    let has_base = false
+    while i < n {
+        let cp = xa_utf8_cp(text, i)
+        let cl = xa_utf8_clen(cp)
+        if xa_tui_is_control(cp) || cp == 0x2028i64 || cp == 0x2029i64 {
+            std.text.push_byte(mut out, 32u8)
+            has_base = true
+        } else if xa_tui_is_bidi(cp) || (xa_tui_width_cp(cp) == 0i64 && !has_base) {
+            std.text.push_scalar(mut out, 65533u32)
+            has_base = true
+        } else {
+            std.text.push_scalar(mut out, cp.to_u32())
+            if xa_tui_width_cp(cp) > 0i64 { has_base = true }
+        }
+        i = i + cl
+    }
+    out
+}
+
+fn xa_tui_cluster_end(text: str, start: u64) -> u64 {
+    let n = text.len()
+    let cp0 = xa_utf8_cp(text, start)
+    let end = start + xa_utf8_clen(cp0)
+    let join_next_emoji = false
+    let regional: u64 = if xa_tui_regional(cp0) { 1u64 } else { 0u64 }
+    let has_base = xa_tui_emoji_base(cp0)
+    while end < n {
+        let cp = xa_utf8_cp(text, end)
+        let zero = cp != 0x200di64 && xa_tui_width_cp(cp) == 0i64
+        let joined = if join_next_emoji { xa_tui_emoji_base(cp) } else { false }
+        let next_at = end + xa_utf8_clen(cp)
+        let emoji_joiner = cp == 0x200di64 && has_base && next_at < n && xa_tui_emoji_base(xa_utf8_cp(text, next_at))
+        let emoji_mod = xa_tui_emoji_mod(cp) && has_base
+        let regional_pair = xa_tui_regional(cp) && regional == 1u64
+        if !(zero || joined || emoji_joiner || emoji_mod || regional_pair) { break }
+        end = next_at
+        if cp == 0x200di64 { join_next_emoji = true } else if joined { join_next_emoji = false }
+        if xa_tui_regional(cp) { regional = regional + 1u64 }
+        if xa_tui_emoji_base(cp) { has_base = true }
+    }
+    end
+}
+
+fn xa_tui_cluster_width(text: str, start: u64, end: u64) -> i64 {
+    let i = start
+    let sum: i64 = 0i64
+    let emoji = false
+    while i < end {
+        let cp = xa_utf8_cp(text, i)
+        if xa_tui_emoji_base(cp) { emoji = true }
+        sum = sum + xa_tui_width_cp(cp)
+        i = i + xa_utf8_clen(cp)
+    }
+    if emoji { return 2i64 }
+    sum
+}
+
+fn xa_tui_cell_width(text: str) -> i64 {
+    let safe = xa_tui_safe(text)
+    let i: u64 = 0u64
+    let w: i64 = 0i64
+    while i < safe.len() {
+        let e = xa_tui_cluster_end(safe, i)
+        w = w + xa_tui_cluster_width(safe, i, e)
+        i = e
+    }
+    w
+}
+
+fn xa_tui_visible_width(text: str) -> i64 {
+    let n = text.len()
+    let i: u64 = 0u64
+    let w: i64 = 0i64
+    while i < n {
+        let b = std.text.byte(text, i)
+        if b == 27u8 && i + 1u64 < n && std.text.byte(text, i + 1u64) == 91u8 {
+            i = i + 2u64
+            while i < n {
+                let c = std.text.byte(text, i)
+                i = i + 1u64
+                if c >= 64u8 && c <= 126u8 { break }
+            }
+        } else if b == 13u8 || b == 10u8 {
+            i = i + 1u64
+        } else {
+            let cp = xa_utf8_cp(text, i)
+            w = w + 1i64
+            i = i + xa_utf8_clen(cp)
+        }
+    }
+    w
+}
+
+fn xa_spaces(n: i64) -> str {
+    let out = ""
+    let i: i64 = 0i64
+    while i < n { std.text.push_byte(mut out, 32u8); i = i + 1i64 }
+    out
+}
+
+fn xa_tui_pad(text: str, width: i64, left: bool) -> str {
+    let target: i64 = if width > 0i64 { width } else { 0i64 }
+    let vis = xa_tui_visible_width(text)
+    if vis >= target { return text.clone() }
+    let fill = xa_spaces(target - vis)
+    if left {
+        let out = fill
+        out.push(text)
+        return out
+    }
+    let out2 = text.clone()
+    out2.push(fill)
+    out2
+}
+
+fn xa_tui_cell_pad(text: str, width: i64, left: bool) -> str {
+    let safe = xa_tui_safe(text)
+    let vis = xa_tui_cell_width(safe)
+    let target: i64 = if width > 0i64 { width } else { 0i64 }
+    if vis >= target { return safe }
+    let fill = xa_spaces(target - vis)
+    if left {
+        let out = fill
+        out.push(safe)
+        return out
+    }
+    let out2 = safe
+    out2.push(fill)
+    out2
+}
+
+fn xa_tui_cell_clip(text: str, width: i64) -> str {
+    if width <= 0i64 { return "" }
+    let safe = xa_tui_safe(text)
+    let out = ""
+    let used: i64 = 0i64
+    let i: u64 = 0u64
+    while i < safe.len() {
+        let e = xa_tui_cluster_end(safe, i)
+        let cw = xa_tui_cluster_width(safe, i, e)
+        if used + cw > width { break }
+        if cw > 0i64 {
+            let v: view str = safe[i..e]
+            out.push(v.to_owned())
+            used = used + cw
+        }
+        i = e
+    }
+    out
+}
+
+fn xa_tui_cell_slice(text: str, start_in: i64, width_in: i64) -> str {
+    if width_in <= 0i64 { return "" }
+    let start: i64 = if start_in > 0i64 { start_in } else { 0i64 }
+    let slice_end = start + width_in
+    let safe = xa_tui_safe(text)
+    let out = ""
+    let cells: i64 = 0i64
+    let i: u64 = 0u64
+    while i < safe.len() && cells < slice_end {
+        let e = xa_tui_cluster_end(safe, i)
+        let cw = xa_tui_cluster_width(safe, i, e)
+        if cw == 0i64 { i = e; continue }
+        let cluster_end = cells + cw
+        let ov_start: i64 = if cells > start { cells } else { start }
+        let ov_end: i64 = if cluster_end < slice_end { cluster_end } else { slice_end }
+        if ov_start < ov_end {
+            if cells >= start && cluster_end <= slice_end {
+                let v: view str = safe[i..e]
+                out.push(v.to_owned())
+            } else {
+                let sp = xa_spaces(ov_end - ov_start)
+                out.push(sp)
+            }
+        }
+        cells = cluster_end
+        i = e
+    }
+    out
+}
+
+fn xa_diff_lines(text: str) -> Vec<str> {
+    let lines: Vec<str> = Vec.new()
+    let n = text.len()
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        if std.text.byte(text, i) == 10u8 {
+            let v: view str = text[start..i + 1u64]
+            lines.push(v.to_owned())
+            start = i + 1u64
+        }
+        i = i + 1u64
+    }
+    if start < n {
+        let v2: view str = text[start..n]
+        lines.push(v2.to_owned())
+    }
+    lines
+}
+
+fn xa_diff_emit_line(mut out: str, prefix: str, line: str) {
+    out.push(prefix)
+    out.push(line)
+    if line.len() == 0u64 || std.text.byte(line, line.len() - 1u64) != 10u8 {
+        out.push("\n\\ No newline at end of file\n")
+    }
+}
+
+fn xa_diff_unified_text(orig_name: str, mod_name: str, a: str, b: str, context_in: i64) -> XaDiffOut {
+    let context: i64 = if context_in < 0i64 { 0i64 } else { context_in }
+    let la = xa_diff_lines(a)
+    let lb = xa_diff_lines(b)
+    let n = la.len()
+    let m = lb.len()
+    let w = m + 1u64
+    let dp: Vec<i64> = Vec.new()
+    let total = (n + 1u64) * w
+    let z: u64 = 0u64
+    while z < total { dp.push(0i64); z = z + 1u64 }
+    let ii = n
+    while ii > 0u64 {
+        ii = ii - 1u64
+        let jj = m
+        while jj > 0u64 {
+            jj = jj - 1u64
+            if la[ii] == lb[jj] {
+                dp[ii * w + jj] = dp[(ii + 1u64) * w + jj + 1u64] + 1i64
+            } else {
+                let x = dp[(ii + 1u64) * w + jj]
+                let y = dp[ii * w + jj + 1u64]
+                dp[ii * w + jj] = if x >= y { x } else { y }
+            }
+        }
+    }
+    let tags: Vec<u8> = Vec.new()
+    let idxs: Vec<i64> = Vec.new()
+    let i: u64 = 0u64
+    let j: u64 = 0u64
+    while i < n || j < m {
+        if i < n && j < m && la[i] == lb[j] {
+            tags.push(0u8)
+            idxs.push(i.to_i64())
+            i = i + 1u64
+            j = j + 1u64
+        } else if i < n && (j >= m || dp[(i + 1u64) * w + j] >= dp[i * w + j + 1u64]) {
+            tags.push(1u8)
+            idxs.push(i.to_i64())
+            i = i + 1u64
+        } else {
+            tags.push(2u8)
+            idxs.push(j.to_i64())
+            j = j + 1u64
+        }
+    }
+    let out = "--- "
+    out.push(orig_name)
+    out.push("\n+++ ")
+    out.push(mod_name)
+    out.push("\n")
+    let changes: Vec<u64> = Vec.new()
+    let opn = tags.len()
+    let k: u64 = 0u64
+    while k < opn {
+        if tags[k] != 0u8 { changes.push(k) }
+        k = k + 1u64
+    }
+    if changes.len() == 0u64 { return XaDiffOut { files: 0i64, hunks: 0i64, text: out } }
+    let hunks: i64 = 0i64
+    let ctx: u64 = context.to_u64()
+    let ci: u64 = 0u64
+    while ci < changes.len() {
+        let first = changes[ci]
+        let last = first
+        let ci2 = ci + 1u64
+        let go = true
+        while ci2 < changes.len() && go {
+            let p = changes[ci2]
+            if p - last - 1u64 <= ctx * 2u64 {
+                last = p
+                ci2 = ci2 + 1u64
+            } else {
+                go = false
+            }
+        }
+        let start: u64 = if first > ctx { first - ctx } else { 0u64 }
+        let end: u64 = if last + 1u64 + ctx < opn { last + 1u64 + ctx } else { opn }
+        let old_before: i64 = 0i64
+        let new_before: i64 = 0i64
+        let q: u64 = 0u64
+        while q < start {
+            if tags[q] != 2u8 { old_before = old_before + 1i64 }
+            if tags[q] != 1u8 { new_before = new_before + 1i64 }
+            q = q + 1u64
+        }
+        let old_count: i64 = 0i64
+        let new_count: i64 = 0i64
+        let body = ""
+        let r = start
+        while r < end {
+            let tag = tags[r]
+            if tag != 2u8 { old_count = old_count + 1i64 }
+            if tag != 1u8 { new_count = new_count + 1i64 }
+            let li = idxs[r].to_u64()
+            if tag == 0u8 {
+                xa_diff_emit_line(mut body, " ", la[li])
+            } else if tag == 1u8 {
+                xa_diff_emit_line(mut body, "-", la[li])
+            } else {
+                xa_diff_emit_line(mut body, "+", lb[li])
+            }
+            r = r + 1u64
+        }
+        let old_start = if old_count > 0i64 { old_before + 1i64 } else { old_before }
+        let new_start = if new_count > 0i64 { new_before + 1i64 } else { new_before }
+        out.push("@@ -")
+        out.push(xa_i64_text(old_start))
+        if old_count != 1i64 {
+            out.push(",")
+            out.push(xa_i64_text(old_count))
+        }
+        out.push(" +")
+        out.push(xa_i64_text(new_start))
+        if new_count != 1i64 {
+            out.push(",")
+            out.push(xa_i64_text(new_count))
+        }
+        out.push(" @@\n")
+        out.push(body)
+        hunks = hunks + 1i64
+        ci = ci2
+    }
+    XaDiffOut { files: 1i64, hunks: hunks, text: out }
+}
+
+fn xa_stdin_line_raw() -> str needs { std.os.Libc } {
+    let out = ""
+    let done = false
+    let buf: [u8; 1] = [0u8; 1]
+    while !done {
+        let r: i64 = try {
+            std.os.Libc.read(0i32, mut buf)?
+        } catch {
+            std.os.Errno { code } => if code == std.os.EINTR { -2i64 } else { -1i64 },
+        }
+        if r == -2i64 { continue }
+        if r <= 0i64 { break }
+        let b = buf[0]
+        if b == 10u8 { break }
+        std.text.push_byte(mut out, b)
+    }
+    let e = out.len()
+    while e > 0u64 && std.text.byte(out, e - 1u64) == 13u8 { e = e - 1u64 }
+    if e == out.len() { return out }
+    let v: view str = out[0u64..e]
+    v.to_owned()
+}
+
+fn xa_ini_kind_name(err: formats.IniError) -> str {
+    match err.kind {
+        formats.IniErrorKind.Syntax => "CodecError.Syntax",
+        formats.IniErrorKind.DuplicateKey => "CodecError.DuplicateKey",
+        formats.IniErrorKind.UnsupportedValue => "CodecError.UnsupportedValue",
+    }
+}
+
+fn xa_ini_error(mut m: Machine, err: formats.IniError) -> u32 {
+    return m.host_result_err(err.message, xa_ini_kind_name(err), -1i64)
+}
+
+fn xa_ini_section_to_map(mut m: Machine, entries: Vec<formats.IniEntry>) -> u32 {
+    let mp = m.store.new_map()
+    let i: u64 = 0u64
+    while i < entries.len() {
+        let e = entries[i]
+        let sv = match e.value {
+            .Str(s) => s,
+            .Section(_) => "".clone(),
+        }
+        let kh = m.store.new_str(e.key)
+        let vh = m.store.new_str(sv)
+        let nm = m.store.new_map_with(mp, -1i64, kh, vh)
+        let _ = m.store.destroy(kh)
+        let _ = m.store.destroy(vh)
+        let _ = m.store.destroy(mp)
+        mp = nm
+        i = i + 1u64
+    }
+    mp
+}
+
+fn xa_ini_doc_to_map(mut m: Machine, doc: formats.IniDocument) -> u32 {
+    let mp = m.store.new_map()
+    let i: u64 = 0u64
+    while i < doc.entries.len() {
+        let e = doc.entries[i]
+        let kh = m.store.new_str(e.key)
+        let vh: u32 = 0u32
+        match e.value {
+            .Str(s) => { vh = m.store.new_str(s) },
+            .Section(children) => { vh = xa_ini_section_to_map(mut m, children) },
+        }
+        let nm = m.store.new_map_with(mp, -1i64, kh, vh)
+        let _ = m.store.destroy(kh)
+        let _ = m.store.destroy(vh)
+        let _ = m.store.destroy(mp)
+        mp = nm
+        i = i + 1u64
+    }
+    mp
+}
+
+fn xa_store_to_ini_doc(m: Machine, vh: u32) -> XaStrRes {
+    let entries: Vec<formats.IniEntry> = Vec.new()
+    if vh == 0u32 || m.store.kind(vh) != VK_MAP {
+        return XaStrRes { ok: false, value: "INI value must be an object" }
+    }
+    let n = m.store.map_len(vh)
+    let i: u32 = 0u32
+    while i < n {
+        let kh = m.store.map_key(vh, i)
+        let vv = m.store.map_val(vh, i)
+        if m.store.kind(kh) != VK_STR { return XaStrRes { ok: false, value: "INI keys must be strings" } }
+        let key = m.store.text(kh).to_owned()
+        let vk = m.store.kind(vv)
+        if vk == VK_STR {
+            entries.push(formats.IniEntry { key: key, value: formats.IniValue.Str(m.store.text(vv).to_owned()) })
+        } else if vk == VK_MAP {
+            let kids: Vec<formats.IniEntry> = Vec.new()
+            let jn = m.store.map_len(vv)
+            let j: u32 = 0u32
+            while j < jn {
+                let k2 = m.store.map_key(vv, j)
+                let v2 = m.store.map_val(vv, j)
+                if m.store.kind(k2) != VK_STR || m.store.kind(v2) != VK_STR {
+                    return XaStrRes { ok: false, value: "INI section values must be strings" }
+                }
+                kids.push(formats.IniEntry { key: m.store.text(k2).to_owned(), value: formats.IniValue.Str(m.store.text(v2).to_owned()) })
+                j = j + 1u32
+            }
+            entries.push(formats.IniEntry { key: key, value: formats.IniValue.Section(kids) })
+        } else {
+            return XaStrRes { ok: false, value: "INI values must be strings or sections" }
+        }
+        i = i + 1u32
+    }
+    let doc = formats.IniDocument { entries: entries }
+    match formats.ini_encode(doc) {
+        .Ok(text) => XaStrRes { ok: true, value: text },
+        .Err(err) => XaStrRes { ok: false, value: err.message },
+    }
+}
+
+fn xa_linux_net_kind(member: view str) -> str {
+    if member == "socket" { return "linux-socket" }
+    if member == "connect" { return "linux-connect" }
+    if member == "bind" { return "linux-bind" }
+    if member == "listen" { return "linux-listen" }
+    if member == "accept" { return "linux-accept" }
+    if member == "sendto" { return "linux-sendto" }
+    if member == "recvfrom" { return "linux-recvfrom" }
+    if member == "shutdown" { return "linux-shutdown" }
+    if member == "getsockname" { return "linux-getsockname" }
+    if member == "getpeername" { return "linux-getpeername" }
+    if member == "setsockopt_int" || member == "setsockopt_bytes" { return "linux-setsockopt" }
+    if member == "getsockopt_int" || member == "getsockopt_bytes" { return "linux-getsockopt" }
+    if member == "set_socket_timeout" { return "linux-set-socket-timeout" }
+    if member == "netlink_open" { return "linux-netlink-open" }
+    if member == "netlink_request" { return "linux-netlink-request" }
+    if member == "netlink_route_request" { return "linux-netlink-route-request" }
+    if member == "genl_family_id" { return "linux-genl-family-id" }
+    if member == "ioctl" { return "linux-ioctl" }
+    ""
+}
+
+fn xa_linux_cap_member(member: view str) -> bool {
+    member == "privileges" || member == "set_capabilities" || member == "drop_bounding_capability" || member == "set_ambient_capability" || member == "set_securebits" || member == "set_no_new_privs" || member == "set_keep_capabilities" || member == "set_parent_death_signal" || member == "set_ptracer"
+}
+
+fn xa_mime_option_value(mut m: Machine, hit: XaMimeHit) -> u32 {
+    let parts = x12a_split_parts(hit.exts, "\n")
+    let lh = m.store.x12a_list_of_strs(parts)
+    let mp = m.store.new_map()
+    let k1 = m.store.new_str("mime")
+    let v1 = m.store.new_str(hit.mime)
+    let m1 = m.store.new_map_with(mp, -1i64, k1, v1)
+    let _ = m.store.destroy(mp)
+    let _ = m.store.destroy(k1)
+    let _ = m.store.destroy(v1)
+    let k2 = m.store.new_str("exts")
+    let m2 = m.store.new_map_with(m1, -1i64, k2, lh)
+    let _ = m.store.destroy(m1)
+    let _ = m.store.destroy(k2)
+    let _ = m.store.destroy(lh)
+    let oh = m.store.new_option_some(m2)
+    let _ = m.store.destroy(m2)
+    oh
+}
+
+fn xa_fs_temp_base(m: Machine) -> str {
+    let ov = m.env_overlay_lookup("TMPDIR")
+    if ov.found && ov.value.len() > 0u64 { return ov.value.clone() }
+    "/tmp"
+}
+
+fn xa_fsroot_path(m: Machine, h: u32) -> str {
+    let ph = xa_map_get(m, h, "__x12a_fsroot_path")
+    if ph != 0u32 && m.store.kind(ph) == VK_STR { return m.store.text(ph).to_owned() }
+    ""
+}
+
+fn xa_fsroot_closed(m: Machine, h: u32) -> bool {
+    let ih = xa_map_get(m, h, "__x12a_fsroot_id")
+    if ih == 0u32 || m.store.kind(ih) != VK_INT { return true }
+    let id = m.store.int(ih)
+    let i = m.root_closed.len()
+    while i > 0u64 {
+        i = i - 1u64
+        if m.root_closed[i] == id { return true }
+    }
+    false
+}
+
+fn xa_fsroot_is_temp(m: Machine, h: u32) -> bool {
+    let th = xa_map_get(m, h, "__x12a_fsroot_temp")
+    th != 0u32 && m.store.kind(th) == VK_BOOL && m.store.flag_bool(th)
+}
+
+fn xa_fsroot_join(root: str, rel_in: str) -> XaStrRes {
+    let rel = rel_in.clone()
+    if rel.len() == 0u64 { rel = ".".clone() }
+    if std.text.byte(rel, 0u64) == 47u8 { return XaStrRes { ok: false, value: "" } }
+    let parts = x12a_split_parts(rel, "/")
+    let out = root.clone()
+    let i: u64 = 0u64
+    while i < parts.len() {
+        let p = parts[i]
+        if p == ".." { return XaStrRes { ok: false, value: "" } }
+        if p.len() > 0u64 && p != "." {
+            if out.len() == 0u64 || std.text.byte(out, out.len() - 1u64) != 47u8 { out.push("/") }
+            out.push(p)
+        }
+        i = i + 1u64
+    }
+    XaStrRes { ok: true, value: out }
+}
+
+fn xa_root_confined(root: str, joined: str) -> bool needs { std.sys.Fs } {
+    let rp = ""
+    let ok: bool = try { rp = std.sys.Fs.resolve(joined)?; true } catch { std.sys.IoError { .. } => false }
+    if !ok { return false }
+    if rp == root { return true }
+    if rp.len() > root.len() && std.text.starts_with(rp, root) && std.text.byte(rp, root.len()) == 47u8 { return true }
+    false
+}
+
+fn Machine.xa_fs_new_root(mut m: Machine, path_in: str, is_temp: bool) -> u32 needs { std.sys.Fs } {
+    let path = path_in.clone()
+    let okr: bool = try { path = std.sys.Fs.resolve(path_in)?; true } catch { std.sys.IoError { .. } => false }
+    let _ = okr
+    m.root_next_id = m.root_next_id + 1i64
+    let id = m.root_next_id
+    let mp = m.store.new_map()
+    let k1 = m.store.new_str("__x12a_fsroot_path")
+    let v1 = m.store.new_str(path)
+    let m1 = m.store.new_map_with(mp, -1i64, k1, v1)
+    let _ = m.store.destroy(mp)
+    let _ = m.store.destroy(k1)
+    let _ = m.store.destroy(v1)
+    let k2 = m.store.new_str("__x12a_fsroot_id")
+    let v2 = m.store.new_int(id)
+    let m2 = m.store.new_map_with(m1, -1i64, k2, v2)
+    let _ = m.store.destroy(m1)
+    let _ = m.store.destroy(k2)
+    let _ = m.store.destroy(v2)
+    if is_temp {
+        let k3 = m.store.new_str("__x12a_fsroot_temp")
+        let v3 = m.store.new_bool(true)
+        let m3 = m.store.new_map_with(m2, -1i64, k3, v3)
+        let _ = m.store.destroy(m2)
+        let _ = m.store.destroy(k3)
+        let _ = m.store.destroy(v3)
+        return m3
+    }
+    m2
+}
+
+fn Machine.xa_fs_temp_root(mut m: Machine, base: str, is_temp: bool) -> u32 needs { std.sys.Fs, std.os.Libc } {
+    m.tmp_counter = m.tmp_counter + 1u64
+    let pid: i64 = std.os.current_pid().to_i64()
+    let root_base = base.clone()
+    let n = root_base.len()
+    if n > 0u64 && std.text.byte(root_base, n - 1u64) == 47u8 { root_base = root_base[0u64..n - 1u64].clone() }
+    let path = root_base.clone()
+    path.push("/xsh-fsroot-")
+    path.push_i64(pid)
+    path.push("-")
+    path.push_u64(m.tmp_counter)
+    let okd: bool = try { std.sys.Fs.create_dir_mode(path, 448u32)?; true } catch { std.sys.IoError { kind, .. } => { return m.host_result_err(x12a_io_err_message(kind, path), "fs-tempdir", xa_io_errno(kind)) } }
+    if !okd { return m.host_result_err("tempdir failed", "fs-tempdir", -1i64) }
+    let rmap = m.xa_fs_new_root(path, is_temp)
+    let rr = m.store.new_result_ok(rmap)
+    let _ = m.store.destroy(rmap)
+    rr
+}
+
+fn Machine.xa_fs_open_root(mut m: Machine, path_in: str) -> u32 needs { std.sys.Fs, std.os.Libc } {
+    let sr = xa_read_stat(path_in, true)
+    if !sr.ok { return m.host_result_err(xa_oserr_text(sr.code), "fs-open-root", sr.code) }
+    let mode = std.sys.stat_mode(sr.st).to_i64()
+    if (mode & 61440i64) != 16384i64 { return m.host_result_err("not a directory", "fs-open-root", -1i64) }
+    let rmap = m.xa_fs_new_root(path_in, false)
+    let rr = m.store.new_result_ok(rmap)
+    let _ = m.store.destroy(rmap)
+    rr
+}
+
+fn xa_map_put_opt_str(mut m: Machine, cur: u32, key: view str, has: bool, text: str) -> u32 {
+    if !has { return xa_put_str(mut m, cur, key, "") }
+    let oh = m.store.new_option_some(m.store.new_str(text))
+    let nm = xa_map_put_keep(mut m, cur, key, oh)
+    let _ = m.store.destroy(oh)
+    nm
+}
+
+fn xa_put_none(mut m: Machine, cur: u32, key: view str) -> u32 {
+    let oh = m.store.new_option_none()
+    let nm = xa_map_put_keep(mut m, cur, key, oh)
+    let _ = m.store.destroy(oh)
+    nm
+}
+
+fn Machine.fsroot_call(mut m: Machine, p: Program, member: view str, recv: u32, names: Vec<u32>, vals: Vec<u32>) -> u32 needs { std.sys.Fs, std.sys.Stdio, std.os.Libc } {
+    let root = xa_fsroot_path(m, recv)
+    if member == "host_path" || member == "host_path_result" {
+        if xa_fsroot_closed(m, recv) { return m.host_result_err("root handle is not active", "fs-root", -1i64) }
+        return xa_ok_path(mut m, root)
+    }
+    if member == "close" {
+        if xa_fsroot_closed(m, recv) { return m.host_result_err("root handle is not active", "fs-root", -1i64) }
+        let ih = xa_map_get(m, recv, "__x12a_fsroot_id")
+        if ih != 0u32 && m.store.kind(ih) == VK_INT { m.root_closed.push(m.store.int(ih)) }
+        if xa_fsroot_is_temp(m, recv) {
+            let _ok: bool = try { std.sys.Fs.remove_tree(root)?; true } catch { std.sys.IoError { .. } => false }
+        }
+        return xa_ok_unit(mut m)
+    }
+    if xa_fsroot_closed(m, recv) { return m.host_result_err("root handle is not active", "fs-root", -1i64) }
+    let ph = xa_arg(p, names, vals, 0u64, "path")
+    let raw_rel = xa_text_of(m, ph)
+    let j = xa_fsroot_join(root, raw_rel)
+    if !j.ok { return m.host_result_err("path escapes root", "fs-root-path", -1i64) }
+    let path = j.value
+    if member == "exists" {
+        let follow = xa_bool_default(m, xa_arg(p, names, vals, 1u64, "follow_symlinks"), false)
+        if !xa_root_confined(root, path) { return m.host_result_err("path escapes root", "fs-root-exists", -1i64) }
+        let sr = xa_read_stat(path, follow)
+        return xa_ok_bool(mut m, sr.ok)
+    }
+    if member == "stat" || member == "metadata" {
+        let follow = xa_bool_default(m, xa_arg(p, names, vals, 1u64, "follow_symlinks"), false)
+        if !xa_root_confined(root, path) { return m.host_result_err("path escapes root", "fs-root-stat", -1i64) }
+        let sr = xa_read_stat(path, follow)
+        if !sr.ok { return m.host_result_err(xa_oserr_text(sr.code), "fs-root-stat", sr.code) }
+        let fst = xa_make_filestat(mut m, sr.st)
+        let rr = m.store.new_result_ok(fst)
+        let _ = m.store.destroy(fst)
+        return rr
+    }
+    if member == "read_text" || member == "read_bytes" {
+        if !xa_root_confined(root, path) { return m.host_result_err("path escapes root", "fs-root-read", -1i64) }
+        let txt = ""
+        let okr: bool = try { txt = std.sys.Fs.read_text(path)?; true } catch { std.sys.IoError { kind, .. } => { return m.host_result_err(x12a_io_err_message(kind, path), "fs-root-read", xa_io_errno(kind)) }, std.Malformed { .. } => { return m.host_result_err("invalid utf-8", "fs-root-read", -1i64) } }
+        if !okr { return m.host_result_err("read failed", "fs-root-read", -1i64) }
+        if member == "read_text" { return xa_ok_str(mut m, txt) }
+        return xa_ok_str_as_bytes(mut m, txt)
+    }
+    if member == "readlink" {
+        if !xa_root_confined(root, path) { return m.host_result_err("path escapes root", "fs-root-readlink", -1i64) }
+        let txt = ""
+        let okr: bool = try { txt = std.sys.Fs.read_link(path)?; true } catch { std.sys.IoError { kind, .. } => { return m.host_result_err(x12a_io_err_message(kind, path), "fs-root-readlink", xa_io_errno(kind)) } }
+        if !okr { return m.host_result_err("readlink failed", "fs-root-readlink", -1i64) }
+        return xa_ok_path(mut m, txt)
+    }
+    if member == "readlink_result" {
+        if !xa_root_confined(root, path) { return m.host_result_err("path escapes root", "fs-root-readlink", -1i64) }
+        let txt = ""
+        let okr: bool = try { txt = std.sys.Fs.read_link(path)?; true } catch { std.sys.IoError { .. } => false }
+        let rec = m.store.new_map()
+        let sh = m.store.new_str("state")
+        let sv = m.store.new_str(if okr { "observed" } else { "absent" })
+        let m1 = m.store.new_map_with(rec, -1i64, sh, sv)
+        let _ = m.store.destroy(rec)
+        let _ = m.store.destroy(sh)
+        let _ = m.store.destroy(sv)
+        let kt = m.store.new_str("target")
+        let th = m.store.new_option_some(m.store.new_path(txt))
+        let m2 = m.store.new_map_with(m1, -1i64, kt, th)
+        let _ = m.store.destroy(m1)
+        let _ = m.store.destroy(kt)
+        let _ = m.store.destroy(th)
+        let m3 = xa_put_none(mut m, m2, "errno")
+        let m4 = xa_put_none(mut m, m3, "error_kind")
+        let rr = m.store.new_result_ok(m4)
+        let _ = m.store.destroy(m4)
+        return rr
+    }
+    if member == "read_result" {
+        let mh = xa_arg(p, names, vals, 1u64, "max_bytes")
+        let mi = xa_opt_int(m, mh)
+        let max_bytes = if mi.has { mi.value } else { 1048576i64 }
+        if max_bytes < 0i64 { return m.host_result_err("max_bytes must be non-negative", "fs-root-read-result", -1i64) }
+        let rec = m.store.new_map()
+        if !xa_root_confined(root, path) {
+            rec = xa_put_str(mut m, rec, "state", "absent")
+            rec = xa_put_none(mut m, rec, "data")
+            rec = xa_put_none(mut m, rec, "errno")
+            rec = xa_put_none(mut m, rec, "error_kind")
+            rec = xa_put_bool(mut m, rec, "truncated", false)
+            let rr0 = m.store.new_result_ok(rec)
+            let _ = m.store.destroy(rec)
+            return rr0
+        }
+        let txt = ""
+        let okr: bool = try { txt = std.sys.Fs.read_text(path)?; true } catch { std.sys.IoError { .. } => false, std.Malformed { .. } => false }
+        if !okr {
+            rec = xa_put_str(mut m, rec, "state", "absent")
+            rec = xa_put_none(mut m, rec, "data")
+            rec = xa_put_none(mut m, rec, "errno")
+            rec = xa_put_none(mut m, rec, "error_kind")
+            rec = xa_put_bool(mut m, rec, "truncated", false)
+        } else {
+            let n = txt.len()
+            let lim = if max_bytes.to_u64() < n { max_bytes.to_u64() } else { n }
+            let part: view str = txt[0u64..lim]
+            let bh = m.store.new_bytes(part.to_owned())
+            let oh = m.store.new_option_some(bh)
+            rec = xa_put_str(mut m, rec, "state", "observed")
+            rec = xa_map_put_keep(mut m, rec, "data", oh)
+            let _ = m.store.destroy(oh)
+            let _ = m.store.destroy(bh)
+            rec = xa_put_none(mut m, rec, "errno")
+            rec = xa_put_none(mut m, rec, "error_kind")
+            rec = xa_put_bool(mut m, rec, "truncated", lim < n)
+        }
+        let rr = m.store.new_result_ok(rec)
+        let _ = m.store.destroy(rec)
+        return rr
+    }
+    if member == "children" {
+        let mh = xa_arg(p, names, vals, 1u64, "max_entries")
+        let mi = xa_opt_int(m, mh)
+        let max_entries = if mi.has { mi.value } else { -1i64 }
+        if mi.has && mi.value < 0i64 { return m.host_result_err("max_entries must be non-negative", "fs-root-children", -1i64) }
+        if !xa_root_confined(root, path) { return m.host_result_err("path escapes root", "fs-root-children", -1i64) }
+        let items: Vec<u32> = Vec.new()
+        let eno: i64 = 0i64
+        let oklist = true
+        let entries: std.Vec<std.sys.DirEntry> = try { std.sys.Fs.list(path)? } catch { std.sys.IoError { kind, .. } => { return m.host_result_err(x12a_io_err_message(kind, path), "fs-root-children", xa_io_errno(kind)) } }
+        let relbase = raw_rel.clone()
+        if relbase == "." { relbase = "" }
+        let truncated = false
+        let count = 0i64
+        let ei: u64 = 0u64
+        while ei < entries.len() {
+            if max_entries >= 0i64 && count >= max_entries { truncated = true }
+            else {
+                let ename = entries[ei].name.clone()
+                let relp = ""
+                if relbase.len() > 0u64 {
+                    relp = relbase.clone()
+                    relp.push("/")
+                }
+                relp.push(ename)
+                items.push(m.store.new_path(relp))
+                count = count + 1i64
+            }
+            ei = ei + 1u64
+        }
+        let lh = m.store.new_list(items)
+        let ii: u64 = 0u64
+        while ii < items.len() { let _ = m.store.destroy(items[ii]); ii = ii + 1u64 }
+        let rec = m.store.new_map()
+        rec = xa_map_put_keep(mut m, rec, "children", lh)
+        let _ = m.store.destroy(lh)
+        rec = xa_put_bool(mut m, rec, "enumeration_succeeded", oklist && eno == 0i64)
+        rec = xa_put_none(mut m, rec, "errno")
+        rec = xa_put_none(mut m, rec, "error_kind")
+        rec = xa_put_str(mut m, rec, "state", if truncated { "truncated" } else { "complete" })
+        let rr = m.store.new_result_ok(rec)
+        let _ = m.store.destroy(rec)
+        return rr
+    }
+    if member == "open_root" {
+        if !xa_root_confined(root, path) { return m.host_result_err("path escapes root", "fs-root-open", -1i64) }
+        let sr = xa_read_stat(path, true)
+        if !sr.ok { return m.host_result_err(xa_oserr_text(sr.code), "fs-root-open", sr.code) }
+        if (std.sys.stat_mode(sr.st).to_i64() & 61440i64) != 16384i64 { return m.host_result_err("not a directory", "fs-root-open", -1i64) }
+        let rmap = m.xa_fs_new_root(path, false)
+        let rr = m.store.new_result_ok(rmap)
+        let _ = m.store.destroy(rmap)
+        return rr
+    }
+    if member == "write" || member == "write_atomic" || member == "write_new" {
+        if !xa_root_confined(root, path) { return m.host_result_err("path escapes root", "fs-root-write", -1i64) }
+        let dh = xa_arg(p, names, vals, 1u64, "data")
+        let txt = xa_text_of(m, dh)
+        let mh = xa_arg(p, names, vals, 2u64, "mode")
+        let modev: i64 = if xa_opt_int(m, mh).has { xa_opt_int(m, mh).value } else { 420i64 }
+        if member == "write_new" {
+            let exists = false
+            let okex: bool = try { exists = std.sys.Fs.exists(path)?; true } catch { std.sys.IoError { .. } => false }
+            if okex && exists { return m.host_result_err("file exists", "fs-root-write", std.os.EEXIST.to_i64()) }
+        }
+        let okw = host_fs_write(path, txt, modev.to_u32())
+        if okw == 0i64 { return xa_ok_unit(mut m) }
+        return m.host_result_err(xa_oserr_text(0i64 - okw), "fs-root-write", 0i64 - okw)
+    }
+    if member == "mkdir" {
+        if !xa_root_confined(root, path) { return m.host_result_err("path escapes root", "fs-root-mkdir", -1i64) }
+        let parents = xa_bool_default(m, xa_arg(p, names, vals, 1u64, "parents"), false)
+        let mh = xa_arg(p, names, vals, 2u64, "mode")
+        let modev: i64 = if xa_opt_int(m, mh).has { xa_opt_int(m, mh).value } else { 511i64 }
+        if parents {
+            let okd: bool = try { std.sys.Fs.make_dir_all(path)?; true } catch { std.sys.IoError { kind, .. } => { return m.host_result_err(x12a_io_err_message(kind, path), "fs-root-mkdir", xa_io_errno(kind)) } }
+            let _ = okd
+            return xa_ok_unit(mut m)
+        }
+        let okd: bool = try { std.sys.Fs.create_dir_mode(path, modev.to_u32())?; true } catch { std.sys.IoError { kind, .. } => { return m.host_result_err(x12a_io_err_message(kind, path), "fs-root-mkdir", xa_io_errno(kind)) } }
+        let _ = okd
+        return xa_ok_unit(mut m)
+    }
+    if member == "chmod" {
+        if !xa_root_confined(root, path) { return m.host_result_err("path escapes root", "fs-root-chmod", -1i64) }
+        let mh = xa_arg(p, names, vals, 1u64, "mode")
+        let mode = xa_int_of(m, mh)
+        if mode < 0i64 || mode > 4294967295i64 { return m.host_result_err("invalid mode", "fs-root-chmod", -1i64) }
+        let code = xa_path_chmod(path, mode.to_u32())
+        if code == 0i64 { return xa_ok_unit(mut m) }
+        return m.host_result_err(xa_oserr_text(code), "fs-root-chmod", code)
+    }
+    if member == "remove" {
+        if !xa_root_confined(root, path) { return m.host_result_err("path escapes root", "fs-root-remove", -1i64) }
+        let is_dir = xa_bool_default(m, xa_arg(p, names, vals, 1u64, "dir"), false)
+        let missing_ok = xa_bool_default(m, xa_arg(p, names, vals, 2u64, "missing_ok"), false)
+        let okd = false
+        if is_dir {
+            okd = try { std.sys.Fs.remove_tree(path)?; true } catch { std.sys.IoError { .. } => false }
+        } else {
+            okd = try { std.sys.Fs.remove(path)?; true } catch { std.sys.IoError { .. } => false }
+        }
+        if okd || missing_ok { return xa_ok_unit(mut m) }
+        return m.host_result_err("remove failed", "fs-root-remove", -1i64)
+    }
+    if member == "symlink" {
+        let th = xa_arg(p, names, vals, 0u64, "target")
+        let target = xa_text_of(m, th)
+        let ph2 = xa_arg(p, names, vals, 1u64, "path")
+        let rel2 = xa_text_of(m, ph2)
+        let j2 = xa_fsroot_join(root, rel2)
+        if !j2.ok { return m.host_result_err("path escapes root", "fs-root-symlink", -1i64) }
+        let link_path = j2.value
+        if !xa_root_confined(root, link_path) { return m.host_result_err("path escapes root", "fs-root-symlink", -1i64) }
+        let parents = xa_bool_default(m, xa_arg(p, names, vals, 2u64, "parents"), false)
+        if parents {
+            let slash = 0u64
+            let i: u64 = 0u64
+            while i < link_path.len() { if std.text.byte(link_path, i) == 47u8 && i > root.len() { slash = i }; i = i + 1u64 }
+            if slash > root.len() {
+                let pv: view str = link_path[0u64..slash]
+                let _okmk: bool = try { std.sys.Fs.make_dir_all(pv.to_owned())?; true } catch { std.sys.IoError { .. } => false }
+            }
+        }
+        let okd: bool = try { std.sys.Fs.symlink(target, link_path)?; true } catch { std.sys.IoError { kind, .. } => { return m.host_result_err(x12a_io_err_message(kind, link_path), "fs-root-symlink", xa_io_errno(kind)) } }
+        let _ = okd
+        return xa_ok_unit(mut m)
+    }
+    if member == "rename" {
+        let fh = xa_arg(p, names, vals, 0u64, "from")
+        let toh = xa_arg(p, names, vals, 1u64, "to")
+        let jf = xa_fsroot_join(root, xa_text_of(m, fh))
+        let jt = xa_fsroot_join(root, xa_text_of(m, toh))
+        if !jf.ok || !jt.ok { return m.host_result_err("path escapes root", "fs-root-rename", -1i64) }
+        if !xa_root_confined(root, jf.value) || !xa_root_confined(root, jt.value) { return m.host_result_err("path escapes root", "fs-root-rename", -1i64) }
+        let replace = xa_bool_default(m, xa_arg(p, names, vals, 2u64, "replace"), false)
+        if !replace {
+            let ex = xa_read_stat(jt.value, false)
+            if ex.ok { return m.host_result_err("destination exists", "fs-root-rename", std.os.EEXIST.to_i64()) }
+        }
+        let okr: bool = try { std.sys.Fs.rename(jf.value, jt.value)?; true } catch { std.sys.IoError { kind, .. } => { return m.host_result_err(x12a_io_err_message(kind, jf.value), "fs-root-rename", xa_io_errno(kind)) } }
+        let _ = okr
+        return xa_ok_unit(mut m)
+    }
+    if member == "fsync" {
+        if !xa_root_confined(root, path) { return m.host_result_err("path escapes root", "fs-root-fsync", -1i64) }
+        let sr = xa_read_stat(path, false)
+        if !sr.ok { return m.host_result_err(xa_oserr_text(sr.code), "fs-root-fsync", sr.code) }
+        let fmt = std.sys.stat_mode(sr.st).to_i64() & 61440i64
+        if fmt == 40960i64 { return m.host_result_err("symbolic link", "fs-root-fsync", 62i64) }
+        return xa_ok_unit(mut m)
+    }
+    if member == "read_regular" {
+        let mh = xa_arg(p, names, vals, 1u64, "max_bytes")
+        let mi = xa_opt_int(m, mh)
+        let max_bytes = if mi.has { mi.value } else { 1048576i64 }
+        if !xa_root_confined(root, path) { return m.host_result_err("path escapes root", "fs-root-read-regular", -1i64) }
+        let parts = x12a_split_parts(raw_rel, "/")
+        let cur = root.clone()
+        let pi: u64 = 0u64
+        while pi < parts.len() {
+            let pp = parts[pi]
+            if pp.len() > 0u64 && pp != "." {
+                if std.text.byte(cur, cur.len() - 1u64) != 47u8 { cur.push("/") }
+                cur.push(pp)
+                let sr = xa_read_stat(cur, false)
+                if !sr.ok { return m.host_result_err(xa_oserr_text(sr.code), "fs-root-read-regular", sr.code) }
+                let fmt = std.sys.stat_mode(sr.st).to_i64() & 61440i64
+                if fmt == 40960i64 { return m.host_result_err("symbolic link", "fs-root-read-regular", 62i64) }
+                if pi + 1u64 == parts.len() && fmt != 32768i64 { return m.host_result_err("not a regular file", "not-regular-file", -1i64) }
+            }
+            pi = pi + 1u64
+        }
+        let txt = ""
+        let okr: bool = try { txt = std.sys.Fs.read_text(path)?; true } catch { std.sys.IoError { kind, .. } => { return m.host_result_err(x12a_io_err_message(kind, path), "fs-root-read-regular", xa_io_errno(kind)) }, std.Malformed { .. } => { return m.host_result_err("binary file", "fs-root-read-regular", -1i64) } }
+        let n = txt.len()
+        let lim = if max_bytes >= 0i64 && max_bytes.to_u64() < n { max_bytes.to_u64() } else { n }
+        let part: view str = txt[0u64..lim]
+        let sr = xa_read_stat(path, false)
+        let rec = m.store.new_map()
+        let bh = m.store.new_bytes(part.to_owned())
+        rec = xa_map_put_keep(mut m, rec, "data", bh)
+        let _ = m.store.destroy(bh)
+        rec = xa_put_str(mut m, rec, "kind", xa_stat_kind(std.sys.stat_mode(sr.st).to_i64()))
+        rec = xa_put_int(mut m, rec, "mode", std.sys.stat_mode(sr.st).to_i64())
+        rec = xa_put_int(mut m, rec, "size", std.sys.stat_size(sr.st))
+        rec = xa_put_int(mut m, rec, "uid", std.sys.stat_uid(sr.st).to_i64())
+        rec = xa_put_int(mut m, rec, "gid", std.sys.stat_gid(sr.st).to_i64())
+        rec = xa_put_int(mut m, rec, "nlink", std.sys.stat_nlink(sr.st).to_i64())
+        rec = xa_put_int(mut m, rec, "dev", std.sys.stat_dev(sr.st).to_i64())
+        rec = xa_put_int(mut m, rec, "ino", std.sys.stat_ino(sr.st).to_i64())
+        let rr = m.store.new_result_ok(rec)
+        let _ = m.store.destroy(rec)
+        return rr
+    }
+    let msg = "unsupported root method "
+    msg.push(member)
+    m.set_status(EVAL_UNSUPPORTED, msg)
+    0u32
+}
 
 fn Machine.call_module_core(mut m: Machine, p: Program, modname: view str, member: view str, names: Vec<u32>, vals: Vec<u32>) -> u32 needs { std.sys.Fs, std.sys.Stdio, std.os.Libc } {
     if modname == "Path" && member == "parse_bytes" {
@@ -3103,20 +4830,15 @@ fn Machine.call_module_core(mut m: Machine, p: Program, modname: view str, membe
             if !okr { return xa_err(mut m, "fs.exists failed") }
             return xa_ok_bool(mut m, found)
         }
-        if member == "read_text" {
+        if member == "read_text" || member == "read_bytes" {
             let h = xa_arg(p, names, vals, 0u64, "path")
             let path = m.abs_path(xa_text_of(m, h))
             let txt = ""
-            let okr: bool = try { txt = std.sys.Fs.read_text(path)?; true } catch { std.sys.IoError { .. } => false, std.Malformed { .. } => false }
-            if !okr { return xa_err(mut m, "fs.read_text failed") }
-            return xa_ok_str(mut m, txt)
-        }
-        if member == "read_bytes" {
-            let h = xa_arg(p, names, vals, 0u64, "path")
-            let path = m.abs_path(xa_text_of(m, h))
-            let txt = ""
-            let okr: bool = try { txt = std.sys.Fs.read_text(path)?; true } catch { std.sys.IoError { .. } => false, std.Malformed { .. } => false }
-            if !okr { return xa_err(mut m, "fs.read_bytes failed") }
+            let errmsg = "invalid utf-8 in file".clone()
+            let code: i64 = -1
+            let okr: bool = try { txt = std.sys.Fs.read_text(path)?; true } catch { std.sys.IoError { kind, .. } => { errmsg = x12a_io_err_message(kind, path); code = xa_io_errno(kind); false }, std.Malformed { .. } => false }
+            if !okr { return m.host_result_err(errmsg, "fs-read", code) }
+            if member == "read_text" { return xa_ok_str(mut m, txt) }
             return xa_ok_str_as_bytes(mut m, txt)
         }
         if member == "write" {
@@ -3125,30 +4847,39 @@ fn Machine.call_module_core(mut m: Machine, p: Program, modname: view str, membe
             let path = m.abs_path(xa_text_of(m, h))
             let okw = host_fs_write(path, xa_text_of(m, dh), 420u32)
             if okw == 0i64 { return xa_ok_unit(mut m) }
-            return xa_err(mut m, "fs.write failed")
+            let wmsg = path.clone()
+            wmsg.push(": ")
+            wmsg.push(xa_oserr_text(okw))
+            return m.host_result_err(wmsg, "fs-write", okw)
         }
         if member == "mkdir" {
             let h = xa_arg(p, names, vals, 0u64, "path")
             let path = m.abs_path(xa_text_of(m, h))
-            let okd: bool = try { std.sys.Fs.make_dir_all(path)?; true } catch { std.sys.IoError { .. } => false }
+            let errmsg = "mkdir failed".clone()
+            let code: i64 = -1
+            let okd: bool = try { std.sys.Fs.make_dir_all(path)?; true } catch { std.sys.IoError { kind, .. } => { errmsg = x12a_io_err_message(kind, path); code = xa_io_errno(kind); false } }
             if okd { return xa_ok_unit(mut m) }
-            return xa_err(mut m, "fs.mkdir failed")
+            return m.host_result_err(errmsg, "fs-mkdir", code)
         }
         if member == "remove" {
             let h = xa_arg(p, names, vals, 0u64, "path")
             let path = m.abs_path(xa_text_of(m, h))
-            let okd: bool = try { std.sys.Fs.remove_tree(path)?; true } catch { std.sys.IoError { .. } => false }
+            let errmsg = "remove failed".clone()
+            let code: i64 = -1
+            let okd: bool = try { std.sys.Fs.remove_tree(path)?; true } catch { std.sys.IoError { kind, .. } => { errmsg = x12a_io_err_message(kind, path); code = xa_io_errno(kind); false } }
             if okd { return xa_ok_unit(mut m) }
-            return xa_err(mut m, "fs.remove failed")
+            return m.host_result_err(errmsg, "fs-remove", code)
         }
         if member == "symlink" {
             let th = xa_arg(p, names, vals, 0u64, "target")
             let lhs = xa_arg(p, names, vals, 1u64, "path")
             let target = m.abs_path(xa_text_of(m, th))
             let link = m.abs_path(xa_text_of(m, lhs))
-            let okd: bool = try { std.sys.Fs.symlink(target, link)?; true } catch { std.sys.IoError { .. } => false }
+            let errmsg = "symlink failed".clone()
+            let code: i64 = -1
+            let okd: bool = try { std.sys.Fs.symlink(target, link)?; true } catch { std.sys.IoError { kind, .. } => { errmsg = x12a_io_err_message(kind, link); code = xa_io_errno(kind); false } }
             if okd { return xa_ok_unit(mut m) }
-            return xa_err(mut m, "fs.symlink failed")
+            return m.host_result_err(errmsg, "fs-symlink", code)
         }
         if member == "children" {
             let h = xa_arg(p, names, vals, 0u64, "path")
@@ -3235,6 +4966,74 @@ fn Machine.call_module_core(mut m: Machine, p: Program, modname: view str, membe
             let rs = m.store.new_result_ok(lh)
             let _ = m.store.destroy(lh)
             return rs
+        }
+        if member == "tempdir" { return m.xa_fs_temp_root(xa_fs_temp_base(m), true) }
+        if member == "tempdir_in" {
+            let ph = xa_arg(p, names, vals, 0u64, "directory")
+            let path = m.abs_path(xa_text_of(m, ph))
+            return m.xa_fs_temp_root(path, true)
+        }
+        if member == "open_root" {
+            let ph = xa_arg(p, names, vals, 0u64, "path")
+            let path = m.abs_path(xa_text_of(m, ph))
+            return m.xa_fs_open_root(path)
+        }
+        if member == "stat" {
+            let ph = xa_arg(p, names, vals, 0u64, "path")
+            let path = m.abs_path(xa_text_of(m, ph))
+            let follow = xa_bool_default(m, xa_arg(p, names, vals, 1u64, "follow_symlinks"), false)
+            let sr = xa_read_stat(path, follow)
+            if !sr.ok { return xa_path_oserr(mut m, path, "fs-stat", sr.code) }
+            let rec = xa_make_filestat(mut m, sr.st)
+            let rr = m.store.new_result_ok(rec)
+            let _ = m.store.destroy(rec)
+            return rr
+        }
+        if member == "set_times" {
+            let ph = xa_arg(p, names, vals, 0u64, "path")
+            let path = m.abs_path(xa_text_of(m, ph))
+            let atime = xa_file_time_of(m, xa_arg(p, names, vals, 1u64, "atime_ns"), xa_arg(p, names, vals, 3u64, "atime_now"), xa_arg(p, names, vals, 6u64, "atime_sec"), xa_arg(p, names, vals, 7u64, "atime_nsec"))
+            let mtime = xa_file_time_of(m, xa_arg(p, names, vals, 2u64, "mtime_ns"), xa_arg(p, names, vals, 4u64, "mtime_now"), xa_arg(p, names, vals, 8u64, "mtime_sec"), xa_arg(p, names, vals, 9u64, "mtime_nsec"))
+            let follow = xa_bool_default(m, xa_arg(p, names, vals, 5u64, "follow_symlinks"), false)
+            let ok = false
+            let code: i64 = 0
+            let emsg = ""
+            if follow {
+                ok = try { std.sys.Fs.set_times(path, atime, mtime)?; true } catch { std.sys.IoError { kind, .. } => { code = xa_io_errno(kind); emsg = x12a_io_err_message(kind, path); false } }
+            } else {
+                ok = try { std.sys.Fs.set_times_nofollow(path, atime, mtime)?; true } catch { std.sys.IoError { kind, .. } => { code = xa_io_errno(kind); emsg = x12a_io_err_message(kind, path); false } }
+            }
+            if ok { return xa_ok_unit(mut m) }
+            return m.host_result_err(emsg, "fs-set-times", code)
+        }
+        if member == "link" {
+            let sh = xa_arg(p, names, vals, 0u64, "source")
+            let dh = xa_arg(p, names, vals, 1u64, "dest")
+            let src = m.abs_path(xa_text_of(m, sh))
+            let dst = m.abs_path(xa_text_of(m, dh))
+            let follow = xa_bool_default(m, xa_arg(p, names, vals, 2u64, "follow_symlinks"), false)
+            let source = src.clone()
+            if follow {
+                let resolved = ""
+                let okr: bool = try { resolved = std.sys.Fs.resolve(src)?; true } catch { std.sys.IoError { kind, .. } => { return m.host_result_err(x12a_io_err_message(kind, src), "fs-hardlink", xa_io_errno(kind)) } }
+                if okr { source = resolved }
+            }
+            let code: i64 = 0
+            if !follow {
+                let ls = xa_read_stat(source, false)
+                if ls.ok && (std.sys.stat_mode(ls.st).to_i64() & 61440i64) == 40960i64 {
+                    let target = ""
+                    let okrl: bool = try { target = std.sys.Fs.read_link(source)?; true } catch { std.sys.IoError { kind, .. } => { return m.host_result_err(x12a_io_err_message(kind, source), "fs-hardlink", xa_io_errno(kind)) } }
+                    if okrl {
+                        let oksl = try { std.sys.Fs.symlink(target, dst)?; true } catch { std.sys.IoError { kind, .. } => { code = xa_io_errno(kind); false } }
+                        if oksl { return xa_ok_unit(mut m) }
+                        return xa_oserr(mut m, "fs-hardlink", code)
+                    }
+                }
+            }
+            let okl = try { std.os.link(source, dst)?; true } catch { std.os.Errno { code: c } => { code = c.to_i64(); false } }
+            if okl { return xa_ok_unit(mut m) }
+            return xa_oserr(mut m, "fs-hardlink", code)
         }
     }
     if modname == "codec" {
@@ -3423,6 +5222,7 @@ fn Machine.call_module_core(mut m: Machine, p: Program, modname: view str, membe
             let mm = if msg.len() > 0u64 { msg } else { "test.skip".clone() }
             return m.store.x12a_make_err_kind(HOST_ERR_FAMILY, mm, "test-skip")
         }
+        if member == "timeout" { return 0u32 }
     }
     if modname == "env" {
         if m.env_stack.len() == 0u64 && m.env_overlay_keys.len() == 0u64 && !m.stdin_active {
@@ -3431,19 +5231,19 @@ fn Machine.call_module_core(mut m: Machine, p: Program, modname: view str, membe
         }
         let nh = xa_arg(p, names, vals, 0u64, "name")
         let name = xa_text_of(m, nh)
+        if member != "list" && member != "entries" && !xa_env_key_ok(name) { return xa_env_name_err(mut m) }
         let ov = m.overlay_find(name)
         let found = false
         let value = ""
         if ov.found {
             if ov.present { found = true; value = ov.value }
-            else { return xa_err(mut m, "environment variable is not set") }
         } else {
             let ev0 = m.env_overlay_lookup(name)
             if ev0.found { found = true; value = ev0.value }
         }
         if member == "get" {
             if found { return xa_ok_str(mut m, value) }
-            return xa_err(mut m, "environment variable is not set")
+            return xa_env_missing_err(mut m)
         }
         if member == "get_or" {
             if found { return xa_ok_str(mut m, value) }
@@ -3454,10 +5254,260 @@ fn Machine.call_module_core(mut m: Machine, p: Program, modname: view str, membe
             let fb = xa_arg(p, names, vals, 1u64, "fallback")
             let def = fb != 0u32 && m.store.kind(fb) == VK_BOOL && m.store.flag_bool(fb)
             if !found { return xa_ok_bool(mut m, def) }
-            let v = value
-            if v == "1" || v == "true" || v == "yes" || v == "on" { return xa_ok_bool(mut m, true) }
-            if v == "0" || v == "false" || v == "no" || v == "off" { return xa_ok_bool(mut m, false) }
-            return xa_err(mut m, "invalid environment boolean")
+            return xa_ok_bool(mut m, xa_env_bool_true(value))
+        }
+    }
+    if modname == "linux" {
+        if member == "net_constants" { return m.store.x12a_linux_net_constants() }
+        let nk = xa_linux_net_kind(member)
+        if nk.len() > 0u64 {
+            let msg = nk.clone()
+            msg.push(" requires Linux")
+            return m.store.x12a_make_err_kind(HOST_ERR_FAMILY, msg, "unsupported")
+        }
+        if xa_linux_cap_member(member) {
+            return xa_oserr(mut m, "linux-privileges", std.os.ENOSYS.to_i64())
+        }
+        return m.store.x12a_make_err_kind(HOST_ERR_FAMILY, "real linux.* primitives are only available on Linux", "linux-unsupported")
+    }
+    if modname == "mime" {
+        if member == "lookup_ext" {
+            let eh = xa_arg(p, names, vals, 0u64, "ext")
+            let key = xa_mime_normalize_ext(xa_text_of(m, eh))
+            if key.len() == 0u64 { return m.store.new_option_none() }
+            let hit = xa_mime_find(key)
+            if !hit.found { return m.store.new_option_none() }
+            return xa_mime_option_value(mut m, hit)
+        }
+        if member == "lookup_path" {
+            let ph = xa_arg(p, names, vals, 0u64, "path")
+            let path = xa_text_of(m, ph)
+            let slash_pos: u64 = 0u64
+            let had_slash = false
+            let si: u64 = 0u64
+            while si < path.len() {
+                if std.text.byte(path, si) == 47u8 { slash_pos = si + 1u64; had_slash = true }
+                si = si + 1u64
+            }
+            let name = path.clone()
+            if had_slash {
+                let nv: view str = path[slash_pos..path.len()]
+                name = nv.to_owned()
+            }
+            let parts = x12a_split_parts(name, ".")
+            if parts.len() < 2u64 { return m.store.new_option_none() }
+            let hit = XaMimeHit { found: false, mime: "", exts: "" }
+            let pi: u64 = 1u64
+            while pi < parts.len() && !hit.found {
+                let suffix = ""
+                let q: u64 = pi
+                while q < parts.len() {
+                    if suffix.len() > 0u64 { suffix.push(".") }
+                    suffix.push(xa_ascii_lower(parts[q]))
+                    q = q + 1u64
+                }
+                let h = xa_mime_find(suffix)
+                if h.found { hit = h }
+                pi = pi + 1u64
+            }
+            if !hit.found { return m.store.new_option_none() }
+            return xa_mime_option_value(mut m, hit)
+        }
+        if member == "parse" {
+            let vh = xa_arg(p, names, vals, 0u64, "value")
+            let pr = xa_mime_parse(xa_text_of(m, vh))
+            if !pr.ok { return m.store.x12a_make_err_kind(HOST_ERR_FAMILY, "malformed media type", "mime-parse") }
+            let pm = m.store.new_map()
+            let i: u64 = 0u64
+            while i < pr.keys.len() {
+                let kh = m.store.new_str(pr.keys[i])
+                let vv = m.store.new_str(pr.vals[i])
+                let nm = m.store.new_map_with(pm, -1i64, kh, vv)
+                let _ = m.store.destroy(pm)
+                let _ = m.store.destroy(kh)
+                let _ = m.store.destroy(vv)
+                pm = nm
+                i = i + 1u64
+            }
+            let mp = m.store.new_map()
+            let kt = m.store.new_str("type")
+            let vt = m.store.new_str(pr.ty)
+            let m1 = m.store.new_map_with(mp, -1i64, kt, vt)
+            let _ = m.store.destroy(mp)
+            let _ = m.store.destroy(kt)
+            let _ = m.store.destroy(vt)
+            let kp = m.store.new_str("params")
+            let m2 = m.store.new_map_with(m1, -1i64, kp, pm)
+            let _ = m.store.destroy(m1)
+            let _ = m.store.destroy(kp)
+            let _ = m.store.destroy(pm)
+            let rr = m.store.new_result_ok(m2)
+            let _ = m.store.destroy(m2)
+            return rr
+        }
+    }
+    if modname == "tui" {
+        if member == "read_secret" {
+            let ph = xa_arg(p, names, vals, 0u64, "prompt")
+            let prompt = xa_text_of(m, ph)
+            if prompt.len() > 0u64 {
+                let _okw: bool = try { std.sys.Stdio.write_out(prompt)?; true } catch { std.sys.IoError { .. } => false }
+            }
+            let line = ""
+            if m.stdin_active { line = m.take_stdin_line() } else { line = xa_stdin_line_raw() }
+            let e = line.len()
+            while e > 0u64 {
+                let b = std.text.byte(line, e - 1u64)
+                if b == 10u8 || b == 13u8 { e = e - 1u64 } else { break }
+            }
+            let outp = line.clone()
+            if e < line.len() {
+                let lv: view str = line[0u64..e]
+                outp = lv.to_owned()
+            }
+            return xa_ok_str(mut m, outp)
+        }
+        let esc = std.text.from_scalar(27u32)
+        if member == "reset" { let s = esc.clone(); s.push("[0m"); return m.store.new_str(s) }
+        if member == "bold" { let s = esc.clone(); s.push("[1m"); return m.store.new_str(s) }
+        if member == "dim" { let s = esc.clone(); s.push("[2m"); return m.store.new_str(s) }
+        if member == "red" { let s = esc.clone(); s.push("[31m"); return m.store.new_str(s) }
+        if member == "green" { let s = esc.clone(); s.push("[32m"); return m.store.new_str(s) }
+        if member == "yellow" { let s = esc.clone(); s.push("[33m"); return m.store.new_str(s) }
+        if member == "blue" { let s = esc.clone(); s.push("[34m"); return m.store.new_str(s) }
+        if member == "magenta" { let s = esc.clone(); s.push("[35m"); return m.store.new_str(s) }
+        if member == "cyan" { let s = esc.clone(); s.push("[36m"); return m.store.new_str(s) }
+        if member == "white" { let s = esc.clone(); s.push("[37m"); return m.store.new_str(s) }
+        if member == "gray" { let s = esc.clone(); s.push("[90m"); return m.store.new_str(s) }
+        if member == "clear" { let s = esc.clone(); s.push("[2J"); return m.store.new_str(s) }
+        if member == "home" { let s = esc.clone(); s.push("[H"); return m.store.new_str(s) }
+        if member == "erase_line" { let s = esc.clone(); s.push("[2K"); return m.store.new_str(s) }
+        if member == "hide_cursor" { let s = esc.clone(); s.push("[?25l"); return m.store.new_str(s) }
+        if member == "show_cursor" { let s = esc.clone(); s.push("[?25h"); return m.store.new_str(s) }
+        if member == "left_pad" || member == "right_pad" {
+            let th = xa_arg(p, names, vals, 0u64, "text")
+            let wh = xa_arg(p, names, vals, 1u64, "width")
+            let txt = xa_text_of(m, th)
+            let width = xa_int_of(m, wh)
+            let out = xa_tui_pad(txt, width, member == "left_pad")
+            return m.store.new_str(out)
+        }
+        if member == "cell_width" {
+            let th = xa_arg(p, names, vals, 0u64, "text")
+            return m.store.new_int(xa_tui_cell_width(xa_text_of(m, th)))
+        }
+        if member == "cell_clip" {
+            let th = xa_arg(p, names, vals, 0u64, "text")
+            let wh = xa_arg(p, names, vals, 1u64, "width")
+            return m.store.new_str(xa_tui_cell_clip(xa_text_of(m, th), xa_int_of(m, wh)))
+        }
+        if member == "cell_slice" {
+            let th = xa_arg(p, names, vals, 0u64, "text")
+            let sh = xa_arg(p, names, vals, 1u64, "start")
+            let wh = xa_arg(p, names, vals, 2u64, "width")
+            return m.store.new_str(xa_tui_cell_slice(xa_text_of(m, th), xa_int_of(m, sh), xa_int_of(m, wh)))
+        }
+        if member == "cell_left_pad" || member == "cell_right_pad" {
+            let th = xa_arg(p, names, vals, 0u64, "text")
+            let wh = xa_arg(p, names, vals, 1u64, "width")
+            return m.store.new_str(xa_tui_cell_pad(xa_text_of(m, th), xa_int_of(m, wh), member == "cell_left_pad"))
+        }
+        if member == "safe_single_line" {
+            let th = xa_arg(p, names, vals, 0u64, "text")
+            return m.store.new_str(xa_tui_safe(xa_text_of(m, th)))
+        }
+    }
+    if modname == "diff" {
+        if member == "unified" {
+            let ah = xa_arg(p, names, vals, 0u64, "original")
+            let bh = xa_arg(p, names, vals, 1u64, "modified")
+            let apath = m.abs_path(xa_text_of(m, ah))
+            let bpath = m.abs_path(xa_text_of(m, bh))
+            let a_text = ""
+            let oka: bool = try { a_text = std.sys.Fs.read_text(apath)?; true } catch { std.sys.IoError { kind, .. } => { return m.host_result_err(xa_oserr_text(xa_io_errno(kind)), "diff-read", xa_io_errno(kind)) }, std.Malformed { .. } => { return m.host_result_err("stream did not contain valid UTF-8", "diff-read", -1i64) } }
+            let b_text = ""
+            let okb: bool = try { b_text = std.sys.Fs.read_text(bpath)?; true } catch { std.sys.IoError { kind, .. } => { return m.host_result_err(xa_oserr_text(xa_io_errno(kind)), "diff-read", xa_io_errno(kind)) }, std.Malformed { .. } => { return m.host_result_err("stream did not contain valid UTF-8", "diff-read", -1i64) } }
+            let ctx = xa_int_default(m, xa_arg(p, names, vals, 2u64, "context"), 3i64)
+            if ctx < 0i64 { return m.store.x12a_make_err_kind(HOST_ERR_FAMILY, "context cannot be negative", "diff") }
+            let aname = xa_path_name(apath)
+            if aname.len() == 0u64 { aname = "original".clone() }
+            let bname = xa_path_name(bpath)
+            if bname.len() == 0u64 { bname = "modified".clone() }
+            let d = xa_diff_unified_text(aname, bname, a_text, b_text, ctx)
+            let mp = m.store.new_map()
+            let k1 = m.store.new_str("files")
+            let v1 = m.store.new_int(d.files)
+            let m1 = m.store.new_map_with(mp, -1i64, k1, v1)
+            let _ = m.store.destroy(mp)
+            let _ = m.store.destroy(k1)
+            let _ = m.store.destroy(v1)
+            let k2 = m.store.new_str("hunks")
+            let v2 = m.store.new_int(d.hunks)
+            let m2 = m.store.new_map_with(m1, -1i64, k2, v2)
+            let _ = m.store.destroy(m1)
+            let _ = m.store.destroy(k2)
+            let _ = m.store.destroy(v2)
+            let k3 = m.store.new_str("text")
+            let v3 = m.store.new_str(d.text)
+            let m3 = m.store.new_map_with(m2, -1i64, k3, v3)
+            let _ = m.store.destroy(m2)
+            let _ = m.store.destroy(k3)
+            let _ = m.store.destroy(v3)
+            let rr = m.store.new_result_ok(m3)
+            let _ = m.store.destroy(m3)
+            return rr
+        }
+    }
+    if modname == "ini" {
+        if member == "decode" {
+            let th = xa_arg(p, names, vals, 0u64, "text")
+            let text = xa_text_of(m, th)
+            match formats.ini_decode(text) {
+                .Ok(doc) => {
+                    let mp = xa_ini_doc_to_map(mut m, doc)
+                    let rr = m.store.new_result_ok(mp)
+                    let _ = m.store.destroy(mp)
+                    return rr
+                },
+                .Err(err) => { return xa_ini_error(mut m, err) },
+            }
+        }
+        if member == "read" {
+            let ph = xa_arg(p, names, vals, 0u64, "path")
+            let path = m.abs_path(xa_text_of(m, ph))
+            let text = ""
+            let okr: bool = try { text = std.sys.Fs.read_text(path)?; true } catch { std.sys.IoError { kind, .. } => { return m.host_result_err(x12a_io_err_message(kind, path), "fs-read", xa_io_errno(kind)) }, std.Malformed { .. } => { return m.host_result_err("invalid utf-8 in file", "CodecError.Encoding", -1i64) } }
+            match formats.ini_decode(text) {
+                .Ok(doc) => {
+                    let mp = xa_ini_doc_to_map(mut m, doc)
+                    let rr = m.store.new_result_ok(mp)
+                    let _ = m.store.destroy(mp)
+                    return rr
+                },
+                .Err(err) => { return xa_ini_error(mut m, err) },
+            }
+        }
+        if member == "encode" {
+            let vh = xa_arg(p, names, vals, 0u64, "value")
+            let r = xa_store_to_ini_doc(m, vh)
+            if !r.ok { return m.host_result_err(r.value, "CodecError.UnsupportedValue", -1i64) }
+            return xa_ok_str(mut m, r.value)
+        }
+        if member == "write" {
+            let ph = xa_arg(p, names, vals, 0u64, "path")
+            let vh = xa_arg(p, names, vals, 1u64, "value")
+            let path = m.abs_path(xa_text_of(m, ph))
+            let overwrite = xa_bool_default(m, xa_arg(p, names, vals, 2u64, "overwrite"), true)
+            let r = xa_store_to_ini_doc(m, vh)
+            if !r.ok { return m.host_result_err(r.value, "CodecError.UnsupportedValue", -1i64) }
+            if !overwrite {
+                let exists = false
+                let okex: bool = try { exists = std.sys.Fs.exists(path)?; true } catch { std.sys.IoError { .. } => false }
+                if okex && exists { return m.host_result_err("destination exists", "ini-write", -1i64) }
+            }
+            let okw = host_fs_write(path, r.value, 420u32)
+            if okw == 0i64 { return xa_ok_unit(mut m) }
+            return m.host_result_err("write failed", "fs-write", -1i64)
         }
     }
     let msg = "unsupported module call "
@@ -3501,8 +5551,16 @@ fn xa_path_name(path: str) -> str {
     v2.to_owned()
 }
 
-fn Machine.call_method_core(mut m: Machine, p: Program, member: view str, recv: u32, names: Vec<u32>, vals: Vec<u32>) -> u32 needs { std.sys.Fs, std.sys.Stdio } {
+fn Machine.call_method_core(mut m: Machine, p: Program, member: view str, recv: u32, names: Vec<u32>, vals: Vec<u32>) -> u32 needs { std.sys.Fs, std.sys.Stdio, std.os.Libc } {
     let rk0 = m.store.kind(recv)
+    if rk0 == VK_MAP && xa_map_get(m, recv, "__x12a_fsroot_path") != 0u32 {
+        return m.fsroot_call(p, member, recv, names, vals)
+    }
+    if (rk0 == VK_STR || rk0 == VK_BYTES) && member == "base64_decode" {
+        let dec = xa_base64_decode(m.store.text(recv).to_owned())
+        if !dec.ok { return m.store.x12a_make_err_kind(HOST_ERR_FAMILY, dec.text, "invalid-base64") }
+        return xa_ok_str_as_bytes(mut m, dec.text)
+    }
     if rk0 == VK_DIGEST && (member == "hex" || member == "base64") {
         let dh = m.store.text(recv).to_owned()
         if member == "hex" { return m.store.new_str(dh) }
@@ -3562,6 +5620,13 @@ fn Machine.call_method_core(mut m: Machine, p: Program, member: view str, recv: 
         }
         m.set_status(EVAL_TRAP, emsg)
         return 0u32
+    }
+    if rk == VK_INT && (member == "bit_and" || member == "bit_or" || member == "clear_bits") {
+        let mh = xa_arg(p, names, vals, 0u64, "mask")
+        let mask = xa_int_of(m, mh)
+        let base = m.store.int(recv)
+        let out = if member == "bit_and" { base & mask } else if member == "bit_or" { base | mask } else { base & (0i64 - 1i64 - mask) }
+        return m.store.new_int(out)
     }
     if member == "float" {
         if rk == VK_INT { return m.store.new_float(m.store.int(recv).to_f64()) }
@@ -3772,28 +5837,36 @@ fn Machine.call_method_core(mut m: Machine, p: Program, member: view str, recv: 
         }
         if member == "read_bytes" {
             let txt = ""
-            let okr: bool = try { txt = std.sys.Fs.read_text(path)?; true } catch { std.sys.IoError { .. } => false, std.Malformed { .. } => false }
-            if !okr { return xa_err(mut m, "read_bytes failed") }
+            let errmsg = "invalid utf-8 in file".clone()
+            let code: i64 = -1
+            let okr: bool = try { txt = std.sys.Fs.read_text(path)?; true } catch { std.sys.IoError { kind, .. } => { errmsg = x12a_io_err_message(kind, path); code = xa_io_errno(kind); false }, std.Malformed { .. } => false }
+            if !okr { return m.host_result_err(errmsg, "fs-read", code) }
             return xa_ok_str_as_bytes(mut m, txt)
         }
         if member == "readlink" {
             let txt = ""
-            let okr: bool = try { txt = std.sys.Fs.read_link(path)?; true } catch { std.sys.IoError { .. } => false }
-            if !okr { return xa_err(mut m, "readlink failed") }
+            let errmsg = "readlink failed".clone()
+            let code: i64 = -1
+            let okr: bool = try { txt = std.sys.Fs.read_link(path)?; true } catch { std.sys.IoError { kind, .. } => { errmsg = x12a_io_err_message(kind, path); code = xa_io_errno(kind); false } }
+            if !okr { return m.host_result_err(errmsg, "fs-readlink", code) }
             return xa_ok_path(mut m, txt)
         }
         if member == "remove" {
             let missing_ok = true
             let mh = xa_arg(p, names, vals, 0u64, "missing_ok")
             if mh != 0u32 && m.store.kind(mh) == VK_BOOL { missing_ok = m.store.flag_bool(mh) }
-            let okr: bool = try { std.sys.Fs.remove(path)?; true } catch { std.sys.IoError { .. } => false }
+            let errmsg = "remove failed".clone()
+            let code: i64 = -1
+            let okr: bool = try { std.sys.Fs.remove(path)?; true } catch { std.sys.IoError { kind, .. } => { errmsg = x12a_io_err_message(kind, path); code = xa_io_errno(kind); false } }
             if okr { return xa_ok_unit(mut m) }
             if missing_ok { return xa_ok_unit(mut m) }
-            return xa_err(mut m, "remove failed")
+            return m.host_result_err(errmsg, "fs-remove", code)
         }
         if member == "metadata" || member == "stat" || member == "du" {
             let size: i64 = 0
             let kind = "other"
+            let errmsg = "stat failed".clone()
+            let code: i64 = -1
             let oks: bool = try {
                 let st = std.sys.Fs.stat(path)?
                 size = st.len.to_i64()
@@ -3804,8 +5877,11 @@ fn Machine.call_method_core(mut m: Machine, p: Program, member: view str, recv: 
                     std.sys.FileKind.Other => "other",
                 }
                 true
-            } catch { std.sys.IoError { .. } => false }
-            if !oks { return xa_err(mut m, "stat failed") }
+            } catch { std.sys.IoError { kind: k, .. } => { errmsg = x12a_io_err_message(k, path); code = xa_io_errno(k); false } }
+            if !oks {
+                if member == "du" { return m.host_result_err(errmsg, "fs-du", code) }
+                return m.host_result_err(errmsg, "fs-metadata", code)
+            }
             if member == "du" { return xa_ok_int(mut m, size) }
             let k1 = m.store.new_str("size")
             let v1 = m.store.new_int(size)
@@ -3832,8 +5908,11 @@ fn Machine.call_method_core(mut m: Machine, p: Program, member: view str, recv: 
         }
         if member == "resolve" {
             let txt = ""
-            let okr: bool = try { txt = std.sys.Fs.resolve(path)?; true } catch { std.sys.IoError { .. } => false }
-            if !okr { return xa_err(mut m, "resolve failed") }
+            let code: i64 = -1
+            let okr: bool = try { txt = std.sys.Fs.resolve(path)?; true } catch { std.sys.IoError { kind, .. } => { code = xa_io_errno(kind); false } }
+            if !okr { return m.host_result_err(xa_oserr_text(code), "path-resolve", code) }
+            let sr = xa_read_stat(txt, true)
+            if !sr.ok { return m.host_result_err(xa_oserr_text(sr.code), "path-resolve", sr.code) }
             return xa_ok_path(mut m, txt)
         }
         if member == "name" || member == "basename" { return m.store.new_str(xa_path_name(path)) }
@@ -3867,6 +5946,34 @@ fn Machine.call_method_core(mut m: Machine, p: Program, member: view str, recv: 
             if okd { return xa_ok_unit(mut m) }
             return xa_err(mut m, "symlink failed")
         }
+        if member == "read_lines" {
+            let txt = ""
+            let okr: bool = try { txt = std.sys.Fs.read_text(path)?; true } catch { std.sys.IoError { kind, .. } => { return m.host_result_err(x12a_io_err_message(kind, path), "fs-read", xa_io_errno(kind)) }, std.Malformed { .. } => false }
+            if !okr { return xa_err(mut m, "read_lines failed") }
+            let parts = x12a_lines_parts(txt)
+            let lh = m.store.x12a_list_of_strs(parts)
+            let rr = m.store.new_result_ok(lh)
+            let _ = m.store.destroy(lh)
+            return rr
+        }
+        if member == "chmod" {
+            let mh = xa_arg(p, names, vals, 0u64, "mode")
+            let mode = xa_int_of(m, mh)
+            if mode < 0i64 || mode > 4294967295i64 { return xa_err(mut m, "invalid mode") }
+            let code = xa_path_chmod(path, mode.to_u32())
+            if code == 0i64 { return xa_ok_unit(mut m) }
+            return xa_path_oserr(mut m, path, "fs-chmod", code)
+        }
+        if member == "truncate" {
+            let sh = xa_arg(p, names, vals, 0u64, "size")
+            let size = xa_int_of(m, sh)
+            let code = xa_path_truncate(path, size)
+            if code == 0i64 { return xa_ok_unit(mut m) }
+            return xa_path_oserr(mut m, path, "fs-truncate", code)
+        }
+    }
+    if member == "keys" || member == "values" {
+        if rk == VK_MAP { return m.xa_map_sorted_list(recv, member == "keys") }
     }
     if member == "len" {
         if rk == VK_LIST { return m.store.new_int(m.store.list_len(recv).to_i64()) }
@@ -4154,10 +6261,11 @@ fn Machine.call_module_host(mut m: Machine, p: Program, modname: view str, membe
     if modname == "env" {
         let nh = xa_arg(p, names, vals, 0u64, "name")
         let name = xa_text_of(m, nh)
+        if member != "list" && member != "entries" && !xa_env_key_ok(name) { return xa_env_name_err(mut m) }
         if member == "get" {
             let ev = m.env_lookup(name)
             if ev.found { return xa_ok_str(mut m, ev.value) }
-            return xa_err(mut m, "environment variable is not set")
+            return xa_env_missing_err(mut m)
         }
         if member == "get_or" {
             let ev = m.env_lookup(name)
@@ -4170,13 +6278,145 @@ fn Machine.call_module_host(mut m: Machine, p: Program, modname: view str, membe
             let fb = xa_arg(p, names, vals, 1u64, "fallback")
             let def = fb != 0u32 && m.store.kind(fb) == VK_BOOL && m.store.flag_bool(fb)
             if !ev.found { return xa_ok_bool(mut m, def) }
-            let v = ev.value
-            if v == "1" || v == "true" || v == "yes" || v == "on" { return xa_ok_bool(mut m, true) }
-            if v == "0" || v == "false" || v == "no" || v == "off" { return xa_ok_bool(mut m, false) }
-            return xa_err(mut m, "invalid environment boolean")
+            return xa_ok_bool(mut m, xa_env_bool_true(ev.value))
+        }
+        if member == "path" {
+            let ev = m.env_lookup(name)
+            if ev.found { return xa_ok_path(mut m, ev.value) }
+            let fh = xa_arg(p, names, vals, 1u64, "fallback")
+            return xa_ok_path(mut m, xa_text_of(m, fh))
+        }
+        if member == "int" {
+            let ev = m.env_lookup(name)
+            if !ev.found {
+                let fh = xa_arg(p, names, vals, 1u64, "fallback")
+                return xa_ok_int(mut m, xa_int_of(m, fh))
+            }
+            let pr = xa_env_parse_i64(ev.value)
+            if !pr.ok { return m.host_result_err("environment value is not an integer", "env-int", -1i64) }
+            return xa_ok_int(mut m, pr.value)
+        }
+        if member == "path_list" || member == "path_entries" {
+            let ev = m.env_lookup(name)
+            if !ev.found { return xa_env_missing_err(mut m) }
+            let value = ev.value
+            let parts: Vec<str> = Vec.new()
+            let start: u64 = 0u64
+            let i: u64 = 0u64
+            while i < value.len() {
+                if std.text.byte(value, i) == 58u8 {
+                    let pv: view str = value[start..i]
+                    parts.push(pv.to_owned())
+                    start = i + 1u64
+                }
+                i = i + 1u64
+            }
+            let lv: view str = value[start..value.len()]
+            parts.push(lv.to_owned())
+            let items: Vec<u32> = Vec.new()
+            let pi: u64 = 0u64
+            while pi < parts.len() {
+                if member == "path_list" {
+                    items.push(m.store.new_path(parts[pi].clone()))
+                } else {
+                    let raw = parts[pi].clone()
+                    let rec = m.store.new_map()
+                    let k1 = m.store.new_str("index")
+                    let v1 = m.store.new_int(pi.to_i64())
+                    let m1 = m.store.new_map_with(rec, -1i64, k1, v1)
+                    let _ = m.store.destroy(rec)
+                    let _ = m.store.destroy(k1)
+                    let _ = m.store.destroy(v1)
+                    let k2 = m.store.new_str("raw")
+                    let v2 = m.store.new_str(raw.clone())
+                    let m2 = m.store.new_map_with(m1, -1i64, k2, v2)
+                    let _ = m.store.destroy(m1)
+                    let _ = m.store.destroy(k2)
+                    let _ = m.store.destroy(v2)
+                    let k3 = m.store.new_str("path")
+                    let v3 = m.store.new_path(if raw.len() == 0u64 { ".".clone() } else { raw.clone() })
+                    let m3 = m.store.new_map_with(m2, -1i64, k3, v3)
+                    let _ = m.store.destroy(m2)
+                    let _ = m.store.destroy(k3)
+                    let _ = m.store.destroy(v3)
+                    let k4 = m.store.new_str("empty")
+                    let v4 = m.store.new_bool(raw.len() == 0u64)
+                    let m4 = m.store.new_map_with(m3, -1i64, k4, v4)
+                    let _ = m.store.destroy(m3)
+                    let _ = m.store.destroy(k4)
+                    let _ = m.store.destroy(v4)
+                    items.push(m4)
+                }
+                pi = pi + 1u64
+            }
+            let lh = m.store.new_list(items)
+            let ii: u64 = 0u64
+            while ii < items.len() { let _ = m.store.destroy(items[ii]); ii = ii + 1u64 }
+            let rr = m.store.new_result_ok(lh)
+            let _ = m.store.destroy(lh)
+            return rr
+        }
+        if member == "entries" || member == "list" {
+            let vars = std.sys.Env.vars()
+            let n = vars.len()
+            let keys: Vec<str> = Vec.new()
+            let vals: Vec<str> = Vec.new()
+            let i: u64 = 0u64
+            while i < n {
+                keys.push(vars[i].0.clone())
+                vals.push(vars[i].1.clone())
+                i = i + 1u64
+            }
+            let swapped = true
+            while swapped {
+                swapped = false
+                let j: u64 = 0u64
+                while j + 1u64 < keys.len() {
+                    if xa_view_gt(keys[j], keys[j + 1u64]) {
+                        let tk = keys[j].clone()
+                        keys[j] = keys[j + 1u64].clone()
+                        keys[j + 1u64] = tk
+                        let tv = vals[j].clone()
+                        vals[j] = vals[j + 1u64].clone()
+                        vals[j + 1u64] = tv
+                        swapped = true
+                    }
+                    j = j + 1u64
+                }
+            }
+            let items: Vec<u32> = Vec.new()
+            let ei: u64 = 0u64
+            while ei < keys.len() {
+                let rec = m.store.new_map()
+                let k1 = m.store.new_str("name")
+                let v1: u32 = if member == "entries" { m.store.new_bytes(keys[ei].clone()) } else { m.store.new_str(keys[ei].clone()) }
+                let m1 = m.store.new_map_with(rec, -1i64, k1, v1)
+                let _ = m.store.destroy(rec)
+                let _ = m.store.destroy(k1)
+                let _ = m.store.destroy(v1)
+                let k2 = m.store.new_str("value")
+                let v2: u32 = if member == "entries" { m.store.new_bytes(vals[ei].clone()) } else { m.store.new_str(vals[ei].clone()) }
+                let m2 = m.store.new_map_with(m1, -1i64, k2, v2)
+                let _ = m.store.destroy(m1)
+                let _ = m.store.destroy(k2)
+                let _ = m.store.destroy(v2)
+                items.push(m2)
+                ei = ei + 1u64
+            }
+            let lh = m.store.new_list(items)
+            let ii: u64 = 0u64
+            while ii < items.len() { let _ = m.store.destroy(items[ii]); ii = ii + 1u64 }
+            let rr = m.store.new_result_ok(lh)
+            let _ = m.store.destroy(lh)
+            return rr
         }
     }
     if modname == "process" {
+        if member == "argv_words" {
+            let th = xa_arg(p, names, vals, 0u64, "text")
+            let r = xa_argv_words_split(xa_text_of(m, th))
+            return xa_argv_words_result(mut m, r)
+        }
         if member == "current_pid" {
             return xa_ok_int(mut m, std.sys.Process.pid().to_i64())
         }
@@ -4369,6 +6609,75 @@ fn Machine.call_module_host(mut m: Machine, p: Program, modname: view str, membe
             if found.len() > 0u64 { return xa_ok_path(mut m, found) }
             return m.host_result_err("program not found", "not-found", -1i64)
         }
+    }
+    if modname == "unix" && member == "exec_env" {
+        let plan_h = xa_arg(p, names, vals, 0u64, "command")
+        if plan_h == 0u32 || m.store.kind(plan_h) != VK_MAP {
+            return m.host_result_err("unix.exec_env expects Command", "unix-exec-env", -1i64)
+        }
+        let env_h = xa_arg(p, names, vals, 1u64, "environment")
+        if env_h == 0u32 || m.store.kind(env_h) != VK_MAP {
+            return m.host_result_err("unix.exec_env expected Map[Str, Str] or Map[Str, Bytes]", "type-error", -1i64)
+        }
+        let entries: Vec<str> = Vec.new()
+        let en = m.store.map_len(env_h)
+        let ei: u32 = 0u32
+        while ei < en {
+            let kh = m.store.map_key(env_h, ei)
+            let vh = m.store.map_val(env_h, ei)
+            if m.store.kind(kh) != VK_STR {
+                return m.host_result_err("unix.exec_env expected Str keys", "type-error", -1i64)
+            }
+            let vk = m.store.kind(vh)
+            if vk != VK_STR && vk != VK_BYTES && vk != VK_PATH {
+                return m.host_result_err("unix.exec_env expected Str or Bytes values", "type-error", -1i64)
+            }
+            let key = m.store.text(kh).to_owned()
+            let val = m.store.text(vh).to_owned()
+            let bad_key = key.len() == 0u64 || xa_has_nul(key)
+            let bad_k2 = false
+            let ki: u64 = 0u64
+            while ki < key.len() {
+                if std.text.byte(key, ki) == 61u8 { bad_k2 = true }
+                ki = ki + 1u64
+            }
+            if bad_key || bad_k2 || xa_has_nul(val) {
+                return m.host_result_err("invalid environment key or value", "unix-exec-env", -1i64)
+            }
+            let line = key.clone()
+            line.push("=")
+            line.push(val)
+            entries.push(line)
+            ei = ei + 1u32
+        }
+        let plan = xa_plan_from_map(m, plan_h)
+        plan.env = entries
+        plan.env_clear = true
+        plan.stdin_kind = 0i64
+        plan.stdout_path = ""
+        plan.stderr_path = ""
+        let c = m.xa_spawn_child(plan)
+        if !c.ok { return m.host_result_err(c.msg, "unix-exec-env", -1i64) }
+        let w = xa_proc_wait_pid(c.pid.to_i32(), 0i64, true)
+        if !w.ok { return m.host_result_err("unix.exec_env wait failed", "unix-exec-env", -1i64) }
+        if w.code >= 0i64 && w.code <= 255i64 { m.exit_code = w.code.to_u8() }
+        else if w.signal >= 0i64 && w.signal <= 127i64 { m.exit_code = (128i64 + w.signal).to_u8() }
+        m.exited = true
+        return xa_ok_unit(mut m)
+    }
+    if modname == "fs" && (member == "tempdir" || member == "tempdir_in" || member == "open_root") {
+        let base = "/tmp"
+        let ev = x12a_env_lookup("TMPDIR")
+        if ev.found && ev.value.len() > 0u64 { base = ev.value }
+        if member == "tempdir" { return m.xa_fs_temp_root(base, true) }
+        if member == "tempdir_in" {
+            let ph = xa_arg(p, names, vals, 0u64, "directory")
+            let path = m.abs_path(xa_text_of(m, ph))
+            return m.xa_fs_temp_root(path, true)
+        }
+        let ph = xa_arg(p, names, vals, 0u64, "path")
+        let path = m.abs_path(xa_text_of(m, ph))
+        return m.xa_fs_open_root(path)
     }
     if modname == "time" && member == "sleep" {
         let dh = xa_arg(p, names, vals, 0u64, "duration")
@@ -6668,7 +8977,10 @@ fn Machine.eval_fn(mut m: Machine, p: Program, fn_id: u32, argv: Vec<u32>) -> u3
             let wh: u32 = if wcode == 0i64 {
                 m.store.new_result_ok(0u32)
             } else {
-                m.host_result_err("fs-write failed", "HostIo", wcode)
+                let wmsg = path.clone()
+                wmsg.push(": ")
+                wmsg.push(xa_oserr_text(wcode))
+                m.host_result_err(wmsg, "fs-write", wcode)
             }
             vals[ri] = wh
             seq[ri] = m.steps
@@ -6710,7 +9022,7 @@ fn Machine.eval_fn(mut m: Machine, p: Program, fn_id: u32, argv: Vec<u32>) -> u3
                 let _ = m.store.destroy(sh)
                 rh
             } else {
-                m.host_result_err(errmsg, "HostIo", rcode)
+                m.host_result_err(errmsg, "fs-read", rcode)
             }
             vals[ri] = h
             seq[ri] = m.steps
@@ -7628,16 +9940,7 @@ fn Machine.eval_fn(mut m: Machine, p: Program, fn_id: u32, argv: Vec<u32>) -> u3
             } else if sel == SM_MAP_IS_EMPTY {
                 if k0 != VK_MAP { bad = true } else { h = m.store.new_bool(m.store.map_len(r0) == 0u32) }
             } else if sel == SM_KEYS || sel == SM_VALUES {
-                if k0 != VK_MAP { bad = true } else {
-                    let hs: Vec<u32> = Vec.new()
-                    let n = m.store.map_len(r0)
-                    let i: u32 = 0u32
-                    while i < n {
-                        if sel == SM_KEYS { hs.push(m.store.map_key(r0, i)) } else { hs.push(m.store.map_val(r0, i)) }
-                        i = i + 1u32
-                    }
-                    h = m.store.new_list(hs)
-                }
+                if k0 != VK_MAP { bad = true } else { h = m.xa_map_sorted_list(r0, sel == SM_KEYS) }
             } else if sel == SM_LIST_GET {
                 if k0 != VK_LIST || m.store.kind(r1) != VK_INT { bad = true } else {
                     let idx = m.store.int(r1)
@@ -7658,15 +9961,14 @@ fn Machine.eval_fn(mut m: Machine, p: Program, fn_id: u32, argv: Vec<u32>) -> u3
             } else if sel == SM_PATH_MKDIR {
                 if k0 != VK_PATH && k0 != VK_STR { bad = true } else {
                     let ptext = m.store.text(r0).to_owned()
-                    let okd: bool = try { std.sys.Fs.make_dir_all(ptext)?; true } catch { std.sys.IoError { .. } => false }
+                    let emsg = "mkdir failed".clone()
+                    let ecode: i64 = -1
+                    let okd: bool = try { std.sys.Fs.make_dir_all(ptext)?; true } catch { std.sys.IoError { kind, .. } => { emsg = x12a_io_err_message(kind, ptext); ecode = xa_io_errno(kind); false } }
                     if okd {
                         let rh0 = m.store.new_result_ok(0u32)
                         h = rh0
                     } else {
-                        let eh = m.store.x12a_make_err(HOST_ERR_FAMILY, "mkdir failed")
-                        let rh0 = m.store.new_result_err(HOST_ERR_FAMILY, 0u32, eh)
-                        let _ = m.store.destroy(eh)
-                        h = rh0
+                        h = m.host_result_err(emsg, "fs-mkdir", ecode)
                     }
                 }
             } else if sel == SM_EXTEND {
@@ -8928,7 +11230,10 @@ fn Machine.eval_fn_host(mut m: Machine, p: Program, fn_id: u32, argv: Vec<u32>) 
             let wh: u32 = if wcode == 0i64 {
                 m.store.new_result_ok(0u32)
             } else {
-                m.host_result_err("fs-write failed", "HostIo", wcode)
+                let wmsg = path.clone()
+                wmsg.push(": ")
+                wmsg.push(xa_oserr_text(wcode))
+                m.host_result_err(wmsg, "fs-write", wcode)
             }
             vals[ri] = wh
             seq[ri] = m.steps
@@ -8970,7 +11275,7 @@ fn Machine.eval_fn_host(mut m: Machine, p: Program, fn_id: u32, argv: Vec<u32>) 
                 let _ = m.store.destroy(sh)
                 rh
             } else {
-                m.host_result_err(errmsg, "HostIo", rcode)
+                m.host_result_err(errmsg, "fs-read", rcode)
             }
             vals[ri] = h
             seq[ri] = m.steps
@@ -10034,16 +12339,7 @@ fn Machine.eval_fn_host(mut m: Machine, p: Program, fn_id: u32, argv: Vec<u32>) 
             } else if sel == SM_MAP_IS_EMPTY {
                 if k0 != VK_MAP { bad = true } else { h = m.store.new_bool(m.store.map_len(r0) == 0u32) }
             } else if sel == SM_KEYS || sel == SM_VALUES {
-                if k0 != VK_MAP { bad = true } else {
-                    let hs: Vec<u32> = Vec.new()
-                    let n = m.store.map_len(r0)
-                    let i: u32 = 0u32
-                    while i < n {
-                        if sel == SM_KEYS { hs.push(m.store.map_key(r0, i)) } else { hs.push(m.store.map_val(r0, i)) }
-                        i = i + 1u32
-                    }
-                    h = m.store.new_list(hs)
-                }
+                if k0 != VK_MAP { bad = true } else { h = m.xa_map_sorted_list(r0, sel == SM_KEYS) }
             } else if sel == SM_LIST_GET {
                 if k0 != VK_LIST || m.store.kind(r1) != VK_INT { bad = true } else {
                     let idx = m.store.int(r1)
@@ -10064,15 +12360,14 @@ fn Machine.eval_fn_host(mut m: Machine, p: Program, fn_id: u32, argv: Vec<u32>) 
             } else if sel == SM_PATH_MKDIR {
                 if k0 != VK_PATH && k0 != VK_STR { bad = true } else {
                     let ptext = m.store.text(r0).to_owned()
-                    let okd: bool = try { std.sys.Fs.make_dir_all(ptext)?; true } catch { std.sys.IoError { .. } => false }
+                    let emsg = "mkdir failed".clone()
+                    let ecode: i64 = -1
+                    let okd: bool = try { std.sys.Fs.make_dir_all(ptext)?; true } catch { std.sys.IoError { kind, .. } => { emsg = x12a_io_err_message(kind, ptext); ecode = xa_io_errno(kind); false } }
                     if okd {
                         let rh0 = m.store.new_result_ok(0u32)
                         h = rh0
                     } else {
-                        let eh = m.store.x12a_make_err(HOST_ERR_FAMILY, "mkdir failed")
-                        let rh0 = m.store.new_result_err(HOST_ERR_FAMILY, 0u32, eh)
-                        let _ = m.store.destroy(eh)
-                        h = rh0
+                        h = m.host_result_err(emsg, "fs-mkdir", ecode)
                     }
                 }
             } else if sel == SM_EXTEND {
