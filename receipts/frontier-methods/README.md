@@ -8,10 +8,102 @@ frontier-names work, not platform qualification. Production XSH and the frozen
 reference source `<MAIN>/.work/xsh-ref` were not modified.
 
 `<WT>` is the lane worktree, `<CACHE>` the shared cache, `<MAIN>` the main
-checkout. Base `origin/main` is `daf342f639969cc148eab3852b2d8007c8e71986`
-(unchanged during the lane).
+checkout. The lane started from `origin/main`
+`daf342f639969cc148eab3852b2d8007c8e71986` and was later merged with
+`origin/main` `4478606c53f91ed23bca4ce4c560f84e03931abe` (PR #46 audit, #47
+frontier-check2, #48 frontier-eval, v0.0.22 promotion) in merge commit
+`80c2c43c`.
 
-## Inputs
+## Merged-tree update (`origin/main` `4478606c`, identity `5e9418e7`)
+
+Merge commit `80c2c43c` resolved seven conflict regions in
+`apps/bxsh/src/checker.blood` keeping main's merged checker work and this
+lane's changes:
+
+- record literal spread fields (took main's spread-field handling);
+- `std_method_result`: kept main's Str/Path-methods union and `ty_result_*`
+  helpers together with this lane's Int/Float, RelPath, NonEmpty and Bytes
+  entries;
+- `method_call` dispatch: this lane's inventory-based `std_method_lookup`
+  (including Path -> Str fallback and Option inner forwarding) with main's
+  `CK_CALL_METHOD_NATIVE` tagging;
+- `std_call` / `std_module_result`: kept main's `std_module_has_runtime` and
+  `CK_CALL_MODULE` dispatch plus this lane's `std_module_arg_type`
+  (`fs.executable`, `error.failure`, archive enum arguments);
+- `std_method_arg_type` and `ty_result_*` helpers both kept;
+- remaining conflicts (narrowing facts, patterns, module APIs) auto-merged or
+  kept both sides.
+
+Follow-up commit `9d08adf0` typed `process.which` as `Result[Path, Error]`
+(was `Result[Str, Error]`, which left 4 `is_file`/`is_symlink`/`name`
+unknown-method rows in `path_sinks_argv.xsh`), `Bytes.slice` as `Bytes` (was
+`Result[Bytes, Error]`, which broke `ethtool_decode.xsh`/`syslog_kmsg.xsh`
+byte chains), and resolved module-qualified error-family constructors
+(`stages.StageError.MissingTool(...)`, `helper.HelperError.Bad(...)`).
+
+Final merged-tree build (`dev-apps-build`, `dev-store HIT` identity
+`5e9418e7aad93f581ccfa2e62e9f1ac3c62b936e1dc39af84679fa0d7eeedb1c`):
+
+| Input | Value |
+| --- | --- |
+| Merged main | `4478606c53f91ed23bca4ce4c560f84e03931abe` |
+| Compiler identity | `5e9418e7aad93f581ccfa2e62e9f1ac3c62b936e1dc39af84679fa0d7eeedb1c` |
+| Shared dev store | `<CACHE>/devbuild/entries/5e9418e7aad93f581ccfa2e62e9f1ac3c62b936e1dc39af84679fa0d7eeedb1c` (`dev-store HIT`) |
+| Built `xsh` | 1,465,792 B, SHA-256 `668da47d11cba2b1ac31beacd3cb811901596c5b09715d7a5ef87fb67207b8d6` |
+| Built `xsht` | 1,713,841 B, SHA-256 `60e6da3c93879c2e271221e2c1a60e7e4b6a4074059f3b821a2745d6f45078d6` |
+| Frontier baseline | `apps/bxsh/compat/frontier/baseline.json` (protected 610 on main `daf342f6`, 199 files) |
+| Merge/fix commits | `80c2c43c` merge `origin/main`; `9d08adf0` `fix(bxsh): type process.which, Bytes.slice and module error constructors` |
+
+Merged-tree gates (same commands as below, fresh DBs `db-merge-check` /
+`db-merge-test`):
+
+- `dev-apps-build`: `dev-store HIT 5e9418e7...`, both builds `ok:true`, 0
+  diagnostics, wrapper ok.
+- `stage4 --json check`: `ok: true`, `diagnostics: []`.
+- `stage4 --json test bxsh` uncached: **picked 79, executed 79, cached 0,
+  passed 79, failed 0, skipped 0, refused 0**, exit 0 (61 pre-existing + 3
+  frontier_types + 3 frontier_names + 2 frontier_check2 + 5 frontier_eval + 5
+  frontier_methods).
+- S1 oracle: first run returned `candidate-setup-error` for
+  `s1-host-service` (transient); clean retry with fresh receipt dir returned
+  `pass: true`, `problems: []`, verdicts `{"match": 7}`.
+- x12a parity oracle: `pass: true`, `problems: []`, verdicts `{"match": 2}`.
+
+Merged-tree check-diagnostic scan (all 1,235 reference files, first-file
+weighted by test bodies) after final build: `check.unknown-method` 0,
+`check.unknown-module-api` 0, `check.unknown-variant` 0,
+`check.unknown-field` 9 (parser record-shorthand `items`), `check.not-callable`
+0, `check.require-target` 0.
+
+Full frontier sweep on the merged tree (`.work/frontier/methods-full`, command
+as below, `--baseline apps/bxsh/compat/frontier/baseline.json`): elapsed
+683.9 s, complete full scope 1,235 files / 17,829 tests; counts matched
+**937** (890 passed + 46 failed + 1 timed_out), refused 10,311, differ 6,581;
+protected **count 610, matched 610, regressed `[]`**, problems `[]`.
+
+Before (main `4478606c`, PR #47/#48 merged) vs after (this merged lane) on the
+same frozen frontier (first-cause test counts; before from main's merged
+frontier state, after from `.work/frontier/methods-full/run.json`):
+
+| first cause | before on main | after |
+| --- | ---: | ---: |
+| matched | 815 | **937** |
+| `refused/check.unknown-method` | 788 | **0** |
+| `refused/check.unknown-module-api` | 1,200 | **0** |
+| `refused/check.unknown-variant` | 449 | **0** |
+| `refused/check.unknown-field` | 199 | **9** |
+| `refused/check.not-callable` | 50 | **0** |
+| `refused/check.require-target` | 12 | **0** |
+
+The 9 remaining `check.unknown-field` rows are `items` on `List[Int]` in
+`tests/xsh/shared-list-values.xsh` (parser record-shorthand gap below).
+
+Initial `daf342f6` before/after (check-diagnostic scan) for reference:
+`check.unknown-method` 722 -> 0, `check.unknown-module-api` 900 -> 0,
+`check.unknown-variant` 481 -> 0, `check.unknown-field` 177 -> 9,
+`check.not-callable` 50 -> 0, `check.require-target` 12 -> 0.
+
+## Inputs (initial `daf342f6` lane work)
 
 | Input | Value |
 | --- | --- |
@@ -254,10 +346,10 @@ fields and module record/variant/let members, and all pass in the uncached
   the checker suppresses that diagnostic only inside `Any`-receiver call
   argument checking; top-level/anchored cases and the seeded negative control
   still reject.
-- Option narrowing is not implemented: methods and record fields on `Option[T]`
-  forward to the inner type (so narrowed code checks, but unguarded optional
-  access is over-accepted, consistent with the existing `?`/`?.` check
-  approximation).
+- Option method calls and record fields on `Option[T]` still forward to the
+  inner type (unguarded optional access is over-accepted, consistent with the
+  existing `?`/`?.` approximation); checker-fact narrowing covers receiver
+  identifiers in guards/asserts/conditionals, not arbitrary expressions.
 - The checker now types `for index, item in source` with the first binding as
   the Int index and the second as the item, but `apps/bxsh/src/lower.blood`
   (outside this lane's owned files) still binds the parser's `ast_b` (second)
@@ -265,18 +357,22 @@ fields and module record/variant/let members, and all pass in the uncached
   runtime values of two-variable `for` over non-Int item lists remain swapped;
   the affected reference tests are not protected. Reported for a lower lane.
 - Pattern families for three-segment module-qualified variants
-  (`module.Family.Variant`) lose the module segment in the parser and are
-  resolved by global family/variant-name lookup. Builtin enum suffix lookup
-  picks the unique `.Name` match; a duplicate user family name would resolve
-  to the first match.
+  (`module.Family.Variant`) lose the module segment in the parser; they resolve
+  through the expected family, then the used module alias, then global
+  family/variant-name lookup (payload-free variant preferred). Builtin enum
+  suffix lookup picks the unique `.Name` match; a duplicate user family name
+  would resolve to the first match.
 - Standard module functions still mostly return `Any`; only the enum/error
   signatures needed for the targeted standard surfaces are typed. Lowering and
   evaluation of standard module calls are unchanged; rows that now pass the
   checker expose their next runtime or type cause instead of being refused.
-- Remaining non-target first causes in the after scan include
-  `check.type-mismatch`, `check.display-conversion`, `check.membership-type`,
-  `check.duplicate-name`, `check.for-source`, `check.unresolved-call`,
-  `check.slice-type`, `verify.invalid-ir`, `check.unresolved-name`,
-  `check.index-type`, `check.arity`, `parse.unexpected-token`,
-  `check.unknown-type`, `check.named-arg` and `check.assign-type`.
+- Remaining non-target first causes in the merged-tree full sweep include
+  `check.type-mismatch` 7,833, `outcome/passed-to-failed` 6,331,
+  `check.display-conversion` 2,140, `outcome/skipped-to-failed` 199,
+  `check.unresolved-call` 145, `check.unresolved-name` 77,
+  `check.unknown-type` 46, `check.slice-type` 27, `error/memory-limit` 21,
+  `outcome/skipped-to-passed` 17, `check.named-arg` 14,
+  `verify.invalid-ir` 11, `check.index-type` 9, `timeout/timeout` 6,
+  `error/trap-integer_overflow` 2, `error/exit-101` 1,
+  `outcome/timed_out-to-failed` 1 and `signaled/signal-*` 3.
 - macOS arm64 only; Linux, musl and ELF were not run or qualified.
