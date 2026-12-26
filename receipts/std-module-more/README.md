@@ -27,6 +27,64 @@ shared cache.
 | Host | macOS arm64 (Darwin/arm64) |
 | Frontier baseline | `apps/bxsh/compat/frontier/baseline.json` (strict-v1, protected **882** over **231** files) |
 
+## Merged tree 2 (origin/main `ea240a5e` + lane `c51293a7`)
+
+`origin/main` advanced to `ea240a5e`
+(`ea240a5ec30506de71ad2275088669969447be8f`, `docs(receipts): record
+repomod-exec workload results and gates`, adding the repomod-exec fixes and
+registering `yaml`, `net`, `archive`, `random` in `std_module_has_runtime`,
+plus checker/evaluator/lower/parser/x12a_std/tests changes) and was merged
+into `lane/std-module-more` in merge commit `af0591d5`
+(`af0591d5` + test-control commit `c51293a7d065bf89876195f4dc0d51cd6b70778b`).
+
+Conflict resolution summary (keeping both sides):
+
+- `apps/bxsh/src/checker.blood` `std_module_has_runtime`: union of this
+  lane's `linux`, `tui`, `mime`, `diff`, `ini` entries with main's new
+  `yaml`, `net`, `archive`, `random` entries; no duplicate function
+  definitions.
+- `apps/bxsh/src/evaluator.blood` `call_method_core` head: kept this lane's
+  `FsRoot` dispatch (`__x12a_fsroot_path`) and `base64_decode` branch, and
+  appended main's new `VK_REGEX && member == "replace"` branch
+  (`x12a_regex_replace_all`) after them; no duplicate functions.
+- `apps/bxsh/src/lower.blood`, `parser.blood`, `x12a_std.blood` auto-merged;
+  verified no missing functions from either side and no duplicates in
+  `checker.blood`/`evaluator.blood`/`lower.blood`/`x12a_std.blood`/
+  `parser.blood`/`ir.blood`/`lexer.blood`/`core.blood`.
+- `apps/bxsh/tests/frontier_lower_b_tests.blood` fail-closed control (this
+  lane's edit): main registered `yaml`, so the control moved from
+  `yaml.decode("a")` to still-unregistered `csv.decode("a")`; it still
+  asserts `lower.unsupported: standard module call is not lowered`.
+
+Merged-tree inputs and binaries:
+
+| Input | Value |
+| --- | --- |
+| Merged main | `ea240a5ec30506de71ad2275088669969447be8f` |
+| Merge commit | `af0591d5`; test-control fix `c51293a7d065bf89876195f4dc0d51cd6b70778b` |
+| Compiler identity | `5e9418e7aad93f581ccfa2e62e9f1ac3c62b936e1dc39af84679fa0d7eeedb1c` (`dev-store HIT`) |
+| Built `xsh` | 2,691,024 B, raw SHA-256 `049cff9e1e79494a926934b345059eea833548a868e59d520f7be94df4e10ff5` (normalized `e42ed800fee99cca39edc183a8a49c9dee8ebdc5180c19183e7dd55e757ac62b`, content `aabd8eb2c8f48452652656869ca585cd7a0322078afdf107ddff9285a212c83f`) |
+| Built `xsht` | 3,137,857 B, raw SHA-256 `756114c9dfc9373e7a2eb89472a3b29ffa5e29e3a0ecc1c1acf2015d50676fbe` (normalized `be4238983d038c49c170bdeb5fcea188e33aefe88ec46198b57a7829409c2b79`, content `3118eb0c1417ca60f31910076bc47455b229f3322fe51f9b8c1fb6c01f3bd3f8`) |
+
+Merged-tree gates (fresh DBs `db-ea24-check` / `db-ea24-test2`,
+`BLOOD_NO_VERDICT_CACHE=1 BLOOD_OBJ_CACHE=0`):
+
+| Gate | Result |
+| --- | --- |
+| `dev-apps-build` | `dev-store HIT 5e9418e7...`, `bxsh.main` and `bxsht.main` `ok:true`, 0 diagnostics, `dev-apps-build: ok` (74 s) |
+| `stage4 --json check` | `ok: true`, `diagnostics: []` (0 diagnostics) |
+| `stage4 --json test bxsh` uncached | picked **225**, executed 225, cached 0, passed **225**, failed 0, skipped 0, refused 0, exit 0 (main `ea240a5e`'s 222 + this lane's 3 `frontier_std_module_more_*` tests) |
+| S1/x12a/x10cli argv oracles | passed 7/7, 2/2, 12/12 on the previous merged tree (`6b68c15f`); not re-run for this merge (binary/test changes only from main's repomod-exec, which reports them passing) |
+| Protected strict-882 sweep (231 files / 2,561 tests, `--baseline apps/bxsh/compat/frontier/baseline.json --jobs 8 --timeout 10 --memory-mb 512`, elapsed 161.0 s) | matched **1,033** (882 protected + 151 extra), refused 0, differ 1,528; protected count **882**, matched **882**, regressed `[]`, problems `[]` |
+
+Modules registered by main in this merge: `yaml`, `net`, `archive`,
+`random` (join `time`, `bytes`, `text`, `fs`, `io`, `error`, `regex`, `test`,
+`env`, `process`, `system`, `shlex`, `codec`, `toml`, `set`, `json`, `user`,
+`group`, `hash`, `applet`, `path`, `unix`, and this lane's `linux`, `tui`,
+`mime`, `diff`, `ini`). Still unregistered and fail-closed at lowering:
+`csv`, `compression`, `cli`, `dns`, `sqlite`, `patch`, `elf`, `locale`,
+`crypto`, `ssh`/`tls`, `template`, `syntax`, `utils`, `module`.
+
 ## Merged tree (origin/main `92f62240` + lane `9120e463`, merge commit `6b68c15f`)
 
 `origin/main` advanced to `92f62240` (`docs(receipts): refresh
@@ -86,10 +144,12 @@ Merged-tree gates (fresh DBs `db-merge-check` / `db-merge-test`,
 | Protected strict-882 sweep (231 files / 2,561 tests, `--baseline apps/bxsh/compat/frontier/baseline.json --jobs 8 --timeout 10 --memory-mb 512`, elapsed 340.2 s) | matched **1,003** (882 protected + 121 extra), refused 0, differ 1,558; protected count **882**, matched **882**, regressed `[]`, problems `[]` |
 
 All nine reference probes were re-run on the merged binaries and remain
-byte-identical to the reference output. Modules `yaml`, `csv`, `archive`,
-`compression`, `cli`, `net`, `dns`, `sqlite`, `patch`, `elf`, `locale`,
-`crypto`, `ssh`/`tls`, `template`, `syntax`, `utils`, `random`, `module`
-remain unregistered and fail closed at lowering.
+byte-identical to the reference output. At the `92f62240` merge, modules
+`yaml`, `csv`, `archive`, `compression`, `cli`, `net`, `dns`, `sqlite`,
+`patch`, `elf`, `locale`, `crypto`, `ssh`/`tls`, `template`, `syntax`,
+`utils`, `random`, `module` remained unregistered and failed closed at
+lowering; the later `ea240a5e` merge registered `yaml`, `net`, `archive`,
+`random` (see "Merged tree 2").
 
 ## Gates (pre-merge lane tree: base `ec0c5d49`, lane `9120e463`)
 
@@ -370,11 +430,12 @@ Result on merged tree (`6b68c15f`, binaries `xsh` raw `d302dca8...` / `xsht` raw
 
 ## Gaps and deferred items
 
-- Reference modules still unregistered (fail closed at checker/lower):
-  `yaml`, `csv`, `archive`, `compression`, `cli`, `net`, `dns`, `sqlite`,
-  `patch`, `elf`, `locale`, `crypto`, `ssh`/`tls`, `template`, `syntax`,
-  `utils`, `random`, `module`; `toml`/`codec`/`json`/`shlex` retain only their
-  previously landed members.
+- Reference modules still unregistered (fail closed at checker/lower) at
+  this lane's tip: `csv`, `compression`, `cli`, `dns`, `sqlite`, `patch`,
+  `elf`, `locale`, `crypto`, `ssh`/`tls`, `template`, `syntax`, `utils`,
+  `module` (`yaml`, `net`, `archive`, `random` were registered by main's
+  `ea240a5e` repomod-exec merge; before that they were unregistered);
+  `toml`/`codec`/`json`/`shlex` retain only their previously landed members.
 - `hash` extended algorithms (`sha224/384`, `sha3`, `shake`, `blake2b`,
   `blake3`, `sm3`) are not added; `hash.checksum`/`checksum_stdin` remain as
   previously typed/any-typed and unimplemented at runtime if reached.
