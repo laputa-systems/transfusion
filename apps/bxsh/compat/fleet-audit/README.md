@@ -61,16 +61,22 @@ extractor shape and permanent placement:
   `effect`), `effects` (capability families), `type_forms`. `repo` is omitted
   and attached by the consumer.
 - **Landed on PR `laputa-systems/xsh#1699` (`feat/xsht-surface`)** at commits
-  `72b4db90e` (`feat(xsht): add surface command for static script audit`) and
-  `9086e8b4b` (`docs(fleet-audit): pin the 25-repo fleet manifest`), base
-  `cbfcff179`; CI was still running when this lane extracted. The merged SHA
-  and release binary are pending from the XSH captain.
+  `72b4db90e` (`feat(xsht): add surface command for static script audit`),
+  `9086e8b4b` (`docs(fleet-audit): pin the 25-repo fleet manifest`) and
+  `257a96396` (`fix(xsht): record specialized module factories in surface
+  rows`), base `cbfcff179`; CI was still running when this lane extracted.
+  The merged SHA and release binary are pending from the XSH captain.
 - **Extraction binary:** temporary macOS arm64 branch build
-  `<XSH>/target/xsht-surface-72b4db90`, SHA-256
-  `e474373b7429e643fe7091b1e5b79ca7ae2931a53dd5c6a49921a21ed129defc`
-  (210,164,624 bytes, debug build from `cbfcff179` + `72b4db90e`). The
-  driver's `--xsht` and `--mode auto|surface|fallback` remain configurable so
-  the audit can be refreshed with the merged/release binary.
+  `<XSH>/target/xsht-surface-257a96396`, SHA-256
+  `20f1f3f375311bf059c4633ba8850fbc57be1b772b0c658e06073361358db01a`
+  (210,200,208 bytes, debug build from `cbfcff179` + `257a96396`). The first
+  extraction with `72b4db90e` missed specialized module factories
+  (`set.empty`/`map.empty`): the fixed binary now emits `module.set` and
+  `module.set.empty` for `buildlib/src/buildlib/xsh/safe_extract.xsh` and 179
+  fleet files in total (verified with `use set; proc empty() -> Set[Str] {
+  set.empty() }`). The driver's `--xsht` and `--mode
+  auto|surface|fallback` remain configurable so the audit can be refreshed
+  with the merged/release binary.
 - The stale prebuilt `<XSH>/target/release/xsht` (SHA-256
   `198f731943fb1d02...`, built 2026-12-24 21:55) predated master and had no
   `surface` or `module-graph`. The earlier fallback round used that binary;
@@ -115,7 +121,7 @@ Run from `<WT>`; the Rust extractor ran with
 # 1. Authoritative `xsht surface` extraction over pinned fleet snapshots
 python3 apps/bxsh/compat/fleet-audit/rust_surface_inventory.py \
   --manifest apps/bxsh/compat/fleet-audit/fleet-manifest.json \
-  --xsht <XSH>/target/xsht-surface-72b4db90 --mode surface --reuse-stage \
+  --xsht <XSH>/target/xsht-surface-257a96396 --mode surface --reuse-stage \
   --surface-workers 8 --surface-chunk 16 \
   --scratch .work/tmp/fleet-audit-rust-surface \
   --out apps/bxsh/compat/fleet-audit/results-rust --repo-timeout 1800
@@ -159,8 +165,8 @@ reference, not extracted). Extraction covered **3,546 of 3,547** fleet files:
 `results-rust/rust-summary.json`, `rust-repo-summary.{tsv,json}`,
 `rust-status-files.tsv.gz`, `rust-surface-files.jsonl.gz`,
 `rust-refusals.tsv`, `rust-diagnostic-codes.tsv`. Extractor mode `surface`,
-`surface_probe.available: true`; 3,546 rows in 528.5 s wall (branch debug
-binary, no timing conclusion).
+`surface_probe.available: true`; 3,546 rows in 345.1 s wall (branch debug
+binary, chunk-parallel, no timing conclusion).
 
 | Role | Files extracted | ok | check_error | parse_error | tool_error |
 | --- | ---: | ---: | ---: | ---: | ---: |
@@ -267,15 +273,20 @@ Selection-bias quantification:
 `rust-dependencies.tsv.gz`, `rust-dependency-files.tsv`,
 `rust-dependency-summary.json`.
 
-- **759 distinct API ids referenced** in surface rows: 747 are `rust-api-items`
-  inventory items (382 module functions, 243 methods, 63 language items, 42
+- **761 distinct API ids referenced** in surface rows: 749 are `rust-api-items`
+  inventory items (383 module functions, 243 methods, 63 language items, 43
   modules, 17 records) plus 12 non-inventory `enum.*`/`error.*` ids (7 enum, 5
   error; recorded in `tier-summary.json.non_inventory_api_ids`, not tiered
-  because `xsht api summary` does not enumerate them).
-- **42 of 45 modules** have direct surface references; `module.set` is Tier A
-  only through runtime trace evidence (`module.set.empty` 2 calls in
-  `repomod-languages`), `module.error` is Tier C (no resolved calls; test
-  mentions), `module.syntax` Tier D.
+  because `xsht api summary` does not enumerate them). The XSH captain
+  confirmed those 12 are queryable `xsht api` items (e.g. `xsht api
+  enum:archive.Format`) not counted by `xsht api summary`; they stay in `api`
+  and this driver keeps them out of the tiered inventory.
+- **43 of 45 modules** have direct surface references (`module.set` via
+  137 automation files calling `set.empty`, `module.map` via 1 automation/20
+  software files; `module.error` is Tier C with no resolved calls and test
+  mentions, `module.syntax` Tier D). `module.set`/`module.set.empty` appear in
+  179 files (137 automation, 36 software, 6 donor/campaign) after the
+  `257a96396` fix.
 - **2,486 files import resolved source files** and are counted with
   transitive deps; **28,339 dependency references** to **1,257 unique
   repo-relative dependency files** (keyed by repo + path). Top referenced
@@ -401,7 +412,7 @@ lowering, then checker type/display/field diagnostics; lowering dominates C.
    scan remains a selection-biased cross-check.
 2. **Authoritative utilization expands the required surface.** Tier A grows
    459 → 508 items and Tier B 179 → 214 over the 1,172-item Rust inventory
-   (B→A 28, C→A 22 common moves; 14 new items A, 40 B). 42 of 45 modules are
+   (B→A 28, C→A 22 common moves; 14 new items A, 40 B). 43 of 45 modules are
    directly referenced; 63 language items are directly referenced plus 14
    trace items via runtime events. Tier D shrinks relative to inventory
    growth (46 items, including 34 new APIs), while Tier C falls 425 → 404.
@@ -414,7 +425,8 @@ lowering, then checker type/display/field diagnostics; lowering dominates C.
    `ini` 0 / `csv` 1 automation files; `path` functions (64 automation files)
    vs 46 `Path` methods (974 automation files); `map` module (1 automation/20
    software) vs `Map` methods (795 automation files), `Set` methods (186
-   automation files), `set` module (runtime only). `patch` is Tier B (2
+   automation files), `set` module (137 automation files, 179 files total
+   with `set.empty`). `patch` is Tier B (2
    software files); `error` Tier C; `syntax` Tier D.
 3. **Candidates for deprioritization (no cuts).** Tier D is 46 items: 24
    module functions, 18 methods, 1 record (`record.Uname`), 1 module
@@ -433,16 +445,18 @@ lowering, then checker type/display/field diagnostics; lowering dominates C.
    items and runtime trace events add 14 `trace.*` items: language items are A
    67 / B 9 / C 69 / D 2. The 10 `language.cli.*` catalog entries are CLI help
    topics, not language constructs, and all fall C via test mentions.
-5. **Extractor gap found during the audit (report to XSH captain).**
-   `buildlib/src/buildlib/xsh/safe_extract.xsh` (status `ok`) calls
-   `set.empty()` but its `xsht surface` row emits no `module.set.empty` (or
-   any `module.set.*`) API id; the reference runtime trace recorded
-   `module.set.empty` 2 calls in `repomod-languages`. This is a static
-   extraction discrepancy in the PR #1699 binary to verify/fix before pinning
-   surface output; meanwhile `module.set` is Tier A only via runtime
-   evidence and `module.set.empty` carries runtime calls. Surface rows also
-   emit 12 `enum.*`/`error.*` ids outside the `xsht api summary` inventory
-   (recorded, not tiered).
+5. **Extractor gap found and fixed during the audit.** With `72b4db90e`,
+   `buildlib/src/buildlib/xsh/safe_extract.xsh` (status `ok`) called
+   `set.empty()` but its row emitted no `module.set.empty`/any `module.set.*`
+   id. The XSH captain fixed it in `257a96396` (module function ids now come
+   from `checked.api_calls` mapped through the static signature table, with
+   `standard_call_spans` kept for error paths and a
+   `records_specialized_module_factories` test). Re-extraction with
+   `257a96396` added `module.set` and `module.set.empty` (179 files: 137
+   automation, 36 software, 6 donor/campaign); statuses, tiers and qualified
+   fractions were unchanged. Surface rows also emit 12 `enum.*`/`error.*` ids
+   outside the `xsht api summary` inventory (queryable `xsht api` items; kept
+   in `api`, recorded separately, not tiered).
 
 ### Permanent tool placement
 
@@ -478,7 +492,7 @@ set, `scripts/bootstrap-chain.sh` defaulted its cache to the worktree
   `cached 0`, `passed 240`, `failed 0`, `skipped 0`, `refused 0`, `exit_code 0`,
   `ok: true`.
 - Scripts: `rust_surface_inventory.py` ran end to end in surface mode over
-  3,546 files (528.5 s, 0 tool errors, 2,778 ok / 766 check_error / 2
+  3,546 files (345.1 s, 0 tool errors, 2,778 ok / 766 check_error / 2
   parse_error); `rust_tier_analysis.py` ran end to end over 1,172 items and
   17,829 native tests; negative control `--mode surface` against the stale
   surface-less binary exited 1 with `xsht surface is not available: xsht:

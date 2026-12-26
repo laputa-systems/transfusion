@@ -32,14 +32,17 @@ round replaces the earlier fallback round (`lane/fleet-audit-rust`, merged at
   effect tags, `effects`, `type_forms`), exit 0 when every file produced a
   row and exit 2 only on tool/argument/config/discovery failure; `repo` is
   omitted and joined from the manifest. It landed on PR
-  `laputa-systems/xsh#1699` (`feat/xsht-surface`) at commits `72b4db90e` and
+  `laputa-systems/xsh#1699` (`feat/xsht-surface`) at commits `72b4db90e`,
   `9086e8b4b` (pinned `tools/fleet-audit/fleet-manifest.json`, schema
   `xsh-fleet-surface/manifest/v1`, same 25 pins/roles; README recipe and
-  short `docs/fleet-surface-audit.md`) on base `cbfcff179`; CI was still
-  running and the merged SHA/release binary are pending. Extraction used the
-  temporary macOS arm64 branch debug build `<XSH>/target/xsht-surface-72b4db90`
-  (SHA-256 `e474373b7429e643fe7091b1e5b79ca7ae2931a53dd5c6a49921a21ed129defc`,
-  210,164,624 bytes); the stale prebuilt `<XSH>/target/release/xsht`
+  short `docs/fleet-surface-audit.md`) and `257a96396` (specialized module
+  factories fix) on base `cbfcff179`; CI was still running and the merged
+  SHA/release binary are pending. Extraction used the temporary macOS arm64
+  branch debug build `<XSH>/target/xsht-surface-257a96396` (SHA-256
+  `20f1f3f375311bf059c4633ba8850fbc57be1b772b0c658e06073361358db01a`,
+  210,200,208 bytes; the first pass with `72b4db90e` missed `set.empty`/
+  `map.empty` module ids and was re-extracted after the `257a96396` fix); the
+  stale prebuilt `<XSH>/target/release/xsht`
   (`198f7319…`) predated master and lacked `surface`/`module-graph`, so the
   earlier fallback numbers are superseded (246 files flipped `check_error ->
   ok` under the surface binary, 0 reversed: stuff 223, xsqlite 14, xd 6, usr 2,
@@ -85,11 +88,12 @@ round replaces the earlier fallback round (`lane/fleet-audit-rust`, merged at
   `Float` 3. `xsht api` query status: 1,116 exact, 45 module rows not queried,
   11 constructor-alias selectors unqueryable. The 97 new items land A 14 / B
   40 / C 9 / D 34.
-- **Surface usage aggregates.** 759 distinct API ids referenced (747 inventory
-  items + 12 non-inventory `enum.*`/`error.*` ids): 382 module functions, 243
-  methods, 63 language items, 42 modules, 17 records (plus 7 enums, 5 errors);
-  42 of 45 modules have direct references (`module.set` only runtime evidence,
-  `module.error` C, `module.syntax` D). 2,486 files import resolved source
+- **Surface usage aggregates.** 761 distinct API ids referenced (749 inventory
+  items + 12 non-inventory `enum.*`/`error.*` ids): 383 module functions, 243
+  methods, 63 language items, 43 modules, 17 records (plus 7 enums, 5 errors);
+  43 of 45 modules have direct references (`module.set`/`module.set.empty` now
+  directly referenced in 179 files: 137 automation, 36 software, 6
+  donor/campaign; `module.error` C, `module.syntax` D). 2,486 files import resolved source
   files with 28,339 transitive dependency references to 1,257 unique
   dependency files (top: `stuff/xsh/fleet/intent.xsh` 423,
   `laputa/pm/types.xsh` 339, `laputa/pm/util.xsh` 328,
@@ -142,7 +146,8 @@ round replaces the earlier fallback round (`lane/fleet-audit-rust`, merged at
   A/B (508/214) and reveals overlaps (`fs` 606 automation files vs `FsRoot`
   323 files / `FsFile` 4; `hash` 149 vs `Bytes.sha*` 72; `codec` 179 vs `json`
   507/`toml` 57/`ini` 0/`csv` 1; `path` 64 vs `Path` methods 974; `map` 1/20
-  vs `Map` 795; `set` module runtime only); (3) Tier D 46 items (`module.syntax`/
+  vs `Map` 795; `set` module 137 automation files, 179 files with
+  `set.empty`); (3) Tier D 46 items (`module.syntax`/
   `syntax.inspect`, `module.applet.test_host`, `module.codec.formats`,
   `module.fs.scan`, `module.hash.checksum_stdin`/`digest_stdin`,
   `module.linux.module_plan`, `module.net.download_at`, `record.Uname`,
@@ -150,10 +155,13 @@ round replaces the earlier fallback round (`lane/fleet-audit-rust`, merged at
   new APIs: Path byte spellings, `bytes.read_*`/`with_*`, `json.schema`,
   `sqlite.check`, crypto hmac/pbkdf2, compression compress/decompress, process
   cgroup/confinement, Float trig, FsTree/Http2 additions); utilization is not
-  grounds for cuts; (4) extractor gap found: `buildlib/src/buildlib/xsh/safe_extract.xsh`
-  (ok) calls `set.empty()` but its surface row has no `module.set.empty`/any
-  `module.set.*` id while the reference runtime trace recorded
-  `module.set.empty` 2 calls in `repomod-languages`; reported to XSH captain.
+  grounds for cuts; (4) extractor gap found and fixed: with `72b4db90e`,
+  `buildlib/src/buildlib/xsh/safe_extract.xsh` (ok) called `set.empty()` but
+  its row had no `module.set.empty`/any `module.set.*` id while runtime trace
+  recorded `module.set.empty` 2 calls in `repomod-languages`; XSH captain
+  fixed it in `257a96396` (module function ids from `checked.api_calls`), and
+  re-extraction added `module.set`/`module.set.empty` (179 files) with
+  statuses/tiers/fractions unchanged.
 - **Gates.** macOS arm64 only: `dev-store HIT 5e9418e7…`, built `xsh`
   `821ec04c…` (2,757,248 B), `xsht` `c5592500…` (3,237,217 B); `stage4 --json
   check` `ok: true`, `diagnostics: []`; `stage4 --json test bxsh` fresh DB
@@ -401,17 +409,18 @@ type/display/field conversion and unresolved-call diagnostics; lowering is
 
 - **Rust-authoritative extractor is a branch build:** PR #1699 (`feat/xsht-surface`)
   was not merged when this lane extracted; the extraction binary was the
-  temporary debug build `<XSH>/target/xsht-surface-72b4db90` (SHA-256
-  `e474373b...`, base `cbfcff179` + `72b4db90e`). The merged SHA/release binary
+  temporary debug build `<XSH>/target/xsht-surface-257a96396` (SHA-256
+  `20f1f3f3...`, base `cbfcff179` + `257a96396`). The merged SHA/release binary
   are pending; rerun `rust_surface_inventory.py --mode auto --xsht <binary>`
   when published. The stale prebuilt release binary from the earlier fallback
   round was superseded (246 files flipped `check_error -> ok`, 0 reversed).
-- **Extractor gap:** `buildlib/src/buildlib/xsh/safe_extract.xsh` (status `ok`)
-  calls `set.empty()` but its `xsht surface` row has no `module.set.empty`/any
-  `module.set.*` id, while runtime trace recorded `module.set.empty` 2 calls
-  in `repomod-languages`; reported to the XSH captain for follow-up. Surface
-  rows also emit 12 `enum.*`/`error.*` ids outside the `xsht api summary`
-  inventory (recorded as `non_inventory_api_ids`, not tiered).
+- **Resolved extractor gap:** with `72b4db90e`, `safe_extract.xsh` called
+  `set.empty()` without a `module.set.*` id; fixed in `257a96396` and the
+  extraction was rerun (761 distinct API ids, 43 modules; statuses, tiers and
+  fractions unchanged). Surface rows emit 12 `enum.*`/`error.*` ids outside
+  the `xsht api summary` inventory: the XSH captain confirmed they are
+  queryable `xsht api` items; they stay in `api`, recorded as
+  `non_inventory_api_ids`, not tiered.
 - **Staging gaps:** `mdevd-rs` local checkout missing (1 fleet file skipped);
   `xinfer` non-git snapshot drifted from its pinned digest (40 files extracted
   and flagged `pin_match=no`); all other 22 repos staged at exact pins (3,506
