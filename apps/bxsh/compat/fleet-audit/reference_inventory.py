@@ -41,6 +41,14 @@ MASTER_REPORT = {
 }
 
 
+def canonical_method(row_id):
+    if row_id.startswith("Path methods."):
+        return "Path." + row_id[len("Path methods."):]
+    if row_id.startswith("Path constructor."):
+        return "Path." + row_id[len("Path constructor."):]
+    return row_id
+
+
 def load_items(path):
     items = []
     with open(path, encoding="utf-8") as handle:
@@ -56,7 +64,8 @@ def load_items(path):
                 module, name = row["id"].split(".", 1)
                 items.append(("module." + row["id"], "api:" + row["id"]))
             elif kind == "method":
-                items.append(("method." + row["id"], "method:" + row["id"]))
+                canon = canonical_method(row["id"])
+                items.append(("method." + canon, "method:" + canon))
             elif kind == "record":
                 items.append(("record." + row["id"], "record:" + row["id"]))
             elif kind == "language-item":

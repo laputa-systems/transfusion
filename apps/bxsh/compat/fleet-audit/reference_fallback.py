@@ -1,16 +1,18 @@
 #!/usr/bin/env python3
-"""Check BXSH-refused fleet files with the pinned Rust XSH reference.
+"""Check BXSH-refused fleet files individually with the pinned Rust XSH reference.
 
-Files where BXSH refused to check or lower are sent through the pinned
-reference `xsht check --format json --summary` in snapshot-relative chunks.
-The result records whether the reference accepts them and which reference
-diagnostic codes remain, making BXSH frontend/checker gaps explicit.
+Every file where BXSH refused to check or lower is sent through a separate
+pinned reference `xsht check --format json` invocation. Acceptance is the
+per-entry process exit status (0 = accepted with no diagnostics), so
+diagnostics reported in transitively loaded modules are counted against the
+entry. Results are split by the BXSH refusal stage (load/parse, check, or
+lowering/IR) and by reference rejection diagnostic family.
 """
 
 import argparse
+import concurrent.futures
 import gzip
 import json
-import os
 import subprocess
 from collections import Counter, defaultdict
 from pathlib import Path
@@ -30,12 +32,64 @@ def read_tsv(path):
     return rows
 
 
+def check_one(ref_xsht, source, env, row, timeout):
+    try:
+        proc = subprocess.run(
+            [str(ref_xsht), "check", "--format", "json", row["path"]],
+            cwd=source,
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            timeout=timeout,
+        )
+        exit_code = proc.returncode
+        codes = []
+        for line in proc.stdout.decode("utf-8", "replace").splitlines():
+            if not line.strip():
+                continue
+            try:
+                diag = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            code = diag.get("code", "")
+            if code:
+                codes.append(code)
+        stderr_text = proc.stderr.decode("utf-8", "replace")
+        timed_out = False
+    except subprocess.TimeoutExpired:
+        exit_code = None
+        codes = []
+        stderr_text = ""
+        timed_out = True
+    return row, exit_code, codes, stderr_text, timed_out
+
+
+def stage_of(row):
+    if row["status"] == "load_parse_refused":
+        return "parse"
+    if row["status"] == "check_refused":
+        return "check"
+    return "lower"
+
+
+def rejection_family(codes):
+    for code in codes:
+        if code.startswith("parse.") or code.startswith("load.") or code.startswith("lex."):
+            return "parse"
+        if code.startswith("check."):
+            return "check"
+        if code.startswith("lower.") or code.startswith("verify."):
+            return "lower"
+    return "other" if codes else "stderr"
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--ref-xsht", type=Path, required=True)
     parser.add_argument("--scratch", type=Path, required=True)
     parser.add_argument("--results", type=Path, default=HERE / "results")
-    parser.add_argument("--chunk", type=int, default=25)
+    parser.add_argument("--workers", type=int, default=8)
+    parser.add_argument("--timeout", type=float, default=60.0)
     parser.add_argument("--include-reference", action="store_true")
     args = parser.parse_args()
     results = args.results.resolve()
@@ -59,84 +113,141 @@ def main():
         "TMPDIR": str(scratch / "tmp"),
         "LC_ALL": "C.UTF-8",
     }
+    file_rows = []
+    with concurrent.futures.ThreadPoolExecutor(max_workers=args.workers) as pool:
+        for repo in sorted(refused):
+            rows = refused[repo]
+            source = scratch / "sources" / repo
+            futures = [
+                pool.submit(check_one, args.ref_xsht, source, env, row, args.timeout)
+                for row in rows
+            ]
+            for future in concurrent.futures.as_completed(futures):
+                row, exit_code, codes, stderr_text, timed_out = future.result()
+                accepted = exit_code == 0 and not codes and not timed_out
+                family = "" if accepted else rejection_family(codes)
+                file_rows.append(
+                    {
+                        "repo": repo,
+                        "path": row["path"],
+                        "bxsht_status": row["status"],
+                        "bxsht_lower": row["lower"],
+                        "bxsht_first_code": row.get("first_diag_code", ""),
+                        "bxsht_stage": stage_of(row),
+                        "ref_exit": "" if exit_code is None else str(exit_code),
+                        "ref_accepted": "yes" if accepted else "no",
+                        "ref_diags": len(codes),
+                        "ref_first_code": codes[0] if codes else "",
+                        "ref_family": family,
+                        "ref_timeout": "yes" if timed_out else "no",
+                    }
+                )
+            print("checked %-16s %d files" % (repo, len(rows)))
     out_rows = []
     for repo in sorted(refused):
-        rows = refused[repo]
-        source = scratch / "sources" / repo
-        paths = [row["path"] for row in rows]
-        accepted = 0
-        rejected = 0
-        code_counts = Counter()
-        status_counts = Counter(row["status"] for row in rows)
-        for start in range(0, len(paths), args.chunk):
-            chunk = paths[start:start + args.chunk]
-            proc = subprocess.run(
-                [str(args.ref_xsht), "check", "--format", "json", "--summary", *chunk],
-                cwd=source,
-                env=env,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                timeout=180,
-            )
-            rejected_files = set()
-            for line in proc.stdout.decode("utf-8", "replace").splitlines():
-                if not line.strip():
-                    continue
-                try:
-                    diag = json.loads(line)
-                except json.JSONDecodeError:
-                    continue
-                code_counts[diag.get("code", "")] += 1
-                diag_file = diag.get("file") or ""
-                if diag_file:
-                    diag_file = diag_file.lstrip("./")
-                    rejected_files.add(diag_file)
-            for path in chunk:
-                if path in rejected_files or any(path.endswith(item) or item.endswith(path) for item in rejected_files):
-                    rejected += 1
-                else:
-                    accepted += 1
+        repo_rows = [row for row in file_rows if row["repo"] == repo]
+        by_stage = defaultdict(lambda: {"total": 0, "accepted": 0, "rejected": 0})
+        codes = Counter()
+        families = Counter()
+        for row in repo_rows:
+            stage = row["bxsht_stage"]
+            by_stage[stage]["total"] += 1
+            if row["ref_accepted"] == "yes":
+                by_stage[stage]["accepted"] += 1
+            else:
+                by_stage[stage]["rejected"] += 1
+                if row["ref_first_code"]:
+                    codes[row["ref_first_code"]] += 1
+                families[row["ref_family"]] += 1
+        accepted = sum(1 for row in repo_rows if row["ref_accepted"] == "yes")
         out_rows.append(
             {
                 "repo": repo,
                 "role": staged.get(repo, {}).get("role", ""),
-                "refused_files": len(rows),
-                "check_refused": status_counts.get("check_refused", 0),
-                "parse_refused": status_counts.get("load_parse_refused", 0),
-                "lower_only_refused": sum(1 for row in rows if row["status"] == "checked"),
+                "refused_files": len(repo_rows),
+                "parse_refused": by_stage["parse"]["total"],
+                "parse_accepted": by_stage["parse"]["accepted"],
+                "check_refused": by_stage["check"]["total"],
+                "check_accepted": by_stage["check"]["accepted"],
+                "lower_only_refused": by_stage["lower"]["total"],
+                "lower_accepted": by_stage["lower"]["accepted"],
                 "reference_accepted": accepted,
-                "reference_rejected": rejected,
+                "reference_rejected": len(repo_rows) - accepted,
+                "rejected_parse": families["parse"],
+                "rejected_check": families["check"],
+                "rejected_lower": families["lower"],
+                "rejected_other": families["other"] + families["stderr"],
                 "reference_codes": ";".join(
-                    "%s:%d" % pair for pair in sorted(code_counts.items(), key=lambda item: (-item[1], item[0]))[:8]
+                    "%s:%d" % pair for pair in sorted(codes.items(), key=lambda item: (-item[1], item[0]))[:8]
                 ),
             }
         )
         print(
-            "%-16s refused=%-4d ref_ok=%-4d ref_bad=%-3d codes=%s"
-            % (repo, len(rows), accepted, rejected, out_rows[-1]["reference_codes"])
-        )
-    with open(results / "reference-fallback.tsv", "w", encoding="utf-8") as handle:
-        handle.write(
-            "repo\trole\trefused_files\tcheck_refused\tparse_refused\tlower_only_refused\treference_accepted\treference_rejected\treference_codes\n"
-        )
-        for row in out_rows:
-            handle.write(
-                "\t".join(str(row[column]) for column in (
-                    "repo", "role", "refused_files", "check_refused", "parse_refused",
-                    "lower_only_refused", "reference_accepted", "reference_rejected", "reference_codes",
-                ))
-                + "\n"
+            "%-16s refused=%-4d accepted=%-4d (parse %d/%d, check %d/%d, lower %d/%d)"
+            % (
+                repo,
+                len(repo_rows),
+                accepted,
+                by_stage["parse"]["accepted"],
+                by_stage["parse"]["total"],
+                by_stage["check"]["accepted"],
+                by_stage["check"]["total"],
+                by_stage["lower"]["accepted"],
+                by_stage["lower"]["total"],
             )
+        )
+    columns = [
+        "repo", "role", "refused_files", "parse_refused", "parse_accepted",
+        "check_refused", "check_accepted", "lower_only_refused", "lower_accepted",
+        "reference_accepted", "reference_rejected", "rejected_parse",
+        "rejected_check", "rejected_lower", "rejected_other", "reference_codes",
+    ]
+    with open(results / "reference-fallback.tsv", "w", encoding="utf-8") as handle:
+        handle.write("\t".join(columns) + "\n")
+        for row in out_rows:
+            handle.write("\t".join(str(row[column]) for column in columns) + "\n")
+    with gzip.open(results / "reference-fallback-files.tsv.gz", "wt", encoding="utf-8") as handle:
+        columns_files = [
+            "repo", "path", "bxsht_status", "bxsht_lower", "bxsht_first_code",
+            "bxsht_stage", "ref_exit", "ref_accepted", "ref_diags", "ref_first_code",
+            "ref_family", "ref_timeout",
+        ]
+        handle.write("\t".join(columns_files) + "\n")
+        for row in sorted(file_rows, key=lambda item: (item["repo"], item["path"])):
+            handle.write("\t".join(str(row[column]) for column in columns_files) + "\n")
+
+    def summarize(stage):
+        subset = [row for row in file_rows if row["bxsht_stage"] == stage]
+        accepted = sum(1 for row in subset if row["ref_accepted"] == "yes")
+        families = Counter(row["ref_family"] for row in subset if row["ref_accepted"] == "no")
+        codes = Counter(row["ref_first_code"] for row in subset if row["ref_accepted"] == "no" and row["ref_first_code"])
+        return {
+            "refused_files": len(subset),
+            "reference_accepted": accepted,
+            "reference_rejected": len(subset) - accepted,
+            "rejected_families": dict(sorted(families.items())),
+            "top_reference_codes": [
+                {"code": code, "files": count}
+                for code, count in sorted(codes.items(), key=lambda pair: (-pair[1], pair[0]))[:10]
+            ],
+        }
+
     total = {
-        "refused_files": sum(row["refused_files"] for row in out_rows),
-        "reference_accepted": sum(row["reference_accepted"] for row in out_rows),
-        "reference_rejected": sum(row["reference_rejected"] for row in out_rows),
+        "refused_files": len(file_rows),
+        "reference_accepted": sum(1 for row in file_rows if row["ref_accepted"] == "yes"),
+        "reference_rejected": sum(1 for row in file_rows if row["ref_accepted"] == "no"),
+        "by_bxsht_stage": {stage: summarize(stage) for stage in ("parse", "check", "lower")},
     }
     (results / "reference-fallback.json").write_text(
-        json.dumps({"schema": "bxsh-fleet-surface/reference-fallback/v1", "total": total, "repos": out_rows}, indent=2, sort_keys=True) + "\n",
+        json.dumps(
+            {"schema": "bxsh-fleet-surface/reference-fallback/v2", "total": total, "repos": out_rows},
+            indent=2,
+            sort_keys=True,
+        )
+        + "\n",
         encoding="utf-8",
     )
-    print("reference fallback total: %s" % total)
+    print("reference fallback total: %s" % json.dumps(total, sort_keys=True))
 
 
 if __name__ == "__main__":

@@ -25,10 +25,17 @@ def main():
                 continue
             row = dict(zip(header, line.rstrip("\n").split("\t")))
             reachable[(row["repo"], row["path"])] = row.get("reachable", "no")
+    roles = {}
+    with open(results / "staged-repos.tsv", encoding="utf-8") as handle:
+        header = handle.readline().rstrip("\n").split("\t")
+        for line in handle:
+            if line.strip():
+                row = dict(zip(header, line.rstrip("\n").split("\t")))
+                roles[row["name"]] = row["role"]
     repo_stats = defaultdict(lambda: {"files": 0, "files_with_deps": 0, "dep_references": 0, "unique_deps": set()})
     dep_referencers = defaultdict(list)
-    dep_repos = defaultdict(set)
     import_referencers = Counter()
+    module_role_files = defaultdict(lambda: defaultdict(set))
     file_rows = []
     logs = scratch / "logs"
     for path in sorted(logs.glob("*.surface.jsonl")):
@@ -41,7 +48,7 @@ def main():
                 rel = record.get("path", "")
                 if rel.startswith("./"):
                     rel = rel[2:]
-                deps = sorted(set(record.get("deps", [])))
+                deps = sorted({dep[2:] if dep.startswith("./") else dep for dep in record.get("deps", [])})
                 imports = sorted(set(record.get("imports", [])))
                 stats = repo_stats[repo]
                 stats["files"] += 1
@@ -49,11 +56,25 @@ def main():
                     stats["files_with_deps"] += 1
                 stats["dep_references"] += len(deps)
                 for dep in deps:
-                    stats["unique_deps"].add(dep)
-                    dep_referencers[dep].append(repo + "/" + rel)
-                    dep_repos[dep].add(repo)
+                    key = repo + "/" + dep
+                    stats["unique_deps"].add(key)
+                    dep_referencers[key].append(repo + "/" + rel)
                 for name in imports:
                     import_referencers[name] += 1
+                role = roles.get(repo, "")
+                for api_id in record.get("std_calls", []):
+                    parts = api_id.split(".")
+                    if len(parts) < 3 or parts[0] != "module":
+                        continue
+                    module_name = parts[1]
+                    if role == "automation":
+                        module_role_files[module_name]["automation"].add((repo, rel))
+                        if reachable.get((repo, rel), "no") == "yes":
+                            module_role_files[module_name]["automation_reachable"].add((repo, rel))
+                    elif role == "software":
+                        module_role_files[module_name]["software"].add((repo, rel))
+                    else:
+                        module_role_files[module_name]["other"].add((repo, rel))
                 file_rows.append((repo, rel, reachable.get((repo, rel), "no"), imports, deps))
     with gzip.open(results / "static-dependencies.tsv.gz", "wt", encoding="utf-8") as handle:
         handle.write("repo\tpath\treachable\timports\tdeps\n")
@@ -68,11 +89,26 @@ def main():
                 % (repo, stats["files"], stats["files_with_deps"], stats["dep_references"], len(stats["unique_deps"]))
             )
     with open(results / "static-dependency-files.tsv", "w", encoding="utf-8") as handle:
-        handle.write("dependency\treferencing_files\trepos\n")
+        handle.write("repo\tdependency\treferencing_files\n")
         order = sorted(dep_referencers, key=lambda dep: (-len(dep_referencers[dep]), dep))
-        for dep in order:
+        for key in order:
+            repo, dep = key.split("/", 1)
             handle.write(
-                "%s\t%d\t%s\n" % (dep, len(dep_referencers[dep]), ",".join(sorted(dep_repos[dep])))
+                "%s\t%s\t%d\n" % (repo, dep, len(dep_referencers[key]))
+            )
+    with open(results / "static-module-usage.tsv", "w", encoding="utf-8") as handle:
+        handle.write("module\tautomation_files\tautomation_reachable_files\tsoftware_files\tother_files\n")
+        for module_name in sorted(module_role_files):
+            buckets = module_role_files[module_name]
+            handle.write(
+                "%s\t%d\t%d\t%d\t%d\n"
+                % (
+                    module_name,
+                    len(buckets.get("automation", set())),
+                    len(buckets.get("automation_reachable", set())),
+                    len(buckets.get("software", set())),
+                    len(buckets.get("other", set())),
+                )
             )
     with open(results / "static-imports.tsv", "w", encoding="utf-8") as handle:
         handle.write("import\treferencing_files\n")
@@ -84,6 +120,7 @@ def main():
         "files_with_dependencies": sum(1 for row in file_rows if row[4]),
         "dependency_references": sum(len(row[4]) for row in file_rows),
         "unique_dependency_files": len(dep_referencers),
+        "modules_used": len(module_role_files),
         "repos": {
             repo: {
                 "files": repo_stats[repo]["files"],
@@ -94,8 +131,8 @@ def main():
             for repo in sorted(repo_stats)
         },
         "top_dependency_files": [
-            {"dependency": dep, "referencing_files": len(dep_referencers[dep])}
-            for dep in order[:25]
+            {"dependency": key, "referencing_files": len(dep_referencers[key])}
+            for key in order[:25]
         ],
     }
     (results / "static-dependency-summary.json").write_text(

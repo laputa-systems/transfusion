@@ -95,18 +95,16 @@ def read_tsv(path):
     return rows
 
 
-def read_gz_tsv(path):
-    with gzip.open(path, "rt", encoding="utf-8") as handle:
-        header = handle.readline().rstrip("\n").split("\t")
-        for line in handle:
-            if not line.strip():
-                continue
-            values = line.rstrip("\n").split("\t")
-            yield dict(zip(header, values + [""] * (len(header) - len(values))))
-
-
 def split_list(value):
     return [item for item in value.split(",") if item]
+
+
+def canonical_method_id(raw):
+    if raw.startswith("Path methods."):
+        return "method.Path." + raw[len("Path methods."):]
+    if raw.startswith("Path constructor."):
+        return "method.Path." + raw[len("Path constructor."):]
+    return "method." + raw
 
 
 def load_api_items(inventory_dir):
@@ -124,7 +122,7 @@ def load_api_items(inventory_dir):
             elif kind == "module-function":
                 items["module." + raw] = {"kind": "module-function", "raw": raw, "group": raw.split(".", 1)[0]}
             elif kind == "method":
-                items["method." + raw] = {"kind": "method", "raw": raw, "group": raw.split(".", 1)[0]}
+                items[canonical_method_id(raw)] = {"kind": "method", "raw": raw, "group": raw.split(".", 1)[0]}
             elif kind == "record":
                 items["record." + raw] = {"kind": "record", "raw": raw, "group": ""}
             elif kind == "language-item":
@@ -236,15 +234,26 @@ def build_test_mentions(items, test_files, xsh_source):
 def construct_role_sets(constructs_tsv, repo_roles):
     auto = set()
     soft = set()
-    all_repos = set()
     for row in read_tsv(constructs_tsv):
         repos = set(split_list(row["repos"]))
-        all_repos.update(repos)
         if any(repo_roles.get(repo) == "automation" for repo in repos):
             auto.add(row["construct"])
         if any(repo_roles.get(repo) == "software" for repo in repos):
             soft.add(row["construct"])
-    return auto, soft, all_repos
+    return auto, soft
+
+
+def load_module_usage(path):
+    usage = {}
+    if path.exists():
+        for row in read_tsv(path):
+            usage[row["module"]] = {
+                "automation_files": int(row["automation_files"]),
+                "automation_reachable_files": int(row["automation_reachable_files"]),
+                "software_files": int(row["software_files"]),
+                "other_files": int(row["other_files"]),
+            }
+    return usage
 
 
 def main():
@@ -254,7 +263,6 @@ def main():
     parser.add_argument("--frontier", type=Path, default=DEFAULT_FRONTIER)
     parser.add_argument("--baseline", type=Path, default=DEFAULT_BASELINE)
     parser.add_argument("--xsh-source", type=Path, required=True)
-    parser.add_argument("--scratch", type=Path, help="staged fleet scratch (for core command token evidence)")
     args = parser.parse_args()
     results = args.results.resolve()
     results.mkdir(parents=True, exist_ok=True)
@@ -272,17 +280,14 @@ def main():
     manifest = {row["name"]: row for row in read_tsv(results / "staged-repos.tsv")}
     repo_roles = {name: row["role"] for name, row in manifest.items()}
 
-    construct_auto, construct_soft, construct_all = construct_role_sets(results / "static-constructs.tsv", repo_roles)
+    construct_auto, construct_soft = construct_role_sets(results / "static-constructs.tsv", repo_roles)
+    module_usage = load_module_usage(results / "static-module-usage.tsv")
     cap_rows = {
         row["cap"]: set(split_list(row["repos"]))
         for row in read_tsv(results / "static-caps.tsv")
     }
     cap_auto = {cap for cap, repos in cap_rows.items() if any(repo_roles.get(r) == "automation" for r in repos)}
     cap_soft = {cap for cap, repos in cap_rows.items() if any(repo_roles.get(r) == "software" for r in repos)}
-    cli_repos = set()
-    for row in read_gz_tsv(results / "static-files.tsv.gz"):
-        if int(row.get("cli_fns") or 0) > 0:
-            cli_repos.add(row["repo"])
     runtime_event_kinds = set()
     for workload in runtime_workloads.get("workloads", []):
         runtime_event_kinds.update(workload.get("event_kinds", {}).keys())
@@ -292,23 +297,6 @@ def main():
     test_file_rows = read_tsv(args.inventory_dir / "native-tests.tsv")
     test_files = sorted({row["test_id"].split("::", 1)[0] for row in test_file_rows})
     test_mentions, file_api_mentions, missing_sources = build_test_mentions(items, test_files, args.xsh_source)
-
-    automation_tokens = set()
-    if args.scratch:
-        auto_sources = Path(args.scratch) / "sources"
-        word_re = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.-]*")
-        for name, row in manifest.items():
-            if row["role"] != "automation":
-                continue
-            repo_dir = auto_sources / name
-            if not repo_dir.is_dir():
-                continue
-            for path in repo_dir.rglob("*.xsh"):
-                text = path.read_text(encoding="utf-8", errors="replace")
-                for token in word_re.findall(text):
-                    automation_tokens.add(token)
-                    if "." in token:
-                        automation_tokens.add(token.split(".", 1)[0])
 
     def module_children(module_name):
         return [
@@ -344,22 +332,24 @@ def main():
         if meta["kind"] != "module":
             continue
         children = module_children(meta["raw"])
-        auto_files = sum(stats[child]["automation_files"] for child in children)
-        auto_reach = sum(stats[child]["automation_reachable_files"] for child in children)
-        soft_files = sum(stats[child]["software_files"] for child in children)
-        other_files = sum(stats[child]["other_files"] for child in children)
+        distinct = module_usage.get(meta["raw"], {
+            "automation_files": 0,
+            "automation_reachable_files": 0,
+            "software_files": 0,
+            "other_files": 0,
+        })
         runtime_calls = sum(stats[child]["runtime_calls"] for child in children)
         mentions = sum(stats[child]["test_mentions"] for child in children)
         repos = sorted({repo for child in children for repo in stats[child]["repos"]})
         stats[api_id].update({
-            "automation_files": auto_files,
-            "automation_reachable_files": auto_reach,
-            "software_files": soft_files,
-            "other_files": other_files,
+            "automation_files": distinct["automation_files"],
+            "automation_reachable_files": distinct["automation_reachable_files"],
+            "software_files": distinct["software_files"],
+            "other_files": distinct["other_files"],
             "runtime_calls": runtime_calls,
             "test_mentions": mentions,
             "repos": repos,
-            "derived": "sum of module-function references",
+            "derived": "distinct files referencing any module function",
         })
 
     constructor_modes = {}
@@ -656,8 +646,7 @@ def main():
             "tier_c": "not A/B, general-purpose surface with at least one approximate native-test or non-fleet reference",
             "tier_d": "not A/B and no observed fleet or approximate native-test consumer (candidate for deprioritization; not a removal recommendation)",
             "language_items": "classified heuristically from AST constructs, capability clauses, used-API effects and runtime event kinds; see rationale column",
-            "test_mapping": "approximate: test-tier map from stdlib file subject, core command token presence in automation sources, and API symbol mentions in frozen XSH sources; protected counts are measured test ids",
-            "core_command_token_evidence": bool(args.scratch),
+            "test_mapping": "approximate: test-tier map from stdlib file subject and API symbol mentions in frozen XSH sources; non-tests/xsh files and unmapped tests default to Tier C; protected counts are measured test ids",
         },
         "api_items": {
             "total": len(items),
