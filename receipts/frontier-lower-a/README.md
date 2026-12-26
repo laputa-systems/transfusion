@@ -10,9 +10,9 @@ the pinned native Rust XSH at `<MAIN>/.work/ref/xsh` (and the frozen source tree
 | Input | Value |
 | --- | --- |
 | Branch | `lane/frontier-lower-a` from `origin/main` `5d8e47a6` |
-| Commits | `0c0c34d7` feat(bxsh): lower frontier-lower-a constructs with reference semantics; `5c539a45` chore(bxsh): merge origin/main into frontier-lower-a (merged `origin/main` `745b22cf`: frontier-lower-b #57, frontier-mismatch #54, repomod-runtime #53, repomod-check-parser #56, D10 receipts #55); `2d4bcdcb` chore(bxsh): merge origin/main `8391ecde` (repomod-check-typing #58, repomod-check-pipeline, frontier-ident); receipts commits |
-| Candidate `xsh` | 2,144,192 B, SHA-256 `7d1daea87f5f1aedd609c15f0d6d087f81f2021e79cab0478179431c20505cfd` |
-| Candidate `xsht` | 2,392,481 B, SHA-256 `0589c6e9ba43f63f2cf2ff833d2bfc7e6c59ffa86ff3b911479320ba4d218298` |
+| Commits | `0c0c34d7` feat(bxsh): lower frontier-lower-a constructs with reference semantics; `5c539a45` chore(bxsh): merge origin/main into frontier-lower-a (merged `origin/main` `745b22cf`: frontier-lower-b #57, frontier-mismatch #54, repomod-runtime #53, repomod-check-parser #56, D10 receipts #55); `2d4bcdcb` chore(bxsh): merge origin/main `8391ecde` (repomod-check-typing #58, repomod-check-pipeline, frontier-ident); `e6f6b996` chore(bxsh): merge origin/main time-clocks `42213ad9`; receipts commits |
+| Candidate `xsh` | 2,144,192 B, SHA-256 `6208499f6706fd8983ea51e0d1e6a87703de0b7063a6f3aec06921737221fcb1` |
+| Candidate `xsht` | 2,409,009 B, SHA-256 `7419aae4895df32635d5f1ee305f594b3a6d514a4de09a52242d6bbda568e7f0` |
 | Dev-store entry | identity `5e9418e7aad93f581ccfa2e62e9f1ac3c62b936e1dc39af84679fa0d7eeedb1c` (HIT) |
 | Host | macOS arm64 (Darwin), dev build |
 
@@ -72,32 +72,56 @@ sh bootstrap/buildlib-tasks build.xsh run apps/build
 
 - Build: `sh bootstrap/buildlib-tasks build.xsh run apps/build` with the shared cache ->
   `dev-store HIT 5e9418e7…`, wrapper rc 0; both `bxsh.main` and `bxsht.main` built.
-- `stage4 --json check` (fresh DB `db-libs-check`, `BLOOD_OBJ_CACHE=0`): `ok: true`, 0
-  diagnostics (`check.log`).
-- `stage4 --json test bxsh` uncached (`BLOOD_NO_VERDICT_CACHE=1 BLOOD_OBJ_CACHE=0`):
-  picked 156, executed 156, cached 0, passed 156, failed 0, skipped 0, refused 0
-  (91 main tests + origin lane tests + 9 frontier_lower_a tests).
+- `stage4 --json check` (fresh DB `db-lower-a-check`, `BLOOD_NO_VERDICT_CACHE=1
+  BLOOD_OBJ_CACHE=0`): `ok: true`, 0 diagnostics (`check.log`).
+- `stage4 --json test bxsh` uncached (fresh DB `db-lower-a-test`,
+  `BLOOD_NO_VERDICT_CACHE=1 BLOOD_OBJ_CACHE=0`): picked 162, executed 162, cached 0,
+  passed 162, failed 0, skipped 0, refused 0 (153 main tests including time_clocks +
+  9 frontier_lower_a tests).
 - S1 oracle (`scripts/oracle.py verify`, `--sanitize-receipts`): `pass: true`,
   problems `[]`, warnings `[]`, 7/7 verdicts `match`.
 - x12a parity (`apps/bxsh/parity/x12a-selection.tsv`, `receipts/TRF-23/reference-set.json`):
   `pass: true`, problems `[]`, 2/2 `match`.
 - x10cli argv parity (`apps/bxsh/parity/x10cli-argv-selection.tsv`,
   `receipts/TRF-39/argv-reference-set.json`): `pass: true`, problems `[]`, 12/12 `match`.
-- Protected scoped sweep (`--baseline apps/bxsh/compat/frontier/baseline.json`, 100
-  protected-baseline files, 1,024 tests, jobs 8, `.work/frontier/lower-a-protected-final`):
-  `problems: []`, matched 409 (all passed), refused 0, differ 615; **protected 340/340
-  matched, `regressed: []`** (`protected-final2`, after the first rerun hit the known
-  boot-clock live-clock timing flake).
-- Full strict sweep without `--baseline` (`.work/frontier/lower-a-full`, 1,235 files /
+- Protected scoped sweep on the final merged tree (`--baseline
+  apps/bxsh/compat/frontier/baseline.json`, 100 protected-baseline files, 1,024 tests,
+  jobs 8, `.work/frontier/lower-a-protected-final3`): `problems: []`, matched 409 (all
+  passed), refused 0, differ 615; **protected 340/340 matched, `regressed: []`**. No
+  boot-clock flake appeared on this tree (time-clocks 9f290bbf replaced the temp-probe
+  clock and removed the `boot.ns > stamp.ns` race). Prior merged-tree sweep
+  `lower-a-protected-final2` on `08790005` also recorded 340/340 after one run hit the
+  then-present boot-clock flake.
+- Full strict sweep without `--baseline` recorded on the previous merged tree
+  `08790005` before the time-clocks merge (`.work/frontier/lower-a-full`, 1,235 files /
   17,829 tests, jobs 8, timeout 10 s, memory-mb 512): complete, `problems: []`;
   **matched 880** (all 880 `passed`), refused 13,278, differ 3,671. All 340 baseline
-  protected ids are present; 339/340 appear as `match`. The single non-match is the
-  known live-clock timing flake
+  protected ids were present; 339/340 matched, the single non-match being the then-known
+  live-clock timing flake
   `core/tests/test-boot-clock.xsh::test_the_live_boot_clock_is_ahead_of_the_process_monotonic_origin`
-  (`assertion failed: boot.ns > stamp.ns`); the protected scoped sweep on the same
-  binaries has all 340/340 matched (above), and the peer frontier-mismatch receipt notes
-  the same flake. `frontier.py verify` against the committed baseline was not run because
-  this lane does not ratchet the baseline.
+  (`boot.ns > stamp.ns`). The full sweep was not rerun after merging time-clocks
+  `42213ad9`; the scoped strict-340 protected sweep on the final tree is 340/340 with no
+  flake. `frontier.py verify` against the committed baseline was not run because this
+  lane does not ratchet the baseline.
+
+### Time-clocks merge (`origin/main` `42213ad9` -> `e6f6b996`)
+
+Only `apps/bxsh/src/evaluator.blood` conflicted (two hunks), resolved keeping both sides:
+
+- clock helpers: removed the lane-side temp-file `xa_wall_ms` probe and kept
+  time-clocks' `XaClockRead`, `xa_timespec_ns`, `xa_monotonic_ns_from`,
+  `xa_wall_ns_to_ms`, `xa_clock_ns_from_u64`, `xa_wall_offset_ns`, `xa_boottime_ns`,
+  `xa_monotonic_ns` (process-origin from `std.perf.now_ns`) and `xa_now_ms`
+  (`wall_offset_ns + perf delta`), plus `Machine.mono_origin_ns/mono_origin_set/
+  wall_offset_ns/wall_set` and the `eval_program_args_clock`/`eval_fn_entry_clock`/
+  `x12a_run_nested*` wall-offset plumbing (already auto-merged).
+- module dispatch: dropped the lane-side `.xsh-clock-probe-host` temp-file `time.now`/
+  `monotonic`/`boottime` fallback from `call_module_host`; `call_module_core`'s
+  time-clocks dispatch (`xa_now_ms`, `xa_monotonic_ns`, `xa_boottime_ns`) handles them.
+- all lane lowering/evaluation (`??`, pipeline stages/holes, env/cd, float, try/raise,
+  index/dot assignment, compound) kept intact; `time.sleep` retained in
+  `call_module_host`; clock capability wiring in `main.blood`, `bxsht_runner.blood`,
+  `apps/bxsht/src/main.blood`, package files and `time_clocks_tests.blood` auto-merged.
 
 ## Per-family outcome of the baseline `refused/lower.unsupported` rows
 
