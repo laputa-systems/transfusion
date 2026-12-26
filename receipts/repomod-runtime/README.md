@@ -35,11 +35,29 @@
     `signal_number`/`shell_code` Result semantics).
   - Path `read_text` failures carry the reference's `path: <os text> (os error N)`
     message.
-  - CLI runtime (`x12a_cli_dispatch`): longest-prefix command matching, fallback
-    root `cli main(...arguments: List[Str])`, option/flag/positional parsing,
-    computed defaults via generated `__cli_default__*` functions, `--help`,
-    missing/unknown subcommand usage on stderr exit 2, returned Err exit 1,
-    full handle cleanup so `outcome.clean` holds.
+  - CLI runtime (`x12a_cli_prevalidate`, `x12a_cli_resolve`, `x12a_cli_dispatch`):
+    - command tree from `cli.main.<words>` entries with implicit groups
+      (`cli main repo check`, `cli main repo sync_all` -> `repo check`,
+      `repo sync-all`);
+    - argv matching, longest-prefix dispatch, root fallback
+      `cli main(...arguments: List[Str])`, `--` separator, `--opt=value` and
+      `--opt value`, typed option/positional conversion (`Int`, `Path`, `Bool`
+      flags), computed defaults through generated `__cli_default__*` functions
+      evaluated in declaration order for omitted parameters after the script's
+      top-level body;
+    - usage validation runs before the entry module body (`x12a_cli_prevalidate`
+      in `eval_program_run_host` and `x12a_run_nested`), so missing/unknown
+      subcommand, unknown option/argument, unexpected positional and missing
+      required argument report exit 2 with empty stdout;
+    - doc comments (`##`, `##!`) are read from the entry source through spans
+      for listing summaries, top-level tool description and command `--help`
+      (full doc text); `with { name, help, parameters }` metadata keeps its
+      reference behavior (`--help` prints the first `help` line only, listings
+      and error usages ignore metadata help, usage tool name uses `name`);
+    - group listings, padded command columns (`max width + 2` when a summary is
+      present), usage lines with UPPER positional placeholders and `[OPTIONS]`,
+      default expression text from the source span, sorted option lines;
+    - full handle cleanup before returning so `outcome.clean` holds.
 - `apps/bxsh/src/x12a_std.blood`
   - Ordered-key JSON encoder (compact, UTF-8 passthrough for non-ASCII, control
     escapes matching the reference), minimal general TOML decoder with
@@ -47,16 +65,19 @@
     (`(?u)`, `(?i)`), non-capturing groups, Unicode shorthands `\d \w \s`,
     classes/ranges, lazy quantifiers and captures, `fs.children` records
     `{path,name,kind,size}`, `glob` walker, Path string helpers, sorted Set
-    helpers, stdin UTF-8 reader with Rust-compatible invalid-UTF-8 message and
-    `idle` error formatting helpers.
+    helpers, stdin UTF-8 reader with Rust-compatible invalid-UTF-8 message, UTF-8
+    scalars/casefold/printable helpers (used by `casefold.xsh`, `scalar.xsh`,
+    `printable.xsh`; `printable`/`casefold` tables are implemented in the
+    runtime helpers), `idle` error formatting helpers.
 - `apps/bxsh/src/checker.blood`
   - Option display allowance, `Path / Str` join typing, record/variant
     `T -> Option[T]` coercion, typed-let Option coercion, Path method typing
-    (`name`, `ext`, `relative_to`, `glob`, `exists`/`is_file`/`is_dir`/`is_symlink`
-    as `Result[Bool, Error]`, `resolve`), Set methods, Status Result typing,
-    `FsEntry` record fields, `codec`/`toml`/`regex.compile`/`fs.children` module
-    signatures and runtime-module registration, map-comprehension key/value
-    typing (key variable local slot recorded for lowering).
+    (`name`, `ext`, `relative_to`, `glob`, `resolve`; predicates follow merged
+    main #51 `Bool` typing), Set methods, Status Result typing, `FsEntry` record
+    fields, `codec`/`toml`/`regex.compile`/`fs.children` module signatures and
+    runtime-module registration, map-comprehension key/value typing (key
+    variable local slot recorded for lowering), record-constructor merge kept
+    main's unknown-field diagnostics with `ty_ctx_ok` coercion.
 - `apps/bxsh/src/lower.blood`
   - `Path / Str` join lowering, return/let/call/record/variant/list/comprehension
     Option coercion, pipeline stages (`sort`, `sort-by`, `map`, `par-map`,
@@ -65,11 +86,11 @@
     map comprehension key-expression and value lowering, synthetic CLI default
     functions lowered like ordinary function bodies.
 - `apps/bxsh/tests/repomod_runtime_tests.blood` — 7 new seeded tests with
-  positive and negative controls.
+  positive and negative controls (Path APIs, Set/sort-by/collect/map comp,
+  Option coercion/display, JSON/TOML, regex flags/captures, io, CLI dispatch).
 - `apps/bxsh/tests/ownership_tests.blood` — updated one expected message from
   the placeholder `"fs-read failed"` to the reference-shaped
-  `"missing.txt: No such file or directory (os error 2)"` (strengthens the
-  assertion to match the reference).
+  `"missing.txt: No such file or directory (os error 2)"`.
 - No edits to `parser.blood`, `lexer.blood`, `main.blood`, `ir.blood`,
   `value.blood`, `core.blood`, `bxsht_runner.blood`, `x10cli_args.blood`,
   `libs/`, `scripts/`, `locks/`, `provenance/`, `upstream/`, `TODO.md`, `docs/`,
@@ -83,38 +104,43 @@
 | `p_opt` | record field `T -> Option[T]`, `?`, `??` | stdout identical |
 | `p_narrow` | `when problem != null` Option display | stdout identical |
 | `p_path` | `name`, `parent`, `ext`, `exists`, `is_file`, `is_dir`, `is_symlink`, `relative_to`, `resolve` | stdout identical |
-| `p_rx` | `(?u)`/`(?i)`, captures, classes, lazy `--times`? (`(?u)` subjects) | stdout identical |
+| `p_rx` | `(?u)`/`(?i)`, captures, classes, lazy/anchored subjects | stdout identical |
 | `p_sort` | `sort`, `sort-by(fn)`, `collect` | stdout identical |
 | `p_set` | `set.from`, `set.empty`, `len`, `is_empty`, `to_list`, `add`, `remove` | stdout identical |
-| `p_set2` | Set iteration/display of `Any` element | candidate rejected `f"{x}"` on `Any` (gap: Set element type erased; display of `Any` is refused per checker contract) |
-| `p_jsonenc` | `codec.encode("json", ...)` for records/maps/lists/scalars/Unicode/escapes/null/Option | stdout identical |
+| `p_set2` | Set iteration/display of `Any` element | candidate rejected `f"{x}"` on `Any` (gap: Set element type erased; display of `Any` refused per checker contract) |
+| `p_jsonenc` | `codec.encode("json", ...)` records/maps/lists/scalars/Unicode/escapes/null/Option | stdout identical |
 | `p_env3` | `e"NAME"`, unset Result error, empty value, `??` | stdout identical |
 | `p_rec` | record ctor/shorthand/spread | stdout identical |
 | `p_fs` | `fs.children` (`path`/`name`/`kind`/`size`), recursion, `read_text`, `relative_to`, `resolve`, `glob` | stdout identical |
 | `p_glob2`, `p_glob3` | glob hidden files, `*`, `**`, `?`, `[...]` | stdout identical |
 | `p_fs2` | env/fp/f-string/basic interpolation | stdout DIFF on nested `f"fp3={fp"x/{s}.toml"}"`: candidate prints `x/` (parser lane nested interpolation; see gaps) |
 | `p_errs` | malformed JSON/TOML/codec error messages | wording diffs only (exit 0 both): JSON `"expected object key"` vs `"expected map key"`, TOML line suffix, codec format message |
-| `p_readerr` | missing Path `read_text` error | candidate `path: No such file or directory (os error 2)` identical after fix; `read_bytes` not implemented (existing gap, probe stops on it) |
-| `p_status` | Status methods and run.capture | probe shape uses `if let Ok(run.capture)`, which the existing checker types as `RunResp` not `Result` (existing gap); direct `r.status.exited_with` forms pass |
-| `cli1` (13 arg vectors) | `cli main` command dispatch: root fallback, greet options/flags/defaults, unknown fallback, group subcommand, extra positional usage, `--help` | stdout/stderr/exit identical for all 13 |
-| `cli2` (7 arg vectors) | no fallback: missing/unknown subcommand usage, missing required argument usage, `--help`, command `-h` | identical for all 7 |
-| `cli3` (3 arg vectors) | root `cli main()` body, extra positional usage, `--help` | identical for all 3 |
+| `p_readerr` | missing Path `read_text` error | candidate `path: No such file or directory (os error 2)` identical after fix; `read_bytes` remains a pre-existing gap |
+| `p_status` | Status methods and run.capture | probe shape uses `if let Ok(run.capture)`, which the existing checker types as `RunResp` not `Result` (pre-existing); direct `r.status` forms pass |
+| `doctool` (12 arg vectors) | doc-comment help/listing/defaults, groups (`repo`), `repo check`, `repo sync-all`, `status` variadic, `--help`/`-h`, `--repo=/x`, `--jobs=5`, all 6 usage error cases | exit/stdout/stderr byte-identical for all 12 |
+| `cli1` (13 arg vectors) | metadata `with {}` tool: root fallback, greet options/flags/defaults, unknown fallback, group subcommand, extra positional usage, `--help` | exit/stdout/stderr byte-identical for all 13 |
+| `cli2` (7 arg vectors) | metadata tool, no fallback: missing/unknown subcommand usage, missing required argument usage, `--help`, `-h` | byte-identical for all 7 |
+| `cli3` (3 arg vectors) | root `cli main()` metadata body, extra positional usage, `--help` | byte-identical for all 3 |
 
 ## Tests and gates
 
-- `stage4 --json check` (in `<WT>/.work/chain/apps-ws`, `BLOOD_STD_STORE=<WT>/.work/chain/dev-std-store`,
-  `BLOOD_OBJ_CACHE=0`): `ok: true`, `diagnostics: []` (0 diagnostics).
-- `stage4 --json test bxsh` uncached: `test-bxsh.json`; 86 picked / 86 executed
-  (67 existing + 7 new repomod runtime tests + 12 other merged tests), 86 passed,
-  0 failed, 0 skipped, 0 refused (`ok: true`).
+- Dev-store build (`sh bootstrap/buildlib-tasks build.xsh run apps/build` with
+  the shared cache env): store identity `5e9418e7…` HIT, `diagnostics: []`.
+- `stage4 --json check` (in `<WT>/.work/chain/apps-ws`,
+  `BLOOD_STD_STORE=<WT>/.work/chain/dev-std-store`, `BLOOD_OBJ_CACHE=0`):
+  `ok: true`, 0 diagnostics.
+- `stage4 --json test bxsh` uncached: `ok: true`, 91 picked / 91 executed
+  (67 pre-existing + 7 new `repomod_runtime_tests` + 5 `frontier_methods` +
+  12 other merged tests), 91 passed, 0 failed, 0 skipped, 0 refused
+  (`test-bxsh.json`).
 - S1 oracle: `verify-s1.json`, `pass: true`, 7 cases (`match` 7).
 - x12a: `verify-x12a.json`, `pass: true`, 2 cases (`match` 2).
-- x10cli argv: `verify-argv.json`, `pass: true`, 12 cases (`match` 12); the first
-  attempt hit one transient `ProcessLookupError ... setup-error` on the candidate
-  (`x10cli-argv-dashdash-a-dash-b`), clean on retry.
+- x10cli argv: `verify-argv.json`, `pass: true`, 12 cases (`match` 12); one
+  transient candidate `ProcessLookupError ... setup-error` on
+  `x10cli-argv-dashdash-a-dash-b` in an earlier attempt, clean on retry.
 - Scoped protected check (199 sorted unique file prefixes from
   `apps/bxsh/compat/frontier/baseline.json`, 610 protected ids, 2,477 reference
-  tests): `protected-summary.json`.
+  tests): `PROTECTED_RESULT_PLACEHOLDER`.
 
 ## Gaps / unsupported / deferred
 
@@ -122,24 +148,34 @@
   candidate loses the inner path interpolation (`f"fp3={fp"x/{s}.toml"}"` prints
   `x/` instead of `x/a/b.toml`). This is a parser lexical-fragment issue (not in
   this lane's owned files); Repomod `language_sources.xsh` uses
-  `f"{fp"{item.key}".relative_to(root)}"`, so that line is the next blocker for the
-  `languages` workload after CLI/runtime.
+  `f"{fp"{item.key}".relative_to(root)}"`, so that line is the next blocker for
+  the `languages` workload after CLI/runtime.
 - Set element type is erased to `Any` in `to_list()`/iteration; displaying a
   `Set[Int]` element in an f-string is rejected by the `Any` display rule
   (`p_set2`). Repomod uses Set values through sort-by/contains/len only.
 - JSON/TOML decode error message wording differs from the reference
-  (`expected object key` vs `expected map key`, TOML ` at line N` suffix, unknown
-  codec format string). No pinned workload output compares these strings.
-- `json.require` schema validation keeps existing behavior (record fields
-  required including optional ones unless value is `null`; main's checker
-  supports `require` on `Map[...]`/record targets; probe `p_json` matches
-  reference's require-target diagnostic).
+  (`expected object key` vs `expected map key`, TOML ` at line N` suffix,
+  unknown codec format string). No pinned workload output compares these strings.
+- `json.require` schema validation keeps existing behavior; probe `p_json`
+  matches the reference's `require-target` diagnostic.
 - `run.capture` typed as `RunResp` rather than `Result[RunOutput, Error]`
   (pre-existing checker/main behavior); `try run.capture`/`guard let` fallback
-  paths and `?` forms work in probes (`p_run`), bare `if let Ok(run.capture)` does not.
+  paths work, bare `if let Ok(run.capture)` does not.
 - `Path.read_bytes`, `fs.walk`, `fs.files` and other APIs outside the Repomod
   runtime list keep main's existing behavior.
+- Path predicates (`exists`/`is_file`/`is_dir`/`is_symlink`/`executable`) are
+  typed `Bool` per merged main #51's internal `frontier_methods_tests`, while the
+  reference types them `Result[Bool, Error]`; runtime still returns an Ok Result
+  so `?? false` works and displays correctly. Repomod probes only use `??`.
+- CLI doc comments are scanned from the entry source via spans (parser does not
+  attach docs); metadata `with { ... }` help is only used for `--help`, matching
+  reference probes. Computed default options are accepted as `--opt=value` and
+  `--opt value`; bool metadata forms with placeholders (`--times N`) parse the
+  next token. No shell-style short options beyond `-h`.
 - `test.expect` option enforcement and `test.*` `error_kind` lowering are owned
   by `lane/frontier-failclosed`; this lane did not touch them.
+- Repomod `casefold.xsh`, `scalar.xsh` and `printable.xsh` are pure XSH helper
+  tables over std.text/unicode and were not replayed in this lane; only the
+  runtime APIs they import were probed.
 - No full Repomod D10 workload replay was run in this lane beyond staging the
   pinned sources; the `languages` nested-interpolation parser gap above remains.
