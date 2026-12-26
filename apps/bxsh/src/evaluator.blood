@@ -175,6 +175,54 @@ struct XaProcOutcome {
     signal: i64,
 }
 
+struct XaStreamFrame {
+    fn_id: u32,
+    args: Vec<u32>,
+    locals: Vec<u32>,
+    vals: Vec<u32>,
+    seq: Vec<u64>,
+    inst: u32,
+    started: bool,
+    finished: bool,
+    failed: bool,
+    cancelled: bool,
+    error: u32,
+    yield_val: u32,
+    deleg_mode: u8,
+    deleg_handle: u32,
+    deleg_idx: u32,
+    deleg_active: bool,
+    cancel_target: u32,
+}
+
+struct XaPull {
+    ok: bool,
+    done: bool,
+    failed: bool,
+    value: u32,
+    err: u32,
+}
+
+struct XaYieldStep {
+    kind: u8,
+    value: u32,
+    err: u32,
+    advance: bool,
+}
+
+struct XaRunCfg {
+    stdin_kind: i64,
+    stdin_bytes: Vec<u8>,
+    stdin_path: str,
+    stdout_path: str,
+    stdout_append: bool,
+    stderr_path: str,
+    stderr_append: bool,
+    timeout_ms: i64,
+    has_accept: bool,
+    accept_codes: Vec<i64>,
+}
+
 pub struct Machine {
     store: Store,
     hosts: HostRegistry,
@@ -224,6 +272,10 @@ pub struct Machine {
     root_next_id: i64,
     root_closed: Vec<i64>,
     root_lets: Vec<u32>,
+    stream_frames: Vec<XaStreamFrame>,
+    resume_frame: u32,
+    stream_paused: bool,
+    stream_failed_sig: bool,
 }
 
 
@@ -277,7 +329,459 @@ fn machine_new(limits: Limits) -> Machine {
         root_next_id: 0i64,
         root_closed: Vec.new(),
         root_lets: Vec.new(),
+        stream_frames: Vec.new(),
+        resume_frame: NONE_U32,
+        stream_paused: false,
+        stream_failed_sig: false,
     }
+}
+
+fn Machine.stream_new_frame(mut m: Machine, fn_id: u32, argv: Vec<u32>, cancel_target: u32) -> u32 {
+    let args: Vec<u32> = Vec.new()
+    let i: u64 = 0u64
+    while i < argv.len() {
+        let raw = argv[i]
+        args.push(if raw == 0u32 { 0u32 } else { m.store.alias(raw) })
+        i = i + 1u64
+    }
+    let fid = m.stream_frames.len().to_u32()
+    m.stream_frames.push(XaStreamFrame {
+        fn_id: fn_id,
+        args: args,
+        locals: Vec.new(),
+        vals: Vec.new(),
+        seq: Vec.new(),
+        inst: 0u32,
+        started: false,
+        finished: false,
+        failed: false,
+        cancelled: false,
+        error: 0u32,
+        yield_val: 0u32,
+        deleg_mode: 0u8,
+        deleg_handle: 0u32,
+        deleg_idx: 0u32,
+        deleg_active: false,
+        cancel_target: cancel_target,
+    })
+    fid
+}
+
+fn Machine.new_eager_stream(mut m: Machine, list_h: u32) -> u32 {
+    let fid = m.stream_frames.len().to_u32()
+    m.stream_frames.push(XaStreamFrame {
+        fn_id: NONE_U32,
+        args: Vec.new(),
+        locals: Vec.new(),
+        vals: Vec.new(),
+        seq: Vec.new(),
+        inst: 0u32,
+        started: true,
+        finished: false,
+        failed: false,
+        cancelled: false,
+        error: 0u32,
+        yield_val: 0u32,
+        deleg_mode: 3u8,
+        deleg_handle: if list_h == 0u32 { 0u32 } else { m.store.alias(list_h) },
+        deleg_idx: 0u32,
+        deleg_active: false,
+        cancel_target: NONE_U32,
+    })
+    m.store.new_stream(fid)
+}
+
+fn Machine.wrap_result_list_stream(mut m: Machine, res_h: u32) -> u32 {
+    if res_h == 0u32 || m.store.kind(res_h) != VK_RESULT { return res_h }
+    if m.store.result_tag(res_h) != 0u32 { return res_h }
+    let lh = m.store.result_payload(res_h)
+    if lh == 0u32 || m.store.kind(lh) != VK_LIST { return res_h }
+    let sh = m.new_eager_stream(lh)
+    let rr = m.store.new_result_ok(sh)
+    let _ = m.store.destroy(sh)
+    let _ = m.store.destroy(res_h)
+    rr
+}
+
+fn Machine.release_stream_vec(mut m: Machine, vec: Vec<u32>) {
+    let i: u64 = 0u64
+    while i < vec.len() {
+        let h = vec[i]
+        if h != 0u32 { let _ = m.store.destroy(h) }
+        i = i + 1u64
+    }
+}
+
+fn Machine.release_stream_frame(mut m: Machine, fid: u32) {
+    let idx = fid.to_u64()
+    if idx >= m.stream_frames.len() { return }
+    let lv = m.stream_frames[idx].locals.clone()
+    m.stream_frames[idx].locals = Vec.new()
+    m.release_stream_vec(lv)
+    let vv = m.stream_frames[idx].vals.clone()
+    m.stream_frames[idx].vals = Vec.new()
+    m.release_stream_vec(vv)
+    let av = m.stream_frames[idx].args.clone()
+    m.stream_frames[idx].args = Vec.new()
+    m.release_stream_vec(av)
+    if m.stream_frames[idx].deleg_handle != 0u32 {
+        let dh = m.stream_frames[idx].deleg_handle
+        m.stream_frames[idx].deleg_handle = 0u32
+        let _ = m.store.destroy(dh)
+    }
+    m.stream_frames[idx].deleg_active = false
+    m.stream_frames[idx].deleg_mode = 0u8
+    m.stream_frames[idx].deleg_idx = 0u32
+}
+
+fn Machine.stream_pull_core(mut m: Machine, p: Program, stream_h: u32) -> XaPull needs { std.sys.Fs, std.sys.Stdio, std.os.Libc } {
+    if stream_h == 0u32 || m.store.kind(stream_h) != VK_STREAM {
+        m.set_status(EVAL_TRAP, "stream iteration over non-Stream value")
+        return XaPull { ok: false, done: false, failed: false, value: 0u32, err: 0u32 }
+    }
+    let fid = m.store.stream_frame(stream_h)
+    if fid.to_u64() >= m.stream_frames.len() {
+        m.set_status(EVAL_TRAP, "stream frame is missing")
+        return XaPull { ok: false, done: false, failed: false, value: 0u32, err: 0u32 }
+    }
+    let fni = fid.to_u64()
+    if m.stream_frames[fni].failed {
+        m.stream_frames[fni].failed = false
+        m.stream_frames[fni].finished = true
+        let eh = m.stream_frames[fni].error
+        m.stream_frames[fni].error = 0u32
+        m.release_stream_frame(fid)
+        return XaPull { ok: false, done: false, failed: true, value: 0u32, err: eh }
+    }
+    if m.stream_frames[fni].finished || m.stream_frames[fni].cancelled {
+        return XaPull { ok: true, done: true, failed: false, value: 0u32, err: 0u32 }
+    }
+    if m.stream_frames[fni].deleg_mode == 3u8 {
+        let lh = m.stream_frames[fni].deleg_handle
+        let n = m.store.list_len(lh)
+        let idx = m.stream_frames[fni].deleg_idx
+        if idx < n {
+            let item = m.store.list_at(lh, idx)
+            m.stream_frames[fni].deleg_idx = idx + 1u32
+            return XaPull { ok: true, done: false, failed: false, value: if item == 0u32 { 0u32 } else { m.store.alias(item) }, err: 0u32 }
+        }
+        m.stream_frames[fni].finished = true
+        m.release_stream_frame(fid)
+        return XaPull { ok: true, done: true, failed: false, value: 0u32, err: 0u32 }
+    }
+    let frame_fn = m.stream_frames[fni].fn_id
+    m.stream_paused = false
+    m.stream_failed_sig = false
+    m.resume_frame = fid
+    let empty: Vec<u32> = Vec.new()
+    let rv = m.eval_fn(p, frame_fn, empty)
+    if rv != 0u32 { let _ = m.store.destroy(rv) }
+    if m.code != 0u8 {
+        return XaPull { ok: false, done: false, failed: false, value: 0u32, err: 0u32 }
+    }
+    if m.stream_failed_sig {
+        m.stream_failed_sig = false
+        m.stream_frames[fni].finished = true
+        let eh = m.stream_frames[fni].error
+        m.stream_frames[fni].error = 0u32
+        m.release_stream_frame(fid)
+        return XaPull { ok: false, done: false, failed: true, value: 0u32, err: eh }
+    }
+    if m.stream_paused {
+        m.stream_paused = false
+        let y = m.stream_frames[fni].yield_val
+        m.stream_frames[fni].yield_val = 0u32
+        return XaPull { ok: true, done: false, failed: false, value: y, err: 0u32 }
+    }
+    m.stream_frames[fni].finished = true
+    m.release_stream_frame(fid)
+    XaPull { ok: true, done: true, failed: false, value: 0u32, err: 0u32 }
+}
+
+fn Machine.stream_pull_host(mut m: Machine, p: Program, stream_h: u32) -> XaPull needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, std.os.Libc } {
+    if stream_h == 0u32 || m.store.kind(stream_h) != VK_STREAM {
+        m.set_status(EVAL_TRAP, "stream iteration over non-Stream value")
+        return XaPull { ok: false, done: false, failed: false, value: 0u32, err: 0u32 }
+    }
+    let fid = m.store.stream_frame(stream_h)
+    if fid.to_u64() >= m.stream_frames.len() {
+        m.set_status(EVAL_TRAP, "stream frame is missing")
+        return XaPull { ok: false, done: false, failed: false, value: 0u32, err: 0u32 }
+    }
+    let fni = fid.to_u64()
+    if m.stream_frames[fni].failed {
+        m.stream_frames[fni].failed = false
+        m.stream_frames[fni].finished = true
+        let eh = m.stream_frames[fni].error
+        m.stream_frames[fni].error = 0u32
+        m.release_stream_frame(fid)
+        return XaPull { ok: false, done: false, failed: true, value: 0u32, err: eh }
+    }
+    if m.stream_frames[fni].finished || m.stream_frames[fni].cancelled {
+        return XaPull { ok: true, done: true, failed: false, value: 0u32, err: 0u32 }
+    }
+    if m.stream_frames[fni].deleg_mode == 3u8 {
+        let lh = m.stream_frames[fni].deleg_handle
+        let n = m.store.list_len(lh)
+        let idx = m.stream_frames[fni].deleg_idx
+        if idx < n {
+            let item = m.store.list_at(lh, idx)
+            m.stream_frames[fni].deleg_idx = idx + 1u32
+            return XaPull { ok: true, done: false, failed: false, value: if item == 0u32 { 0u32 } else { m.store.alias(item) }, err: 0u32 }
+        }
+        m.stream_frames[fni].finished = true
+        m.release_stream_frame(fid)
+        return XaPull { ok: true, done: true, failed: false, value: 0u32, err: 0u32 }
+    }
+    let frame_fn = m.stream_frames[fni].fn_id
+    m.stream_paused = false
+    m.stream_failed_sig = false
+    m.resume_frame = fid
+    let empty: Vec<u32> = Vec.new()
+    let rv = m.eval_fn_host(p, frame_fn, empty)
+    if rv != 0u32 { let _ = m.store.destroy(rv) }
+    if m.code != 0u8 {
+        return XaPull { ok: false, done: false, failed: false, value: 0u32, err: 0u32 }
+    }
+    if m.stream_failed_sig {
+        m.stream_failed_sig = false
+        m.stream_frames[fni].finished = true
+        let eh = m.stream_frames[fni].error
+        m.stream_frames[fni].error = 0u32
+        m.release_stream_frame(fid)
+        return XaPull { ok: false, done: false, failed: true, value: 0u32, err: eh }
+    }
+    if m.stream_paused {
+        m.stream_paused = false
+        let y = m.stream_frames[fni].yield_val
+        m.stream_frames[fni].yield_val = 0u32
+        return XaPull { ok: true, done: false, failed: false, value: y, err: 0u32 }
+    }
+    m.stream_frames[fni].finished = true
+    m.release_stream_frame(fid)
+    XaPull { ok: true, done: true, failed: false, value: 0u32, err: 0u32 }
+}
+
+fn Machine.stream_cancel_core(mut m: Machine, p: Program, stream_h: u32) needs { std.sys.Fs, std.sys.Stdio, std.os.Libc } {
+    if stream_h == 0u32 || m.store.kind(stream_h) != VK_STREAM { return }
+    let fid = m.store.stream_frame(stream_h)
+    if fid.to_u64() >= m.stream_frames.len() { return }
+    let fni = fid.to_u64()
+    if m.stream_frames[fni].finished || m.stream_frames[fni].cancelled { return }
+    if !m.stream_frames[fni].started {
+        m.stream_frames[fni].finished = true
+        m.release_stream_frame(fid)
+        return
+    }
+    if m.stream_frames[fni].deleg_active && m.stream_frames[fni].deleg_mode == 2u8 {
+        let ch = m.stream_frames[fni].deleg_handle
+        if ch != 0u32 { m.stream_cancel_core(p, ch) }
+    }
+    if m.stream_frames[fni].deleg_handle != 0u32 {
+        let dh = m.stream_frames[fni].deleg_handle
+        m.stream_frames[fni].deleg_handle = 0u32
+        let _ = m.store.destroy(dh)
+    }
+    m.stream_frames[fni].deleg_active = false
+    m.stream_frames[fni].deleg_mode = 0u8
+    m.stream_frames[fni].deleg_idx = 0u32
+    m.stream_frames[fni].cancelled = true
+    if m.stream_frames[fni].failed {
+        m.stream_frames[fni].failed = false
+        if m.stream_frames[fni].error != 0u32 { let e = m.stream_frames[fni].error; m.stream_frames[fni].error = 0u32; let _ = m.store.destroy(e) }
+        m.stream_frames[fni].finished = true
+        m.release_stream_frame(fid)
+        return
+    }
+    let ct = m.stream_frames[fni].cancel_target
+    if ct == NONE_U32 || ct == 0u32 {
+        m.stream_frames[fni].finished = true
+        m.release_stream_frame(fid)
+        return
+    }
+    m.stream_frames[fni].inst = ct
+    let frame_fn = m.stream_frames[fni].fn_id
+    m.stream_paused = false
+    m.stream_failed_sig = false
+    m.resume_frame = fid
+    let empty: Vec<u32> = Vec.new()
+    let rv = m.eval_fn(p, frame_fn, empty)
+    if rv != 0u32 { let _ = m.store.destroy(rv) }
+    m.stream_frames[fni].finished = true
+    m.stream_frames[fni].cancelled = true
+}
+
+fn Machine.stream_cancel_host(mut m: Machine, p: Program, stream_h: u32) needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, std.os.Libc } {
+    if stream_h == 0u32 || m.store.kind(stream_h) != VK_STREAM { return }
+    let fid = m.store.stream_frame(stream_h)
+    if fid.to_u64() >= m.stream_frames.len() { return }
+    let fni = fid.to_u64()
+    if m.stream_frames[fni].finished || m.stream_frames[fni].cancelled { return }
+    if !m.stream_frames[fni].started {
+        m.stream_frames[fni].finished = true
+        m.release_stream_frame(fid)
+        return
+    }
+    if m.stream_frames[fni].deleg_active && m.stream_frames[fni].deleg_mode == 2u8 {
+        let ch = m.stream_frames[fni].deleg_handle
+        if ch != 0u32 { m.stream_cancel_host(p, ch) }
+    }
+    if m.stream_frames[fni].deleg_handle != 0u32 {
+        let dh = m.stream_frames[fni].deleg_handle
+        m.stream_frames[fni].deleg_handle = 0u32
+        let _ = m.store.destroy(dh)
+    }
+    m.stream_frames[fni].deleg_active = false
+    m.stream_frames[fni].deleg_mode = 0u8
+    m.stream_frames[fni].deleg_idx = 0u32
+    m.stream_frames[fni].cancelled = true
+    if m.stream_frames[fni].failed {
+        m.stream_frames[fni].failed = false
+        if m.stream_frames[fni].error != 0u32 { let e = m.stream_frames[fni].error; m.stream_frames[fni].error = 0u32; let _ = m.store.destroy(e) }
+        m.stream_frames[fni].finished = true
+        m.release_stream_frame(fid)
+        return
+    }
+    let ct = m.stream_frames[fni].cancel_target
+    if ct == NONE_U32 || ct == 0u32 {
+        m.stream_frames[fni].finished = true
+        m.release_stream_frame(fid)
+        return
+    }
+    m.stream_frames[fni].inst = ct
+    let frame_fn = m.stream_frames[fni].fn_id
+    m.stream_paused = false
+    m.stream_failed_sig = false
+    m.resume_frame = fid
+    let empty: Vec<u32> = Vec.new()
+    let rv = m.eval_fn_host(p, frame_fn, empty)
+    if rv != 0u32 { let _ = m.store.destroy(rv) }
+    m.stream_frames[fni].finished = true
+    m.stream_frames[fni].cancelled = true
+}
+
+fn Machine.stream_yield_step_core(mut m: Machine, p: Program, csu: u64, mode: u32, vh: u32) -> XaYieldStep needs { std.sys.Fs, std.sys.Stdio, std.os.Libc } {
+    if mode == 0u32 && !m.stream_frames[csu].deleg_active {
+        return XaYieldStep { kind: 0u8, value: if vh == 0u32 { 0u32 } else { m.store.alias(vh) }, err: 0u32, advance: true }
+    }
+    if !m.stream_frames[csu].deleg_active {
+        let vk = m.store.kind(vh)
+        if vk == VK_LIST {
+            m.stream_frames[csu].deleg_mode = 1u8
+            m.stream_frames[csu].deleg_handle = if vh == 0u32 { 0u32 } else { m.store.alias(vh) }
+            m.stream_frames[csu].deleg_idx = 0u32
+            m.stream_frames[csu].deleg_active = true
+        } else if vk == VK_STREAM {
+            m.stream_frames[csu].deleg_mode = 2u8
+            m.stream_frames[csu].deleg_handle = m.store.alias(vh)
+            m.stream_frames[csu].deleg_active = true
+        } else {
+            m.set_status(EVAL_TRAP, "yield delegation expects a List or Stream")
+            return XaYieldStep { kind: 3u8, value: 0u32, err: 0u32, advance: false }
+        }
+    }
+    if m.stream_frames[csu].deleg_mode == 1u8 {
+        let lh = m.stream_frames[csu].deleg_handle
+        let n = m.store.list_len(lh)
+        let idx = m.stream_frames[csu].deleg_idx
+        if idx < n {
+            let item = m.store.list_at(lh, idx)
+            m.stream_frames[csu].deleg_idx = idx + 1u32
+            return XaYieldStep { kind: 0u8, value: if item == 0u32 { 0u32 } else { m.store.alias(item) }, err: 0u32, advance: false }
+        }
+        m.stream_frames[csu].deleg_handle = 0u32
+        m.stream_frames[csu].deleg_active = false
+        m.stream_frames[csu].deleg_mode = 0u8
+        m.stream_frames[csu].deleg_idx = 0u32
+        let _ = m.store.destroy(lh)
+        return XaYieldStep { kind: 1u8, value: 0u32, err: 0u32, advance: true }
+    }
+    let ch = m.stream_frames[csu].deleg_handle
+    let pr = m.stream_pull_core(p, ch)
+    if m.code != 0u8 {
+        return XaYieldStep { kind: 3u8, value: 0u32, err: 0u32, advance: false }
+    }
+    if pr.failed {
+        m.stream_frames[csu].deleg_handle = 0u32
+        m.stream_frames[csu].deleg_active = false
+        m.stream_frames[csu].deleg_mode = 0u8
+        let _ = m.store.destroy(ch)
+        if pr.err == 0u32 {
+            m.set_status(EVAL_TRAP, "stream yield made no progress")
+            return XaYieldStep { kind: 3u8, value: 0u32, err: 0u32, advance: false }
+        }
+        return XaYieldStep { kind: 2u8, value: 0u32, err: pr.err, advance: false }
+    }
+    if pr.done {
+        m.stream_frames[csu].deleg_handle = 0u32
+        m.stream_frames[csu].deleg_active = false
+        m.stream_frames[csu].deleg_mode = 0u8
+        let _ = m.store.destroy(ch)
+        return XaYieldStep { kind: 1u8, value: 0u32, err: 0u32, advance: true }
+    }
+    XaYieldStep { kind: 0u8, value: pr.value, err: 0u32, advance: false }
+}
+
+fn Machine.stream_yield_step_host(mut m: Machine, p: Program, csu: u64, mode: u32, vh: u32) -> XaYieldStep needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, std.os.Libc } {
+    if mode == 0u32 && !m.stream_frames[csu].deleg_active {
+        return XaYieldStep { kind: 0u8, value: if vh == 0u32 { 0u32 } else { m.store.alias(vh) }, err: 0u32, advance: true }
+    }
+    if !m.stream_frames[csu].deleg_active {
+        let vk = m.store.kind(vh)
+        if vk == VK_LIST {
+            m.stream_frames[csu].deleg_mode = 1u8
+            m.stream_frames[csu].deleg_handle = if vh == 0u32 { 0u32 } else { m.store.alias(vh) }
+            m.stream_frames[csu].deleg_idx = 0u32
+            m.stream_frames[csu].deleg_active = true
+        } else if vk == VK_STREAM {
+            m.stream_frames[csu].deleg_mode = 2u8
+            m.stream_frames[csu].deleg_handle = m.store.alias(vh)
+            m.stream_frames[csu].deleg_active = true
+        } else {
+            m.set_status(EVAL_TRAP, "yield delegation expects a List or Stream")
+            return XaYieldStep { kind: 3u8, value: 0u32, err: 0u32, advance: false }
+        }
+    }
+    if m.stream_frames[csu].deleg_mode == 1u8 {
+        let lh = m.stream_frames[csu].deleg_handle
+        let n = m.store.list_len(lh)
+        let idx = m.stream_frames[csu].deleg_idx
+        if idx < n {
+            let item = m.store.list_at(lh, idx)
+            m.stream_frames[csu].deleg_idx = idx + 1u32
+            return XaYieldStep { kind: 0u8, value: if item == 0u32 { 0u32 } else { m.store.alias(item) }, err: 0u32, advance: false }
+        }
+        m.stream_frames[csu].deleg_handle = 0u32
+        m.stream_frames[csu].deleg_active = false
+        m.stream_frames[csu].deleg_mode = 0u8
+        m.stream_frames[csu].deleg_idx = 0u32
+        let _ = m.store.destroy(lh)
+        return XaYieldStep { kind: 1u8, value: 0u32, err: 0u32, advance: true }
+    }
+    let ch = m.stream_frames[csu].deleg_handle
+    let pr = m.stream_pull_host(p, ch)
+    if m.code != 0u8 {
+        return XaYieldStep { kind: 3u8, value: 0u32, err: 0u32, advance: false }
+    }
+    if pr.failed {
+        m.stream_frames[csu].deleg_handle = 0u32
+        m.stream_frames[csu].deleg_active = false
+        m.stream_frames[csu].deleg_mode = 0u8
+        let _ = m.store.destroy(ch)
+        if pr.err == 0u32 {
+            m.set_status(EVAL_TRAP, "stream yield made no progress")
+            return XaYieldStep { kind: 3u8, value: 0u32, err: 0u32, advance: false }
+        }
+        return XaYieldStep { kind: 2u8, value: 0u32, err: pr.err, advance: false }
+    }
+    if pr.done {
+        m.stream_frames[csu].deleg_handle = 0u32
+        m.stream_frames[csu].deleg_active = false
+        m.stream_frames[csu].deleg_mode = 0u8
+        let _ = m.store.destroy(ch)
+        return XaYieldStep { kind: 1u8, value: 0u32, err: 0u32, advance: true }
+    }
+    XaYieldStep { kind: 0u8, value: pr.value, err: 0u32, advance: false }
 }
 
 fn Machine.env_overlay_lookup(m: Machine, name: str) -> EnvValue {
@@ -5136,7 +5640,8 @@ fn Machine.call_module_core(mut m: Machine, p: Program, modname: view str, membe
         if member == "children" {
             let h = xa_arg(p, names, vals, 0u64, "path")
             let path = xa_text_of(m, h)
-            return m.store.x12a_fs_children(path)
+            let raw = m.store.x12a_fs_children(path)
+            return m.wrap_result_list_stream(raw)
         }
         if member == "files" || member == "walk" {
             let h = xa_arg(p, names, vals, 0u64, "path")
@@ -5217,7 +5722,7 @@ fn Machine.call_module_core(mut m: Machine, p: Program, modname: view str, membe
             }
             let rs = m.store.new_result_ok(lh)
             let _ = m.store.destroy(lh)
-            return rs
+            return m.wrap_result_list_stream(rs)
         }
         if member == "tempdir" { return m.xa_fs_temp_root(xa_fs_temp_base(m), true) }
         if member == "tempdir_in" {
@@ -7133,6 +7638,10 @@ fn Machine.call_module_host(mut m: Machine, p: Program, modname: view str, membe
         if member == "current_pid" {
             return xa_ok_int(mut m, std.sys.Process.pid().to_i64())
         }
+        if member == "spawn" {
+            let ch = xa_arg(p, names, vals, 0u64, "command")
+            return m.xa_proc_spawn_value(ch)
+        }
         if member == "kill" {
             let ph = xa_arg(p, names, vals, 0u64, "pid")
             let pid = xa_int_of(m, ph)
@@ -7547,6 +8056,39 @@ fn xa_split_dot(name: view str, target: view str) -> bool {
     true
 }
 
+fn xa_kind_leaf_norm(text: view str) -> str {
+    let n = text.len()
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        if std.text.byte(text, i) == 46u8 { start = i + 1u64 }
+        i = i + 1u64
+    }
+    let out = ""
+    i = start
+    while i < n {
+        let b = std.text.byte(text, i)
+        if b >= 65u8 && b <= 90u8 { std.text.push_byte(mut out, b + 32u8) }
+        else if (b >= 97u8 && b <= 122u8) || (b >= 48u8 && b <= 57u8) { std.text.push_byte(mut out, b) }
+        i = i + 1u64
+    }
+    out
+}
+
+fn xa_facet_code_norm(norm: view str) -> u32 {
+    if norm == "notfound" { return 1u32 }
+    if norm == "permissiondenied" { return 2u32 }
+    if norm == "nonzeroexit" { return 3u32 }
+    if norm == "signal" { return 4u32 }
+    if norm == "timeout" || norm == "timedout" { return 5u32 }
+    if norm == "canceled" || norm == "cancelled" { return 6u32 }
+    if norm == "capturelimit" { return 7u32 }
+    if norm == "invaliddata" || norm == "invalidutf8" || norm == "invalidtarget" { return 8u32 }
+    if norm == "hostio" || norm == "io" || norm == "redirection" || norm == "processfailure" { return 9u32 }
+    if norm == "unexpectedexit" || norm == "spawnexecfailure" || norm == "pipelinefailure" || norm == "execfailure" || norm == "spawn" { return 10u32 }
+    0u32
+}
+
 fn xa_facet_prefix(name: view str, target: view str) -> bool {
     let t = target.len()
     if t == 0u64 || name.len() <= t + 1u64 { return false }
@@ -7570,7 +8112,8 @@ fn Machine.is_facet(m: Machine, p: Program, vh: u32, code: u32) -> bool {
                     let fd = xa_host_facet_from_errno(xa_facet_opt_int(m, vh, flen))
                     if fd != 0u32 { return true }
                 }
-                let fc = xa_facet_code(ks)
+                let fc0 = xa_facet_code(ks)
+                let fc = if fc0 != 0u32 { fc0 } else { xa_facet_code_norm(xa_kind_leaf_norm(ks)) }
                 if fc != 0u32 {
                     if fc == 9u32 && code != 9u32 { return false }
                     return fc == code
@@ -7638,6 +8181,7 @@ fn Machine.variant_matches(m: Machine, p: Program, vh: u32, vid: u32) -> bool {
     let ks = m.store.text(kf).to_owned()
     if xa_facet_prefix(ks, fname) && strip_after_dot(ks) == vname { return true }
     if ks == vname { return true }
+    if xa_kind_leaf_norm(ks) == xa_kind_leaf_norm(vname) { return true }
     false
 }
 
@@ -8071,6 +8615,284 @@ fn Machine.tempdir_open(mut m: Machine, mode: u32, ah: u32, base: str) -> u32 ne
 
 
 
+fn Machine.xa_path_lines_result(mut m: Machine, path: str) -> u32 needs { std.sys.Fs } {
+    let data: Vec<u8> = Vec.new()
+    let errkind = ""
+    let errcode: i64 = -1i64
+    let okr: bool = try { data = std.sys.Fs.read_os(std.path.OsPath.from_str(path))?; true } catch {
+        std.sys.IoError { kind, .. } => {
+            errkind = x12a_io_err_message(kind, path)
+            errcode = xa_io_errno(kind)
+            false
+        },
+    }
+    if !okr {
+        return m.host_result_err(errkind, "fs-read", errcode)
+    }
+    let b: [u8] = data.view_of()
+    let text = ""
+    let utf: bool = try { text = std.bytes.to_str(b)?; true } catch { std.Malformed { .. } => false }
+    if !utf {
+        return m.host_result_err("invalid utf-8", "invalid-utf8", -1i64)
+    }
+    let parts = x12a_lines_parts(text)
+    let lh = m.store.x12a_list_of_strs(parts)
+    let rr = m.store.new_result_ok(lh)
+    let _ = m.store.destroy(lh)
+    rr
+}
+
+fn xa_cfg_default() -> XaRunCfg {
+    XaRunCfg {
+        stdin_kind: 0i64,
+        stdin_bytes: Vec.new(),
+        stdin_path: "",
+        stdout_path: "",
+        stdout_append: false,
+        stderr_path: "",
+        stderr_append: false,
+        timeout_ms: 0i64,
+        has_accept: false,
+        accept_codes: Vec.new(),
+    }
+}
+
+fn xa_run_cfg_of(m: Machine, p: Program, inst: u32, start: u32, vals: Vec<u32>) -> XaRunCfg {
+    let cfg = xa_cfg_default()
+    let argc = p.ir_arg_count(inst)
+    if argc >= 9u32 {
+        let h1 = vals[(p.ir_arg_at(inst, 1u32) - start).to_u64()]
+        cfg.stdin_kind = xa_int_of(m, h1)
+        let h2 = vals[(p.ir_arg_at(inst, 2u32) - start).to_u64()]
+        if cfg.stdin_kind == 1i64 {
+            if h2 != 0u32 && m.store.kind(h2) == VK_BYTES {
+                cfg.stdin_bytes = m.store.byte_owned(h2)
+            } else if h2 != 0u32 && (m.store.kind(h2) == VK_STR || m.store.kind(h2) == VK_PATH) {
+                let txt = xa_text_of(m, h2)
+                let b: [u8] = txt
+                cfg.stdin_bytes.push_bytes(b)
+            }
+        } else if cfg.stdin_kind == 2i64 {
+            cfg.stdin_path = xa_text_of(m, h2)
+        }
+        let h3 = vals[(p.ir_arg_at(inst, 3u32) - start).to_u64()]
+        cfg.stdout_path = xa_text_of(m, h3)
+        let h4 = vals[(p.ir_arg_at(inst, 4u32) - start).to_u64()]
+        cfg.stdout_append = xa_bool_of(m, h4)
+        let h5 = vals[(p.ir_arg_at(inst, 5u32) - start).to_u64()]
+        cfg.stderr_path = xa_text_of(m, h5)
+        let h6 = vals[(p.ir_arg_at(inst, 6u32) - start).to_u64()]
+        cfg.stderr_append = xa_bool_of(m, h6)
+        let h7 = vals[(p.ir_arg_at(inst, 7u32) - start).to_u64()]
+        cfg.timeout_ms = xa_int_of(m, h7)
+        let h8 = vals[(p.ir_arg_at(inst, 8u32) - start).to_u64()]
+        if h8 != 0u32 && m.store.kind(h8) == VK_LIST {
+            cfg.has_accept = true
+            let an = m.store.list_len(h8)
+            let ai: u32 = 0u32
+            while ai < an {
+                let eh = m.store.list_at(h8, ai)
+                if m.store.kind(eh) == VK_INT { cfg.accept_codes.push(m.store.int(eh)) }
+                ai = ai + 1u32
+            }
+        }
+    }
+    cfg
+}
+
+fn xa_cfg_accepts(cfg: XaRunCfg, code: i64, signal: i64) -> bool {
+    if signal >= 0i64 { return false }
+    if !cfg.has_accept { return code == 0i64 }
+    let i: u64 = 0u64
+    while i < cfg.accept_codes.len() {
+        if cfg.accept_codes[i] == code { return true }
+        i = i + 1u64
+    }
+    false
+}
+
+fn xa_run_temp_path(mut m: Machine, tag: view str) -> str needs { std.sys.Env, std.os.Libc } {
+    m.tmp_counter = m.tmp_counter + 1u64
+    let base = std.sys.temp_dir()
+    let leaf = "xsh-run-"
+    leaf.push(tag)
+    leaf.push("-")
+    leaf.push_i64(std.os.current_pid().to_i64())
+    leaf.push("-")
+    leaf.push_i64(m.tmp_counter.to_i64())
+    xa_path_join(base, leaf)
+}
+
+fn xa_run_read_file(path: str) -> Vec<u8> needs { std.sys.Fs } {
+    let out: Vec<u8> = Vec.new()
+    let okr: bool = try { out = std.sys.Fs.read_os(std.path.OsPath.from_str(path))?; true } catch { std.sys.IoError { .. } => false }
+    let _ = okr
+    out
+}
+
+fn xa_run_remove(path: str) needs { std.sys.Fs } {
+    if path.len() == 0u64 { return }
+    let _ok: bool = try { std.sys.Fs.remove(path)?; true } catch { std.sys.IoError { .. } => false }
+}
+
+fn Machine.run_capture_cfg(mut m: Machine, argv: Vec<str>, cfg: XaRunCfg) -> CapturedProc needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.os.Libc } {
+    if argv.len() == 0u64 {
+        return CapturedProc { spawned: false, ok: false, code: -1, signal: -1, timed_out: false, stdout: Vec.new(), stderr: Vec.new() }
+    }
+    let need_cfg = cfg.stdin_kind != 0i64 || cfg.stdout_path.len() > 0u64 || cfg.stderr_path.len() > 0u64 || cfg.timeout_ms > 0i64
+    if !need_cfg {
+        let cap = m.run_capture_env(argv)
+        if cfg.has_accept && cap.spawned && cap.code >= 0i64 {
+            cap.ok = xa_cfg_accepts(cfg, cap.code, cap.signal)
+        }
+        return cap
+    }
+    let cmd: std.sys.Command = std.sys.command(argv[0].clone())
+    let i: u64 = 1u64
+    while i < argv.len() {
+        std.sys.arg(mut cmd, argv[i].clone())
+        i = i + 1u64
+    }
+    let run_cwd = m.current_cwd()
+    if run_cwd.len() > 0u64 { std.sys.in_dir(mut cmd, run_cwd) }
+    if m.env_stack.len() > 0u64 {
+        cmd.env = std.Option.Some { value: m.child_env_entries() }
+    }
+    if cfg.timeout_ms > 0i64 { std.sys.timeout(mut cmd, (cfg.timeout_ms * 1000000i64).to_u64()) }
+    let mut_in = Vec.new()
+    if cfg.stdin_kind == 1i64 {
+        mut_in = cfg.stdin_bytes.clone()
+    } else if cfg.stdin_kind == 2i64 {
+        let okr: bool = try { mut_in = std.sys.Fs.read_os(std.path.OsPath.from_str(cfg.stdin_path.clone()))?; true } catch { std.sys.IoError { .. } => false }
+        if !okr { return CapturedProc { spawned: false, ok: false, code: -1, signal: -1, timed_out: false, stdout: Vec.new(), stderr: Vec.new() } }
+    }
+    let cap_out_temp = cfg.stdout_path.len() == 0u64
+    let cap_err_temp = cfg.stderr_path.len() == 0u64
+    let out_path = cfg.stdout_path.clone()
+    if cap_out_temp { out_path = xa_run_temp_path(mut m, "out") }
+    let err_path = cfg.stderr_path.clone()
+    if cap_err_temp { err_path = xa_run_temp_path(mut m, "err") }
+    let out_app = if cap_out_temp { false } else { cfg.stdout_append }
+    let err_app = if cap_err_temp { false } else { cfg.stderr_append }
+    let out_stream: std.sys.Stream = std.sys.Stream.File { path: out_path.clone(), append: out_app }
+    let err_stream: std.sys.Stream = std.sys.Stream.File { path: err_path.clone(), append: err_app }
+    let smode: std.sys.StdinMode = if cfg.stdin_kind != 0i64 { std.sys.StdinMode.Pipe } else { std.sys.StdinMode.Inherit }
+    let options: std.sys.SpawnOptions = std.sys.SpawnOptions { stdin: smode, stdout: out_stream, stderr: err_stream, own_group: true, reset_sigpipe: true, detached: false }
+    let child_opt: std.Option<std.sys.IoChild> = try {
+        std.Option.Some { value: std.sys.spawn_io(cmd, options)? }
+    } catch {
+        std.sys.IoError { .. } => std.Option.None,
+    }
+    match move child_opt {
+        std.Option.Some { value: c0 } => {
+            let child: std.sys.IoChild = c0
+            if cfg.stdin_kind != 0i64 {
+                if mut_in.len() > 0u64 {
+                    let sb: [u8] = mut_in.view_of()
+                    let _w: bool = try { std.sys.IoChild.write_all(mut child, sb)?; true } catch { std.sys.IoError { .. } => false }
+                }
+                std.sys.IoChild.close_stdin(mut child)
+            }
+            let timed_out = false
+            let exit: std.sys.Exit = try { std.sys.IoChild.close_exit(move child)? } catch {
+                std.sys.IoError { kind, .. } => {
+                    if kind is std.sys.IoKind.TimedOut { timed_out = true }
+                    std.sys.Exit.Unknown
+                },
+            }
+            let outb: Vec<u8> = Vec.new()
+            let errb: Vec<u8> = Vec.new()
+            if cap_out_temp { outb = xa_run_read_file(out_path) }
+            if cap_err_temp { errb = xa_run_read_file(err_path) }
+            if cap_out_temp { xa_run_remove(out_path) }
+            if cap_err_temp { xa_run_remove(err_path) }
+            match exit {
+                std.sys.Exit.Code { code } => {
+                    let okc = xa_cfg_accepts(cfg, code.to_i64(), -1i64)
+                    CapturedProc { spawned: true, ok: okc, code: code.to_i64(), signal: -1, timed_out: timed_out, stdout: outb, stderr: errb }
+                },
+                std.sys.Exit.Signal { number } => CapturedProc { spawned: true, ok: false, code: -1, signal: number.to_i64(), timed_out: timed_out, stdout: outb, stderr: errb },
+                std.sys.Exit.Unknown => CapturedProc { spawned: true, ok: false, code: -1, signal: -1, timed_out: timed_out, stdout: outb, stderr: errb },
+            }
+        },
+        std.Option.None => {
+            if cap_out_temp { xa_run_remove(out_path) }
+            if cap_err_temp { xa_run_remove(err_path) }
+            CapturedProc { spawned: false, ok: false, code: -1, signal: -1, timed_out: false, stdout: Vec.new(), stderr: Vec.new() }
+        },
+    }
+}
+
+fn Machine.run_inherit_cfg(mut m: Machine, argv: Vec<str>, cfg: XaRunCfg) -> CapturedProc needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.os.Libc } {
+    if argv.len() == 0u64 {
+        return CapturedProc { spawned: false, ok: false, code: -1, signal: -1, timed_out: false, stdout: Vec.new(), stderr: Vec.new() }
+    }
+    let need_cfg = cfg.stdin_kind != 0i64 || cfg.stdout_path.len() > 0u64 || cfg.stderr_path.len() > 0u64 || cfg.timeout_ms > 0i64
+    if !need_cfg {
+        let cap = m.run_inherit_env(argv)
+        if cfg.has_accept && cap.spawned && cap.code >= 0i64 {
+            cap.ok = xa_cfg_accepts(cfg, cap.code, cap.signal)
+        }
+        return cap
+    }
+    let cmd: std.sys.Command = std.sys.command(argv[0].clone())
+    let i: u64 = 1u64
+    while i < argv.len() {
+        std.sys.arg(mut cmd, argv[i].clone())
+        i = i + 1u64
+    }
+    let run_cwd = m.current_cwd()
+    if run_cwd.len() > 0u64 { std.sys.in_dir(mut cmd, run_cwd) }
+    if m.env_stack.len() > 0u64 {
+        cmd.env = std.Option.Some { value: m.child_env_entries() }
+    }
+    if cfg.timeout_ms > 0i64 { std.sys.timeout(mut cmd, (cfg.timeout_ms * 1000000i64).to_u64()) }
+    let mut_in = Vec.new()
+    if cfg.stdin_kind == 1i64 {
+        mut_in = cfg.stdin_bytes.clone()
+    } else if cfg.stdin_kind == 2i64 {
+        let okr: bool = try { mut_in = std.sys.Fs.read_os(std.path.OsPath.from_str(cfg.stdin_path.clone()))?; true } catch { std.sys.IoError { .. } => false }
+        if !okr { return CapturedProc { spawned: false, ok: false, code: -1, signal: -1, timed_out: false, stdout: Vec.new(), stderr: Vec.new() } }
+    }
+    let out_stream: std.sys.Stream = if cfg.stdout_path.len() > 0u64 { std.sys.Stream.File { path: cfg.stdout_path.clone(), append: cfg.stdout_append } } else { std.sys.Stream.Inherit }
+    let err_stream: std.sys.Stream = if cfg.stderr_path.len() > 0u64 { std.sys.Stream.File { path: cfg.stderr_path.clone(), append: cfg.stderr_append } } else { std.sys.Stream.Inherit }
+    let smode: std.sys.StdinMode = if cfg.stdin_kind != 0i64 { std.sys.StdinMode.Pipe } else { std.sys.StdinMode.Inherit }
+    let options: std.sys.SpawnOptions = std.sys.SpawnOptions { stdin: smode, stdout: out_stream, stderr: err_stream, own_group: true, reset_sigpipe: true, detached: false }
+    let child_opt: std.Option<std.sys.IoChild> = try {
+        std.Option.Some { value: std.sys.spawn_io(cmd, options)? }
+    } catch {
+        std.sys.IoError { .. } => std.Option.None,
+    }
+    match move child_opt {
+        std.Option.Some { value: c0 } => {
+            let child: std.sys.IoChild = c0
+            if cfg.stdin_kind != 0i64 {
+                if mut_in.len() > 0u64 {
+                    let sb: [u8] = mut_in.view_of()
+                    let _w: bool = try { std.sys.IoChild.write_all(mut child, sb)?; true } catch { std.sys.IoError { .. } => false }
+                }
+                std.sys.IoChild.close_stdin(mut child)
+            }
+            let timed_out = false
+            let exit: std.sys.Exit = try { std.sys.IoChild.close_exit(move child)? } catch {
+                std.sys.IoError { kind, .. } => {
+                    if kind is std.sys.IoKind.TimedOut { timed_out = true }
+                    std.sys.Exit.Unknown
+                },
+            }
+            match exit {
+                std.sys.Exit.Code { code } => {
+                    let okc = xa_cfg_accepts(cfg, code.to_i64(), -1i64)
+                    CapturedProc { spawned: true, ok: okc, code: code.to_i64(), signal: -1, timed_out: timed_out, stdout: Vec.new(), stderr: Vec.new() }
+                },
+                std.sys.Exit.Signal { number } => CapturedProc { spawned: true, ok: false, code: -1, signal: number.to_i64(), timed_out: timed_out, stdout: Vec.new(), stderr: Vec.new() },
+                std.sys.Exit.Unknown => CapturedProc { spawned: true, ok: false, code: -1, signal: -1, timed_out: timed_out, stdout: Vec.new(), stderr: Vec.new() },
+            }
+        },
+        std.Option.None => CapturedProc { spawned: false, ok: false, code: -1, signal: -1, timed_out: false, stdout: Vec.new(), stderr: Vec.new() },
+    }
+}
+
 fn Machine.run_inherit_env(mut m: Machine, argv: Vec<str>) -> CapturedProc needs { std.sys.Process, std.sys.Env } {
     if m.cap_active {
         let cap = m.run_capture_env(argv)
@@ -8087,7 +8909,7 @@ fn Machine.run_inherit_env(mut m: Machine, argv: Vec<str>) -> CapturedProc needs
         return cap
     }
     if argv.len() == 0u64 {
-        return CapturedProc { spawned: false, ok: false, code: -1, signal: -1, stdout: Vec.new(), stderr: Vec.new() }
+        return CapturedProc { spawned: false, ok: false, code: -1, signal: -1, timed_out: false, stdout: Vec.new(), stderr: Vec.new() }
     }
     let cmd: std.sys.Command = std.sys.command(argv[0].clone())
     let i: u64 = 1u64
@@ -8109,17 +8931,17 @@ fn Machine.run_inherit_env(mut m: Machine, argv: Vec<str>) -> CapturedProc needs
     }
     match made {
         Result.Ok { value: out } => match out.status {
-            std.sys.Exit.Code { code } => CapturedProc { spawned: true, ok: code == 0u8, code: code.to_i64(), signal: -1, stdout: Vec.new(), stderr: Vec.new() },
-            std.sys.Exit.Signal { number } => CapturedProc { spawned: true, ok: false, code: -1, signal: number.to_i64(), stdout: Vec.new(), stderr: Vec.new() },
-            std.sys.Exit.Unknown => CapturedProc { spawned: true, ok: false, code: -1, signal: -1, stdout: Vec.new(), stderr: Vec.new() },
+            std.sys.Exit.Code { code } => CapturedProc { spawned: true, ok: code == 0u8, code: code.to_i64(), signal: -1, timed_out: false, stdout: Vec.new(), stderr: Vec.new() },
+            std.sys.Exit.Signal { number } => CapturedProc { spawned: true, ok: false, code: -1, signal: number.to_i64(), timed_out: false, stdout: Vec.new(), stderr: Vec.new() },
+            std.sys.Exit.Unknown => CapturedProc { spawned: true, ok: false, code: -1, signal: -1, timed_out: false, stdout: Vec.new(), stderr: Vec.new() },
         },
-        Result.Err { .. } => CapturedProc { spawned: false, ok: false, code: -1, signal: -1, stdout: Vec.new(), stderr: Vec.new() },
+        Result.Err { .. } => CapturedProc { spawned: false, ok: false, code: -1, signal: -1, timed_out: false, stdout: Vec.new(), stderr: Vec.new() },
     }
 }
 
 fn Machine.run_capture_env(mut m: Machine, argv: Vec<str>) -> CapturedProc needs { std.sys.Process, std.sys.Env } {
     if argv.len() == 0u64 {
-        return CapturedProc { spawned: false, ok: false, code: -1, signal: -1, stdout: Vec.new(), stderr: Vec.new() }
+        return CapturedProc { spawned: false, ok: false, code: -1, signal: -1, timed_out: false, stdout: Vec.new(), stderr: Vec.new() }
     }
     let cmd: std.sys.Command = std.sys.command(argv[0].clone())
     let i: u64 = 1u64
@@ -8139,11 +8961,11 @@ fn Machine.run_capture_env(mut m: Machine, argv: Vec<str>) -> CapturedProc needs
     }
     match made {
         Result.Ok { value: out } => match out.status {
-            std.sys.Exit.Code { code } => CapturedProc { spawned: true, ok: code == 0u8, code: code.to_i64(), signal: -1, stdout: out.stdout.clone(), stderr: out.stderr.clone() },
-            std.sys.Exit.Signal { number } => CapturedProc { spawned: true, ok: false, code: -1, signal: number.to_i64(), stdout: out.stdout.clone(), stderr: out.stderr.clone() },
-            std.sys.Exit.Unknown => CapturedProc { spawned: true, ok: false, code: -1, signal: -1, stdout: out.stdout.clone(), stderr: out.stderr.clone() },
+            std.sys.Exit.Code { code } => CapturedProc { spawned: true, ok: code == 0u8, code: code.to_i64(), signal: -1, timed_out: false, stdout: out.stdout.clone(), stderr: out.stderr.clone() },
+            std.sys.Exit.Signal { number } => CapturedProc { spawned: true, ok: false, code: -1, signal: number.to_i64(), timed_out: false, stdout: out.stdout.clone(), stderr: out.stderr.clone() },
+            std.sys.Exit.Unknown => CapturedProc { spawned: true, ok: false, code: -1, signal: -1, timed_out: false, stdout: out.stdout.clone(), stderr: out.stderr.clone() },
         },
-        Result.Err { .. } => CapturedProc { spawned: false, ok: false, code: -1, signal: -1, stdout: Vec.new(), stderr: Vec.new() },
+        Result.Err { .. } => CapturedProc { spawned: false, ok: false, code: -1, signal: -1, timed_out: false, stdout: Vec.new(), stderr: Vec.new() },
     }
 }
 
@@ -8381,6 +9203,34 @@ fn Machine.xa_proc_error(mut m: Machine, msg: str, kind: str) -> u32 {
     m.host_result_err(msg, kind, -1i64)
 }
 
+fn xa_child_feed_stdin(mut child: std.sys.IoChild, data: [u8]) needs { std.sys.Process, std.os.Libc } {
+    let total = data.len()
+    let off: u64 = 0u64
+    let idle: u32 = 0u32
+    while off < total && idle < 50u32 {
+        let part = data[off..total]
+        let n: u64 = try {
+            std.sys.IoChild.write_some(mut child, part)?
+        } catch {
+            std.sys.IoError { kind, .. } => {
+                if kind is std.sys.IoKind.BrokenPipe { break }
+                if kind is std.sys.IoKind.WouldBlock {
+                    idle = idle + 1u32
+                    xa_proc_pause_ms(1i64)
+                    0u64
+                } else { break }
+            },
+        }
+        if n > 0u64 {
+            off = off + n
+            idle = 0u32
+        } else if idle == 0u32 {
+            idle = 1u32
+        }
+    }
+    std.sys.IoChild.close_stdin(mut child)
+}
+
 fn Machine.xa_spawn_child(mut m: Machine, plan: XaProcPlan) -> XaSpawnChild needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.os.Libc } {
     if plan.raw_argv {
         return XaSpawnChild { ok: false, kind: "spawn", msg: "raw byte argv is only supported by process.run", pid: -1i64 }
@@ -8446,8 +9296,9 @@ fn Machine.xa_spawn_child(mut m: Machine, plan: XaProcPlan) -> XaSpawnChild need
         cmd.env = std.Option.Some { value: xa_plan_envp(m, env_entries, env_clear) }
     }
     let smode: std.sys.StdinMode = if stdin_kind == 1i64 || stdin_kind == 2i64 { std.sys.StdinMode.Pipe } else { std.sys.StdinMode.Inherit }
-    let out_stream: std.sys.Stream = if stdout_path.len() > 0u64 { std.sys.Stream.File { path: stdout_path, append: stdout_append } } else { std.sys.Stream.Inherit }
-    let err_stream: std.sys.Stream = if stderr_path.len() > 0u64 { std.sys.Stream.File { path: stderr_path, append: stderr_append } } else { std.sys.Stream.Inherit }
+    let has_redir = stdout_path.len() > 0u64 || stderr_path.len() > 0u64
+    let out_stream: std.sys.Stream = if stdout_path.len() > 0u64 { std.sys.Stream.File { path: stdout_path.clone(), append: stdout_append } } else { std.sys.Stream.Inherit }
+    let err_stream: std.sys.Stream = if stderr_path.len() > 0u64 { std.sys.Stream.File { path: stderr_path.clone(), append: stderr_append } } else { std.sys.Stream.Inherit }
     let options: std.sys.SpawnOptions = std.sys.SpawnOptions {
         stdin: smode,
         stdout: out_stream,
@@ -8465,9 +9316,17 @@ fn Machine.xa_spawn_child(mut m: Machine, plan: XaProcPlan) -> XaSpawnChild need
             std.Option.None
         },
     }
+    if spawn_kind.len() > 0u64 && has_redir {
+        spawn_kind = "redirection"
+    }
     let msg = "failed to spawn `"
     msg.push(target)
     msg.push("`")
+    if spawn_kind == "not-found" {
+        msg.push(": not found")
+    } else if spawn_kind == "redirection" {
+        msg.push(": redirection failed")
+    }
     match move child_opt {
         std.Option.Some { value: c0 } => {
             let child: std.sys.IoChild = c0
@@ -8475,13 +9334,16 @@ fn Machine.xa_spawn_child(mut m: Machine, plan: XaProcPlan) -> XaSpawnChild need
                 if stdin_kind == 1i64 {
                     if stdin_text.len() > 0u64 {
                         let sb: [u8] = stdin_text.view_of()
-                        let _wrote: bool = try { std.sys.IoChild.write_all(mut child, sb)?; true } catch { std.sys.IoError { .. } => false }
+                        xa_child_feed_stdin(mut child, sb)
+                    } else {
+                        std.sys.IoChild.close_stdin(mut child)
                     }
                 } else if data_len > 0u64 {
                     let sb: [u8] = std.bytes.Bytes.view_of(stdin_payload)
-                    let _wrote2: bool = try { std.sys.IoChild.write_all(mut child, sb)?; true } catch { std.sys.IoError { .. } => false }
+                    xa_child_feed_stdin(mut child, sb)
+                } else {
+                    std.sys.IoChild.close_stdin(mut child)
                 }
-                std.sys.IoChild.close_stdin(mut child)
             }
             let seen_pid: u32 = std.sys.IoChild.pid(child)
             let dr: std.Result<u32, std.sys.IoDetachError> = std.sys.IoChild.detach(move child)
@@ -8534,7 +9396,7 @@ fn Machine.xa_proc_spawn_value(mut m: Machine, plan_h: u32) -> u32 needs { std.s
     out
 }
 
-fn Machine.xa_proc_spawn_run_value(mut m: Machine, argv_h: u32) -> u32 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.os.Libc } {
+fn Machine.xa_proc_spawn_run_value(mut m: Machine, argv_h: u32, cfg: XaRunCfg) -> u32 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.os.Libc } {
     let words = xa_args_from_reg(m, argv_h)
     if words.len() == 0u64 {
         return m.xa_proc_error("empty run command", "empty-command")
@@ -8564,14 +9426,14 @@ fn Machine.xa_proc_spawn_run_value(mut m: Machine, argv_h: u32) -> u32 needs { s
         cwd: "",
         env: empt,
         env_clear: false,
-        stdin_kind: 0i64,
-        stdin_bytes: Vec.new(),
-        stdin_path: "",
-        stdout_path: "",
-        stderr_path: "",
-        stdout_append: false,
-        stderr_append: false,
-        timeout_ms: 0i64,
+        stdin_kind: cfg.stdin_kind,
+        stdin_bytes: cfg.stdin_bytes.clone(),
+        stdin_path: cfg.stdin_path.clone(),
+        stdout_path: cfg.stdout_path.clone(),
+        stderr_path: cfg.stderr_path.clone(),
+        stdout_append: cfg.stdout_append,
+        stderr_append: cfg.stderr_append,
+        timeout_ms: cfg.timeout_ms,
         detach: false,
         new_session: false,
         ignore_hup: false,
@@ -9650,35 +10512,61 @@ fn Machine.eval_fn(mut m: Machine, p: Program, fn_id: u32, argv: Vec<u32>) -> u3
     let nlocals = p.fn_loc_len[fi].to_u64()
     let nregs = len.to_u64()
 
+    let resume_id = m.resume_frame
+    if resume_id != 4294967295u32 { m.resume_frame = 4294967295u32 }
+    let cur_stream = resume_id
+    let resuming = cur_stream != 4294967295u32
+    let mut_inst = start
     let locals: Vec<u32> = Vec.new()
-    let li: u64 = 0u64
-    while li < nlocals {
-        locals.push(0u32)
-        li = li + 1u64
-    }
-    let nargs = p.fn_param_len[fi].to_u64()
-    let ai: u64 = 0u64
-    while ai < nargs && ai < argv.len() {
-        let raw = argv[ai]
-        if raw != 0u32 {
-            let a = m.store.alias(raw)
-            locals[ai] = a
-        }
-        ai = ai + 1u64
-    }
-
     let vals: Vec<u32> = Vec.new()
     let seq: Vec<u64> = Vec.new()
-    let ri0: u64 = 0u64
-    while ri0 < nregs {
-        vals.push(0u32)
-        seq.push(0u64)
-        ri0 = ri0 + 1u64
+    if resuming && m.stream_frames[cur_stream.to_u64()].started {
+        locals = m.stream_frames[cur_stream.to_u64()].locals.clone()
+        m.stream_frames[cur_stream.to_u64()].locals = Vec.new()
+        vals = m.stream_frames[cur_stream.to_u64()].vals.clone()
+        m.stream_frames[cur_stream.to_u64()].vals = Vec.new()
+        seq = m.stream_frames[cur_stream.to_u64()].seq.clone()
+        m.stream_frames[cur_stream.to_u64()].seq = Vec.new()
+        mut_inst = m.stream_frames[cur_stream.to_u64()].inst
+    } else {
+        let li: u64 = 0u64
+        while li < nlocals {
+            locals.push(0u32)
+            li = li + 1u64
+        }
+        let nargs = p.fn_param_len[fi].to_u64()
+        if resuming {
+            let ai: u64 = 0u64
+            while ai < nargs && ai < m.stream_frames[cur_stream.to_u64()].args.len() {
+                let raw = m.stream_frames[cur_stream.to_u64()].args[ai]
+                if raw != 0u32 { locals[ai] = raw }
+                ai = ai + 1u64
+            }
+            m.stream_frames[cur_stream.to_u64()].args = Vec.new()
+            m.stream_frames[cur_stream.to_u64()].started = true
+        } else {
+            let ai: u64 = 0u64
+            while ai < nargs && ai < argv.len() {
+                let raw = argv[ai]
+                if raw != 0u32 {
+                    let a = m.store.alias(raw)
+                    locals[ai] = a
+                }
+                ai = ai + 1u64
+            }
+        }
+        let ri0: u64 = 0u64
+        while ri0 < nregs {
+            vals.push(0u32)
+            seq.push(0u64)
+            ri0 = ri0 + 1u64
+        }
     }
 
-    let inst = start
+    let inst = mut_inst
     let ret: u32 = 0u32
     let stopped = false
+    let suspended = false
     while inst < end && !stopped {
         if m.code == EVAL_WITHIN && m.within_depths.len() > 0u64 && m.within_depths[m.within_depths.len() - 1u64] == m.depth {
             m.code = 0u8
@@ -10113,6 +11001,14 @@ fn Machine.eval_fn(mut m: Machine, p: Program, fn_id: u32, argv: Vec<u32>) -> u3
                 argv.push(vals[(r - start).to_u64()])
                 k = k + 1u64
             }
+            if (p.fn_flags[callee.to_u64()] & FN_STREAM) != 0u8 {
+                let ct = p.fn_stream_off[callee.to_u64()]
+                let sfid = m.stream_new_frame(callee, argv, ct)
+                let h = m.store.new_stream(sfid)
+                vals[ri] = h
+                seq[ri] = m.steps
+                inst = inst + 1u32
+            } else {
             let h = m.eval_fn(p, callee, argv)
             if m.code != 0u8 || m.exited { break }
             if m.raising {
@@ -10124,6 +11020,7 @@ fn Machine.eval_fn(mut m: Machine, p: Program, fn_id: u32, argv: Vec<u32>) -> u3
             vals[ri] = h
             seq[ri] = m.steps
             inst = inst + 1u32
+            }
         } else if op == OP_CALL_HOST_CPU_COUNT {
             let n: u64 = std.os.cpu_count()
             let h = m.store.new_int(n.to_i64())
@@ -10626,6 +11523,20 @@ fn Machine.eval_fn(mut m: Machine, p: Program, fn_id: u32, argv: Vec<u32>) -> u3
                     inst = t
                     continue
                 }
+                if cur_stream != 4294967295u32 {
+                    let eh = m.store.result_payload(vh)
+                    let csu = cur_stream.to_u64()
+                    m.stream_frames[csu].failed = true
+                    m.stream_frames[csu].error = if eh == 0u32 { 0u32 } else { m.store.alias(eh) }
+                    m.stream_frames[csu].locals = locals.clone()
+                    m.stream_frames[csu].vals = vals.clone()
+                    m.stream_frames[csu].seq = seq.clone()
+                    m.stream_frames[csu].inst = inst
+                    m.stream_failed_sig = true
+                    suspended = true
+                    stopped = true
+                    break
+                }
                 if ty_kind_is(p, p.fn_ret[fi], TY_RESULT) {
                     ret = if vh == 0u32 { 0u32 } else { m.store.alias(vh) }
                     stopped = true
@@ -11112,7 +12023,10 @@ fn Machine.eval_fn(mut m: Machine, p: Program, fn_id: u32, argv: Vec<u32>) -> u3
                     }
                 }
             } else if sel == SM_LINES {
-                if k0 != VK_STR && k0 != VK_BYTES { bad = true } else if k0 == VK_BYTES {
+                if k0 == VK_PATH {
+                    let pth = if m.store.path_is_raw(r0) { m.store.raw_path_display(r0) } else { m.store.text(r0).to_owned() }
+                    h = m.xa_path_lines_result(pth)
+                } else if k0 != VK_STR && k0 != VK_BYTES { bad = true } else if k0 == VK_BYTES {
                     let data = m.store.byte_owned(r0)
                     h = m.store.x12a_list_of_byte_lines(data.view_of())
                 } else {
@@ -11429,7 +12343,12 @@ fn Machine.eval_fn(mut m: Machine, p: Program, fn_id: u32, argv: Vec<u32>) -> u3
             } else if tk == TY_MAP {
                 vk == VK_MAP
             } else if tk == TY_RECORD || tk == TY_STATUS || tk == TY_RUNRESP {
-                vk == VK_MAP || vk == VK_DIGEST
+                if tk == TY_RECORD && ia.to_u64() < p.ty_a.len() {
+                    let rec = p.ty_a[ia.to_u64()]
+                    if rec.to_u64() < p.rec_name.len() && p.rec_module[rec.to_u64()] == 4294967295u32 && p.str_is(p.rec_name[rec.to_u64()], "Stream") {
+                        vk == VK_STREAM
+                    } else { vk == VK_MAP || vk == VK_DIGEST }
+                } else { vk == VK_MAP || vk == VK_DIGEST }
             } else if tk == TY_RESULT {
                 vk == VK_RESULT
             } else if tk == TY_OPTION {
@@ -12038,6 +12957,100 @@ fn Machine.eval_fn(mut m: Machine, p: Program, fn_id: u32, argv: Vec<u32>) -> u3
             }
             seq[ri] = m.steps
             inst = inst + 1u32
+        } else if op == OP_STREAM_NEXT {
+            let a0 = p.ir_arg_at(inst, 0u32)
+            let sh = vals[(a0 - start).to_u64()]
+            let pr = m.stream_pull_core(p, sh)
+            if m.code != 0u8 { break }
+            if pr.failed {
+                let eh = pr.err
+                let local_try = m.try_targets.len() > 0u64 && m.try_depths[m.try_depths.len() - 1u64] == m.depth
+                if local_try {
+                    let t = m.throw_error(eh)
+                    if eh != 0u32 { let _ = m.store.destroy(eh) }
+                    if t == NONE { break }
+                    inst = t
+                    continue
+                }
+                let fr = p.fn_ret[fi]
+                let erty: u32 = if ty_kind_is(p, fr, TY_RESULT) { p.ty_b[fr.to_u64()] } else { 4294967295u32 }
+                let eh_kind = m.store.kind(eh)
+                let eh_fam: u32 = if eh_kind == VK_VARIANT { m.store.variant_family(eh) } else { 0u32 }
+                let compatible = ty_kind_is(p, erty, TY_ERROR) || ty_kind_is(p, erty, TY_ANY) || (ty_kind_is(p, erty, TY_FAMILY) && p.ty_a[erty.to_u64()] == eh_fam)
+                if ty_kind_is(p, fr, TY_RESULT) && compatible {
+                    let rfam = if eh_kind == VK_VARIANT { m.store.variant_family(eh) } else { HOST_ERR_FAMILY }
+                    let rvid = if eh_kind == VK_VARIANT { m.store.variant_id(eh) } else { 0u32 }
+                    let rr = m.store.new_result_err(rfam, rvid, eh)
+                    if eh != 0u32 { let _ = m.store.destroy(eh) }
+                    ret = rr
+                    stopped = true
+                    break
+                }
+                if m.unwind != 0u32 { let _ = m.store.destroy(m.unwind) }
+                m.unwind = if eh == 0u32 { 0u32 } else { m.store.alias(eh) }
+                if eh != 0u32 { let _ = m.store.destroy(eh) }
+                m.set_status(EVAL_TRAP, "uncaught error")
+                break
+            }
+            if pr.done {
+                let oh = m.store.new_option_none()
+                vals[ri] = oh
+                seq[ri] = m.steps
+                inst = inst + 1u32
+            } else {
+                let item = pr.value
+                let oh = m.store.new_option_some(item)
+                if item != 0u32 { let _ = m.store.destroy(item) }
+                vals[ri] = oh
+                seq[ri] = m.steps
+                inst = inst + 1u32
+            }
+        } else if op == OP_STREAM_CANCEL {
+            let a0 = p.ir_arg_at(inst, 0u32)
+            let sh = vals[(a0 - start).to_u64()]
+            m.stream_cancel_core(p, sh)
+            if m.code != 0u8 { break }
+            vals[ri] = 0u32
+            seq[ri] = m.steps
+            inst = inst + 1u32
+        } else if op == OP_STREAM_YIELD {
+            let mode = ia
+            let a0 = p.ir_arg_at(inst, 0u32)
+            let vh = vals[(a0 - start).to_u64()]
+            if cur_stream == 4294967295u32 {
+                m.set_status(EVAL_TRAP, "yield outside stream producer")
+                break
+            }
+            let csu = cur_stream.to_u64()
+            let ys = m.stream_yield_step_core(p, csu, mode, vh)
+            if m.code != 0u8 { break }
+            if ys.kind == 2u8 {
+                m.stream_frames[csu].failed = true
+                m.stream_frames[csu].error = ys.err
+                m.stream_frames[csu].locals = locals.clone()
+                m.stream_frames[csu].vals = vals.clone()
+                m.stream_frames[csu].seq = seq.clone()
+                m.stream_frames[csu].inst = inst
+                m.stream_failed_sig = true
+                suspended = true
+                stopped = true
+                break
+            }
+            if ys.kind == 3u8 {
+                break
+            }
+            if ys.kind == 0u8 {
+                m.stream_frames[csu].yield_val = ys.value
+                m.stream_frames[csu].locals = locals.clone()
+                m.stream_frames[csu].vals = vals.clone()
+                m.stream_frames[csu].seq = seq.clone()
+                if ys.advance { m.stream_frames[csu].inst = inst + 1u32 } else { m.stream_frames[csu].inst = inst }
+                m.stream_paused = true
+                suspended = true
+                stopped = true
+                break
+            }
+            inst = inst + 1u32
         } else {
             let msg = UNSUPPORTED_LABEL
             let out = "opcode "
@@ -12068,21 +13081,23 @@ fn Machine.eval_fn(mut m: Machine, p: Program, fn_id: u32, argv: Vec<u32>) -> u3
         m.within_targets.truncate(wn - 1u64)
         m.within_deadlines.truncate(wn - 1u64)
     }
-    let ci: u64 = 0u64
-    while ci < vals.len() {
-        let h = vals[ci]
-        if h != 0u32 {
-            let _ = m.store.destroy(h)
+    if !suspended {
+        let ci: u64 = 0u64
+        while ci < vals.len() {
+            let h = vals[ci]
+            if h != 0u32 {
+                let _ = m.store.destroy(h)
+            }
+            ci = ci + 1u64
         }
-        ci = ci + 1u64
-    }
-    let lj: u64 = 0u64
-    while lj < locals.len() {
-        let h = locals[lj]
-        if h != 0u32 {
-            let _ = m.store.destroy(h)
+        let lj: u64 = 0u64
+        while lj < locals.len() {
+            let h = locals[lj]
+            if h != 0u32 {
+                let _ = m.store.destroy(h)
+            }
+            lj = lj + 1u64
         }
-        lj = lj + 1u64
     }
     m.depth = m.depth - 1u32
     m.finish_raise()
@@ -12106,35 +13121,61 @@ fn Machine.eval_fn_host(mut m: Machine, p: Program, fn_id: u32, argv: Vec<u32>) 
     let nlocals = p.fn_loc_len[fi].to_u64()
     let nregs = len.to_u64()
 
+    let resume_id = m.resume_frame
+    if resume_id != 4294967295u32 { m.resume_frame = 4294967295u32 }
+    let cur_stream = resume_id
+    let resuming = cur_stream != 4294967295u32
+    let mut_inst = start
     let locals: Vec<u32> = Vec.new()
-    let li: u64 = 0u64
-    while li < nlocals {
-        locals.push(0u32)
-        li = li + 1u64
-    }
-    let nargs = p.fn_param_len[fi].to_u64()
-    let ai: u64 = 0u64
-    while ai < nargs && ai < argv.len() {
-        let raw = argv[ai]
-        if raw != 0u32 {
-            let a = m.store.alias(raw)
-            locals[ai] = a
-        }
-        ai = ai + 1u64
-    }
-
     let vals: Vec<u32> = Vec.new()
     let seq: Vec<u64> = Vec.new()
-    let ri0: u64 = 0u64
-    while ri0 < nregs {
-        vals.push(0u32)
-        seq.push(0u64)
-        ri0 = ri0 + 1u64
+    if resuming && m.stream_frames[cur_stream.to_u64()].started {
+        locals = m.stream_frames[cur_stream.to_u64()].locals.clone()
+        m.stream_frames[cur_stream.to_u64()].locals = Vec.new()
+        vals = m.stream_frames[cur_stream.to_u64()].vals.clone()
+        m.stream_frames[cur_stream.to_u64()].vals = Vec.new()
+        seq = m.stream_frames[cur_stream.to_u64()].seq.clone()
+        m.stream_frames[cur_stream.to_u64()].seq = Vec.new()
+        mut_inst = m.stream_frames[cur_stream.to_u64()].inst
+    } else {
+        let li: u64 = 0u64
+        while li < nlocals {
+            locals.push(0u32)
+            li = li + 1u64
+        }
+        let nargs = p.fn_param_len[fi].to_u64()
+        if resuming {
+            let ai: u64 = 0u64
+            while ai < nargs && ai < m.stream_frames[cur_stream.to_u64()].args.len() {
+                let raw = m.stream_frames[cur_stream.to_u64()].args[ai]
+                if raw != 0u32 { locals[ai] = raw }
+                ai = ai + 1u64
+            }
+            m.stream_frames[cur_stream.to_u64()].args = Vec.new()
+            m.stream_frames[cur_stream.to_u64()].started = true
+        } else {
+            let ai: u64 = 0u64
+            while ai < nargs && ai < argv.len() {
+                let raw = argv[ai]
+                if raw != 0u32 {
+                    let a = m.store.alias(raw)
+                    locals[ai] = a
+                }
+                ai = ai + 1u64
+            }
+        }
+        let ri0: u64 = 0u64
+        while ri0 < nregs {
+            vals.push(0u32)
+            seq.push(0u64)
+            ri0 = ri0 + 1u64
+        }
     }
 
-    let inst = start
+    let inst = mut_inst
     let ret: u32 = 0u32
     let stopped = false
+    let suspended = false
     while inst < end && !stopped {
         if m.code == EVAL_WITHIN && m.within_depths.len() > 0u64 && m.within_depths[m.within_depths.len() - 1u64] == m.depth {
             m.code = 0u8
@@ -12569,6 +13610,14 @@ fn Machine.eval_fn_host(mut m: Machine, p: Program, fn_id: u32, argv: Vec<u32>) 
                 argv.push(vals[(r - start).to_u64()])
                 k = k + 1u64
             }
+            if (p.fn_flags[callee.to_u64()] & FN_STREAM) != 0u8 {
+                let ct = p.fn_stream_off[callee.to_u64()]
+                let sfid = m.stream_new_frame(callee, argv, ct)
+                let h = m.store.new_stream(sfid)
+                vals[ri] = h
+                seq[ri] = m.steps
+                inst = inst + 1u32
+            } else {
             let h = m.eval_fn_host(p, callee, argv)
             if m.code != 0u8 || m.exited { break }
             if m.raising {
@@ -12580,6 +13629,7 @@ fn Machine.eval_fn_host(mut m: Machine, p: Program, fn_id: u32, argv: Vec<u32>) 
             vals[ri] = h
             seq[ri] = m.steps
             inst = inst + 1u32
+            }
         } else if op == OP_CALL_HOST_CPU_COUNT {
             let n: u64 = std.os.cpu_count()
             let h = m.store.new_int(n.to_i64())
@@ -13082,6 +14132,20 @@ fn Machine.eval_fn_host(mut m: Machine, p: Program, fn_id: u32, argv: Vec<u32>) 
                     inst = t
                     continue
                 }
+                if cur_stream != 4294967295u32 {
+                    let eh = m.store.result_payload(vh)
+                    let csu = cur_stream.to_u64()
+                    m.stream_frames[csu].failed = true
+                    m.stream_frames[csu].error = if eh == 0u32 { 0u32 } else { m.store.alias(eh) }
+                    m.stream_frames[csu].locals = locals.clone()
+                    m.stream_frames[csu].vals = vals.clone()
+                    m.stream_frames[csu].seq = seq.clone()
+                    m.stream_frames[csu].inst = inst
+                    m.stream_failed_sig = true
+                    suspended = true
+                    stopped = true
+                    break
+                }
                 if ia == 1u32 {
                     vals[ri] = 0u32
                     seq[ri] = m.steps
@@ -13467,8 +14531,64 @@ fn Machine.eval_fn_host(mut m: Machine, p: Program, fn_id: u32, argv: Vec<u32>) 
             }
             if m.code != 0u8 { break }
             let rcode = ia
-            let cap: CapturedProc = if rcode == 6u32 || rcode == 9u32 { m.run_inherit_env(argv) } else { m.run_capture_env(argv) }
+            let cfg = xa_run_cfg_of(m, p, inst, start, vals)
+            let cap: CapturedProc = if rcode == 6u32 || rcode == 9u32 { m.run_inherit_cfg(argv, cfg) } else { m.run_capture_cfg(argv, cfg) }
             let h = 0u32
+            if cap.timed_out {
+                let te = m.host_result_err("process timed out", "timeout", -1i64)
+                if try_mode {
+                    vals[ri] = te
+                    seq[ri] = m.steps
+                    inst = inst + 1u32
+                    continue
+                }
+                if m.try_targets.len() > 0u64 {
+                    let t0 = m.throw_error(te)
+                    let _ = m.store.destroy(te)
+                    if t0 == NONE { break }
+                    inst = t0
+                    continue
+                }
+                if ty_kind_is(p, p.fn_ret[fi], TY_RESULT) {
+                    ret = te
+                    stopped = true
+                    break
+                }
+                if m.unwind != 0u32 { let _ = m.store.destroy(m.unwind) }
+                m.unwind = te
+                m.set_status(EVAL_TRAP, "uncaught error")
+                break
+            }
+            if (rcode == 5u32 || rcode == 6u32) && cap.spawned && cap.code >= 0i64 && cfg.has_accept && !cap.ok {
+                let prog0 = if argv.len() > 0u64 { argv[0].clone() } else { "" }
+                let umsg = "`"
+                umsg.push(prog0)
+                umsg.push("` exited with unaccepted status ")
+                umsg.push_i64(cap.code)
+                let ue = m.host_result_err(umsg, "unexpected-exit", -1i64)
+                if try_mode {
+                    vals[ri] = ue
+                    seq[ri] = m.steps
+                    inst = inst + 1u32
+                    continue
+                }
+                if m.try_targets.len() > 0u64 {
+                    let t0 = m.throw_error(ue)
+                    let _ = m.store.destroy(ue)
+                    if t0 == NONE { break }
+                    inst = t0
+                    continue
+                }
+                if ty_kind_is(p, p.fn_ret[fi], TY_RESULT) {
+                    ret = ue
+                    stopped = true
+                    break
+                }
+                if m.unwind != 0u32 { let _ = m.store.destroy(m.unwind) }
+                m.unwind = ue
+                m.set_status(EVAL_TRAP, "uncaught error")
+                break
+            }
             if rcode == 3u32 || rcode == 4u32 || rcode == 7u32 || rcode == 8u32 || rcode == 9u32 {
                 if !cap.spawned && !try_mode {
                     let prog0 = if argv.len() > 0u64 { argv[0].clone() } else { "" }
@@ -13502,7 +14622,11 @@ fn Machine.eval_fn_host(mut m: Machine, p: Program, fn_id: u32, argv: Vec<u32>) 
                     if cap.code >= 0i64 {
                         msg0.push("`")
                         msg0.push(prog0)
-                        msg0.push("` exited with status ")
+                        if cfg.has_accept {
+                            msg0.push("` exited with unaccepted status ")
+                        } else {
+                            msg0.push("` exited with status ")
+                        }
                         msg0.push_i64(cap.code)
                     } else {
                         msg0.push("`")
@@ -13540,7 +14664,14 @@ fn Machine.eval_fn_host(mut m: Machine, p: Program, fn_id: u32, argv: Vec<u32>) 
                     let parts7 = x12a_lines_parts(out7)
                     h = m.store.x12a_list_of_strs(parts7)
                 } else if rcode == 8u32 {
-                    h = m.store.x12a_list_of_byte_lines(cap.stdout.view_of())
+                    let hs: Vec<u32> = Vec.new()
+                    if cap.stdout.len() > 0u64 {
+                        let bh = m.store.new_bytes_slice(cap.stdout.view_of())
+                        hs.push(bh)
+                    }
+                    h = m.store.new_list(hs)
+                    let hi: u64 = 0u64
+                    while hi < hs.len() { let _ = m.store.destroy(hs[hi]); hi = hi + 1u64 }
                 } else {
                     h = m.store.x12a_status_map(cap.ok, cap.code, cap.signal)
                 }
@@ -13590,7 +14721,13 @@ fn Machine.eval_fn_host(mut m: Machine, p: Program, fn_id: u32, argv: Vec<u32>) 
         } else if op == OP_SPAWN || op == OP_SPAWN_RUN {
             let a0 = p.ir_arg_at(inst, 0u32)
             let vh = vals[(a0 - start).to_u64()]
-            let h: u32 = if op == OP_SPAWN { m.xa_proc_spawn_value(vh) } else { m.xa_proc_spawn_run_value(vh) }
+            let h: u32 = 0u32
+            if op == OP_SPAWN {
+                h = m.xa_proc_spawn_value(vh)
+            } else {
+                let cfg = xa_run_cfg_of(m, p, inst, start, vals)
+                h = m.xa_proc_spawn_run_value(vh, cfg)
+            }
             if m.code != 0u8 { break }
             vals[ri] = h
             seq[ri] = m.steps
@@ -13725,7 +14862,10 @@ fn Machine.eval_fn_host(mut m: Machine, p: Program, fn_id: u32, argv: Vec<u32>) 
                     }
                 }
             } else if sel == SM_LINES {
-                if k0 != VK_STR && k0 != VK_BYTES { bad = true } else if k0 == VK_BYTES {
+                if k0 == VK_PATH {
+                    let pth = if m.store.path_is_raw(r0) { m.store.raw_path_display(r0) } else { m.store.text(r0).to_owned() }
+                    h = m.xa_path_lines_result(pth)
+                } else if k0 != VK_STR && k0 != VK_BYTES { bad = true } else if k0 == VK_BYTES {
                     let data = m.store.byte_owned(r0)
                     h = m.store.x12a_list_of_byte_lines(data.view_of())
                 } else {
@@ -14049,7 +15189,12 @@ fn Machine.eval_fn_host(mut m: Machine, p: Program, fn_id: u32, argv: Vec<u32>) 
             } else if tk == TY_MAP {
                 vk == VK_MAP
             } else if tk == TY_RECORD || tk == TY_STATUS || tk == TY_RUNRESP {
-                vk == VK_MAP || vk == VK_DIGEST
+                if tk == TY_RECORD && ia.to_u64() < p.ty_a.len() {
+                    let rec = p.ty_a[ia.to_u64()]
+                    if rec.to_u64() < p.rec_name.len() && p.rec_module[rec.to_u64()] == 4294967295u32 && p.str_is(p.rec_name[rec.to_u64()], "Stream") {
+                        vk == VK_STREAM
+                    } else { vk == VK_MAP || vk == VK_DIGEST }
+                } else { vk == VK_MAP || vk == VK_DIGEST }
             } else if tk == TY_RESULT {
                 vk == VK_RESULT
             } else if tk == TY_OPTION {
@@ -14662,6 +15807,100 @@ fn Machine.eval_fn_host(mut m: Machine, p: Program, fn_id: u32, argv: Vec<u32>) 
             }
             seq[ri] = m.steps
             inst = inst + 1u32
+        } else if op == OP_STREAM_NEXT {
+            let a0 = p.ir_arg_at(inst, 0u32)
+            let sh = vals[(a0 - start).to_u64()]
+            let pr = m.stream_pull_host(p, sh)
+            if m.code != 0u8 { break }
+            if pr.failed {
+                let eh = pr.err
+                let local_try = m.try_targets.len() > 0u64 && m.try_depths[m.try_depths.len() - 1u64] == m.depth
+                if local_try {
+                    let t = m.throw_error(eh)
+                    if eh != 0u32 { let _ = m.store.destroy(eh) }
+                    if t == NONE { break }
+                    inst = t
+                    continue
+                }
+                let fr = p.fn_ret[fi]
+                let erty: u32 = if ty_kind_is(p, fr, TY_RESULT) { p.ty_b[fr.to_u64()] } else { 4294967295u32 }
+                let eh_kind = m.store.kind(eh)
+                let eh_fam: u32 = if eh_kind == VK_VARIANT { m.store.variant_family(eh) } else { 0u32 }
+                let compatible = ty_kind_is(p, erty, TY_ERROR) || ty_kind_is(p, erty, TY_ANY) || (ty_kind_is(p, erty, TY_FAMILY) && p.ty_a[erty.to_u64()] == eh_fam)
+                if ty_kind_is(p, fr, TY_RESULT) && compatible {
+                    let rfam = if eh_kind == VK_VARIANT { m.store.variant_family(eh) } else { HOST_ERR_FAMILY }
+                    let rvid = if eh_kind == VK_VARIANT { m.store.variant_id(eh) } else { 0u32 }
+                    let rr = m.store.new_result_err(rfam, rvid, eh)
+                    if eh != 0u32 { let _ = m.store.destroy(eh) }
+                    ret = rr
+                    stopped = true
+                    break
+                }
+                if m.unwind != 0u32 { let _ = m.store.destroy(m.unwind) }
+                m.unwind = if eh == 0u32 { 0u32 } else { m.store.alias(eh) }
+                if eh != 0u32 { let _ = m.store.destroy(eh) }
+                m.set_status(EVAL_TRAP, "uncaught error")
+                break
+            }
+            if pr.done {
+                let oh = m.store.new_option_none()
+                vals[ri] = oh
+                seq[ri] = m.steps
+                inst = inst + 1u32
+            } else {
+                let item = pr.value
+                let oh = m.store.new_option_some(item)
+                if item != 0u32 { let _ = m.store.destroy(item) }
+                vals[ri] = oh
+                seq[ri] = m.steps
+                inst = inst + 1u32
+            }
+        } else if op == OP_STREAM_CANCEL {
+            let a0 = p.ir_arg_at(inst, 0u32)
+            let sh = vals[(a0 - start).to_u64()]
+            m.stream_cancel_host(p, sh)
+            if m.code != 0u8 { break }
+            vals[ri] = 0u32
+            seq[ri] = m.steps
+            inst = inst + 1u32
+        } else if op == OP_STREAM_YIELD {
+            let mode = ia
+            let a0 = p.ir_arg_at(inst, 0u32)
+            let vh = vals[(a0 - start).to_u64()]
+            if cur_stream == 4294967295u32 {
+                m.set_status(EVAL_TRAP, "yield outside stream producer")
+                break
+            }
+            let csu = cur_stream.to_u64()
+            let ys = m.stream_yield_step_host(p, csu, mode, vh)
+            if m.code != 0u8 { break }
+            if ys.kind == 2u8 {
+                m.stream_frames[csu].failed = true
+                m.stream_frames[csu].error = ys.err
+                m.stream_frames[csu].locals = locals.clone()
+                m.stream_frames[csu].vals = vals.clone()
+                m.stream_frames[csu].seq = seq.clone()
+                m.stream_frames[csu].inst = inst
+                m.stream_failed_sig = true
+                suspended = true
+                stopped = true
+                break
+            }
+            if ys.kind == 3u8 {
+                break
+            }
+            if ys.kind == 0u8 {
+                m.stream_frames[csu].yield_val = ys.value
+                m.stream_frames[csu].locals = locals.clone()
+                m.stream_frames[csu].vals = vals.clone()
+                m.stream_frames[csu].seq = seq.clone()
+                if ys.advance { m.stream_frames[csu].inst = inst + 1u32 } else { m.stream_frames[csu].inst = inst }
+                m.stream_paused = true
+                suspended = true
+                stopped = true
+                break
+            }
+            inst = inst + 1u32
         } else {
             let msg = UNSUPPORTED_LABEL
             let out = "opcode "
@@ -14692,21 +15931,23 @@ fn Machine.eval_fn_host(mut m: Machine, p: Program, fn_id: u32, argv: Vec<u32>) 
         m.within_targets.truncate(wn - 1u64)
         m.within_deadlines.truncate(wn - 1u64)
     }
-    let ci: u64 = 0u64
-    while ci < vals.len() {
-        let h = vals[ci]
-        if h != 0u32 {
-            let _ = m.store.destroy(h)
+    if !suspended {
+        let ci: u64 = 0u64
+        while ci < vals.len() {
+            let h = vals[ci]
+            if h != 0u32 {
+                let _ = m.store.destroy(h)
+            }
+            ci = ci + 1u64
         }
-        ci = ci + 1u64
-    }
-    let lj: u64 = 0u64
-    while lj < locals.len() {
-        let h = locals[lj]
-        if h != 0u32 {
-            let _ = m.store.destroy(h)
+        let lj: u64 = 0u64
+        while lj < locals.len() {
+            let h = locals[lj]
+            if h != 0u32 {
+                let _ = m.store.destroy(h)
+            }
+            lj = lj + 1u64
         }
-        lj = lj + 1u64
     }
     m.depth = m.depth - 1u32
     m.finish_raise()
@@ -15372,6 +16613,9 @@ fn x12a_nested_error_report(mut m: Machine, p: Program, err: str) -> str {
         } else if uk == VK_STR {
             body = m.store.text(uh).to_owned()
         }
+        out.push("err[runtime.error]: ")
+        out.push(body)
+        out.push("\n")
         out.push("err: ")
         out.push(kind)
         out.push(": ")
