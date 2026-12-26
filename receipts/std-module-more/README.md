@@ -27,7 +27,73 @@ shared cache.
 | Host | macOS arm64 (Darwin/arm64) |
 | Frontier baseline | `apps/bxsh/compat/frontier/baseline.json` (strict-v1, protected **882** over **231** files) |
 
-## Gates
+## Merged tree (origin/main `92f62240` + lane `9120e463`, merge commit `6b68c15f`)
+
+`origin/main` advanced to `92f62240` (`docs(receipts): refresh
+test-expect-parity merged-tree results`, containing `frontier-lower-b2`
+spread/run forms/where-stage/is/pat/yield/retry/within/tempdir/wait-until and
+`test-expect-parity` evaluator/checker/lexer/x12a_std changes) and was merged
+into `lane/std-module-more` (`9120e463`) in merge commit `6b68c15f`.
+
+Conflict resolution summary (keeping both sides):
+
+- `apps/bxsh/src/evaluator.blood` `call_method_core` head: kept this lane's
+  `FsRoot` dispatch (`__x12a_fsroot_path`) and `base64_decode` method, and
+  appended main's new `Str.replace` (`x12a_str_replace`) branch after them.
+  One duplicate function name appeared from the merge: main's
+  `xa_opt_int(m: Machine, vh: u32, flen: u32) -> i64` helper collided with
+  this lane's `xa_opt_int(m: Machine, h: u32) -> XaOptInt`; main's helper and
+  its single caller were renamed to `xa_facet_opt_int` (no behavior change).
+  All other functions from both parents are present (checked by name set
+  diff: missing from main `[]`, missing from ours `[]`), including main's
+  `OP_MAP_HAS`/`OP_IS_FACET`/`OP_SLEEP`/`OP_NOW_MS`/`OP_WITHIN_*`/
+  `OP_TEMPDIR_OPEN`/`OP_PATH_REMOVE_TREE`, `run_inherit_env`, `is_facet`,
+  `variant_matches`, `xa_debug_quote`, and this lane's
+  `linux`/`mime`/`tui`/`diff`/`ini`/`env`/`fsroot`/`argv_words` handlers.
+- `apps/bxsh/src/lower.blood` `CK_CALL_FN`: adopted main's new function-call
+  lowering wholesale (it binds positional and named arguments by parameter
+  name, fills omitted defaults, and lowers spread/rest lists) which
+  supersedes this lane's named-argument-only block; the merged block is
+  byte-identical to `origin/main`'s. Main's other lower-b2 lowering
+  (placeholders, `is`, `retry`, `within`, `tempdir`, wait-until, run codes,
+  spawn/wait) is untouched, and no function from either side is missing.
+- `apps/bxsh/src/checker.blood`, `x12a_std.blood`, `ir.blood`, `lexer.blood`,
+  `parser.blood` auto-merged; verified both sides survived (this lane's
+  `linux`/`tui`/`mime`/`diff`/`ini` registration and `X12A_LINUX_NET_CONSTANTS`/
+  `X12A_MIME_BUILTINS`, plus main's `CK_CALL_TEST_EXPECT` and related).
+
+Merged-tree inputs and binaries:
+
+| Input | Value |
+| --- | --- |
+| Merged main | `92f62240c4955d00daa2b2130c4ea10f84bbcbc9` |
+| Merge commit | `6b68c15fb9e126bf0e372d46e0ad09ddb867b76d` |
+| Compiler identity | `5e9418e7aad93f581ccfa2e62e9f1ac3c62b936e1dc39af84679fa0d7eeedb1c` (`dev-store HIT`) |
+| Built `xsh` | 2,658,016 B, raw SHA-256 `d302dca8fee63f7a662157fe214ae020f32252752aca566652bab9a1afffa63c` (normalized `e476bef421ca89978632aa46ff2f9c9c7982c6178071557831eb012b336a2e64`, content `e103bb8f9a213f1ec90d3b205e1c6e84f1dabe144e18de4f58a772605403a7cb`) |
+| Built `xsht` | 3,104,817 B, raw SHA-256 `b9b857de72b0125fcc6a3edb9550d52719ea3d9cb5bb2a7254d74e9db758202d` (normalized `9e19ddd2abf0472fe1a38f3c9d9026fe2628bb59cb308ac8a7b7468da99a5872`, content `6b91fb1c6f60193c100d3f6266b965734126b557eb80fa3151b2a7e041e99fd4`) |
+
+Merged-tree gates (fresh DBs `db-merge-check` / `db-merge-test`,
+`BLOOD_NO_VERDICT_CACHE=1 BLOOD_OBJ_CACHE=0`):
+
+| Gate | Result |
+| --- | --- |
+| `dev-apps-build` | `dev-store HIT 5e9418e7...`, `bxsh.main` and `bxsht.main` `ok:true`, 0 diagnostics, `dev-apps-build: ok` (65 s) |
+| `stage4 --json check` | `ok: true`, `diagnostics: []` (0 diagnostics) |
+| `stage4 --json test bxsh` uncached | picked **215**, executed 215, cached 0, passed **215**, failed 0, skipped 0, refused 0, exit 0 (main `92f62240`'s 212 + this lane's 3 `frontier_std_module_more_*` tests) |
+| S1 oracle | `pass: true`, `problems: []`, `verdict_counts: {"match": 7}` |
+| x12a parity oracle | `pass: true`, `problems: []`, `verdict_counts: {"match": 2}` |
+| x10cli argv oracle | `pass: true`, `problems: []`, `verdict_counts: {"match": 12}` |
+| Protected strict-882 sweep (231 files / 2,561 tests, `--baseline apps/bxsh/compat/frontier/baseline.json --jobs 8 --timeout 10 --memory-mb 512`, elapsed 340.2 s) | matched **1,003** (882 protected + 121 extra), refused 0, differ 1,558; protected count **882**, matched **882**, regressed `[]`, problems `[]` |
+
+All nine reference probes were re-run on the merged binaries and remain
+byte-identical to the reference output. Modules `yaml`, `csv`, `archive`,
+`compression`, `cli`, `net`, `dns`, `sqlite`, `patch`, `elf`, `locale`,
+`crypto`, `ssh`/`tls`, `template`, `syntax`, `utils`, `random`, `module`
+remain unregistered and fail closed at lowering.
+
+## Gates (pre-merge lane tree: base `ec0c5d49`, lane `9120e463`)
+
+The gate and frontier numbers in this section and the later "Frontier measurement" section were measured before merging `origin/main`; the merged-tree (`6b68c15f`) numbers are in the "Merged tree" section above and in the merged protected sweep entry below.
 
 All commands ran in `<WT>` with
 `XDG_CACHE_HOME=<CACHE> TRANSFUSION_CACHE=<CACHE> HOME=<WT>/.work/home
@@ -294,6 +360,13 @@ highlights are `NK_PIPE predicate stage requires a callable` 57,
 `unresolved name XSH_ESTR_WORD` 20 (the `e"..."` error-string form in
 `env.xsh`).
 
+
+### Merged-tree protected strict-882 sweep (231 files, 2,561 tests)
+
+Command:
+`python3 scripts/frontier.py run --candidate <WT>/.work/chain/out/xsht --candidate-xsh <WT>/.work/chain/out/xsh --source <MAIN>/.work/xsh-ref --file <each of the 231 protected files from apps/bxsh/compat/frontier/baseline.json> --baseline apps/bxsh/compat/frontier/baseline.json --jobs 8 --timeout 10 --memory-mb 512 --out-dir <WT>/.work/tmp/frontier-protected-merge`.
+
+Result on merged tree (`6b68c15f`, binaries `xsh` raw `d302dca8...` / `xsht` raw `b9b857de...`): elapsed 340.2 s, 2,561 tests; **matched 1,003** (882 protected + 121 extra non-protected matches), refused 0, differ 1,558; `problems: []`; `protected: {count: 882, matched: 882, regressed: []}`. First causes across all 2,561 rows: `match` 1,003, `outcome/passed-to-failed` 1,513, `outcome/skipped-to-failed` 20, `timeout/timeout` 12, `error/trap-integer_overflow` 4, `error/exit-1` 3, `error/trap-requires_violation` 3, `error/memory-limit` 2, `signaled/signal-11` 1.
 
 ## Gaps and deferred items
 
