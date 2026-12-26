@@ -5736,6 +5736,11 @@ fn eval_program_run_host(mut p: Program, limits: Limits, args: Vec<str>) -> Outc
     }
     let m = machine_new(limits)
     m.args = args.clone()
+    if cli_has_entries(p) {
+        let pre = m.x12a_cli_prevalidate(p, args.clone())
+        if pre == 10u8 { return outcome_from(mut m, EVAL_OK, 0u8, "") }
+        if pre != 0u8 { return outcome_from(mut m, EVAL_OK, pre, "") }
+    }
     let entry = find_entry_fn(p)
     if entry == NONE_U32 {
         m.set_status(EVAL_UNSUPPORTED, "no entry script in program")
@@ -5961,6 +5966,15 @@ fn x12a_run_nested(source: str, args: Vec<str>) -> NestedRun needs { std.sys.Fs,
     let m = machine_new(default_limits())
     m.args = args.clone()
     m.cap_active = true
+    if cli_has_entries(p) {
+        let pre = m.x12a_cli_prevalidate(p, args.clone())
+        if pre == 10u8 {
+            return NestedRun { status: 0, stdout: m.cap_out.clone(), stderr: m.cap_err.clone() }
+        }
+        if pre != 0u8 {
+            return NestedRun { status: pre.to_i64(), stdout: m.cap_out.clone(), stderr: m.cap_err.clone() }
+        }
+    }
     let mut_status: i64 = 0
     let entry = find_entry_fn(p)
     if entry != NONE_U32 {
@@ -6231,8 +6245,8 @@ pub fn eval_fn_entry(mut p: Program, fn_id: u32, limits: Limits) -> Outcome need
 
 // ---------------------------------------------------------------------------
 // CLI runtime: `cli main ...` declarations dispatch argv to the matching
-// command body after parameter parsing. Usage errors and returned Err exit 2
-// and 1 with diagnostics on stderr.
+// command body. Usage errors exit 2 before the script body runs; help runs
+// nothing; computed defaults evaluate after the script body's top level.
 // ---------------------------------------------------------------------------
 
 struct CliStr {
@@ -6249,14 +6263,29 @@ struct CliArgSpec {
     has_form: bool,
     opt_name: str,
     takes_value: bool,
+    positional: bool,
+    form_text: str,
+    dflt_node: u32,
 }
 
 struct CliCommand {
     fn_id: u32,
     node: u32,
     cmd: str,
-    top_help: str,
-    help: str,
+    words: Vec<str>,
+}
+
+struct CliResolve {
+    status: u8,
+    cmd_index: i64,
+    depth: u64,
+}
+
+struct CliTok {
+    is_opt: bool,
+    name: str,
+    has_eq: bool,
+    value: str,
 }
 
 fn cli_kebab(text: str) -> str {
@@ -6273,22 +6302,176 @@ fn cli_kebab(text: str) -> str {
     out
 }
 
-fn cli_fn_cmd_text(p: Program, f: u32) -> str {
+fn cli_upper_name(text: str) -> str {
+    let out = ""
+    let n = text.len()
+    let i: u64 = 0u64
+    while i < n {
+        let b = std.text.byte(text, i)
+        if b >= 97u8 && b <= 122u8 { std.text.push_byte(mut out, b - 32u8) }
+        else if b == 95u8 { std.text.push_byte(mut out, 45u8) }
+        else { std.text.push_byte(mut out, b) }
+        i = i + 1u64
+    }
+    out
+}
+
+fn cli_join_words(words: Vec<str>, sep: str) -> str {
+    let out = ""
+    let i: u64 = 0u64
+    while i < words.len() {
+        if i > 0u64 { out.push(sep.clone()) }
+        out.push(words[i].clone())
+        i = i + 1u64
+    }
+    out
+}
+
+fn cli_words_of(p: Program, f: u32) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
     let full = p.text(p.fn_name[f.to_u64()]).to_owned()
     let n = full.len()
     let prefix = "cli.main"
     let m = prefix.len()
-    if n <= m { return "" }
-    if !std.text.starts_with(full, prefix) { return "" }
-    if std.text.byte(full, m) != 46u8 { return "" }
-    let rest: str = full[m + 1u64..n].clone()
-    let out = ""
+    if n <= m { return out }
+    if !std.text.starts_with(full, prefix) { return out }
+    if std.text.byte(full, m) != 46u8 { return out }
+    let v: view str = full[m + 1u64..n]
+    let rest: str = v.to_owned()
     let parts = x12a_split_parts(rest, ".")
     let i: u64 = 0u64
     while i < parts.len() {
-        if i > 0u64 { out.push(" ") }
         out.push(cli_kebab(parts[i]))
         i = i + 1u64
+    }
+    out
+}
+
+
+fn cli_span_text(p: Program, node: u32) -> str {
+    if node == NONE_U32 { return "" }
+    let sp = p.ast_span[node.to_u64()]
+    if sp == NONE_U32 { return "" }
+    let file = p.span_file[sp.to_u64()]
+    if file.to_u64() >= p.file_texts.len() { return "" }
+    let text = p.file_texts[file.to_u64()]
+    let mut_e = p.span_end[sp.to_u64()].to_u64()
+    if mut_e > text.len() { mut_e = text.len() }
+    let s0 = p.span_start[sp.to_u64()].to_u64()
+    if mut_e <= s0 { return "" }
+    let v: view str = text[s0..mut_e]
+    let trimmed: view str = std.text.trim(v)
+    trimmed.to_owned()
+}
+
+fn cli_doc_lines_before(p: Program, node: u32) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    let sp = p.ast_span[node.to_u64()]
+    if sp == NONE_U32 { return out }
+    let file = p.span_file[sp.to_u64()]
+    if file.to_u64() >= p.file_texts.len() { return out }
+    let text = p.file_texts[file.to_u64()]
+    let cur = p.line_start_of(file, p.span_start[sp.to_u64()]).to_u64()
+    while cur > 0u64 {
+        let mut_ls = p.line_start_of(file, (cur - 1u64).to_u32()).to_u64()
+        let mut_le = cur - 1u64
+        if mut_le > text.len() { mut_le = text.len() }
+        if mut_le < mut_ls { break }
+        let lv: view str = text[mut_ls..mut_le]
+        let ln: str = lv.to_owned()
+        if std.text.starts_with(ln, "##") {
+            out.push(ln)
+            cur = mut_ls
+            continue
+        }
+        break
+    }
+    let rev: Vec<str> = Vec.new()
+    let i = out.len()
+    while i > 0u64 { rev.push(out[i - 1u64].clone()); i = i - 1u64 }
+    rev
+}
+
+fn cli_doc_text(lines: Vec<str>) -> str {
+    let out = ""
+    let i: u64 = 0u64
+    while i < lines.len() {
+        let l = lines[i].clone()
+        if i > 0u64 { out.push("\n") }
+        if std.text.starts_with(l, "##!") {
+            let v: view str = l[3u64..l.len()]
+            let t: view str = std.text.trim(v)
+            out.push(t)
+        } else if std.text.starts_with(l, "##") {
+            if l.len() > 2u64 {
+                let v: view str = l[2u64..l.len()]
+                let t: view str = std.text.trim(v)
+                out.push(t)
+            }
+        } else if std.text.starts_with(l, "#!") {
+            let v: view str = l[2u64..l.len()]
+            let t: view str = std.text.trim(v)
+            out.push(t)
+        }
+        i = i + 1u64
+    }
+    out
+}
+
+fn cli_doc_full(p: Program, node: u32) -> str {
+    cli_doc_text(cli_doc_lines_before(p, node))
+}
+
+fn cli_doc_summary(p: Program, node: u32) -> str {
+    let lines = cli_doc_lines_before(p, node)
+    let out = ""
+    let i: u64 = 0u64
+    while i < lines.len() {
+        let l = lines[i].clone()
+        let body = ""
+        if std.text.starts_with(l, "##!") {
+            let v: view str = l[3u64..l.len()]
+            let t: view str = std.text.trim(v)
+            body = t.to_owned()
+        } else if std.text.starts_with(l, "##") {
+            if l.len() > 2u64 {
+                let v: view str = l[2u64..l.len()]
+                let t: view str = std.text.trim(v)
+                body = t.to_owned()
+            }
+        }
+        if body.len() == 0u64 { break }
+        if out.len() > 0u64 { out.push(" ") }
+        out.push(body)
+        i = i + 1u64
+    }
+    out
+}
+
+fn cli_tool_doc(p: Program) -> str {
+    let out = ""
+    if p.file_texts.len() == 0u64 { return out }
+    let text = p.file_texts[0u64]
+    let n = text.len()
+    let i: u64 = 0u64
+    while i < n {
+        let le = p.line_end_of(0u32, i.to_u32()).to_u64()
+        let end: u64 = if le > n { n } else { le }
+        let v: view str = text[i..end]
+        let ln: str = v.to_owned()
+        let tln: view str = std.text.trim(ln)
+        if std.text.starts_with(tln, "##!") {
+            let v2: view str = tln[3u64..tln.len()]
+            let t2: view str = std.text.trim(v2)
+            if out.len() > 0u64 { out.push(" ") }
+            out.push(t2)
+        } else if std.text.starts_with(tln, "##") || std.text.starts_with(tln, "#") || tln.len() == 0u64 {
+            let _ = 0u64
+        } else {
+            break
+        }
+        if le <= i { break }
+        i = le + 1u64
     }
     out
 }
@@ -6384,20 +6567,6 @@ fn cli_form_text(p: Program, fn_node: u32, pname: view str) -> CliStr {
     cli_lit_str(p, form)
 }
 
-fn cli_parse_form(p: Program, form: str, pty: u32) -> CliArgSpec {
-    let _ = p
-    let spec = CliArgSpec { name: "", ty: pty, has_default: false, default_fn: NONE_U32, variadic: false, has_form: false, opt_name: "", takes_value: false }
-    if form.len() == 0u64 { return spec }
-    let words = x12a_fields_parts(form, "", false)
-    if words.len() == 0u64 { return spec }
-    let first = words[0].clone()
-    if first.len() == 0u64 || std.text.byte(first, 0u64) != 45u8 { return spec }
-    spec.has_form = true
-    spec.opt_name = first
-    if words.len() > 1u64 { spec.takes_value = true }
-    spec
-}
-
 fn cli_default_fn_id(p: Program, cli_f: u32, idx: u32) -> u32 {
     let base = p.fn_name[cli_f.to_u64()]
     let want = "__cli_default__"
@@ -6410,6 +6579,673 @@ fn cli_default_fn_id(p: Program, cli_f: u32, idx: u32) -> u32 {
         f = f + 1u64
     }
     NONE_U32
+}
+
+fn cli_build_commands(p: Program) -> Vec<CliCommand> {
+    let commands: Vec<CliCommand> = Vec.new()
+    let f: u64 = 0u64
+    while f < p.fn_name.len() {
+        if p.fn_module[f] == 0u32 && (p.fn_flags[f] & FN_CLI) != 0u8 {
+            let fn_node = cli_fn_node_of(p, f.to_u32())
+            let words = cli_words_of(p, f.to_u32())
+            let cmd = cli_join_words(words.clone(), " ")
+            commands.push(CliCommand { fn_id: f.to_u32(), node: fn_node, cmd: cmd, words: words })
+        }
+        f = f + 1u64
+    }
+    commands
+}
+
+fn cli_prefix_matches(commands: Vec<CliCommand>, ci: u64, args: Vec<str>, depth: u64) -> bool {
+    let words = commands[ci].words
+    if words.len() < depth { return false }
+    let i: u64 = 0u64
+    while i < depth {
+        if i >= args.len() { return false }
+        if words[i] != args[i] { return false }
+        i = i + 1u64
+    }
+    true
+}
+
+fn cli_has_children(commands: Vec<CliCommand>, args: Vec<str>, depth: u64) -> bool {
+    let ci: u64 = 0u64
+    while ci < commands.len() {
+        if commands[ci].words.len() > depth && cli_prefix_matches(commands, ci, args.clone(), depth) { return true }
+        ci = ci + 1u64
+    }
+    false
+}
+
+fn cli_find_child(commands: Vec<CliCommand>, args: Vec<str>, depth: u64) -> i64 {
+    let ci: u64 = 0u64
+    while ci < commands.len() {
+        if commands[ci].words.len() > depth && cli_prefix_matches(commands, ci, args.clone(), depth) {
+            if commands[ci].words[depth] == args[depth] { return ci.to_i64() }
+        }
+        ci = ci + 1u64
+    }
+    -1i64
+}
+
+fn cli_find_exact(commands: Vec<CliCommand>, args: Vec<str>, depth: u64) -> i64 {
+    let ci: u64 = 0u64
+    while ci < commands.len() {
+        if commands[ci].words.len() == depth && cli_prefix_matches(commands, ci, args.clone(), depth) { return ci.to_i64() }
+        ci = ci + 1u64
+    }
+    -1i64
+}
+
+fn cli_collect_level(commands: Vec<CliCommand>, args: Vec<str>, depth: u64) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    let ci: u64 = 0u64
+    while ci < commands.len() {
+        if commands[ci].words.len() > depth && cli_prefix_matches(commands, ci, args.clone(), depth) {
+            out.push(commands[ci].words[depth].clone())
+        }
+        ci = ci + 1u64
+    }
+    out
+}
+
+fn cli_collect_top_branches(commands: Vec<CliCommand>, depth: u64) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    let ci: u64 = 0u64
+    while ci < commands.len() {
+        let w = commands[ci].words
+        if w.len() == depth + 1u64 {
+            let dup = false
+            let j: u64 = 0u64
+            while j < out.len() {
+                if out[j] == w[depth] { dup = true }
+                j = j + 1u64
+            }
+            if !dup { out.push(w[depth].clone()) }
+        }
+        ci = ci + 1u64
+    }
+    out
+}
+
+fn cli_build_specs(p: Program, fn_node: u32, fid: u32) -> Vec<CliArgSpec> {
+    let specs: Vec<CliArgSpec> = Vec.new()
+    let fbase = p.fn_param_start[fid.to_u64()]
+    let flen = p.fn_param_len[fid.to_u64()]
+    let variadic_flag = p.fn_variadic[fid.to_u64()] != 0u8
+    let pi: u32 = 0u32
+    while pi < flen {
+        let pname = p.text(p.fn_param_name[(fbase + pi).to_u64()]).to_owned()
+        let pty = p.fn_param_type[(fbase + pi).to_u64()]
+        let dflt = p.fn_param_default[(fbase + pi).to_u64()]
+        let is_last = pi + 1u32 == flen
+        let variadic = variadic_flag && is_last
+        let spec = CliArgSpec { name: pname.clone(), ty: pty, has_default: dflt != NONE, default_fn: NONE_U32, variadic: variadic, has_form: false, opt_name: "", takes_value: false, positional: false, form_text: "", dflt_node: dflt }
+        if dflt != NONE { spec.default_fn = cli_default_fn_id(p, fid, pi) }
+        let form_lit = cli_form_text(p, fn_node, pname.clone())
+        if form_lit.ok && form_lit.text.len() > 0u64 {
+            let fw = x12a_fields_parts(form_lit.text.clone(), "", false)
+            if fw.len() > 0u64 && std.text.byte(fw[0], 0u64) == 45u8 {
+                spec.has_form = true
+                spec.opt_name = fw[0].clone()
+                spec.takes_value = fw.len() > 1u64
+                spec.form_text = form_lit.text.clone()
+            }
+        }
+        if !spec.has_form {
+            if variadic {
+                spec.positional = true
+            } else if dflt != NONE {
+                spec.has_form = true
+                spec.opt_name = "--"
+                spec.opt_name.push(cli_kebab(pname.clone()))
+                spec.takes_value = !ty_kind_is(p, pty, TY_BOOL)
+            } else {
+                spec.positional = true
+            }
+        }
+        specs.push(spec)
+        pi = pi + 1u32
+    }
+    specs
+}
+
+fn cli_specs_have_forms(specs: Vec<CliArgSpec>) -> bool {
+    let i: u64 = 0u64
+    while i < specs.len() {
+        if specs[i].has_form { return true }
+        i = i + 1u64
+    }
+    false
+}
+
+fn cli_specs_have_positionals(specs: Vec<CliArgSpec>) -> bool {
+    let i: u64 = 0u64
+    while i < specs.len() {
+        if specs[i].positional { return true }
+        i = i + 1u64
+    }
+    false
+}
+
+fn cli_specs_rest_only(specs: Vec<CliArgSpec>) -> bool {
+    let i: u64 = 0u64
+    while i < specs.len() {
+        if !(specs[i].positional && specs[i].variadic) { return false }
+        i = i + 1u64
+    }
+    true
+}
+
+fn cli_cmd_is_group(p: Program, commands: Vec<CliCommand>, ci: i64) -> bool {
+    if ci < 0i64 { return false }
+    let idx = ci.to_u64()
+    let w = commands[idx].words
+    let has_desc = false
+    let cj: u64 = 0u64
+    while cj < commands.len() {
+        let w2 = commands[cj].words
+        if cj != idx && w2.len() > w.len() && cli_words_prefix(w.clone(), w2) { has_desc = true }
+        cj = cj + 1u64
+    }
+    if !has_desc { return false }
+    let specs = cli_build_specs(p, commands[idx].node, commands[idx].fn_id)
+    cli_specs_rest_only(specs)
+}
+
+fn cli_words_prefix(prefix: Vec<str>, full: Vec<str>) -> bool {
+    if full.len() < prefix.len() { return false }
+    let i: u64 = 0u64
+    while i < prefix.len() {
+        if full[i] != prefix[i] { return false }
+        i = i + 1u64
+    }
+    true
+}
+
+fn cli_type_label(p: Program, ty: u32) -> str {
+    if ty_kind_is(p, ty, TY_STR) { return "Str" }
+    if ty_kind_is(p, ty, TY_INT) { return "Int" }
+    if ty_kind_is(p, ty, TY_BOOL) { return "Bool" }
+    if ty_kind_is(p, ty, TY_PATH) { return "Path" }
+    "Str"
+}
+
+fn cli_tool_name(p: Program, fn_node: u32, prog: str) -> str {
+    let meta_name = cli_meta_str(p, fn_node, "name")
+    if meta_name.ok && meta_name.text.len() > 0u64 { return meta_name.text.clone() }
+    prog.clone()
+}
+
+fn cli_cmd_path_name(p: Program, prog: str, cmd: str) -> str {
+    let out = prog.clone()
+    if cmd.len() > 0u64 {
+        out.push(" ")
+        out.push(cmd.clone())
+    }
+    out
+}
+
+fn cli_command_usage(p: Program, fn_node: u32, fid: u32, prog: str, cmd: str) -> str {
+    let base = cli_tool_name(p, fn_node, prog)
+    let specs = cli_build_specs(p, fn_node, fid)
+    let out = cli_tool_name(p, fn_node, prog)
+    let _ = base
+    let has_cmd = cmd.len() > 0u64
+    let meta_name = cli_meta_str(p, fn_node, "name")
+    if meta_name.ok && meta_name.text.len() > 0u64 {
+        let _ = has_cmd
+    } else if has_cmd {
+        out.push(" ")
+        out.push(cmd.clone())
+    }
+    let i: u64 = 0u64
+    while i < specs.len() {
+        let sp = specs[i]
+        if sp.positional {
+            out.push(" ")
+            out.push(cli_upper_name(sp.name.clone()))
+            if sp.variadic { out.push("...") }
+        }
+        i = i + 1u64
+    }
+    out.push(" [OPTIONS]")
+    out
+}
+
+fn cli_render_err_line(out: str, line: str, help: str, usage: str, specs: Vec<CliArgSpec>, p: Program) -> str {
+    let o = out.clone()
+    if o.len() > 0u64 { o.push("\n\n") }
+    if line.len() > 0u64 { o.push(line.clone()) }
+    if help.len() > 0u64 {
+        if o.len() > 0u64 { o.push("\n\n") }
+        o.push(help.clone())
+    }
+    o.push("\n\nusage: ")
+    o.push(usage.clone())
+    o.push("\n")
+    let args_out = ""
+    let entries: Vec<u32> = Vec.new()
+    let i: u64 = 0u64
+    while i < specs.len() {
+        let sp = specs[i]
+        if sp.positional {
+            args_out.push("  ")
+            args_out.push(cli_upper_name(sp.name.clone()))
+            if sp.variadic { args_out.push("...") }
+            args_out.push("  ")
+            args_out.push(cli_type_label(p, sp.ty))
+            args_out.push("\n")
+        } else if sp.has_form {
+            entries.push(i.to_u32())
+        }
+        i = i + 1u64
+    }
+    let si: u64 = 0u64
+    while si < entries.len() {
+        let a = specs[entries[si].to_u64()]
+        let bj: u64 = si + 1u64
+        while bj < entries.len() {
+            let b = specs[entries[bj].to_u64()]
+            if b.opt_name < a.opt_name {
+                let tmp = entries[si]
+                entries[si] = entries[bj]
+                entries[bj] = tmp
+            }
+            bj = bj + 1u64
+        }
+        si = si + 1u64
+    }
+    let opt_out = ""
+    let oi: u64 = 0u64
+    while oi < entries.len() {
+        let sp = specs[entries[oi].to_u64()]
+        opt_out.push("  ")
+        if sp.form_text.len() > 0u64 {
+            opt_out.push(sp.form_text.clone())
+            opt_out.push("\n")
+        } else {
+            opt_out.push(sp.opt_name.clone())
+            if sp.takes_value {
+                opt_out.push(" ")
+                opt_out.push(cli_upper_name(sp.name.clone()))
+            }
+            opt_out.push("  ")
+            opt_out.push(cli_type_label(p, sp.ty))
+            if sp.has_default {
+                let dt = cli_span_text(p, sp.dflt_node)
+                if dt.len() > 0u64 {
+                    opt_out.push(", default: ")
+                    opt_out.push(dt)
+                }
+            }
+            opt_out.push("\n")
+        }
+        oi = oi + 1u64
+    }
+    if args_out.len() > 0u64 {
+        o.push("\narguments:\n")
+        o.push(args_out.clone())
+    }
+    o.push("\noptions:\n")
+    if opt_out.len() > 0u64 { o.push(opt_out.clone()) }
+    o.push("  -h, --help  show this help\n")
+    o
+}
+
+fn cli_summary_of(p: Program, ci: u64, commands: Vec<CliCommand>) -> str {
+    let c = commands[ci]
+    cli_doc_summary(p, c.node)
+}
+
+fn cli_render_listing_body(p: Program, prog: str, prefix: Vec<str>, line: str, commands: Vec<CliCommand>, depth: u64, top_doc: str) -> str {
+    let out = ""
+    if line.len() > 0u64 {
+        out.push(line.clone())
+        if top_doc.len() > 0u64 {
+            out.push("\n\n")
+            out.push(top_doc.clone())
+        }
+        out.push("\n\n")
+    } else if top_doc.len() > 0u64 {
+        out.push(top_doc.clone())
+        out.push("\n\n")
+    }
+    let tool = prog.clone()
+    if prefix.len() > 0u64 {
+        tool.push(" ")
+        tool.push(cli_join_words(prefix.clone(), " "))
+    }
+    out.push("usage: ")
+    out.push(tool.clone())
+    out.push(" COMMAND [ARGS]...\n\ncommands:\n")
+    let names: Vec<str> = Vec.new()
+    let helps: Vec<str> = Vec.new()
+    let ci: u64 = 0u64
+    while ci < commands.len() {
+        let w = commands[ci].words
+        if depth == 0u64 {
+            if w.len() > 0u64 && !cli_cmd_is_group(p, commands.clone(), ci.to_i64()) {
+                names.push(commands[ci].cmd.clone())
+                helps.push(cli_summary_of(p, ci, commands.clone()))
+            }
+        } else if w.len() > depth && cli_prefix_matches(commands.clone(), ci, prefix.clone(), depth) {
+            let word = w[depth].clone()
+            let dup = false
+            let j: u64 = 0u64
+            while j < names.len() {
+                if names[j] == word { dup = true }
+                j = j + 1u64
+            }
+            if !dup {
+                names.push(word.clone())
+                helps.push(cli_summary_of(p, ci, commands.clone()))
+            }
+        }
+        ci = ci + 1u64
+    }
+    let any_help = false
+    let maxw: u64 = 0u64
+    let mi: u64 = 0u64
+    while mi < names.len() {
+        if names[mi].len() > maxw { maxw = names[mi].len() }
+        if helps[mi].len() > 0u64 { any_help = true }
+        mi = mi + 1u64
+    }
+    let i: u64 = 0u64
+    while i < names.len() {
+        out.push("  ")
+        out.push(names[i].clone())
+        if helps[i].len() > 0u64 {
+            let pad = maxw - names[i].len() + 2u64
+            let pk: u64 = 0u64
+            while pk < pad { out.push(" "); pk = pk + 1u64 }
+            out.push(helps[i].clone())
+        }
+        out.push("\n")
+        i = i + 1u64
+    }
+    out.push("\nRun `")
+    out.push(tool.clone())
+    out.push(" COMMAND --help` for the arguments of a command.\n")
+    out
+}
+
+fn cli_render_usage_list(p: Program, prog: str, prefix: Vec<str>, line: str, commands: Vec<CliCommand>, depth: u64, mut m: Machine) needs { std.sys.Stdio } {
+    let td = if depth == 0u64 { cli_tool_doc(p) } else { "" }
+    let out = cli_render_listing_body(p, prog, prefix, line, commands, depth, td)
+    if m.cap_active { m.cap_err.push(out) } else {
+        let _ = try { std.sys.Stdio.write_err_bytes(out)?; true } catch { std.sys.IoError { .. } => false }
+    }
+}
+
+fn cli_render_top_help(p: Program, prog: str, prefix: Vec<str>, commands: Vec<CliCommand>, depth: u64, mut m: Machine) needs { std.sys.Stdio } {
+    let td = if depth == 0u64 { cli_tool_doc(p) } else { "" }
+    let out = cli_render_listing_body(p, prog, prefix, "".clone(), commands, depth, td)
+    if m.cap_active { m.cap_out.push(out) } else {
+        let _ = try { std.sys.Stdio.write_out(out)?; true } catch { std.sys.IoError { .. } => false }
+    }
+}
+
+fn cli_command_help(p: Program, fn_node: u32) -> str {
+    cli_doc_full(p, fn_node)
+}
+
+fn cli_render_cmd_err(mut m: Machine, p: Program, fn_node: u32, fid: u32, prog: str, cmd: str, line: str) needs { std.sys.Stdio } {
+    let usage = cli_command_usage(p, fn_node, fid, prog, cmd)
+    let specs = cli_build_specs(p, fn_node, fid)
+    let help = cli_command_help(p, fn_node)
+    let out = cli_render_err_line("", line, help, usage, specs, p)
+    if m.cap_active { m.cap_err.push(out) } else {
+        let _ = try { std.sys.Stdio.write_err_bytes(out)?; true } catch { std.sys.IoError { .. } => false }
+    }
+}
+
+fn cli_emit_cmd_help(mut m: Machine, p: Program, fn_node: u32, fid: u32, prog: str, cmd: str) needs { std.sys.Stdio } {
+    let mh = cli_meta_str(p, fn_node, "help")
+    let doc = cli_doc_full(p, fn_node)
+    let out = ""
+    if mh.ok && mh.text.len() > 0u64 {
+        let lines = x12a_lines_parts(mh.text.clone())
+        if lines.len() > 0u64 { out.push(lines[0].clone()) } else { out.push(mh.text.clone()) }
+        out.push("\n")
+    } else {
+        let usage = cli_command_usage(p, fn_node, fid, prog, cmd)
+        let specs = cli_build_specs(p, fn_node, fid)
+        out.push(cli_render_err_line("", "", doc, usage, specs, p))
+    }
+    if m.cap_active { m.cap_out.push(out) } else {
+        let _ = try { std.sys.Stdio.write_out(out)?; true } catch { std.sys.IoError { .. } => false }
+    }
+}
+
+fn cli_is_help_tok(tok: str) -> bool {
+    tok == "--help" || tok == "-h"
+}
+
+fn Machine.x12a_cli_resolve(mut m: Machine, p: Program, args: Vec<str>, commands: Vec<CliCommand>, prog: str) -> CliResolve needs { std.sys.Stdio } {
+    let argc = args.len()
+    if argc > 0u64 && cli_is_help_tok(args[0u64].clone()) {
+        let root_idx = cli_find_exact(commands.clone(), args.clone(), 0u64)
+        if root_idx >= 0i64 {
+            let rn = commands[root_idx.to_u64()]
+            let th = cli_meta_str(p, rn.node, "help")
+            if th.ok && th.text.len() > 0u64 {
+                let out = th.text.clone()
+                out.push("\n")
+                if m.cap_active { m.cap_out.push(out) } else {
+                    let _ = try { std.sys.Stdio.write_out(out)?; true } catch { std.sys.IoError { .. } => false }
+                }
+                return CliResolve { status: 10u8, cmd_index: root_idx, depth: 0u64 }
+            }
+        }
+        let empty_prefix: Vec<str> = Vec.new()
+        cli_render_top_help(p, prog.clone(), empty_prefix, commands.clone(), 0u64, mut m)
+        return CliResolve { status: 10u8, cmd_index: -1i64, depth: 0u64 }
+    }
+    let root_idx = cli_find_exact(commands.clone(), args.clone(), 0u64)
+    let consumed: u64 = 0u64
+    let cur: i64 = -1i64
+    while true {
+        if consumed < argc && cli_is_help_tok(args[consumed].clone()) {
+            let ex = cli_find_exact(commands.clone(), args.clone(), consumed)
+            if ex >= 0i64 {
+                let c = commands[ex.to_u64()]
+                cli_emit_cmd_help(mut m, p, c.node, c.fn_id, prog.clone(), c.cmd.clone())
+                return CliResolve { status: 10u8, cmd_index: ex, depth: consumed }
+            }
+            let prefix: Vec<str> = Vec.new()
+            let pi: u64 = 0u64
+            while pi < consumed {
+                prefix.push(args[pi].clone())
+                pi = pi + 1u64
+            }
+            cli_render_top_help(p, prog.clone(), prefix, commands.clone(), consumed, mut m)
+            return CliResolve { status: 10u8, cmd_index: -1i64, depth: consumed }
+        }
+        if consumed < argc {
+            let ch = cli_find_child(commands.clone(), args.clone(), consumed)
+            if ch >= 0i64 {
+                consumed = consumed + 1u64
+                cur = ch
+                continue
+            }
+        }
+        let ex = cli_find_exact(commands.clone(), args.clone(), consumed)
+        if ex >= 0i64 && consumed > 0u64 {
+            let is_group = cli_cmd_is_group(p, commands.clone(), ex)
+            if is_group {
+                if consumed >= argc {
+                    let prefix: Vec<str> = Vec.new()
+                    let pi: u64 = 0u64
+                    while pi < consumed {
+                        prefix.push(args[pi].clone())
+                        pi = pi + 1u64
+                    }
+                    cli_render_usage_list(p, prog.clone(), prefix, "missing subcommand".clone(), commands.clone(), consumed, mut m)
+                    return CliResolve { status: 2u8, cmd_index: ex, depth: consumed }
+                }
+                let prefix: Vec<str> = Vec.new()
+                let pi: u64 = 0u64
+                while pi < consumed {
+                    prefix.push(args[pi].clone())
+                    pi = pi + 1u64
+                }
+                let line = "unknown subcommand `"
+                line.push(args[consumed].clone())
+                line.push("`")
+                cli_render_usage_list(p, prog.clone(), prefix, line, commands.clone(), consumed, mut m)
+                return CliResolve { status: 2u8, cmd_index: ex, depth: consumed }
+            }
+            return CliResolve { status: 0u8, cmd_index: ex, depth: consumed }
+        }
+        if consumed == 0u64 {
+            if root_idx >= 0i64 {
+                return CliResolve { status: 0u8, cmd_index: root_idx, depth: 0u64 }
+            }
+            let empty_prefix: Vec<str> = Vec.new()
+            if argc == 0u64 {
+                cli_render_usage_list(p, prog.clone(), empty_prefix, "missing subcommand".clone(), commands.clone(), 0u64, mut m)
+                return CliResolve { status: 2u8, cmd_index: -1i64, depth: 0u64 }
+            }
+            let line = "unknown subcommand `"
+            line.push(args[0u64].clone())
+            line.push("`")
+            cli_render_usage_list(p, prog.clone(), empty_prefix, line, commands.clone(), 0u64, mut m)
+            return CliResolve { status: 2u8, cmd_index: -1i64, depth: 0u64 }
+        }
+        let prefix: Vec<str> = Vec.new()
+        let pi: u64 = 0u64
+        while pi < consumed {
+            prefix.push(args[pi].clone())
+            pi = pi + 1u64
+        }
+        if cli_has_children(commands.clone(), args.clone(), consumed) {
+            if root_idx >= 0i64 {
+                return CliResolve { status: 0u8, cmd_index: root_idx, depth: 0u64 }
+            }
+            if consumed >= argc {
+                cli_render_usage_list(p, prog.clone(), prefix, "missing subcommand".clone(), commands.clone(), consumed, mut m)
+                return CliResolve { status: 2u8, cmd_index: cur, depth: consumed }
+            }
+            let line = "unknown subcommand `"
+            line.push(args[consumed].clone())
+            line.push("`")
+            cli_render_usage_list(p, prog.clone(), prefix, line, commands.clone(), consumed, mut m)
+            return CliResolve { status: 2u8, cmd_index: cur, depth: consumed }
+        }
+        let line = "unknown subcommand `"
+        line.push(args[0u64].clone())
+        line.push("`")
+        let empty_prefix2: Vec<str> = Vec.new()
+        cli_render_usage_list(p, prog.clone(), empty_prefix2, line, commands.clone(), 0u64, mut m)
+        return CliResolve { status: 2u8, cmd_index: -1i64, depth: 0u64 }
+    }
+    CliResolve { status: 0u8, cmd_index: -1i64, depth: consumed }
+}
+
+fn cli_split_tok(tok: str) -> CliTok {
+    let n = tok.len()
+    let is_opt = n > 1u64 && std.text.byte(tok, 0u64) == 45u8
+    let eq: i64 = -1i64
+    let i: u64 = 0u64
+    while i < n {
+        if std.text.byte(tok, i) == 61u8 { eq = i.to_i64(); break }
+        i = i + 1u64
+    }
+    if eq < 0i64 { return CliTok { is_opt: is_opt, name: tok.clone(), has_eq: false, value: "" } }
+    let pos = eq.to_u64()
+    let v0: view str = tok[0u64..pos]
+    let v1: view str = tok[pos + 1u64..n]
+    CliTok { is_opt: is_opt, name: v0.to_owned(), has_eq: true, value: v1.to_owned() }
+}
+
+fn cli_find_option(specs: Vec<CliArgSpec>, name: str) -> u32 {
+    let i: u64 = 0u64
+    while i < specs.len() {
+        if specs[i].has_form && specs[i].opt_name == name { return i.to_u32() }
+        i = i + 1u64
+    }
+    NONE_U32
+}
+
+fn cli_next_positional(specs: Vec<CliArgSpec>, from: u64) -> u32 {
+    let i = from
+    while i < specs.len() {
+        if specs[i].positional && !specs[i].variadic { return i.to_u32() }
+        i = i + 1u64
+    }
+    NONE_U32
+}
+
+fn cli_rest_index(specs: Vec<CliArgSpec>) -> u32 {
+    let i: u64 = 0u64
+    while i < specs.len() {
+        if specs[i].positional && specs[i].variadic { return i.to_u32() }
+        i = i + 1u64
+    }
+    NONE_U32
+}
+
+fn cli_validate_tokens(specs: Vec<CliArgSpec>, args: Vec<str>, start: u64) -> CliStr {
+    let argc = args.len()
+    let opt_done = false
+    let next_pos: u64 = 0u64
+    let marks: Vec<u8> = Vec.new()
+    let mi: u32 = 0u32
+    while mi < specs.len() { marks.push(0u8); mi = mi + 1u32 }
+    let i = start
+    while i < argc {
+        let tok = args[i].clone()
+        if !opt_done && tok == "--" { opt_done = true; i = i + 1u64; continue }
+        let ct = cli_split_tok(tok.clone())
+        if !opt_done && ct.is_opt {
+            let si = cli_find_option(specs.clone(), ct.name.clone())
+            if si == NONE_U32 {
+                let line = "unknown argument at argv["
+                line.push_u64(i - start)
+                line.push("]: ")
+                line.push(tok.clone())
+                return CliStr { ok: false, text: line }
+            }
+            let sp = specs[si.to_u64()]
+            if sp.takes_value && !ct.has_eq {
+                if i + 1u64 >= argc {
+                    let line = "missing value for option "
+                    line.push(ct.name.clone())
+                    return CliStr { ok: false, text: line }
+                }
+                i = i + 1u64
+            }
+            i = i + 1u64
+            continue
+        }
+        let resti = cli_rest_index(specs.clone())
+        let nexti = cli_next_positional(specs.clone(), next_pos)
+        if nexti != NONE_U32 {
+            next_pos = nexti.to_u64() + 1u64
+            marks[nexti.to_u64()] = 1u8
+            i = i + 1u64
+            continue
+        }
+        if resti != NONE_U32 { i = i + 1u64; continue }
+        let line = "unexpected positional argument at argv["
+        line.push_u64(i - start)
+        line.push("]: ")
+        line.push(tok.clone())
+        return CliStr { ok: false, text: line }
+    }
+    let si: u64 = 0u64
+    while si < specs.len() {
+        let sp = specs[si]
+        if sp.positional && !sp.variadic && !sp.has_default && marks[si] == 0u8 {
+            let line = "missing required argument "
+            line.push(sp.name.clone())
+            return CliStr { ok: false, text: line }
+        }
+        si = si + 1u64
+    }
+    CliStr { ok: true, text: "" }
 }
 
 fn cli_drop(mut m: Machine, vals: Vec<u32>, rest: Vec<u32>) {
@@ -6425,245 +7261,123 @@ fn cli_drop(mut m: Machine, vals: Vec<u32>, rest: Vec<u32>) {
     }
 }
 
-fn Machine.x12a_cli_dispatch(mut m: Machine, p: Program, args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, std.os.Libc } {
-    let commands: Vec<CliCommand> = Vec.new()
-    let f: u64 = 0u64
-    while f < p.fn_name.len() {
-        if p.fn_module[f] == 0u32 && (p.fn_flags[f] & FN_CLI) != 0u8 {
-            let fn_node = cli_fn_node_of(p, f.to_u32())
-            let help_lit = cli_meta_str(p, fn_node, "help")
-            let mut_help = ""
-            if help_lit.ok {
-                let raw = help_lit.text
-                let lines = x12a_lines_parts(raw)
-                if lines.len() > 0u64 { mut_help = lines[0].clone() }
-            }
-            let top = cli_meta_str(p, fn_node, "help")
-            commands.push(CliCommand {
-                fn_id: f.to_u32(),
-                node: fn_node,
-                cmd: cli_fn_cmd_text(p, f.to_u32()),
-                top_help: if top.ok { top.text.clone() } else { "" },
-                help: mut_help,
-            })
-        }
-        f = f + 1u64
-    }
+fn cli_build_prog(p: Program) -> str {
     let prog_raw = p.file_names[0u64].clone()
-    let prog = strip_xsh_ext(prog_raw)
-    let argc = args.len()
-    if argc > 0u64 {
-        let first = args[0u64]
-        if first == "--help" || first == "-h" || first == "help" {
-            let i: u64 = 0u64
-            while i < commands.len() {
-                if commands[i].cmd.len() == 0u64 {
-                    if commands[i].top_help.len() > 0u64 {
-                        let out = commands[i].top_help.clone()
-                        out.push("\n")
-                        if m.cap_active { m.cap_out.push(out) } else {
-                            let _ = try { std.sys.Stdio.write_out(out)?; true } catch { std.sys.IoError { .. } => false }
-                        }
-                        return 0u8
-                    }
-                }
-                i = i + 1u64
-            }
-            m.x12a_cli_top_help(p, prog, commands)
-            return 0u8
-        }
-    }
-    // Longest matching command prefix.
-    let best: i64 = -1
-    let best_words: u64 = 0u64
-    let ci: u64 = 0u64
-    while ci < commands.len() {
-        let cmd = commands[ci]
-        let cw = if cmd.cmd.len() == 0u64 { 0u64 } else { x12a_split_parts(cmd.cmd.clone(), " ").len() }
-        let words = if cw > 0u64 { x12a_split_parts(cmd.cmd.clone(), " ") } else { Vec.new<str>() }
-        let mut_ok = cw <= argc
-        let wi: u64 = 0u64
-        while wi < cw && mut_ok {
-            if args[wi] != words[wi] { mut_ok = false }
-            wi = wi + 1u64
-        }
-        // A root (0-word) command only matches when no named command matched.
-        if mut_ok && (cw > 0u64 || best < 0i64) {
-            if cw.to_i64() > best {
-                best = ci.to_i64()
-                best_words = cw
-            }
-        }
-        ci = ci + 1u64
-    }
-    if best < 0i64 {
-        let line = if argc == 0u64 {
-            "missing subcommand".clone()
-        } else {
-            let l = "unknown subcommand `"
-            l.push(args[0u64])
-            l.push("`")
-            l
-        }
-        m.x12a_cli_usage_top_msg(p, prog, line, commands)
+    strip_xsh_ext(prog_raw)
+}
+
+fn Machine.x12a_cli_prevalidate(mut m: Machine, p: Program, args: Vec<str>) -> u8 needs { std.sys.Stdio } {
+    let commands = cli_build_commands(p)
+    if commands.len() == 0u64 { return 0u8 }
+    let prog = cli_build_prog(p)
+    let rs = m.x12a_cli_resolve(p, args.clone(), commands.clone(), prog.clone())
+    if rs.status != 0u8 { return rs.status }
+    let ci = rs.cmd_index.to_u64()
+    let c = commands[ci]
+    let specs = cli_build_specs(p, c.node, c.fn_id)
+    let vr = cli_validate_tokens(specs, args.clone(), rs.depth)
+    if !vr.ok {
+        cli_render_cmd_err(mut m, p, c.node, c.fn_id, prog, c.cmd, vr.text)
         return 2u8
     }
-    let cmd = commands[best.to_u64()]
+    0u8
+}
+
+fn Machine.x12a_cli_dispatch(mut m: Machine, p: Program, args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, std.os.Libc } {
+    let commands = cli_build_commands(p)
+    let prog = cli_build_prog(p)
+    let rs = m.x12a_cli_resolve(p, args.clone(), commands.clone(), prog.clone())
+    if rs.status != 0u8 { return rs.status }
+    let ci = rs.cmd_index.to_u64()
+    let cmd = commands[ci]
     let fn_node = cmd.node
     let fid = cmd.fn_id
     let fbase = p.fn_param_start[fid.to_u64()]
     let flen = p.fn_param_len[fid.to_u64()]
-    let variadic_flag = p.fn_variadic[fid.to_u64()] != 0u8
-    let specs: Vec<CliArgSpec> = Vec.new()
-    let pi: u32 = 0u32
-    while pi < flen {
-        let pname = p.text(p.fn_param_name[(fbase + pi).to_u64()]).to_owned()
-        let pty = p.fn_param_type[(fbase + pi).to_u64()]
-        let dflt = p.fn_param_default[(fbase + pi).to_u64()]
-        let is_last = pi + 1u32 == flen
-        let variadic = variadic_flag && is_last
-        let spec = CliArgSpec { name: pname.clone(), ty: pty, has_default: dflt != NONE, default_fn: NONE_U32, variadic: variadic, has_form: false, opt_name: "", takes_value: false }
-        let form_lit = cli_form_text(p, fn_node, pname.clone())
-        let mut_spec = spec
-        if form_lit.ok {
-            let parsed = cli_parse_form(p, form_lit.text, pty)
-            if parsed.has_form {
-                mut_spec.has_form = true
-                mut_spec.opt_name = parsed.opt_name
-                mut_spec.takes_value = parsed.takes_value
-            }
-        } else if ty_kind_is(p, pty, TY_BOOL) && dflt != NONE {
-            mut_spec.has_form = true
-            mut_spec.opt_name = "--"
-            mut_spec.opt_name.push(cli_kebab(pname.clone()))
-            mut_spec.takes_value = false
-        }
-        if dflt != NONE {
-            mut_spec.default_fn = cli_default_fn_id(p, fid, pi)
-        }
-        specs.push(mut_spec)
-        pi = pi + 1u32
-    }
-    // Help flags.
-    let ai: u64 = best_words
-    while ai < argc {
-        if args[ai] == "--help" || args[ai] == "-h" {
-            let raw = cli_meta_str(p, fn_node, "help")
-            if raw.ok {
-                let out = raw.text.clone()
-                out.push("\n")
-                if m.cap_active { m.cap_out.push(out) } else {
-                    let _ = try { std.sys.Stdio.write_out(out)?; true } catch { std.sys.IoError { .. } => false }
-                }
-            }
-            return 0u8
-        }
-        ai = ai + 1u64
+    let specs = cli_build_specs(p, fn_node, fid)
+    let vr = cli_validate_tokens(specs.clone(), args.clone(), rs.depth)
+    if !vr.ok {
+        cli_render_cmd_err(mut m, p, fn_node, fid, prog.clone(), cmd.cmd.clone(), vr.text)
+        return 2u8
     }
     let bound: Vec<u8> = Vec.new()
     let vals: Vec<u32> = Vec.new()
     let vi: u32 = 0u32
     while vi < flen { bound.push(0u8); vals.push(0u32); vi = vi + 1u32 }
-    let pos_next: u32 = 0u32
     let rest_items: Vec<u32> = Vec.new()
-    let ai2 = best_words
-    let no_more_opts = false
-    while ai2 < argc {
-        let tok = args[ai2].clone()
-        if !no_more_opts && tok == "--" {
-            no_more_opts = true
-            ai2 = ai2 + 1u64
-            continue
-        }
-        let mut_opt = false
-        if !no_more_opts && tok.len() > 1u64 && std.text.byte(tok, 0u64) == 45u8 {
-            let sp = x12a_fields_parts(tok, "", false)
-            let w0 = ""
-            if sp.len() > 0u64 { w0 = sp[0].clone() }
-            let si: u32 = 0u32
-            while si < flen {
-                let spec = specs[si.to_u64()]
-                if spec.has_form && spec.opt_name == w0 {
-                    mut_opt = true
-                    if spec.takes_value {
-                        if sp.len() > 1u64 {
-                            let vh = m.store.new_str(sp[1].clone())
-                            vals[si.to_u64()] = vh
-                            bound[si.to_u64()] = 1u8
-                            if si + 1u32 == flen && variadic_flag { rest_items.push(vh) }
-                        } else {
-                            if ai2 + 1u64 >= argc {
-                                let line = "missing value for option "
-                                line.push(w0.clone())
-                                cli_drop(mut m, vals, rest_items)
-                                m.x12a_cli_err_cmd(p, fn_node, line)
-                                return 2u8
-                            }
-                            ai2 = ai2 + 1u64
-                            let vh = m.store.new_str(args[ai2].clone())
-                            vals[si.to_u64()] = vh
-                            bound[si.to_u64()] = 1u8
-                            if si + 1u32 == flen && variadic_flag { rest_items.push(vh) }
-                        }
-                    } else {
-                        let vh = m.store.new_bool(true)
-                        vals[si.to_u64()] = vh
-                        bound[si.to_u64()] = 1u8
-                    }
-                    break
+    let argc = args.len()
+    let opt_done = false
+    let next_pos: u64 = 0u64
+    let i = rs.depth
+    while i < argc {
+        let tok = args[i].clone()
+        if !opt_done && tok == "--" { opt_done = true; i = i + 1u64; continue }
+        let ct = cli_split_tok(tok.clone())
+        if !opt_done && ct.is_opt {
+            let si = cli_find_option(specs.clone(), ct.name.clone())
+            let sp = specs[si.to_u64()]
+            let vtext = ""
+            if sp.takes_value {
+                if ct.has_eq { vtext = ct.value.clone() } else {
+                    i = i + 1u64
+                    vtext = args[i].clone()
                 }
-                si = si + 1u32
             }
-            if !mut_opt {
-                let line = "unknown option "
-                line.push(tok.clone())
-                cli_drop(mut m, vals, rest_items)
-                m.x12a_cli_err_cmd(p, fn_node, line)
-                return 2u8
+            let vh: u32 = 0u32
+            if sp.takes_value {
+                if ty_kind_is(p, sp.ty, TY_INT) {
+                    let pr = xa_parse_i64(vtext.clone())
+                    vh = m.store.new_int(pr.value)
+                } else if ty_kind_is(p, sp.ty, TY_PATH) {
+                    vh = m.store.new_path(vtext.clone())
+                } else if ty_kind_is(p, sp.ty, TY_BOOL) {
+                    vh = m.store.new_bool(vtext == "true")
+                } else {
+                    vh = m.store.new_str(vtext.clone())
+                }
+            } else {
+                vh = m.store.new_bool(true)
             }
-            ai2 = ai2 + 1u64
+            vals[si.to_u64()] = vh
+            bound[si.to_u64()] = 1u8
+            i = i + 1u64
             continue
         }
-        // positional
-        let target: u32 = NONE_U32
-        let mut_scan: u32 = pos_next
-        while mut_scan < flen {
-            let spc = specs[mut_scan.to_u64()]
-            if !spc.has_form || spc.variadic { target = mut_scan; break }
-            mut_scan = mut_scan + 1u32
+        let nexti = cli_next_positional(specs.clone(), next_pos)
+        if nexti != NONE_U32 {
+            let sp = specs[nexti.to_u64()]
+            let vh: u32 = if ty_kind_is(p, sp.ty, TY_INT) {
+                let pr = xa_parse_i64(tok.clone())
+                m.store.new_int(pr.value)
+            } else if ty_kind_is(p, sp.ty, TY_PATH) {
+                m.store.new_path(tok.clone())
+            } else {
+                m.store.new_str(tok.clone())
+            }
+            vals[nexti.to_u64()] = vh
+            bound[nexti.to_u64()] = 1u8
+            next_pos = nexti.to_u64() + 1u64
+            i = i + 1u64
+            continue
         }
-        if target == NONE_U32 {
-            let line = "unexpected positional argument at argv["
-            line.push_u64(ai2 - best_words)
-            line.push("]: ")
-            line.push(tok.clone())
-            cli_drop(mut m, vals, rest_items)
-            m.x12a_cli_err_cmd(p, fn_node, line)
-            return 2u8
-        }
-        let spc = specs[target.to_u64()]
+        let resti = cli_rest_index(specs.clone())
         let vh = m.store.new_str(tok.clone())
-        if spc.variadic {
-            rest_items.push(vh)
-        } else {
-            vals[target.to_u64()] = vh
-            bound[target.to_u64()] = 1u8
-            pos_next = target + 1u32
-        }
-        ai2 = ai2 + 1u64
+        rest_items.push(vh)
+        i = i + 1u64
     }
-    // Defaults and missing required arguments.
     let di: u32 = 0u32
     while di < flen {
         let spec = specs[di.to_u64()]
         if spec.variadic {
-            let lty = p.fn_param_type[(fbase + di).to_u64()]
-            let items: Vec<u32> = Vec.new()
-            let ri: u64 = 0u64
-            while ri < rest_items.len() { items.push(rest_items[ri]); ri = ri + 1u64 }
-            let lh = m.store.new_list(items)
+            let lh = m.store.new_list(rest_items.clone())
             vals[di.to_u64()] = lh
             bound[di.to_u64()] = 1u8
+            let ri: u64 = 0u64
+            while ri < rest_items.len() {
+                let _ = m.store.destroy(rest_items[ri])
+                ri = ri + 1u64
+            }
+            rest_items.truncate(0u64)
         } else if bound[di.to_u64()] == 0u8 {
             if spec.has_default {
                 if spec.default_fn != NONE_U32 {
@@ -6677,12 +7391,6 @@ fn Machine.x12a_cli_dispatch(mut m: Machine, p: Program, args: Vec<str>) -> u8 n
                     vals[di.to_u64()] = dh
                     bound[di.to_u64()] = 1u8
                 }
-            } else {
-                let line = "missing required argument "
-                line.push(spec.name.clone())
-                cli_drop(mut m, vals, rest_items)
-                m.x12a_cli_err_cmd(p, fn_node, line)
-                return 2u8
             }
         }
         di = di + 1u32
@@ -6728,8 +7436,8 @@ fn Machine.x12a_cli_dispatch(mut m: Machine, p: Program, args: Vec<str>) -> u8 n
 fn strip_xsh_ext(name: str) -> str {
     let n = name.len()
     if n > 4u64 && name[n - 4u64..n] == ".xsh" {
-        let v: view str = name[0u64..n - 4u64]
-        return v.to_owned()
+        let w: view str = name[0u64..n - 4u64]
+        return w.to_owned()
     }
     name.clone()
 }
@@ -6746,161 +7454,4 @@ fn Machine.unwind_message_of(m: Machine, h: u32) -> str {
         return "error".clone()
     }
     "error".clone()
-}
-
-fn Machine.x12a_cli_usage_top_msg(mut m: Machine, p: Program, prog: str, line: str, commands: Vec<CliCommand>) needs { std.sys.Stdio } {
-    let _ = p
-    let top_help = ""
-    let ci: u64 = 0u64
-    while ci < commands.len() {
-        if commands[ci].cmd.len() == 0u64 && commands[ci].top_help.len() > 0u64 { top_help = commands[ci].top_help.clone() }
-        ci = ci + 1u64
-    }
-    let out = line.clone()
-    out.push("\n")
-    if top_help.len() > 0u64 {
-        out.push("\n")
-        out.push(top_help.clone())
-        out.push("\n")
-    }
-    out.push("\nusage: ")
-    out.push(prog.clone())
-    out.push(" COMMAND [ARGS]...\n\ncommands:\n")
-    let i: u64 = 0u64
-    while i < commands.len() {
-        let c = commands[i]
-        i = i + 1u64
-        if c.cmd.len() == 0u64 { continue }
-        out.push("  ")
-        out.push(c.cmd.clone())
-        out.push("\n")
-    }
-    out.push("\nRun `")
-    out.push(prog.clone())
-    out.push(" COMMAND --help` for the arguments of a command.\n")
-    if m.cap_active { m.cap_err.push(out) } else {
-        let _ = try { std.sys.Stdio.write_err_bytes(out)?; true } catch { std.sys.IoError { .. } => false }
-    }
-}
-
-fn Machine.x12a_cli_top_help(mut m: Machine, p: Program, prog: str, commands: Vec<CliCommand>) needs { std.sys.Stdio } {
-    let _ = p
-    let out = "usage: "
-    out.push(prog.clone())
-    out.push(" COMMAND [ARGS]...\n\ncommands:\n")
-    let i: u64 = 0u64
-    while i < commands.len() {
-        let c = commands[i]
-        i = i + 1u64
-        if c.cmd.len() == 0u64 { continue }
-        out.push("  ")
-        out.push(c.cmd.clone())
-        out.push("\n")
-    }
-    out.push("\nRun `")
-    out.push(prog.clone())
-    out.push(" COMMAND --help` for the arguments of a command.\n")
-    if m.cap_active { m.cap_out.push(out) } else {
-        let _ = try { std.sys.Stdio.write_out(out)?; true } catch { std.sys.IoError { .. } => false }
-    }
-}
-
-fn cli_type_label(p: Program, ty: u32) -> str {
-    if ty_kind_is(p, ty, TY_STR) { return "Str" }
-    if ty_kind_is(p, ty, TY_INT) { return "Int" }
-    if ty_kind_is(p, ty, TY_BOOL) { return "Bool" }
-    if ty_kind_is(p, ty, TY_PATH) { return "Path" }
-    "Str"
-}
-
-fn Machine.x12a_cli_err_cmd(mut m: Machine, p: Program, fn_node: u32, line: str) needs { std.sys.Stdio } {
-    let meta_name = cli_meta_str(p, fn_node, "name")
-    let name = if meta_name.ok { meta_name.text } else { "command" }
-    let out = line.clone()
-    out.push("\n\nusage: ")
-    out.push(name.clone())
-    // find function id for this cli node
-    let fid: u32 = NONE_U32
-    let fi: u64 = 0u64
-    while fi < p.fn_name.len() {
-        if p.fn_module[fi] == 0u32 && (p.fn_flags[fi] & FN_CLI) != 0u8 && cli_fn_node_of(p, fi.to_u32()) == fn_node { fid = fi.to_u32() }
-        fi = fi + 1u64
-    }
-    let args_out = ""
-    let opt_out = ""
-    if fid != NONE_U32 {
-        let base = p.fn_param_start[fid.to_u64()]
-        let len = p.fn_param_len[fid.to_u64()]
-        let vari = p.fn_variadic[fid.to_u64()] != 0u8
-        let pi: u32 = 0u32
-        while pi < len {
-            let pname = p.text(p.fn_param_name[(base + pi).to_u64()]).to_owned()
-            let pty = p.fn_param_type[(base + pi).to_u64()]
-            let dflt = p.fn_param_default[(base + pi).to_u64()]
-            let form = cli_form_text(p, fn_node, pname.clone())
-            let is_rest = vari && pi + 1u32 == len
-            if form.ok {
-                let fw = x12a_fields_parts(form.text.clone(), "", false)
-                if fw.len() > 0u64 {
-                    opt_out.push("  ")
-                    let mut_ft = form.text.clone()
-                    let _ = mut_ft
-                    let f0 = fw[0].clone()
-                    opt_out.push(f0.clone())
-                    if fw.len() > 1u64 {
-                        let pi2: u64 = 1u64
-                        while pi2 < fw.len() {
-                            opt_out.push(" ")
-                            opt_out.push(fw[pi2].clone())
-                            pi2 = pi2 + 1u64
-                        }
-                    }
-                    opt_out.push("\n")
-                }
-            } else if ty_kind_is(p, pty, TY_BOOL) && dflt != NONE {
-                opt_out.push("  --")
-                opt_out.push(cli_kebab(pname.clone()))
-                opt_out.push("\n")
-            } else {
-                let upper = ""
-                let pn = pname.clone()
-                let pkn: u64 = 0u64
-                while pkn < pn.len() {
-                    let b = std.text.byte(pn, pkn)
-                    if b >= 97u8 && b <= 122u8 { std.text.push_byte(mut upper, b - 32u8) } else if b == 95u8 {
-                        std.text.push_byte(mut upper, 45u8)
-                    } else { std.text.push_byte(mut upper, b) }
-                    pkn = pkn + 1u64
-                }
-                let label = ""
-                if dflt != NONE {
-                    label.push("[")
-                    label.push(upper.clone())
-                    label.push("]")
-                } else {
-                    label.push(upper.clone())
-                }
-                out.push(" ")
-                out.push(label.clone())
-                if is_rest { out.push("...") }
-                args_out.push("  ")
-                args_out.push(label.clone())
-                args_out.push("  ")
-                args_out.push(cli_type_label(p, pty))
-                args_out.push("\n")
-            }
-            pi = pi + 1u32
-        }
-    }
-    out.push(" [OPTIONS]\n")
-    if args_out.len() > 0u64 {
-        out.push("\narguments:\n")
-        out.push(args_out.clone())
-    }
-    out.push("\noptions:\n")
-    if opt_out.len() > 0u64 { out.push(opt_out.clone()) }
-    out.push("  -h, --help  show this help\n")
-    if m.cap_active { m.cap_err.push(out) } else {
-        let _ = try { std.sys.Stdio.write_err_bytes(out)?; true } catch { std.sys.IoError { .. } => false }
-    }
 }
