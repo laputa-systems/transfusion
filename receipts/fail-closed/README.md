@@ -11,29 +11,37 @@ scratch under `.work/tmp`.
 
 | Input | Value |
 | --- | --- |
-| Base | `main` `7bc82781c52e7e30c84149888151ca9c09d5f66a` (fast-forward from `93e50957`; doc-only change) |
-| Compiler | Blood v0.0.22 dev-store identity `6b2ddd248b46432b8963289ab38ba552fe9b0e332ca375b7b29b043523e1a7b5` (`HIT`) |
-| Candidate `xsh` | 1,249,840 B, SHA-256 `3ddb383a18daf80cf1cfe42fd3f6c1268df3707f85d989ad9a87fec6b517be80` |
-| Candidate `xsht` | 1,514,529 B, SHA-256 `bd2aa4e7bf61020f92dad17683cfff538348bffb47853e8fca398959935d52db` |
+| Base | `main` `c82bcb01` (merged into the lane at `90642376`; includes PR #47/#48/#49/#50 incl. strict failure judge) |
+| Compiler | Blood v0.0.22 dev-store identity `5e9418e7aad93f581ccfa2e62e9f1ac3c62b936e1dc39af84679fa0d7eeedb1c` (`HIT`) |
+| Candidate `xsh` | 1,482,224 B, SHA-256 `cdf06523fc376bad38d78adbb4b147518a4b0e955549c482716646a6c2037665` |
+| Candidate `xsht` | 1,730,321 B, SHA-256 `0c4e37689f115dc95579e4b5d281a0c6a49cb29b94d3b493483a4d9e8cadc6eb` |
 | Audit input | `receipts/frontier/audit-610` on `origin/lane/frontier-audit` (PR #46) |
 
 ## Changes
 
 - `apps/bxsh/src/lower.blood`: explicit `Lower.fail`/`lower_program` failure
-  path (`failed`, `fail_kind`, `fail_span`, `lower.unsupported` diagnostic with
-  node kind and span); every silent `unit_const`/pass-through fallback audited;
-  cheap correct lowering implemented; rest fail closed.
-- `apps/bxsh/src/ir.blood`: `OP_IS_TYPE` (107), verifier checks `test.expect`
-  4 operands and type-test kind; `op_name` updated.
-- `apps/bxsh/src/evaluator.blood`: `OP_IS_TYPE`; `OP_TEST_EXPECT` checks status,
-  stdout and stderr fragments; lowering failures in nested `test.run_script`,
-  `test.expect` and `run_file_args` exit 4.
+  path (`failed`, `lower.unsupported` diagnostic with node kind and span); every
+  silent `unit_const`/pass-through fallback audited; cheap correct lowering
+  implemented; rest fail closed. After merging `origin/main`, main's new
+  lowering (casts, `is`, module/method calls, `cd`/`without` scopes, record
+  spread/comprehension, `defer`, host args, all run forms) is preserved with
+  fail-closed guards on its remaining fallbacks.
+- `apps/bxsh/src/ir.blood`: `OP_TEST_EXPECT` verifier accepts 2–5 operands
+  (main's `OP_IS_TYPE`/`OP_CAST`/`OP_CALL_MODULE`/`OP_CALL_METHOD`/scope/map
+  merge check retained).
+- `apps/bxsh/src/evaluator.blood`: `OP_TEST_EXPECT` checks status, stdout and
+  stderr fragments and passes `args`; `OP_CAST` traps on unsupported target
+  types, `OP_MAP_MERGE` traps on non-Record operands, unknown module/method
+  calls fail with `EVAL_UNSUPPORTED` instead of returning unit, and
+  `test.error_kind` compares the real error kind (unwrapping `Result`, using
+  the host error's kind field or family/variant name); lowering failures in
+  nested `test.run_script`, `test.expect` and `run_file_args` exit 4.
 - `apps/bxsh/src/main.blood`: lowering failure reports diagnostics and exits 4
   (check/load rejection remains 2, runtime trap 3, invalid IR 4).
-- `apps/bxsh/tests/fail_closed_tests.blood`: 7 new tests (`fail_closed_*`) with
+- `apps/bxsh/tests/fail_closed_tests.blood`: 7 `fail_closed_*` tests with
   IR-level execution, assertion, type-test, `test.expect`, unsupported-node and
   malformed-IR controls.
-- `receipts/fail-closed/controls.sh`: 26 shell-level negative/positive controls
+- `receipts/fail-closed/controls.sh`: 25 shell-level negative/positive controls
   against the built `xsh`/`xsht`.
 
 ## Fails-closed inventory
@@ -46,55 +54,59 @@ construct NK_...` on stderr with exit status 4 and no `ok`/pass output.
 | Construct | Disposition |
 | --- | --- |
 | Unknown AST kind in expression/statement/pattern/call/assignment | fail closed (`NK_UNKNOWN`/kind name) |
-| `NK_FLOAT`, `NK_PLACEHOLDER`, `NK_CAST`, `NK_PIPE` | fail closed (no Float IR; placeholders/casts/pipes not implemented) |
-| `NK_TRY`, `NK_SPAWN`, `NK_WAIT` | fail closed |
-| `NK_DEFER`/`errdefer`, `NK_WITH`/`tempdir`, `NK_WAIT_UNTIL` | fail closed |
-| `NK_SCOPE` except `without` block | `env`/`cd`/`atomically`/`ctx` fail closed; `without` block lowers |
-| `NK_WHILE` | implemented: `while cond`, `loop`, `while let` with `break`/`continue` |
-| `NK_IS` | implemented for builtin type tests (`Int/Str/Bool/Unit/Path/Bytes/Regex/List/Map/Result/Option`) and binding-free patterns; named-type/complex type tests fail closed |
-| Pattern binding/test | variants/results/options/list rest/record field extraction implemented; alternation (`PK_ALT`), `is` patterns, rest bindings, unresolved fields, pattern types fail closed |
+| `NK_FLOAT`, `NK_PLACEHOLDER`, `NK_PIPE` | fail closed (no Float IR; placeholders/pipes not implemented) |
+| `NK_CAST` | lowers to `OP_CAST` (Path/Str/Bytes/Int conversions); unsupported target types/values trap at runtime |
+| `NK_IS` | lowers via `OP_IS_TYPE` using resolved type ids; unresolved type targets and binding patterns fail closed |
+| `NK_TRY`, `NK_SPAWN`, `NK_WAIT`, `NK_WAIT_UNTIL` | fail closed |
+| `NK_DEFER`/`errdefer`, `NK_WITH`/`tempdir` | plain `defer` runs on exit (main); `errdefer`, `with`, `tempdir` fail closed |
+| `NK_SCOPE` | `cd` (flag 1) and `without` (flag 3) lower; `env`/`atomically`/`ctx` fail closed |
+| `NK_WHILE` | implemented: `while cond`, `loop`, `while let` with `break`/`continue`; unknown forms fail closed |
+| Pattern binding/test | variants/results/options/list rest/record field extraction/`PK_IS` implemented; alternation (`PK_ALT`), rest bindings, unresolved fields, pattern types fail closed |
 | `let` pattern mismatch | emits `OP_FAIL` instead of silently ignoring the failed pattern |
 | Variant/record constructors | fields come from real children; missing/duplicate/unresolved fields fail closed; unit-error single-field variant placeholder retained |
-| Unknown/resolved-less call tag, unknown standard call selector (incl. `test.error_kind`, `test.linux_fake`, `test.unix_fake`, `test.fail`, `test.timeout`) | fail closed (previously `unit_const`) |
-| `test.run_script` / `test.run_xsh` | option-free `(ctx, source)` lowers to `OP_TEST_RUN` (real nested execution); any named or extra positional option (`args`/`env`/`stdin`/`name`/`xsh_args`) fails closed |
-| `test.expect` | status, stdout and stderr fragments implemented; args/env/stdin/name and extra positional options fail closed; missing source/status fail |
-| `Path(text)` call | implemented as `OP_MAKE_PATH`; other unresolved callees/arity fail closed |
-| Record literal spread/computed keys/record comprehensions | fail closed |
-| `run.*` | only `run.capture --text` lowers; other run forms fail closed |
+| Module calls | `time`/`bytes`/`text`/`fs`/`io`/`error`/`regex`/`test`/`env`/`process` lower to `OP_CALL_MODULE`; unknown members fail at runtime with `EVAL_UNSUPPORTED` (no unit result) |
+| Standard calls without a runtime module (selector 0) and unresolved call targets | fail closed (previously `unit_const`) |
+| `test.error_kind`, `test.ok`, `test.eq`, `test.ne`, `test.fail`, `test.skip` | real runtime semantics in `call_module_core`; `test.linux_fake`/`test.unix_fake`/`test.timeout` fail at runtime with `EVAL_UNSUPPORTED` |
+| `test.run_script` / `test.run_xsh` | lowers to `OP_TEST_RUN` with `(source, args)`; any other named or extra positional option fails closed |
+| `test.expect` | status, stdout, stderr fragments and `args` implemented; `env`/`stdin`/`name` and extra positional options fail closed; missing source/status fail |
+| Test temp helpers | `temp_path`/`temp_dir`/`temp_file` with `name`/`contents`; other options fail closed |
+| Record literals | fields, computed keys (`OP_MAP_SET`), spread (`OP_MAP_MERGE`) and record comprehensions lower; unknown element/field shapes fail closed |
+| `run.*` | `run.capture --text/--bytes`, `run.text`, `run.bytes`, `run.status` lower to `OP_RUN_CAPTURE`; unknown run forms fail closed |
 | Assignments | local ident only; field/index targets fail closed; compound only List+ / Int / Str+ |
-| `break`/`continue` outside lowered loop, `yield` outside collect, malformed `for`/`guard`/`collect`/comprehension/`when`/`match` | fail closed |
-| Method calls | `trim`, `read_text`, `write` (validated) implemented; unknown method selector fails closed |
+| `break`/`continue` outside lowered loop, `yield` outside collect, malformed `for`/`guard`/`collect`/`comprehension`/`when`/`match` | fail closed |
+| Method calls | main's native method surface (`call_method_core`) plus validated `trim`/`read_text`/`write`; unknown method selector fails with `EVAL_UNSUPPORTED` |
 | `assert` failure | always traps (`OP_ASSERT` mode 0), never a swallowable Result Err |
 | Statement-position Result expression | non-tail expression statements and test-body tails propagate Err through `OP_QUESTION` (trap), never silently discarded |
 | F-string unknown part kind | fail closed |
 | Missing required call argument/nullish expression node | fail closed |
 
-The `test.expect` semantic option check and the `assert`/statement-position
-Result changes answer the three lower/checker/evaluator findings in
-`receipts/frontier/audit-610` (PR #46): helper `assert false` inside a no-return-
-type proc now traps; `test.*` selector-0 APIs fail closed; `test.expect`
-stdout/stderr options are enforced (args/env/stdin/name fail closed).
+The `test.expect` semantic option check, the `assert`/statement-position Result
+changes and the `test.error_kind` implementation answer the three
+lower/checker/evaluator findings in `receipts/frontier/audit-610` (PR #46):
+helper `assert false` inside a no-return-type proc now traps; `test.*` APIs no
+longer lower to `unit_const`; `test.expect` stdout/stderr options are enforced
+(args are passed; env/stdin/name fail closed).
 
-## Gates (final binary)
+## Gates (merged binary)
 
 | Gate | Command | Result |
 | --- | --- | --- |
-| Build | `sh bootstrap/buildlib-tasks build.xsh run apps/build` with shared `<CACHE>` | `dev-store HIT 6b2ddd24…` |
+| Build | `sh bootstrap/buildlib-tasks build.xsh run apps/build` with shared `<CACHE>` | `dev-store HIT 5e9418e7…` |
 | Workspace check | `stage4 --db .work/chain/db-libs-check --json check` in `.work/chain/apps-ws` with `BLOOD_STD_STORE=.work/chain/dev-std-store` | `ok: true`, 0 diagnostics |
-| bxsh tests (uncached) | `stage4 --db … --json test bxsh` with `BLOOD_NO_VERDICT_CACHE=1` | 74 picked, 74 passed, 0 failed, 0 refused (67 prior + 7 new) |
-| S1 oracle | `python3 scripts/oracle.py verify … --reference-dir <MAIN>/.work/ref --candidate-dir .work/chain/out` | `pass: true`, match 7/7 (first run hit a transient oracle `candidate-setup-error` on `s1-test-declaration` with empty stdout/stderr; immediate rerun and direct `xsht` run pass) |
+| bxsh tests (uncached) | `stage4 --db … --json test bxsh` with `BLOOD_NO_VERDICT_CACHE=1` | 86 picked, 86 passed, 0 failed, 0 refused (merged suite incl. 7 `fail_closed_*` tests) |
+| S1 oracle | `python3 scripts/oracle.py verify … --reference-dir <MAIN>/.work/ref --candidate-dir .work/chain/out` | `pass: true`, match 7/7 |
 | x12a oracle | `python3 scripts/oracle.py verify --selection apps/bxsh/parity/x12a-selection.tsv …` | `pass: true`, match 2/2 |
-| x10cli argv oracle | `python3 scripts/oracle.py verify --selection apps/bxsh/parity/x10cli-argv-selection.tsv …` | `pass: true`, match 12/12 |
-| Fail-closed controls | `sh receipts/fail-closed/controls.sh` | 26 passed, 0 failed (also 26/26 under `dash` before the last two controls were added) |
+| x10cli argv oracle | `python3 scripts/oracle.py verify --selection apps/bxsh/parity/x10cli-argv-selection.tsv …` | `pass: true`, match 12/12 (two earlier attempts hit transient oracle `ProcessLookupError`/`invalid-reference` setup errors; third clean) |
+| Fail-closed controls | `sh receipts/fail-closed/controls.sh` | 25 passed, 0 failed |
 | Shellcheck | `shellcheck --shell=sh --enable=check-extra-masked-returns receipts/fail-closed/controls.sh` | rc 0 |
 
 ## Negative controls
 
-`sh receipts/fail-closed/controls.sh` passes 26/26:
+`sh receipts/fail-closed/controls.sh` passes 25/25:
 
-- `unsupported-{defer,float,pipe,cast,with,placeholder,spawn,try,wait}`: `xsh`
-  exits 4, stdout empty, stderr `err[lower.unsupported]: unsupported construct
-  NK_*`.
+- `unsupported-{defer,float,pipe,with,placeholder,spawn,try,wait}`: `xsh` exits 4,
+  stdout empty, stderr `err[lower.unsupported]: unsupported construct NK_*`
+  (`defer` control uses `errdefer`, the unimplemented defer variant).
 - `top-level-assert-false` exits 3 with `assertion failed`;
   `top-level-assert-true` exits 0.
 - `xsht test --exact-id` fails (exit 1, `FAILED`, stderr `assertion failed`) for
@@ -105,21 +117,22 @@ stdout/stderr options are enforced (args/env/stdin/name fail closed).
 - `expect-status-mismatch`, `expect-stdout-mismatch` and `expect-bare-mismatch`
   fail; `expect-match` passes; `expect-nested-unsupported` fails with
   `lower.unsupported`.
-- `xsht-unsupported-module` (test body `defer`) exits 2 with the
+- `xsht-unsupported-module` (test body `with`) exits 2 with the
   `lower.unsupported` diagnostic and no `ok`.
 - `run-xsh-option-free` runs `test.run_xsh(ctx, source)` for real and passes;
-  `run-xsh-optioned` (`args: []`) fails module preparation with
+  `run-xsh-optioned` (`env: {}`) fails module preparation with
   `lower.unsupported` instead of dropping the option.
 
 `apps/bxsh/tests/fail_closed_tests.blood` adds 7 tests covering the same
 controls at the checker/lowering/IR level plus an unknown node (`ast_kind=200`)
 diagnostic, check-vs-lowering diagnostic distinction, IR verifier rejection of
-bad opcode (`verify.invalid-ir`), `while`/loop validity, `is` type tests, and
-`test.expect` status/stdout matching.
+bad opcode (`verify.invalid-ir`), `while`/loop validity, `is` type tests,
+`test.expect` status/stdout matching, and runtime `EVAL_UNSUPPORTED` for
+`test.linux_fake`.
 
 ## Frontier (baseline protected 610)
 
-Command (final binary; `problems: []`; candidate pair above):
+Command (merged binary above; `problems: []`):
 
 ```sh
 python3 scripts/frontier.py run \
@@ -128,102 +141,107 @@ python3 scripts/frontier.py run \
   --reference-dir apps/bxsh/compat/reference/native \
   --baseline apps/bxsh/compat/frontier/baseline.json \
   --jobs 2 --timeout 10 --memory-mb 512 \
-  --out-dir .work/frontier/failclosed-final
+  --out-dir .work/frontier/failclosed-merged
 ```
 
-Full sweep (1,235 files / 17,829 tests, 540.8 s), complete scope:
+Full sweep (1,235 files / 17,829 tests, 1313.9 s), complete scope, merged
+`origin/main` `c82bcb01` (includes PR #47/#48/#49 and the strict failure judge
+from PR #50):
 
-| metric | before (`main` baseline) | after (this lane) |
+| metric | before (`main` baseline) | after (this lane, merged) |
 |---|---:|---:|
-| matched | 610 | **137** (131 protected preserved + 6 new) |
-| protected matched | 610 / 610 | **131 / 610** |
-| protected regressed | 0 | **479** (448 baseline `passed`, 31 baseline `failed`) |
-| refused | 11,394 | 17,029 |
-| differ | 5,825 | 663 |
+| matched | 610 | **311** (223 protected preserved + 88 new) |
+| matched by outcome | 579 passed + 31 failed | **311 passed, 0 failed** |
+| protected matched | 610 / 610 | **223 / 610** |
+| protected regressed | 0 | **387** (356 baseline `passed`, 31 baseline `failed`) |
+| refused | 11,394 | 15,876 |
+| differ | 5,825 | 1,642 |
 | problems | none | none |
 
-`run.json` exit status is 1 only because 479 protected baseline ids are
-regressed by design: they passed via silent lowering fallbacks. Per-id evidence
-for every one of the 479 is in [`remanded-ids.tsv`](remanded-ids.tsv)
-(`test_id`, `baseline_outcome`, `candidate_outcome`, `candidate_first_cause`,
-`change_class`, `audit_category`, `detail`); the aggregate is in
-[`frontier-summary.json`](frontier-summary.json). None were hacked back to
-`unit_const`.
+The strict failure judge now refuses failure-class-only matches, so the 31
+baseline `failed` ids can no longer match; they also refuse with
+`lower.unsupported`/runtime unsupported on this candidate. `run.json` exits 1
+only because 387 protected baseline ids are regressed by design: the baseline
+was ratcheted at `93e50957`/`daf342f6` (runs 13–14, before PR #47/#48/#49/#50),
+and those ids passed via silent lowering fallbacks (or failure-class-only
+matches). Per-id evidence for every one of the 387 is in
+[`remanded-ids.tsv`](remanded-ids.tsv) (`test_id`, `baseline_outcome`,
+`candidate_outcome`, `candidate_first_cause`, `change_class`, `audit_category`,
+`detail`); the aggregate is in [`frontier-summary.json`](frontier-summary.json).
+None were hacked back to `unit_const`. The 88 new matches are listed in
+`frontier-summary.json` (`matched_new_ids`); they include main's new cast/is/
+run/module-call/loop/record-spread lowering surfaced by the fail-closed fixes.
 
-The 6 new matches (not in the baseline) are:
-
-- `tests/xsh/operand-order-scalars.xsh::test_operand_order_path_from_evaluates_its_value_once`
-- `tests/xsh/statement-route-oracles.xsh::test_stmt_loop`
-- `tests/xsh/statement-value-contracts.xsh::empty_proc_success`
-- `tests/xsh/statement-value-contracts.xsh::explicit_nested_error`
-- `tests/xsh/typed-scalar-route-oracles.xsh::test_expr_unit`
-- `tests/xsh/typed-scalar-route-oracles.xsh::test_prepared_constant_value_remains_42`
-
-### Audit-610 vacuous-pass list (114): all now regress
+### Audit-610 vacuous-pass list (114)
 
 Mapping of `receipts/frontier/audit-610` confirmed-vacuous ids onto this run:
 
-| audit mechanism | ids | now matching | now failing honestly |
-|---|---:|---:|---|
-| helper assertion Err swallowed by bare call | 90 | 0 | 89 `refused/lower.unsupported`, 1 `failed/assertion` |
-| sole assertions are `test.*` APIs (`CK_CALL_STD` selector 0) | 16 | 0 | 16 `refused/lower.unsupported` |
-| platform-guarded assertions (`if mounted`; `/proc/self/mountinfo` absent) | 2 | 0 | 2 `refused/lower.unsupported` |
-| no assertion reachable in body/helpers | 6 | 0 | 6 `refused/lower.unsupported` |
-| **total** | **114** | **0** | **113 refused + 1 failed** |
+| audit mechanism | ids | now regress honestly | still match | why the matches are now effective |
+|---|---:|---:|---:|---|
+| helper assertion Err swallowed by bare call | 90 | 66 (35 refused, 31 failed assertions) | 24 | helper `assert` now traps and statement-position Result propagates; mutation (`assert false` at start of `expect_accepted` in checker-commands.xsh) makes the test FAIL (see `mutation-controls.txt`); they pass because candidate checker/services accept those sources |
+| sole assertions are `test.*` APIs (`CK_CALL_STD` selector 0) | 16 | 15 refused | 1 | `test.error_kind` now compares the real error kind; mutating the expected kind in regex_backtracking.xsh makes the test FAIL (`test.error_kind failed`, `mutation-controls.txt`) |
+| platform-guarded assertions (`if mounted`; `/proc/self/mountinfo` absent) | 2 | 2 refused (`??` on dynamic `Error` field fails closed) | 0 | — |
+| no assertion reachable in body/helpers | 6 | 4 refused | 2 | structurally no-assertion (`bytes_views.xsh`); audit removes at strict re-anchor |
+| **total** | **114** | **87** | **27** | 25 verified effective by mutation, 2 structural no-assertion |
 
-None of the 114 passes any more. The 90 helper ids fail because their test
-files also call other now-fail-closed constructs (mostly std-module selector 0,
-`test.run_script` options, or scopes); the direct helper-assertion trap itself
-is pinned by `helper-assert-fails` and `fail_closed_assertions_and_loop_negative_controls`.
+The 24 still-matching helper ids pass because the helper's assertion executes
+and passes (they are no longer vacuous: the assertion trap is pinned by
+`helper-assert-fails`, `fail_closed_assertions_and_loop_negative_controls` and
+the mutation control above). The 2 `bytes_views` ids are the audit's structural
+no-assertion tests with nothing to fail closed.
 
-Supplemental `test.expect` semantic-option suspects (131): 91 regress (30
-`outcome/passed-to-failed` on the new enforced stdout/stderr expectations, 61
-`refused/lower.unsupported` on unsupported options/constructs) and 40 still
-match with status and stdout/stderr now enforced (option-free or matching
-fragments); unsupported `args`/`env`/`stdin`/`name` options fail closed.
+Supplemental `test.expect` semantic-option suspects (131): 79 regress (45
+`outcome/passed-to-failed` on the now-enforced stdout/stderr expectations, 34
+`refused/lower.unsupported` on unsupported options/constructs) and 52 still
+match with status, stdout, stderr and `args` now enforced; `env`/`stdin`/`name`
+options fail closed.
 
-### Remanded protected ids by change class (479)
+### Remanded protected ids by change class (387)
 
 | class | ids |
 |---|---:|
-| `lower.unsupported`: std module call (selector 0, e.g. `fs.*`, `bytes.*`, `process.*`, `test.*`) | 207 |
-| `test.expect` status/stdout/stderr mismatch (nested script now fails closed or differs) | 50 |
-| `lower.unsupported`: unresolved call target | 41 |
-| `lower.unsupported`: `test.expect` option (`args`/`env`/`stdin`/`name`) | 41 |
-| `lower.unsupported`: record spread/computed keys | 37 |
-| `lower.unsupported`: `test.run_script` option | 33 |
-| `lower.unsupported`: pipe stage | 17 |
-| `failed/assertion` after lower/check change | 11 |
+| `lower.unsupported`: `test.expect` option (`env`/`stdin`/`name` or extra positional) | 108 |
+| `lower.unsupported`: pipe stage (`\|>`) | 50 |
+| `failed`: `test.expect` status/stdout/stderr mismatch (nested behavior differs) | 45 |
+| `failed`: assertion after lower/check change (helper assertions now surface real candidate drift, e.g. `xsht fmt/lint/runtime-stats` unknown commands, `xsht check` temp-file naming, checker acceptance) | 42 |
+| `lower.unsupported`: `test.run_script` option | 38 |
+| `lower.unsupported`: std module call without a runtime module (selector 0) | 32 |
+| `lower.unsupported`: `??` on dynamic/`Error` operand (e.g. `failure.errno ?? 0`) | 19 |
+| `lower.unsupported`: top-level `let` binding read | 13 |
 | `lower.unsupported`: `Float` | 8 |
-| `lower.unsupported`: `run.*` form | 7 |
-| `lower.unsupported`: `env`/`cd`/`atomically`/`ctx` scope | 7 |
 | `lower.unsupported`: `yield` outside collect | 6 |
-| `lower.unsupported`: `defer` | 4 |
-| `lower.unsupported`: assignment target (`field`/`index`) | 3 |
-| `lower.unsupported`: pattern (`PK_ALT`/`PK_IS`/rest) | 3 |
-| `lower.unsupported`: cast | 2 |
-| `lower.unsupported`: top-level `let` read | 1 |
-| `lower.unsupported`: `try`/`spawn`/`wait` | 1 |
+| `lower.unsupported`: unresolved call target | 6 |
+| `lower.unsupported`: `try`/`spawn`/`wait` | 6 |
+| `lower.unsupported`: assignment target (`field`/`index`) | 4 |
+| `lower.unsupported`: pattern (`PK_ALT`/rest/unresolved) | 3 |
+| `lower.unsupported`: unknown run form | 2 |
+| `lower.unsupported`: `env`/`atomically`/`ctx` scope | 2 |
+| runtime `EVAL_UNSUPPORTED`: `test.timeout` | 1 |
+| `lower.unsupported`: `errdefer` | 1 |
+| runtime `EVAL_UNSUPPORTED`: `test.unix_fake` | 1 |
 
-The 31 baseline `failed` protected ids (failure-class-only matches per audit)
-are also remanded; they now refuse with `lower.unsupported` (22 std module
-calls, 4 unresolved calls, 3 run forms, 2 casts) instead of matching by
-failure class.
+By baseline outcome: 356 baseline `passed` + 31 baseline `failed`. By audit
+category: 79 `expect-options`, 66 helper-swallowed, 15 test-api, 4 no-assert,
+2 platform-guard, 221 unclassified by the audit.
 
-First-cause distribution moved as expected: `refused/lower.unsupported` went
-from 0 to 5,761 rows (of which 479 are the remanded protected ids) and
-`outcome/passed-to-failed` from 5,688 to 663 rows; `refused/check.type-mismatch`
-(5,246) and `refused/check.display-conversion` (2,041) are unchanged because
-the checker is unchanged.
+First-cause distribution (17,829 tests): `refused/lower.unsupported` 5,091
+(from 0), `refused/check.type-mismatch` 6,059, `refused/check.display-conversion`
+1,674, `outcome/passed-to-failed` 1,637, `refused/check.unknown-module-api`
+1,224, `refused/check.unknown-method` 931, `refused/check.unknown-variant` 471,
+`match` 311, `refused/check.unknown-field` 199,
+`refused/check.unresolved-call` 89, `error/memory-limit` 3.
 
 ## Gaps / deferred
 
-- Real semantics for `defer`/`errdefer`, `with`/`tempdir`, `try`/`retry`,
-  `spawn`/`wait`, `while`/`loop` beyond the implemented subset, `Float`,
-  `as` conversions, pipe stages (`|>`), named-type `is` tests, record/enum
-  comprehensions, record spread and `run.{text,bytes,status,capture --bytes}`,
-  `test.error_kind`/`test.fail`/`test.linux_fake`/`test.unix_fake`/`test.timeout`
-  and `test.expect` args/env/stdin options remain unsupported and fail closed.
-- Generic/standard std call selector 0 APIs are fail closed rather than
-  implemented.
+- Remaining unsupported constructs that fail closed: `errdefer`, `with` /
+  `tempdir`, `try`/`retry`, `spawn`/`wait`, `Float`, pipe stages (`|>`),
+  `env`/`atomically`/`ctx` scopes, dynamic/`Error`-operand `??` (until host
+  error fields like `errno`/`path` are modeled), top-level `let` reads,
+  unresolved `is` type targets, alternation and rest-binding patterns,
+  `test.expect` `env`/`stdin`/`name` options, `test.run_script` options other
+  than `args`, and standard module calls with no runtime module.
+- Module/method calls whose member is not implemented in the runtime now fail
+  at runtime with `EVAL_UNSUPPORTED` (exit 4) rather than returning unit.
+- `test.linux_fake`/`test.unix_fake`/`test.timeout` are not implemented and
+  fail at runtime with `EVAL_UNSUPPORTED`.
 - No Linux/musl/ELF qualification.
