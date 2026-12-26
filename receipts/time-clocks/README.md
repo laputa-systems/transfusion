@@ -5,8 +5,9 @@
 - Host/target: macOS arm64 (`aarch64-apple-darwin`) only. Linux, musl and ELF are
   unrun and unqualified.
 - Branch: `lane/time-clocks`, started from `origin/main` `f0ff3609`; merged
-  (fast-forward) `origin/main` `a8074258` (PR #54 `frontier-mismatch`, #55 D10
-  receipts) before the final gates and push.
+  `origin/main` `892df001` (#54 `frontier-mismatch`, #56/#58 parser/typing,
+  #57 `frontier-lower-b`, receipts) into merge commit `77314370` before the
+  final gates and push.
 - Task: replace the temp-file stat probe in `apps/bxsh/src/evaluator.blood`
   (`time.now`, `time.monotonic`, `time.boottime` all returned wall-clock ms via
   a `.xsh-clock-probe` / `.xsh-clock-probe-host` file created in the script
@@ -21,15 +22,15 @@
 | Input | Pin / digest |
 | --- | --- |
 | Base `origin/main` | `f0ff3609fc8b867b24331cc6cbd5ee80b9a19299` |
-| Merged `origin/main` before push | `a80742589555499fc385b98dad6992ddac97851a` |
+| Merged `origin/main` before push | `892df001772627832ae0c8f973bd30af4a4d5b60` (merge commit `77314370e423bd4926ee6c5f468a77a2a6218196`) |
 | Verified dev-store entry | identity `5e9418e7aad93f581ccfa2e62e9f1ac3c62b936e1dc39af84679fa0d7eeedb1c`, HIT |
 | `stage4` compiler | entry above, sha256 `c3ee21e946aedfb12469d5bb210bc942593ff98e915c6a04df65faba6e66e348` |
 | Sealed std-store manifest | sha256 `345972e6124c3c35dcfa9df5095890a7af920673349419a5362148a933efc83d` (copied to `<WT>/.work/chain/dev-std-store`) |
 | Host | Darwin 27.3.0 arm64, macOS 27.3 (26C62), Apple clang 21.0.0 |
 | Reference `xsh` | sha256 `8e73634a55cc904b7373f4cebe94939064c84646c6436ae6e8dfac010259352c` (`<REF>/xsh`) |
 | Reference `xsht` | sha256 `8e283d2be24ab41e2c4bc2ed97039bfe984a869a0e83be0e69e8179a3eaecce7` (`<REF>/xsht`) |
-| Candidate `xsh` (final) | sha256 `cc8344a3ac336b312b07523ac4ed440f2c9f65e2753f8d25951fab8ae0cd5c92` |
-| Candidate `xsht` (final) | sha256 `20fd96f30a0e578389c598fa3ae3956046c3da27d5edf59046f1d6d958c832f4` |
+| Candidate `xsh` (final) | sha256 `779701afaf7d3dd3c1576bac92f0e9513233ae697ab12b049b8e86226e9611e0` |
+| Candidate `xsht` (final) | sha256 `7bfb3a80d8c0612726c553b813c3549962a7e3509a6f7ddd9d3e2c502f59e90e` |
 
 ## Changes
 
@@ -115,7 +116,7 @@ Full outputs: [`probes.txt`](probes.txt).
 | negative type control | `let x: Int = time.monotonic()` → `check.type-mismatch`, expected Int, found `Result[Int, Error]`, exit 2 | identical diagnostic/exit 2 |
 | `reveal_type` via `xsht check` | `now: Int`; `monotonic`/`boottime`/`clock_resolution`: `Result[Int, Error]`; `sleep`: `Result[Unit, Error]`; `millis`/`seconds`: `Duration` | `reveal_type` is not implemented in candidate checker (`check.unresolved-call`), existing gap; runtime/checker signatures of the implemented members match the reference as shown by the negative and live probes |
 
-## Gates (all on merged base `a8074258` + lane changes)
+## Gates (all on merged base `892df001` via merge commit `77314370`)
 
 Commands run from `<WT>` with the shared cache env
 (`XDG_CACHE_HOME`/`TRANSFUSION_CACHE=<MAIN>/.work/cache`,
@@ -132,21 +133,23 @@ ENTRY=$(awk '$1 == "dev-store" && $2 == "HIT" { print $3 }' .work/chain/logs/dev
 ```
 
 - Build: `dev-store HIT 5e9418e7aad93f581ccfa2e62e9f1ac3c62b936e1dc39af84679fa0d7eeedb1c`,
-  `dev-apps-build: ok`, 81 s total (17/21 s per app; log
+  `dev-apps-build: ok`, 54 s total (13 s `bxsh`, 20 s `xsht`; log
   `.work/chain/logs/dev-apps-build.log`).
 - `stage4 --json check`: `ok: true`, 0 diagnostics
   ([`check.json`](check.json)).
-- `stage4 --json test bxsh` uncached: `ok: true`, 118 passed / 0 failed /
+- `stage4 --json test bxsh` uncached: `ok: true`, 147 passed / 0 failed /
   0 skipped / 0 refused (99 before this lane + 13 `frontier_mismatch_tests`
-  from merged #54 + 6 new `time_clocks_tests`; [`test-bxsh.json`](test-bxsh.json)).
+  (#54) + 7 `frontier_lower_b_tests` (#57) + 22 parser/typing/ident tests
+  (#56/#58) + 6 new `time_clocks_tests`; [`test-bxsh.json`](test-bxsh.json)).
 - S1 oracle: `pass: true`, 7 cases, `match` 7
   ([`verify-s1.json`](verify-s1.json)).
 - x12a: `pass: true`, 2 cases, `match` 2
   ([`verify-x12a.json`](verify-x12a.json)).
 - x10cli argv: `pass: true`, 12 cases, `match` 12
-  ([`verify-argv.json`](verify-argv.json)). (On the pre-merge tree one earlier
-  invocation hit a transient `invalid-reference` host/runner setup error on one
-  case; retry matched 12/12; on the merged tree the first run matched 12/12.)
+  ([`verify-argv.json`](verify-argv.json)). On the busy shared host, S1 and argv
+  each hit one transient `invalid-reference`/runner setup error on one case in
+  a first invocation and matched 7/7 and 12/12 cleanly on retry; x12a matched
+  2/2 on the first run.
 
 Protected strict-v1 baseline (340 ids in 100 files):
 
@@ -160,24 +163,16 @@ Protected strict-v1 baseline (340 ids in 100 files):
   --baseline apps/bxsh/compat/frontier/baseline.json --jobs 8 --timeout 10
   --memory-mb 512 --file <each of 100 files>`), run twice:
   - run 1: `count 340, matched 340, regressed [], problems []`; in-filter
-    1024 reference tests: 371 matched (`passed` 371), 0 refused, 653 differ,
-    elapsed 163.8 s ([`protected-summary-1.json`](protected-summary-1.json)).
-  - run 2: `count 340, matched 340, regressed [], problems []`; 371 matched,
-    0 refused, 653 differ, elapsed 201.2 s
+    1024 reference tests: 381 matched (`passed` 381), 0 refused, 643 differ,
+    elapsed 181.3 s ([`protected-summary-1.json`](protected-summary-1.json)).
+  - run 2: `count 340, matched 340, regressed [], problems []`; 381 matched,
+    0 refused, 643 differ, elapsed 123.9 s
     ([`protected-summary-2.json`](protected-summary-2.json)).
 - Full strict sweep without `--baseline` (all reference native tests, 1,235
-  files / 17,829 tests, `--jobs 4`, 769.0 s):
-  `counts: matched 425, refused 15523, differ 1881, reference 17829,
-  unmatched 17404, problems []`; all 425 matches are `passed` (0 failed).
-  First causes: match 425, `outcome/passed-to-failed` 1876,
-  `refused/lower.unsupported` 9673, `refused/check.type-mismatch` 2125,
-  `refused/check.unknown-method` 1453, `refused/check.display-conversion` 1001,
-  `refused/check.unknown-field` 390, `refused/check.unresolved-name` 269,
-  `refused/check.unresolved-call` 185, `refused/check.slice-type` 183,
-  `refused/check.unknown-type` 179, `refused/check.effect-violation` 26,
-  `refused/check.require-target` 17, `refused/check.named-arg` 14,
-  `refused/check.unknown-variant` 6, `error/memory-limit` 3,
-  `outcome/skipped-to-failed` 2, `refused/check.bare-print-ident` 2
+  files / 17,829 tests, `--jobs 4`, 931.1 s):
+  `counts: matched 685, refused 14353, differ 2791, reference 17829,
+  unmatched 17144, problems []`; all 685 matches are `passed` (0 failed).
+  First causes: `refused/lower.unsupported` 8721, `outcome/passed-to-failed` 2739, `refused/check.type-mismatch` 2066, `refused/check.unknown-method` 1427, `refused/check.display-conversion` 1030, `match` 685, `refused/check.unknown-field` 549, `refused/check.slice-type` 183, `refused/check.unresolved-call` 145, `refused/check.unresolved-name` 92, `outcome/skipped-to-failed` 46, `refused/check.unknown-type` 46, `refused/check.effect-violation` 26, `refused/check.require-target` 17, `refused/check.try-success-type` 16, `refused/check.named-arg` 14, `refused/check.wait-target` 13, `refused/check.unknown-variant` 6, `error/memory-limit` 5, `refused/check.bare-print-ident` 2, `signaled/signal-11` 1
   ([`full-summary.json`](full-summary.json)).
 
 ## Gaps / unsupported / deferred
