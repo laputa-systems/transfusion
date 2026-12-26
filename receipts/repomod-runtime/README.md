@@ -71,6 +71,18 @@
     `printable.xsh`; `printable`/`casefold` tables are implemented in the
     runtime helpers), `idle` error formatting helpers.
 - `apps/bxsh/src/checker.blood`
+  - Copied-storage requirement inference for untyped parameters: when an
+    unannotated parameter is copied into a mutable `var local = param` and
+    that local is reassigned (`local = {record literal}` or a typed
+    expression), the callee records a storage requirement derived from the
+    replacement expression (`storage_req_expr_type` handles record/list/scalar
+    literals and annotated parameter references); call sites check the
+    argument against that requirement with structural record compatibility
+    (`storage_req_ok`), nullable arguments accepted, incompatible arguments
+    reported as `check.type-mismatch` at the argument. This makes
+    `test_guarded_copied_storage_rejects_an_incompatible_replacement` reject
+    `change(7, some)` at the call while `let some: Int? = 1` is accepted as
+    the reference does (`change(null, some)` remains accepted).
   - Option display allowance, `Path / Str` join typing, record/variant
     `T -> Option[T]` coercion, typed-let Option coercion, Path method typing
     (`name`, `ext`, `relative_to`, `glob`, `resolve`; predicates follow merged
@@ -86,8 +98,8 @@
     lowering to the env Result lookup, record spread lowering inherited from main,
     map comprehension key-expression and value lowering, synthetic CLI default
     functions lowered like ordinary function bodies.
-- `apps/bxsh/tests/repomod_runtime_tests.blood` — 7 new seeded tests with
-  positive and negative controls (Path APIs, Set/sort-by/collect/map comp,
+- `apps/bxsh/tests/repomod_runtime_tests.blood` — 8 new seeded tests with
+  positive and negative controls (including `repomod_runtime_copied_storage_requirement`) (Path APIs, Set/sort-by/collect/map comp,
   Option coercion/display, JSON/TOML, regex flags/captures, io, CLI dispatch).
 - `apps/bxsh/tests/ownership_tests.blood` — updated one expected message from
   the placeholder `"fs-read failed"` to the reference-shaped
@@ -100,6 +112,13 @@
   `apps/bxsh/tests/frontier_methods_tests.blood` — see notes below.
 - Merge `19e17395` (origin/main `5d8e47a6`): strict-v1 baseline 340 accepted;
   no source conflicts.
+- `test_copied_nullable_storage_uses_the_compatible_record_upper_bound` (not
+  in the 340 protected-id strict baseline; re-checked standalone) still fails
+  candidate because unannotated `pure` functions have Unit return type and lack
+  the reference's full inference engine (return inference, parameter-to-parameter
+  replacement bounds). The protected 340 baseline contains only
+  `test_guarded_copied_storage_rejects_an_incompatible_replacement` and
+  `test_optional_destinations_do_not_widen_required_inputs` from that file.
 - Return lowering keeps main's OP_RETURN runtime wrapping: `coerce_reg` is not
   applied at returns and skips `TY_ERROR`/`TY_ANY` operands, so `return
   error.fail(...)` stays an `Err` Result (was wrapped as `Ok(Ok)` by an earlier
@@ -162,9 +181,9 @@
 - `stage4 --json check` (in `<WT>/.work/chain/apps-ws`,
   `BLOOD_STD_STORE=<WT>/.work/chain/dev-std-store`, `BLOOD_OBJ_CACHE=0`):
   `ok: true`, 0 diagnostics.
-- `stage4 --json test bxsh` uncached: `ok: true`, 98 picked / 98 executed
-  (67 pre-existing + 7 new `repomod_runtime_tests` + 5 `frontier_methods` +
-  12 other merged tests + 7 `fail_closed_tests`), 98 passed, 0 failed,
+- `stage4 --json test bxsh` uncached: `ok: true`, 99 picked / 99 executed
+  (67 pre-existing + 8 new `repomod_runtime_tests` + 5 `frontier_methods` +
+  12 other merged tests + 7 `fail_closed_tests`), 99 passed, 0 failed,
   0 skipped, 0 refused (`test-bxsh.json`).
 - S1 oracle: `verify-s1.json`, `pass: true`, 7 cases (`match` 7).
 - x12a: `verify-x12a.json`, `pass: true`, 2 cases (`match` 2).
@@ -173,20 +192,13 @@
   `x10cli-argv-dashdash-a-dash-b` in an earlier attempt, clean on retry.
 - Scoped protected check (100 sorted unique file prefixes derived from the
   strict-v1 `apps/bxsh/compat/frontier/baseline.json`, 340 protected ids,
-  1,024 reference tests in those files): `count 340, matched 339, regressed 1`
-  ([`protected-summary.json`](protected-summary.json)); overall in-filter run
-  348 matched (`passed` 348), 0 refused, 676 differ, `problems: []`.
-  The single regression is
-  `tests/xsh/full-inference-order.xsh::test_guarded_copied_storage_rejects_an_incompatible_replacement`:
-  main passed it only because its checker rejected `let some: Int? = 1` (expected
-  Option, found Int), while this lane accepts annotated Option/Result let
-  coercion as the pinned reference does (`p_opt` probe). Once accepted, the
-  script reaches `change(7, some)` and main's checker lacks the reference's
-  copied-storage requirement inference that rejects that call; this is a
-  pre-existing inference gap now visible, not a new type-system relaxation.
-  `core/tests/test-boot-clock.xsh::test_the_live_boot_clock_is_ahead_of_the_process_monotonic_origin`
-  failed once in an earlier sweep (`boot.ns > stamp.ns` timing race) and passes
-  standalone and in the final sweep.
+  1,024 reference tests in those files): `count 340, matched 340, regressed []`,
+  `problems: []`; overall in-filter run 349 matched (`passed` 349), 0 refused,
+  675 differ ([`protected-summary.json`](protected-summary.json)). The
+  `test_guarded_copied_storage_rejects_an_incompatible_replacement` case now
+  passes for the right reason: `let some: Int? = 1` is accepted and
+  `change(7, some)` is rejected at the call with `check.type-mismatch` (also
+  `change(null, some)` and `change(null, none)` accepted).
 
 ## Gaps / unsupported / deferred
 
