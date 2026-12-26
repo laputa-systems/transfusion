@@ -91,6 +91,8 @@ python3 apps/bxsh/compat/fleet-audit/static_inventory.py stage \
 python3 apps/bxsh/compat/fleet-audit/static_inventory.py extract \
   --bxsht .work/chain/out/xsht --scratch .work/tmp/fleet-audit \
   --out apps/bxsh/compat/fleet-audit/results --skip-roles reference
+python3 apps/bxsh/compat/fleet-audit/static_dependencies.py \
+  --scratch .work/tmp/fleet-audit --results apps/bxsh/compat/fleet-audit/results
 
 # 4. Reference API inventory and per-item effects
 python3 apps/bxsh/compat/fleet-audit/reference_inventory.py \
@@ -155,6 +157,15 @@ Detailed files: `results/static-repo-summary.tsv`,
   module-function ids, 138 method ids, 31 record ids (plus module derivations
   in the tier table). Unknown/unresolved syntactic references are kept in
   `static-unknown-api.tsv` as a checker-gap diagnostic.
+- Transitive dependencies through imported modules (BXSH loader-resolved file
+  closure per entry, including direct and transitive imports): 1,410 of 3,547
+  files load dependencies, with 7,244 dependency references to 697 unique
+  dependency files; top referenced dependencies are `./src/contracts/failure.xsh`
+  (208 files), `./pm/types.xsh` (185), `./pm/util.xsh` (175),
+  `./pm/recipe_hooks.xsh` (130), `./xsh/fleet/intent.xsh` (126). Per-file
+  imports/deps are in `results/static-dependencies.tsv.gz`; repository and file
+  summaries are in `results/static-dependency-summary.{tsv,json}`,
+  `results/static-dependency-files.tsv`, `results/static-imports.tsv`.
 - Constructs and capabilities are aggregated in `static-constructs.tsv` and
   `static-caps.tsv`; all seven effect families appear in static capability
   clauses: error 743 files, fs 694, process 397, env 330, time 154, io 110,
@@ -302,9 +313,24 @@ Run after final changes (macOS arm64, shared cache, verified dev-store entry):
   `problems: []`, `verdicts: {"match": 2}`.
 - x10cli argv parity (`apps/bxsh/parity/x10cli-argv-selection.tsv`):
   `pass: true`, `problems: []`, `verdicts: {"match": 12}`.
-- Protected scoped strict-882 sweep (231 baseline files, jobs 8, timeout 10,
-  memory 512, `.work/frontier/fleet-audit-protected`): see final result in
-  `results/gates.json`; raw gate receipts live in disposable `.work/tmp`.
+- Protected scoped strict-882 sweep (231 baseline files from
+  `apps/bxsh/compat/frontier/baseline.json`, jobs 8, timeout 10, memory 512,
+  `.work/frontier/fleet-audit-protected`): `problems: []`, `protected: count
+  882, matched 882, regressed []`; scope totals reference 2,561, matched 1,011
+  (1,010 passed + 1 timed_out), refused 0, differ 1,550 (elapsed 494.4 s).
+  Summary in `results/gates.json` and `results/gates/protected-sweep.json`; raw
+  gate receipts live in disposable `.work/tmp`.
+- Standards gate (`standards select --base 052413b3`): selected
+  `cli-interrupt`, `design-cli`, `executable-contracts`, `lifecycle-concurrency`,
+  `os-boundaries`, `platform`, `portability`, `python`, `typed-values`;
+  `standards gate --base 052413b3` produced a review brief that the delegated
+  worker reviewed directly (no separate reviewer under the campaign policy) and
+  its detached worktree was retired. Recorded considerations not applied to
+  keep the audited binaries/gates unchanged: `xsht surface` has no top-level
+  help entry or example (`design-cli`), audit scripts have no SIGINT handling
+  (`cli-interrupt`) and mostly lack Python annotations (`python`); audit scripts
+  are deterministic and re-runnable, and only write results after completion;
+  macOS-only sandbox/PATH use is the documented campaign scope (`portability`).
 
 ## Limitations / gaps
 
@@ -324,3 +350,5 @@ Run after final changes (macOS arm64, shared cache, verified dev-store entry):
   are untraced; `xsht trace` counts carry overhead and are never used for timing.
 - Independent review: **pending** — request a review thread from the captain
   after this branch is pushed (no PR opened; no roadmap/TODO/pin edits).
+- Standards gate self-review findings are considerations, not applied fixes; the
+  independent review thread can confirm or require follow-up.

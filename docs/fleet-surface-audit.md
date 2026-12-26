@@ -25,7 +25,9 @@ buildlib/usr entry workloads. Receipts and reproduction commands live in
   `.xsh` files and 17,829 native test bodies). BXSH checked 1,312 files (37.0%),
   check-refused 977 (27.5%) and load/parse-refused 1,258 (35.5%); 1,137 checked
   files lowered and verified, 174 checked files refused lowering, 1 invalid IR.
-  504 distinct standard API ids were referenced by the parseable subset.
+  504 distinct standard API ids were referenced by the parseable subset, and
+  1,410 files load transitive module dependencies (7,244 dependency references
+  to 697 unique dependency files).
 - **Runtime**: 11 traced workloads (5 Repomod, 3 D10 ci_filter, 2 buildlib,
   1 usr) with 52,000+ trace events and 14,000+ call events; all workloads
   matched their expected exit status, and all five Repomod workloads plus all
