@@ -6,10 +6,14 @@
   kernel `27.3.0`, Apple clang 21.0.0) only. Linux, musl and ELF are unrun
   and unqualified.
 - Lane `lane/repomod-check-pipeline` on base `origin/main`
-  `745b22cfa426904d902d67eed2e7b61033511e53` (PR #56 merged). No source or
-  semantic pin changed; no `TODO.md`, `docs/roadmap.md`, `locks/`,
-  `provenance/`, `upstream/`, `bootstrap/`, `scripts/`, `build.xsh` or
-  existing receipt edit.
+  `745b22cfa426904d902d67eed2e7b61033511e53` (PR #56 merged), merged with
+  `origin/main` `892df001772627832ae0c8f973bd30af4a4d5b60` (PR #58
+  repomod-check-typing + frontier-ident). The merge conflict was one
+  `assign_stmt` open-local refinement block in `checker.blood`; it was
+  resolved keeping main's `Option[got]` wrapping and this lane's checker and
+  lowered `loc_ty` update. No source or semantic pin changed; no `TODO.md`,
+  `docs/roadmap.md`, `locks/`, `provenance/`, `upstream/`, `bootstrap/`,
+  `scripts/`, `build.xsh` or existing receipt edit.
 
 ## Files changed
 
@@ -18,6 +22,13 @@
 - `apps/bxsh/src/parser.blood`
 - `apps/bxsh/tests/repomod_check_pipeline_tests.blood`
 - `receipts/repomod-check-pipeline/README.md`
+
+The merge of `origin/main` also brings unchanged main-side changes to
+`apps/bxsh/src/lower.blood`, `apps/bxsh/tests/fail_closed_tests.blood`,
+`apps/bxsh/tests/frontier_ident_tests.blood`,
+`apps/bxsh/tests/repomod_check_typing_tests.blood`,
+`receipts/frontier-ident/README.md` and
+`receipts/repomod-check-typing/README.md`.
 
 ## General rules implemented
 
@@ -97,10 +108,14 @@
   `345972e6124c3c35dcfa9df5095890a7af920673349419a5362148a933efc83d`;
   `sysroot.k2` 9,295 B sha256
   `76653b87d6afc0ea716b385377d17257d6b012ccf1c10673d25b5f5ae229786a`.
-- Candidate built from this lane: `xsh` 1,978,688 B sha256
+- Merged-tree candidate (merge with `892df001`): `xsh` 1,995,248 B sha256
+  `ae82175c255763bd7fea6492f839bd810e6be0cdddfae40a95253a1b07a92ff8`;
+  `xsht` 2,243,521 B sha256
+  `6cd9ce79784a9011852c063d0e415bd93789a3a0dc8b507223cc1f879c7967b0`.
+  (Pre-merge lane build: `xsh` 1,978,688 B sha256
   `fc69bbd0ee7e1bb473f7b196ea1c7dae86c82be3103483bc942ce4f3b2f065db`;
   `xsht` 2,226,945 B sha256
-  `550b2725febd2bbf9629c3ef1faad3d79d9d2c762280828908728efbe9863103`.
+  `550b2725febd2bbf9629c3ef1faad3d79d9d2c762280828908728efbe9863103`.)
 - Reference Rust XSH `xsh` 48,232,880 B sha256
   `8e73634a55cc904b7373f4cebe94939064c84646c6436ae6e8dfac010259352c`.
 - Pinned Repomod inputs exported offline with `git archive` into
@@ -155,31 +170,37 @@ python3 scripts/oracle.py verify --selection apps/bxsh/parity/x10cli-argv-select
 
 Results:
 
-- `dev-apps-build`: dev-store HIT identity `5e9418e7...`, `rc=0` (build log
-  total 67 s), built `xsh` and `xsht`.
-- stage4 `--json check` (fresh DB): `ok: true`, 0 diagnostics.
-- stage4 `--json test bxsh` (fresh DB, `BLOOD_OBJ_CACHE=0`):
-  `executed 129, passed 129, failed 0, skipped 0, refused 0, omitted 0,
-  ok true, exit_code 0` (123 existing + 6 new
-  `repomod_check_pipeline_tests.blood` tests).
-- S1 oracle: `pass: true`, `problems: []`, `warnings: []`, 7/7 `match`.
-- x12a parity selection: `pass: true`, `problems: []`, `warnings: []`, 2/2
+- Merged-tree `dev-apps-build`: dev-store HIT identity `5e9418e7...`,
+  `rc=0` (build log total 58 s), built `xsh` and `xsht`. (Pre-merge lane
+  build was the same HIT with total 67 s; one earlier merge-build invocation
+  hit a transient host_refused missing scratch `.ll` and was retried once.)
+- stage4 `--json check` (fresh DB, merged tree): `ok: true`, 0 diagnostics.
+- stage4 `--json test bxsh` (fresh DB, `BLOOD_OBJ_CACHE=0`, merged tree):
+  `picked 147, executed 147, cached 0, passed 147, failed 0, skipped 0,
+  refused 0, omitted 0, ok true, exit_code 0` (141 main 892df001 including
+  10 `frontier_ident_tests` + 8 `repomod_check_typing_tests`, plus 6 new
+  `repomod_check_pipeline_tests`). Pre-merge lane run was 129/129.
+- S1 oracle (merged tree): `pass: true`, `problems: []`, `warnings: []`, 7/7
   `match`.
-- x10cli argv selection: `pass: true`, `problems: []`, `warnings: []`, 12/12
-  `match`.
+- x12a parity selection (merged tree): `pass: true`, `problems: []`,
+  `warnings: []`, 2/2 `match` after one retry (first attempt hit a transient
+  `invalid-reference` setup flake).
+- x10cli argv selection (merged tree): `pass: true`, `problems: []`,
+  `warnings: []`, 12/12 `match`.
 - Strict protected-340 sweep (`scripts/frontier.py run --candidate
   .work/chain/out/xsht --candidate-xsh .work/chain/out/xsh --source
   <MAIN>/.work/xsh-ref --reference-dir apps/bxsh/compat/reference/native
   --timeout 10 --memory-mb 512 --jobs 4 --baseline
   apps/bxsh/compat/frontier/baseline.json` with the 100 `--file` flags
-  derived from the baseline protected ids): strict-v1, 100 files, 1,024 tests in scope,
-  elapsed 297.24 s, `matched 373`, `differ 651`, `refused 0`, `problems []`;
-  **protected 339/340 matched**, with the only regression being the known
-  live boot-clock timing flake
-  `core/tests/test-boot-clock.xsh::test_the_live_boot_clock_is_ahead_of_the_process_monotonic_origin`
-  (owned by the time-clocks lane, also observed by the sibling parser lane).
-- Standards gate: `standards select --base 745b22cf` selected
-  `executable-contracts`, `os-boundaries` and `typed-values`. Per the
+  derived from the baseline protected ids):
+strict-v1, 100 files, 1,024 tests in scope,
+  elapsed 322.40 s, `matched 380` (all passed), `differ 644`, `refused 0`,
+  `problems []`; **protected 340/340 matched, regressed []**. The known
+  live boot-clock timing flake did not fire on this merged run (pre-merge
+  lane sweep had 339/340 with only that flake).
+- Standards gate: `standards select --base 745b22cf` (and `--base
+  892df001` on the merged tree) selected `executable-contracts`,
+  `os-boundaries` and `typed-values`. Per the
   delegated-worker path these were checked directly against the diff:
   behavioral guarantees live in the executed stage4 `test bxsh` suite with
   positive and negative controls; no new OS/filesystem operation was added
@@ -199,21 +220,32 @@ cd <STUFF> && REPOMOD_CATALOG="$PWD/fleet/catalog.toml" <candidate-xsht> \
   check xsh/repomod/cli.xsh
 ```
 
-- Before (base main `745b22cf`, same direct check): exit 2, **581**
-  diagnostics. First diagnostic `check.cli-entry` at `cli.xsh:3:1`; first
-  non-cli-entry diagnostic `check.display-conversion` at `cli.xsh:760:30`
-  (`for row in rows { print f"{row.repository}: ..." }`, value of type `Any`).
-- After (this lane): exit 2, **342** diagnostics. First diagnostic and first
-  non-cli-entry diagnostic are the same `check.display-conversion` at
-  `cli.xsh:760:30` (`check.cli-entry` count dropped to 0).
-- Per-code deltas: `check.display-conversion` 323 -> 223 (-100);
-  `check.type-mismatch` 164 -> 85 (-79, including the 5
-  `collect requires a list or stream input` diagnostics to 0);
-  `check.cli-entry` 31 -> 0 (-31); `check.slice-type` 18 -> 7 (-11);
+- Base main `745b22cf` (pre-merge): exit 2, **581** diagnostics; first
+  `check.cli-entry` at `cli.xsh:3:1`; first non-cli-entry
+  `check.display-conversion` at `cli.xsh:760:30` (`row.repository` `Any`).
+- Pre-merge lane build: exit 2, **342** diagnostics; first and first
+  non-cli-entry `check.display-conversion` at `cli.xsh:760:30`.
+- Main `892df001` baseline measured with `<MAIN>/.work/chain/out/xsht`
+  (same command): exit 2, **470** diagnostics (302 display, 106
+  type-mismatch, 31 cli-entry, 13 unknown-field, 13 slice, 3 unknown-method,
+  2 require-target); first block `check.cli-entry` at `cli.xsh:3:1`; first
+  non-entry `check.type-mismatch` at `cli.xsh:920:30`; first display at
+  `cli.xsh:937:33`. The sibling check-typing receipt reports 475 for its
+  pre-parser-merge tree; the 5-diagnostic difference is the parser/ident
+  merge on main.
+- Merged tree (this lane + `892df001`): exit 2, **235** diagnostics; first
+  block and first non-cli-entry block `check.display-conversion` at
+  `cli.xsh:937:33` (`io.write_stderr(f"repomod: {problem.message}\n")`,
+  `Any`).
+- Per-code deltas, measured `892df001` -> merged: `check.display-conversion`
+  302 -> 204 (-98); `check.type-mismatch` 106 -> 29 (-77);
+  `check.cli-entry` 31 -> 0 (-31); `check.slice-type` 13 -> 2 (-11);
   `check.unknown-field` 13 -> 0 (-13); `check.unknown-method` 3 -> 0 (-3);
-  `check.require-target` 2 -> 0 (-2); `check.unknown-type` 25 -> 25;
-  `check.unresolved-call` 1 -> 1; `check.unknown-variant` 1 -> 1.
-  A cell-by-cell diagnostic location comparison against the base profile
+  `check.require-target` 2 -> 0 (-2); 470 -> 235 (-235 total). From this
+  lane's own pre-merge 342 -> merged 235: display 223 -> 204 (-19),
+  type-mismatch 85 -> 29 (-56), slice 7 -> 2 (-5), total -107 (the rest is
+  main's flow-typing lane arriving with the merge). A cell-by-cell
+  code+location comparison against both the `892df001` and 342 profiles
   shows no new or increased location.
 - Gap probes (`receipts/D10/repomod-rerun/gap-probes.json` sources):
   `collect_set` check exit 0 (was exit 2 `check.type-mismatch` collect);
@@ -263,18 +295,22 @@ diagnostic to contain the expected code/detail, so none passes vacuously.
 
 ## Gaps and deferred work
 
-- Remaining 342 `cli.xsh` diagnostics are outside this slice: 223
-  display-conversion (mostly `try`/`spawn`/`wait` and Option/Any flows owned
-  by `repomod-check-typing`), 85 type-mismatch (Option/Any/Map and other
-  typing families), 25 unknown-type from `is Timeout/NotFound/...`/`is null`
-  pattern fact hints, 7 slice-type over `try`-typed `Any`, 1 unresolved-call
-  (`prepare` proc-typed callback) and 1 unknown-variant (`try`-typed rows).
+- Remaining 235 merged `cli.xsh` diagnostics are outside this slice: 204
+  `display-conversion Any` mostly from `Any`-typed `problem.message` in
+  error handlers and untyped `Map`/`Any` fields (`cli.xsh:937/976`,
+  `checkout.xsh:170`, `ownedpolicy.xsh:263`); 29 `type-mismatch` including
+  `rule.xsh:740/733` (`Policy` vs structurally identical `Policy`),
+  `action_graph.xsh:63` `yield @... ?? []`, `run.capture` stdin redirection
+  root typing (`command_scan.xsh:202`, `python_network.xsh:282`,
+  `generated_artifacts.xsh:99`, `git_tree.xsh:110`), `status.xsh`/
+  `dispatch.xsh` same-name module identity mismatches, and `dependency_*`
+  map/value mismatches; 2 `check.slice-type` at `checkout.xsh:167`
+  (`problem.message` `Any` slicing).
 - Not implemented in this slice: `check.stream-terminal-stage` (following
   `each` with `collect` reports collect's input error instead of the
   reference terminal-stage code); unanchored `set.empty()` reports a
   downstream type mismatch instead of `check.local-inference`; `first`/`min`/
   `max` pipeline results still differ from reference `Result[..]` shapes;
-  `yield @... ?? []` spread precedence in `action_graph.xsh:63`;
   suffix/operator `check.ambiguous-grouping` on ungrouped `if`/`match`
   expressions; `.Variant` without expected context is still accepted
   (`check.inferred-variant` not implemented); direct record patterns on
