@@ -798,6 +798,34 @@ def normalize_surface_api(value):
     return entries
 
 
+def normalize_surface_language(value):
+    constructs = []
+    counts = {}
+    other = []
+    if isinstance(value, list):
+        for item in value:
+            if isinstance(item, str):
+                constructs.append(item)
+                counts[item] = 1
+            elif isinstance(item, dict):
+                name = item.get("id") or item.get("name") or item.get("tag")
+                if not name:
+                    continue
+                name = str(name)
+                kind = str(item.get("kind", "construct"))
+                if kind == "construct":
+                    constructs.append(name)
+                    counts[name] = int(item.get("count", 1))
+                elif kind == "effect":
+                    continue
+                else:
+                    other.append(name)
+    elif isinstance(value, str) and value:
+        constructs.append(value)
+        counts[value] = 1
+    return sorted(set(constructs)), counts, sorted(set(other))
+
+
 def normalize_surface_diagnostics(value):
     codes = []
     if isinstance(value, list):
@@ -838,57 +866,51 @@ def extract_surface(xsht, staged, scratch, env, args, out_dir):
         rel_files = sorted(str(path.relative_to(source)) for path in source.rglob("*.xsh") if path.is_file())
         replacements = replacements_for(source, scratch, Path.home())
         started = time.time()
-        try:
-            proc = run_surface_repo(xsht, source, rel_files, env, args.repo_timeout)
-        except subprocess.TimeoutExpired:
-            print("surface timeout %-16s files=%d" % (name, len(rel_files)), flush=True)
-            for rel in rel_files:
-                records.append(
-                    {
-                        "repo": name,
-                        "role": entry["role"],
-                        "pin_match": "yes" if entry["pin_match"] else "no",
-                        "path": rel,
-                        "status": "tool_error",
-                        "exit_code": "",
-                        "diag_count": 1,
-                        "first_code": "surface.timeout",
-                        "codes": ["surface.timeout"],
-                        "message": "xsht surface timed out",
-                        "surface": None,
-                    }
-                )
-            repo_rows.append(
-                {
-                    "name": name,
-                    "role": entry["role"],
-                    "stage_status": entry["status"],
-                    "pin_match": "yes" if entry["pin_match"] else "no",
-                    "xsh_files_expected": entry["xsh_files_expected"],
-                    "xsh_files_extracted": len(rel_files),
-                    "ok": 0,
-                    "parse_error": 0,
-                    "check_error": 0,
-                    "tool_error": len(rel_files),
-                    "expected_revision": entry["expected_revision"],
-                    "observed_revision": entry["observed_revision"],
-                    "snapshot_sha256": entry["snapshot_sha256"],
-                }
-            )
-            continue
-        if proc.returncode != 0:
-            stderr = sanitize_text(proc.stderr.decode("utf-8", "replace").strip().splitlines()[0] if proc.stderr else "", replacements)[:200]
-            raise SystemExit("xsht surface failed for %s with exit %d: %s" % (name, proc.returncode, stderr))
+        workers = max(1, args.surface_workers)
+        chunk_size = max(1, args.surface_chunk)
         rows = []
-        for line in proc.stdout.decode("utf-8", "replace").splitlines():
-            if not line.strip():
-                continue
+        tool_errors = {}
+
+        def collect_rows(proc, chunk):
+            if proc.returncode != 0:
+                stderr = sanitize_text(
+                    proc.stderr.decode("utf-8", "replace").strip().splitlines()[0] if proc.stderr else "",
+                    replacements,
+                )[:200]
+                raise SystemExit("xsht surface failed for %s with exit %d: %s" % (name, proc.returncode, stderr))
+            collected = []
+            for line in proc.stdout.decode("utf-8", "replace").splitlines():
+                if not line.strip():
+                    continue
+                try:
+                    row = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                if isinstance(row, dict):
+                    collected.append(row)
+            rows.extend(collected)
+
+        if workers > 1 and len(rel_files) > chunk_size:
+            chunks = [rel_files[index:index + chunk_size] for index in range(0, len(rel_files), chunk_size)]
+            with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
+                futures = {
+                    pool.submit(run_surface_repo, xsht, source, chunk, env, args.repo_timeout): chunk
+                    for chunk in chunks
+                }
+                for future in concurrent.futures.as_completed(futures):
+                    chunk = futures[future]
+                    try:
+                        collect_rows(future.result(), chunk)
+                    except subprocess.TimeoutExpired:
+                        for rel in chunk:
+                            tool_errors[rel] = "xsht surface timed out"
+        else:
             try:
-                row = json.loads(line)
-            except json.JSONDecodeError:
-                continue
-            if isinstance(row, dict):
-                rows.append(row)
+                collect_rows(run_surface_repo(xsht, source, rel_files, env, args.repo_timeout), rel_files)
+            except subprocess.TimeoutExpired:
+                print("surface timeout %-16s files=%d" % (name, len(rel_files)), flush=True)
+                for rel in rel_files:
+                    tool_errors[rel] = "xsht surface timed out"
         by_file = {}
         for row in rows:
             file_value = row.get("file", "")
@@ -900,17 +922,19 @@ def extract_surface(xsht, staged, scratch, env, args, out_dir):
         for rel in rel_files:
             row = by_file.get(rel)
             if row is None:
+                message = tool_errors.get(rel, "xsht surface emitted no row for file")
+                first_code = "surface.timeout" if rel in tool_errors else "surface.missing-row"
                 record = {
                     "repo": name,
                     "role": entry["role"],
                     "pin_match": "yes" if entry["pin_match"] else "no",
                     "path": rel,
                     "status": "tool_error",
-                    "exit_code": proc.returncode,
+                    "exit_code": "",
                     "diag_count": 1,
-                    "first_code": "surface.missing-row",
-                    "codes": ["surface.missing-row"],
-                    "message": "xsht surface emitted no row for file",
+                    "first_code": first_code,
+                    "codes": [first_code],
+                    "message": message,
                     "surface": None,
                 }
                 counts["tool_error"] += 1
@@ -926,7 +950,7 @@ def extract_surface(xsht, staged, scratch, env, args, out_dir):
             for item in raw_api:
                 api_id = item["id"]
                 api_counts[api_id] = api_counts.get(api_id, 0) + int(item.get("count", 1))
-            language, language_counts = normalize_surface_tags(row.get("language"))
+            constructs, construct_counts, language_other = normalize_surface_language(row.get("language"))
             effects, effect_counts = normalize_surface_tags(row.get("effects"))
             type_forms, type_form_counts = normalize_surface_tags(row.get("type_forms"))
             imports = [
@@ -947,8 +971,9 @@ def extract_surface(xsht, staged, scratch, env, args, out_dir):
                 "imports": imports,
                 "deps": deps,
                 "api": raw_api,
-                "language": language,
-                "language_counts": language_counts,
+                "constructs": constructs,
+                "construct_counts": construct_counts,
+                "language_other": language_other,
                 "effects": effects,
                 "type_forms": type_forms,
                 "awaiting": await_keys,
@@ -959,7 +984,7 @@ def extract_surface(xsht, staged, scratch, env, args, out_dir):
                 "pin_match": "yes" if entry["pin_match"] else "no",
                 "path": rel,
                 "status": status,
-                "exit_code": proc.returncode,
+                "exit_code": 0,
                 "diag_count": len(codes),
                 "first_code": codes[0] if codes else "",
                 "codes": codes,
@@ -1039,13 +1064,13 @@ def accumulate_surface(aggregate, repo, role, rel, surface_record, api_ids, api_
         aggregate["api_roles"].setdefault(api_id, defaultdict(set))[role_key].add(key)
     for api_id in api_ids:
         parts = api_id.split(".")
-        if api_id.startswith("module.") and len(parts) >= 3:
+        if api_id.startswith("module.") and len(parts) >= 2:
             module = parts[1]
             aggregate["module_files"][module].add(key)
             aggregate["module_roles"][module][role_key].add(key)
-    for tag in surface_record.get("language", []):
+    for tag in surface_record.get("constructs", []):
         aggregate["construct_files"][tag].add(key)
-        aggregate["construct_occurrences"][tag] += int(surface_record.get("language_counts", {}).get(tag, 1))
+        aggregate["construct_occurrences"][tag] += int(surface_record.get("construct_counts", {}).get(tag, 1))
         aggregate["construct_repos"][tag].add(repo)
     for effect in surface_record.get("effects", []):
         aggregate["effect_files"][effect].add(key)
@@ -1066,15 +1091,22 @@ def accumulate_surface(aggregate, repo, role, rel, surface_record, api_ids, api_
             aggregate["dep_files_referenced"][(repo, dep)].add(key)
 
 
+SURFACE_KIND_MAP = {
+    "module_function": "module-function",
+    "language": "language-item",
+}
+
+
 def write_aggregates(aggregate, out_dir):
     api_rows = []
     for api_id in sorted(aggregate["api_files"]):
         roles = aggregate["api_roles"][api_id]
         repos = sorted({repo for group in roles.values() for repo, _ in group})
+        raw_kind = aggregate["api_kinds"].get(api_id, "")
         api_rows.append(
             {
                 "api_id": api_id,
-                "kind": aggregate["api_kinds"].get(api_id, ""),
+                "kind": SURFACE_KIND_MAP.get(raw_kind, raw_kind),
                 "files": len(aggregate["api_files"][api_id]),
                 "automation_files": len(roles.get("automation", set())),
                 "software_files": len(roles.get("software", set())),
@@ -1309,6 +1341,8 @@ def main():
     parser.add_argument("--workers", type=int, default=8)
     parser.add_argument("--timeout", type=float, default=60.0)
     parser.add_argument("--repo-timeout", type=float, default=900.0)
+    parser.add_argument("--surface-workers", type=int, default=1)
+    parser.add_argument("--surface-chunk", type=int, default=32)
     parser.add_argument("--skip-roles", default="reference")
     parser.add_argument("--skip-api-queries", action="store_true")
     parser.add_argument("--reuse-stage", action="store_true")
@@ -1451,7 +1485,11 @@ def main():
         with gzip.open(out_dir / "rust-surface-files.jsonl.gz", "wt", encoding="utf-8") as handle:
             for row in records:
                 if row.get("surface") is not None:
-                    handle.write(json.dumps(row["surface"], sort_keys=True, separators=(",", ":")) + "\n")
+                    surface_row = dict(row["surface"])
+                    surface_row["repo"] = row["repo"]
+                    surface_row["role"] = row["role"]
+                    surface_row["pin_match"] = row["pin_match"]
+                    handle.write(json.dumps(surface_row, sort_keys=True, separators=(",", ":")) + "\n")
 
     write_tsv(
         out_dir / "rust-repo-summary.tsv",

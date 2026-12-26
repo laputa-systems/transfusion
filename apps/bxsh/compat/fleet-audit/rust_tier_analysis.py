@@ -1,11 +1,15 @@
 #!/usr/bin/env python3
-"""Provisional tier preview over the Rust API inventory using existing BXSH usage.
+"""Re-tier the fleet surface from the Rust-authoritative xsht surface extraction.
 
-PROVISIONAL: this preview reuses BXSH static API usage and runtime counts from
-`results/` because `xsht surface` is not yet available. The tier rules,
-test-tier mapping, protected baseline and frontier blocker accounting match
-`analyze_surface.py`; usage is not Rust-authoritative and must be replaced by
-`rust_surface_inventory.py` surface results when the extractor lands.
+Usage comes from `rust-surface-files.jsonl.gz` (per-file canonical API ids,
+constructs, effects, type forms, imports and transitive deps produced by
+`xsht surface`), plus the Rust API catalog inventory `rust-api-items.tsv`
+(`xsht api summary --format jsonl`). The tier rules, approximate test-tier
+mapping, strict protected baseline and frontier blocker accounting match
+`analyze_surface.py`; only the usage source changes from the BXSH scan to the
+Rust frontend extractor. Runtime calls come from the pinned reference trace
+workloads (`results/runtime-api-counts.tsv`); the frozen test mention map is
+from the pinned `6aa5a740` XSH source (`xsh-ref`). ZXSH is not measured.
 """
 
 import argparse
@@ -22,10 +26,11 @@ import analyze_surface as surface
 
 DEFAULT_RUST_RESULTS = HERE / "results-rust"
 DEFAULT_BXSH_RESULTS = HERE / "results"
-DEFAULT_OUT = HERE / "results-rust" / "provisional-tier-preview"
 DEFAULT_INVENTORY = HERE.parent / "inventory"
 DEFAULT_FRONTIER = HERE.parent / "frontier" / "frontier.tsv.gz"
 DEFAULT_BASELINE = HERE.parent / "frontier" / "baseline.json"
+
+CLI_MAIN_CONSTRUCT = "language.decl.cli-main"
 
 
 def load_rust_items(path):
@@ -41,18 +46,13 @@ def load_rust_items(path):
     return items
 
 
-def load_bxsh_usage(path):
-    usage = {}
-    for row in surface.read_tsv(path):
-        usage[row["api_id"]] = {
-            "files": int(row["files"]),
-            "automation_files": int(row["automation_files"]),
-            "automation_reachable_files": int(row["automation_reachable_files"]),
-            "software_files": int(row["software_files"]),
-            "other_files": int(row["other_files"]),
-            "repos": surface.split_list(row["repos"]),
-        }
-    return usage
+def load_surface_files(path):
+    rows = []
+    with gzip.open(path, "rt", encoding="utf-8") as handle:
+        for line in handle:
+            if line.strip():
+                rows.append(json.loads(line))
+    return rows
 
 
 def load_rust_inventory(path):
@@ -68,6 +68,28 @@ def load_rust_inventory(path):
     return inventory
 
 
+def compute_reachability(files_by_repo):
+    reachable = {}
+    for repo, rows in files_by_repo.items():
+        entries = [row["file"] for row in rows if CLI_MAIN_CONSTRUCT in row.get("constructs", [])]
+        if not entries:
+            reachable[repo] = {row["file"] for row in rows}
+            continue
+        deps_by_file = {row["file"]: row.get("deps", []) for row in rows}
+        seen = set()
+        stack = list(entries)
+        while stack:
+            current = stack.pop()
+            if current in seen:
+                continue
+            seen.add(current)
+            for dep in deps_by_file.get(current, []):
+                if dep not in seen and dep in deps_by_file:
+                    stack.append(dep)
+        reachable[repo] = seen
+    return reachable
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--rust-results", type=Path, default=DEFAULT_RUST_RESULTS)
@@ -76,7 +98,7 @@ def main():
     parser.add_argument("--frontier", type=Path, default=DEFAULT_FRONTIER)
     parser.add_argument("--baseline", type=Path, default=DEFAULT_BASELINE)
     parser.add_argument("--xsh-source", type=Path, required=True)
-    parser.add_argument("--out", type=Path, default=DEFAULT_OUT)
+    parser.add_argument("--out", type=Path, default=DEFAULT_RUST_RESULTS)
     args = parser.parse_args()
 
     rust_results = args.rust_results.resolve()
@@ -85,26 +107,77 @@ def main():
     out_dir.mkdir(parents=True, exist_ok=True)
 
     items = load_rust_items(rust_results / "rust-api-items.tsv")
-    usage = load_bxsh_usage(bxsh_results / "static-api-usage.tsv")
+    surface_files = load_surface_files(rust_results / "rust-surface-files.jsonl.gz")
     runtime, runtime_workloads = surface.load_runtime(bxsh_results)
     api_inv = load_rust_inventory(rust_results / "rust-api-inventory.jsonl.gz")
-    manifest = json.loads((HERE / "fleet-manifest.json").read_text(encoding="utf-8"))
-    repo_roles = {row["name"]: row["role"] for row in manifest["repositories"]}
-    construct_auto, construct_soft = surface.construct_role_sets(
-        bxsh_results / "static-constructs.tsv", repo_roles
-    )
-    module_usage = surface.load_module_usage(bxsh_results / "static-module-usage.tsv")
-    cap_rows = {
-        row["cap"]: set(surface.split_list(row["repos"]))
-        for row in surface.read_tsv(bxsh_results / "static-caps.tsv")
-    }
-    cap_auto = {cap for cap, repos in cap_rows.items() if any(repo_roles.get(r) == "automation" for r in repos)}
-    cap_soft = {cap for cap, repos in cap_rows.items() if any(repo_roles.get(r) == "software" for r in repos)}
     runtime_event_kinds = set()
     for workload in runtime_workloads.get("workloads", []):
         runtime_event_kinds.update(workload.get("event_kinds", {}).keys())
+
+    files_by_repo = defaultdict(list)
+    for row in surface_files:
+        files_by_repo[row["repo"]].append(row)
+    reachable_by_repo = compute_reachability(files_by_repo)
+
+    api_files = defaultdict(set)
+    api_automation = defaultdict(set)
+    api_automation_reachable = defaultdict(set)
+    api_software = defaultdict(set)
+    api_other = defaultdict(set)
+    api_repos = defaultdict(set)
+    module_automation = defaultdict(set)
+    module_automation_reachable = defaultdict(set)
+    module_software = defaultdict(set)
+    module_other = defaultdict(set)
+    module_repos = defaultdict(set)
     effect_auto = set()
     effect_soft = set()
+    extra_api_ids = Counter()
+    file_status = Counter()
+    file_status_by_role = defaultdict(Counter)
+    for row in surface_files:
+        repo = row["repo"]
+        role = row["role"]
+        path = row["file"]
+        key = (repo, path)
+        file_status[row["status"]] += 1
+        file_status_by_role[role][row["status"]] += 1
+        reachable = path in reachable_by_repo.get(repo, set())
+        for effect in row.get("effects", []):
+            if role == "automation":
+                effect_auto.add(effect)
+            if role == "software":
+                effect_soft.add(effect)
+        seen_modules = set()
+        for entry in row.get("api", []):
+            api_id = entry["id"]
+            if api_id not in items:
+                extra_api_ids[api_id] += 1
+                continue
+            api_files[api_id].add(key)
+            api_repos[api_id].add(repo)
+            if role == "automation":
+                api_automation[api_id].add(key)
+                if reachable:
+                    api_automation_reachable[api_id].add(key)
+            elif role == "software":
+                api_software[api_id].add(key)
+            else:
+                api_other[api_id].add(key)
+            parts = api_id.split(".")
+            if api_id.startswith("module.") and len(parts) >= 3:
+                module = parts[1]
+                seen_modules.add(module)
+        for module in seen_modules:
+            module_repos[module].add(repo)
+            if role == "automation":
+                module_automation[module].add(key)
+                if reachable:
+                    module_automation_reachable[module].add(key)
+            elif role == "software":
+                module_software[module].add(key)
+            else:
+                module_other[module].add(key)
 
     test_file_rows = surface.read_tsv(args.inventory_dir / "native-tests.tsv")
     test_files = sorted({row["test_id"].split("::", 1)[0] for row in test_file_rows})
@@ -121,54 +194,33 @@ def main():
 
     stats = {}
     for api_id, meta in items.items():
-        row = usage.get(
-            api_id,
-            {
-                "files": 0,
-                "automation_files": 0,
-                "automation_reachable_files": 0,
-                "software_files": 0,
-                "other_files": 0,
-                "repos": [],
-            },
-        )
         run = runtime.get(api_id, {"calls": 0, "workloads": []})
         stats[api_id] = {
-            "files": row["files"],
-            "automation_files": row["automation_files"],
-            "automation_reachable_files": row["automation_reachable_files"],
-            "software_files": row["software_files"],
-            "other_files": row["other_files"],
+            "files": len(api_files.get(api_id, set())),
+            "automation_files": len(api_automation.get(api_id, set())),
+            "automation_reachable_files": len(api_automation_reachable.get(api_id, set())),
+            "software_files": len(api_software.get(api_id, set())),
+            "other_files": len(api_other.get(api_id, set())),
             "runtime_calls": run["calls"],
             "runtime_workloads": run["workloads"],
             "test_mentions": test_mentions.get(api_id, 0),
-            "repos": row["repos"],
+            "repos": sorted(api_repos.get(api_id, set())),
         }
-        effects = api_inv.get(api_id, {}).get("effects", [])
-        for effect in effects:
-            if effect and effect != "none":
-                if row["automation_files"] > 0 or run["calls"] > 0:
-                    effect_auto.add(effect)
-                if row["software_files"] > 0:
-                    effect_soft.add(effect)
 
     for api_id, meta in items.items():
         if meta["kind"] != "module":
             continue
-        children = module_children(meta["raw"])
-        distinct = module_usage.get(
-            meta["raw"],
-            {"automation_files": 0, "automation_reachable_files": 0, "software_files": 0, "other_files": 0},
-        )
+        module = meta["raw"]
+        children = module_children(module)
         runtime_calls = sum(stats[child]["runtime_calls"] for child in children)
         mentions = sum(stats[child]["test_mentions"] for child in children)
-        repos = sorted({repo for child in children for repo in stats[child]["repos"]})
+        repos = sorted(set(module_repos.get(module, set())) | {repo for child in children for repo in stats[child]["repos"]})
         stats[api_id].update(
             {
-                "automation_files": distinct["automation_files"],
-                "automation_reachable_files": distinct["automation_reachable_files"],
-                "software_files": distinct["software_files"],
-                "other_files": distinct["other_files"],
+                "automation_files": len(module_automation.get(module, set())),
+                "automation_reachable_files": len(module_automation_reachable.get(module, set())),
+                "software_files": len(module_software.get(module, set())),
+                "other_files": len(module_other.get(module, set())),
                 "runtime_calls": runtime_calls,
                 "test_mentions": mentions,
                 "repos": repos,
@@ -209,37 +261,11 @@ def main():
     for api_id, meta in items.items():
         if meta["kind"] != "language-item":
             continue
-        name = meta["raw"]
         signals = []
-        for construct in surface.LANG_CONSTRUCT_MAP.get(name, []):
-            if construct in construct_auto:
-                signals.append((construct, {repo for repo, role in repo_roles.items() if role == "automation"}))
-            if construct in construct_soft:
-                signals.append((construct, {repo for repo, role in repo_roles.items() if role == "software"}))
-        if name in surface.LANG_EFFECT_MAP:
-            effect = surface.LANG_EFFECT_MAP[name]
-            if effect in cap_auto or effect in effect_auto:
-                signals.append(("effect:" + effect, {repo for repo, role in repo_roles.items() if role == "automation"}))
-            if effect in cap_soft or effect in effect_soft:
-                signals.append(("effect:" + effect, {repo for repo, role in repo_roles.items() if role == "software"}))
-        if meta.get("group") == "trace" and name in runtime_event_kinds:
-            signals.append(("runtime_event:" + name, {"runtime-trace"}))
-        auto_hit = False
-        soft_hit = False
-        for signal, repos in signals:
-            if any(repo_roles.get(repo) == "automation" or repo == "runtime-trace" for repo in repos):
-                auto_hit = True
-            if any(repo_roles.get(repo) == "software" for repo in repos):
-                soft_hit = True
-        stats[api_id].update(
-            {
-                "automation_files": 1 if auto_hit else 0,
-                "automation_reachable_files": 1 if auto_hit else 0,
-                "software_files": 1 if soft_hit else 0,
-                "runtime_calls": 1 if ("runtime_event:" + name) in [signal[0] for signal in signals] else 0,
-                "signals": [signal[0] for signal in signals],
-            }
-        )
+        if meta.get("group") == "trace" and meta["raw"] in runtime_event_kinds:
+            signals.append("runtime_event:" + meta["raw"])
+            stats[api_id]["runtime_calls"] = 1
+        stats[api_id]["signals"] = signals
 
     tiers = {}
     for api_id, meta in items.items():
@@ -345,7 +371,7 @@ def main():
     blocker_tier_counts = Counter()
     blocker_detail = Counter()
     blocker_detail_tier = Counter()
-    detail_re = re.compile(r" at [^ ]+:\d+:\d+")
+    loc_re = re.compile(r" at [^ ]+:\d+:\d+")
     with gzip.open(args.frontier, "rt", encoding="utf-8") as handle:
         header = handle.readline().rstrip("\n").split("\t")
         for line in handle:
@@ -361,7 +387,7 @@ def main():
             blocker_tier_counts[(tier, cause)] += 1
             if cause == "refused/lower.unsupported":
                 first = detail.split("\n", 1)[0]
-                first = detail_re.sub("", first)
+                first = loc_re.sub("", first)
                 family = first[:140]
                 blocker_detail[family] += 1
                 blocker_detail_tier[(tier, family)] += 1
@@ -376,16 +402,16 @@ def main():
             inv = api_inv.get(api_id, {})
             effects = ",".join(inv.get("effects", []))
             tags = ",".join(inv.get("tags", []))
-            rationale = ["PROVISIONAL usage=BXSH-scan"]
+            rationale = ["usage=xsht surface"]
             if stat.get("derived"):
                 rationale.append(stat["derived"])
             if stat.get("test_proxy_module"):
                 rationale.append("module-test-proxy=" + stat["test_proxy_module"])
             if meta["kind"] == "language-item":
                 rationale.append("group=" + meta.get("group", ""))
-                rationale.append(
-                    "signals=" + ";".join(stat.get("signals", [])) if stat.get("signals") else "construct heuristic"
-                )
+                if stat.get("signals"):
+                    rationale.append("signals=" + ";".join(stat["signals"]))
+                rationale.append("direct rust language reference")
             handle.write(
                 "\t".join(
                     [
@@ -459,31 +485,68 @@ def main():
             "percent": round(100.0 * hit / total, 2) if total else None,
         }
 
+    def top_causes(counter, limit=15):
+        return [
+            {"first_cause": cause, "tests": count}
+            for cause, count in sorted(counter.items(), key=lambda pair: (-pair[1], pair[0]))[:limit]
+        ]
+
+    blocker_by_tier = defaultdict(Counter)
+    for (tier, cause), count in blocker_tier_counts.items():
+        blocker_by_tier[tier][cause] += count
+
+    tier_items = {}
+    for tier in ("A", "B", "C", "D"):
+        tier_items[tier] = sorted(api_id for api_id in items if tiers[api_id] == tier)
+    tier_modules = {}
+    for tier in ("A", "B", "C", "D"):
+        tier_modules[tier] = sorted(
+            items[api_id]["raw"] for api_id in tier_items[tier] if items[api_id]["kind"] == "module"
+        )
+
     summary = {
-        "schema": "bxsh-fleet-surface/rust-tier-preview/v1",
-        "provisional": True,
-        "warning": "usage basis is the BXSH static scan and runtime traces (results/), not Rust-authoritative; awaiting xsht surface",
+        "schema": "bxsh-fleet-surface/rust-tiers/v1",
+        "authoritative": True,
+        "extractor": {
+            "command": "xsht surface --format jsonl <files>",
+            "xsht_binary_sha256": "e474373b7429e643fe7091b1e5b79ca7ae2931a53dd5c6a49921a21ed129defc",
+            "xsh_branch": "feat/xsht-surface",
+            "xsh_pr": "laputa-systems/xsh#1699",
+            "xsh_commits": ["72b4db90e", "9086e8b4b"],
+            "base": "cbfcff179",
+            "status": "branch build from PR #1699; merged SHA and release binary pending",
+        },
         "method": {
-            "tier_a": "API item statically referenced in an automation-role repository or observed in a traced automation workload",
-            "tier_b": "not A, statically referenced in a software-role (Laputa stack) repository",
-            "tier_c": "not A/B, general-purpose surface with at least one approximate native-test or non-fleet reference",
-            "tier_d": "not A/B and no observed fleet or approximate native-test consumer",
-            "language_items": "heuristic from AST constructs, capability clauses, used-API effects and runtime event kinds; usage from BXSH scan",
-            "test_mapping": "approximate test-tier map from stdlib file subject and API symbol mentions in frozen XSH sources; protected counts measured",
+            "tier_a": "API item referenced by a Rust surface row in an automation-role repository (or reachable from a cli-main entry through deps) or observed in a traced automation workload",
+            "tier_b": "not A, referenced by a Rust surface row in a software-role (Laputa stack) repository",
+            "tier_c": "not A/B, general-purpose surface with at least one approximate native-test mention or module test proxy",
+            "tier_d": "not A/B and no observed fleet or approximate native-test consumer (candidate for deprioritization; not a removal recommendation)",
+            "language_items": "direct language.* references from xsht surface api rows; trace-group items also count observed runtime event kinds from the pinned reference trace workloads",
+            "test_mapping": "approximate: test-tier map from stdlib file subject and API symbol mentions in the frozen 6aa5a740 XSH source; non-tests/xsh files and unmapped tests default to Tier C; protected counts are measured strict protected test ids",
         },
         "inventory_basis": {
             "file": "results-rust/rust-api-items.tsv",
             "items": len(items),
+            "queryable_items_summary": json.loads((rust_results / "rust-api-summary.json").read_text(encoding="utf-8")).get("total_queryable_items")
+            if (rust_results / "rust-api-summary.json").exists()
+            else None,
         },
         "usage_basis": {
-            "static": "results/static-api-usage.tsv (BXSH scan; not Rust-authoritative)",
-            "runtime": "results/runtime-api-counts.tsv (BXSH/reference traces)",
+            "static": "results-rust/rust-surface-files.jsonl.gz (xsht surface authoritative extraction)",
+            "files_extracted": len(surface_files),
+            "file_status": dict(sorted(file_status.items())),
+            "file_status_by_role": {role: dict(sorted(counts.items())) for role, counts in sorted(file_status_by_role.items())},
+            "reachability": "cli-main construct entries (language.decl.cli-main) expanded through surface deps within each repository; repositories with no cli-main entry treat all files as reachable",
+            "runtime": "results/runtime-api-counts.tsv (pinned reference xsht trace workloads)",
+            "test_mentions": "frozen 6aa5a740 XSH source xsh-ref; new APIs added after 6aa5a740 have no corpus mentions and are flagged in gaps",
         },
         "api_items": {
             "total": len(items),
             "by_tier": dict(item_counts),
             "by_kind": {kind: dict(counts) for kind, counts in sorted(kind_counts.items())},
             "with_protected_test_mention": dict(item_protected_by_tier),
+            "tier_d_items": tier_items["D"],
+            "tier_modules": tier_modules,
         },
         "native_tests": {
             "total": len(test_file_rows),
@@ -511,39 +574,47 @@ def main():
             },
         },
         "test_mention_sources_missing": missing_sources[:20],
-        "top_blockers_overall": [
-            {"first_cause": cause, "tests": count}
-            for cause, count in sorted(blocker_counts.items(), key=lambda pair: (-pair[1], pair[0]))[:15]
-        ],
-        "top_lower_detail_families": [
-            {"family": family, "tests": count}
-            for family, count in sorted(blocker_detail.items(), key=lambda pair: (-pair[1], pair[0]))[:15]
-        ],
+        "top_blockers_overall": top_causes(blocker_counts),
+        "top_blockers_by_tier": {
+            tier: top_causes(blocker_by_tier[tier], 12) for tier in ("A", "B", "C", "D")
+        },
+        "top_lower_detail_families": top_causes(blocker_detail),
         "tier_effects": {
             "automation_effects": sorted(effect_auto),
             "software_effects": sorted(effect_soft),
         },
+        "non_inventory_api_ids": dict(extra_api_ids.most_common(40)),
+        "zxsh": {
+            "status": "not measured",
+            "reason": "no ZXSH qualification data exists in receipts/docs/roadmap",
+        },
+        "gaps": [
+            "frozen test-mention map and native-tests denominators are from 6aa5a740; new modules/methods added later have no test-corpus mentions until the inventory is refreshed",
+            "xsht surface extraction used the PR #1699 branch binary (sha256 e474373b...); rerun with the merged/release binary when the XSH captain publishes it",
+            "mdevd-rs checkout missing (1 fleet file not extracted); xinfer non-git snapshot drifted from its pinned digest (40 files, pin_match=no)",
+            "ZXSH is not measured",
+        ],
     }
-    baseline_summary_path = bxsh_results / "tier-summary.json"
-    if baseline_summary_path.exists():
-        old = json.loads(baseline_summary_path.read_text(encoding="utf-8"))
-        summary["comparison_vs_bxsh_baseline"] = {
-            "baseline_api_items_by_tier": old.get("api_items", {}).get("by_tier"),
-            "preview_api_items_by_tier": dict(item_counts),
-            "baseline_qualified": {
+    bxsh_summary_path = bxsh_results / "tier-summary.json"
+    if bxsh_summary_path.exists():
+        bxsh_summary = json.loads(bxsh_summary_path.read_text(encoding="utf-8"))
+        summary["comparison_vs_bxsh"] = {
+            "bxsh_inventory_items": bxsh_summary.get("api_items", {}).get("total"),
+            "bxsh_api_items_by_tier": bxsh_summary.get("api_items", {}).get("by_tier"),
+            "bxsh_by_kind": bxsh_summary.get("api_items", {}).get("by_kind"),
+            "bxsh_native_tests_by_tier": bxsh_summary.get("native_tests", {}).get("by_tier"),
+            "bxsh_protected_by_tier": bxsh_summary.get("native_tests", {}).get("protected_by_tier"),
+            "bxsh_qualified": {
                 key: value.get("percent")
-                for key, value in old.get("native_tests", {}).get("qualified", {}).items()
-            },
-            "preview_qualified": {
-                key: value.get("percent") for key, value in summary["native_tests"]["qualified"].items()
+                for key, value in bxsh_summary.get("native_tests", {}).get("qualified", {}).items()
             },
         }
     (out_dir / "tier-summary.json").write_text(
         json.dumps(summary, indent=2, sort_keys=True) + "\n", encoding="utf-8"
     )
     print(json.dumps(summary["api_items"]["by_tier"], sort_keys=True))
-    print(json.dumps(summary["native_tests"]["qualified"], sort_keys=True))
-    print("wrote provisional tier preview to %s" % out_dir)
+    print(json.dumps({key: value["percent"] for key, value in summary["native_tests"]["qualified"].items()}, sort_keys=True))
+    print("wrote authoritative tiers and qualification to %s" % out_dir)
 
 
 if __name__ == "__main__":
