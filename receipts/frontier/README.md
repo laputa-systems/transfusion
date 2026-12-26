@@ -583,3 +583,22 @@ reference checkout; the frozen native reference receipts are in the repository.
 
 macOS arm64 only; this is a compatibility frontier, not qualification. The
 candidate pair is the canonical development build, not a Linux artifact.
+
+## Strict failure judge (`scripts/frontier.py`)
+
+The failure judge is `strict-v1`. Reference `failed` outcomes carry
+`blocked_reason` and the normalized `reason` JSON detail. A host-blocked
+reference failure (`blocked_reason` set or `disposition == "host-blocked"`)
+never matches a candidate failure and is never protectable; it is reported
+as `classification_only` with first cause `host-blocked/failed`. Any other
+reference failure matches only when outcome and `reason_kind` agree and the
+normalized candidate detail equals the normalized reference detail (paths,
+temp names, PIDs, timing suffixes and whitespace normalized; assertion and
+message text retained); a differing or missing detail is `differ` with first
+cause `failure-class-only`. `ratchet` refuses any non-strict match and records
+`judge: "strict-v1"` / `strict: true`; `verify` still accepts this pre-strict
+610 baseline. The trial on runs 13–14 (`receipts/frontier/judge-strict/`) keeps
+579 strict-protected `passed` outcomes, drops all 31 `failed` ids (29
+host-blocked, 2 failure-class-only; 0 strict failure matches), and records 23
+self-test controls passing. The current 610 baseline predates the strict judge
+and will be re-anchored after frontier-failclosed lands.
