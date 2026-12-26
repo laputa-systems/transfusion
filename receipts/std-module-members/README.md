@@ -25,6 +25,77 @@ shared cache.
 | Host | macOS arm64 (Darwin/arm64) |
 | Frontier baseline | `apps/bxsh/compat/frontier/baseline.json` (strict-v1, protected **882** over **231** files) |
 
+## Combined tree (origin/main `86447160` + origin/lane/std-unix-module `29ea3494`)
+
+`origin/main` advanced to `86447160` (`docs(receipts): record merged-tree
+check-display verification`, including `d8b2e8e1` spawn-postfix + strict
+ratchet 882 + `repomod-check-display`) and was merged in `09575e9b`.
+`origin/lane/std-unix-module` (`29ea3494`, base `d42c4fca`, implementing
+`path.absolute` and `unix.*` fd/pty/id/cpu_features in checker/evaluator) was
+merged in `2d5d666b`.
+
+Conflict resolution summary (keeping both sides):
+
+- `apps/bxsh/src/checker.blood` `std_module_has_runtime`: union of this lane's
+  `user`, `group`, `hash`, `applet` entries with their `path`, `unix` entries.
+- `apps/bxsh/src/evaluator.blood`: kept this lane's `call_module_core` body
+  (`Path.parse_bytes`, `applet`, `hash`, `user`, `group`, `bytes` additions)
+  and merged their unix/path constants, helper functions and `path.absolute`
+  / `unix.*` dispatch into the same function; the function signature carries
+  `std.os.Libc` needed by their fd/pty helpers. `VK_DIGEST` in `value.blood`
+  and `x12a_std.blood` was untouched by their side.
+- `apps/bxsh/tests/frontier_lower_b_tests.blood`: their fail-closed control
+  used `hash.sha256("x")` (unimplemented on their base); with `hash`
+  registered in the combined tree it now checks/type-mismatches, so the
+  control was changed to the still-unregistered `linux.net_constants()` and
+  still asserts `lower.unsupported: standard module call is not lowered`.
+
+Combined-tree inputs:
+
+| Input | Value |
+| --- | --- |
+| Merged main | `86447160` (merge commit `09575e9b`) + `lane/std-unix-module` `29ea3494` (merge commit `2d5d666b`) |
+| Compiler identity | `5e9418e7aad93f581ccfa2e62e9f1ac3c62b936e1dc39af84679fa0d7eeedb1c` (`dev-store HIT`) |
+| Built `xsh` | 2,326,432 B, raw SHA-256 `8fe1c433d63cad302ca53b6737eba9faf4c0a1ddb3721d5a1d116179ea3f3d3a` (normalized `a812b28733c6ecfac1c45025e7da669db98a4ed845ff7f97d2e857f3a39d0d1f`, content `f091f03ecc0cd91f218ff29a65016066af20ef88a190ed4e6d3ab15d2990b6b5`) |
+| Built `xsht` | 2,574,641 B, raw SHA-256 `9fd4f62f2316fe3bce501f4a6c422a987aec4e304731a9128342796a760cea09` (normalized `a950cd502990d6ed6993dfcf6ce01404668925c5038e21eca5adc4423c3ef83f`, content `22e3cf63498f81701cfca21f9f0b3b049705f947a9886090c29d2db85d37cd96`) |
+| Frontier baseline | `apps/bxsh/compat/frontier/baseline.json` (strict-v1, protected **882** over **231** files) |
+
+Combined-tree gates (fresh DBs `db-stdmod-merged-check` /
+`db-stdmod-merged-test`, `BLOOD_NO_VERDICT_CACHE=1 BLOOD_OBJ_CACHE=0`):
+
+| Gate | Result |
+| --- | --- |
+| `dev-apps-build` | `dev-store HIT 5e9418e7...`, `bxsh.main` and `bxsht.main` `ok:true`, 0 diagnostics, wrapper ok (80 s) |
+| `stage4 --json check` | `ok: true`, `diagnostics: []` (0 diagnostics), rc 0 |
+| `stage4 --json test bxsh` uncached | picked **184**, executed 184, cached 0, passed **184**, failed 0, skipped 0, refused 0, exit 0 (177 main + 3 `frontier_unix_path_*` + 4 `frontier_std_module_members_*`) |
+| S1 oracle | `pass: true`, `problems: []`, verdicts `{"match": 7}` |
+| x12a parity oracle | `pass: true`, `problems: []`, verdicts `{"match": 2}` |
+| x10cli argv oracle | `pass: true`, `problems: []`, verdicts `{"match": 12}` |
+| Protected strict-882 sweep | 231 files / 2,561 tests, elapsed 709.7 s (jobs 4, timeout 10 s, memory 512 MiB), `--baseline apps/bxsh/compat/frontier/baseline.json`: matched **889** (882 protected + 7 extra), refused 0, differ 1,672, protected **count 882, matched 882, regressed `[]`, problems `[]`** |
+
+Combined-tree first diagnostics on the previously blocked uu files:
+`core/tests/support/uu.xsh`, `core/tests/test-uu-cp-2.xsh` and
+`core/tests/test-csplit.xsh` now check/lower with no diagnostics (no
+`lower.unsupported`); `core/tests/test-uu-ls-2.xsh` stops first at
+`linux.net_constants()` (`core/tests/test-uu-ls-2.xsh:931`, linux module not
+registered in this slice). The earlier `Path.parse_bytes`, `unix.open_fd` and
+`unix.id` first blockers are gone on the combined tree.
+
+Combined-tree targeted frontier (same files plus unix/path stdlib, 139 tests,
+`--out-dir .work/frontier/stdmod-merged-targeted`):
+
+| File | Baseline (73-file set) | Combined tree |
+| --- | --- | --- |
+| `core/tests/test-uu-cp-2.xsh` | 80 refused (`Path.parse_bytes`) | 80 differ (0 refused; first causes are runtime `unsupported method keys` 63, `chmod` 6, `fs.set_times` 6, `fs.link`/`fs.mkfifo` and `NK_CALL` in applets) |
+| `core/tests/test-csplit.xsh` | 12 refused | 12 differ (9 passed-to-failed, 2 `/dev/full` skipped, 1 host-blocked) |
+| `tests/xsh/stdlib/hash.xsh` | 12 refused | **9 matched**, 3 differ (extended algorithms) |
+| `tests/xsh/stdlib/path.xsh` | 13 refused | 13 refused (`NK_RUN` run form lowering, other lane) |
+| `tests/xsh/stdlib/unix.xsh` | 22 refused | 22 refused (`NK_PAT` pattern lowering, other lane) |
+
+Totals for the 5-file combined targeted sweep: 139 tests, matched 9, refused
+35, differ 95 (`passed-to-failed` 92, `skipped-to-failed` 2,
+`host-blocked/failed` 1).
+
 ## Members lowered and evaluated
 
 - `Path.parse_bytes`: the checker already typed `Result[Path, Error]` and tagged
