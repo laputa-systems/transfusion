@@ -7,6 +7,88 @@ modified. Pins, locks, provenance, scripts, libraries, compatibility baselines
 and other lanes' files were not modified. Paths are sanitized: `<WT>` is the
 lane worktree, `<MAIN>` the main checkout, `<CACHE>` the shared cache.
 
+## Merged-tree update (`origin/main` `a8074258`, merge `7974ad08`)
+
+`origin/main` advanced to `a8074258` (PR #54 frontier-mismatch: `checker.blood`,
+`core.blood`, 13 new `frontier_mismatch_tests` and PR #55 D10 receipts) after
+the `f0ff3609` merge. Merge commit `7974ad08` resolves the only conflict
+(`apps/bxsh/src/checker.blood`); `evaluator.blood`, `lower.blood`, `ir.blood`,
+`x12a_std.blood`, `core.blood` and the test files auto-merged.
+
+Conflict resolution kept both sides:
+
+- Replaced the lane's older-style `std_module_result` body with main's rewritten
+  table (hoisted `it`/`st`/`bo`/`by`/`pt`/`ut`/`er`, `record_ty`/
+  `result_record_ty`, `system` typing via `Uname`/`MemInfo`/`ExecUnits`/
+  `OsRelease`, json `encode`/`encode_lines`/`decode`/`get`/`read`/`remove`/
+  `set`/`write`/`write_lines`; main's `fs`/`unix`/`process`/`user`/`group`/
+  `tui`/`time`/`hash`/`env`/`io`/`regex`/`cpu`/`error`/`cli`/`applet`/`linux`
+  tables); kept the lane's `shlex` typing block and the `json.get` 3-argument
+  fallback typing in `Checker.std_call`.
+- Registered `system` and `shlex` in `std_module_has_runtime` (main `a8074258`
+  types `system.*` but did not mark it runtime; the lane's evaluator
+  implements it). Removed the duplicate registration pair created by the
+  auto-merge.
+- Dropped the lane's duplicate `Uname`/`SystemMemory`/`SystemOsRelease`/
+  `SystemExecutionUnits` `add_builtin_record_fields` branches because main's
+  `Uname`/`MemInfo`/`ExecUnits`/`OsRelease` branches cover the same fields.
+- Kept the lane's `CK_CALL_TEST_RUN_XSH` tagging and 7-operand/9-operand test
+  helper lowering, `CK_CALL_FNVAL` for record-field callable calls,
+  `method_args_plain` argument walking on `ext`/`ext_or`,
+  `remove`/`write_atomic`/`chmod`/`symlink` and `metadata`/`stat`/`du`, the
+  evaluator nested test runner options and system/shlex/json
+  `call_module_core` implementations.
+- Main's test files (`ownership_tests`, `fail_closed_tests`,
+  `frontier_methods_tests`, `frontier_mismatch_tests`, `repomod_runtime_tests`)
+  are kept alongside `frontier_lower_b_tests`.
+
+Merged-tree identities and gates:
+
+| Input | Value |
+| --- | --- |
+| Merged main | `a80742589555499fc385b98dad6992ddac97851a` (PR #54 frontier-mismatch) |
+| Merge commit | `7974ad08` (parents `570c2fc1` and `a8074258`) |
+| Compiler | Blood v0.0.22 dev-store identity `5e9418e7aad93f581ccfa2e62e9f1ac3c62b936e1dc39af84679fa0d7eeedb1c` (`HIT`) |
+| Merged `xsh` | `1,962,176 B`, SHA-256 `a9a5c742d2353e71aec7e9c65f1772f7d27da88ec02cb0479059f31c1090ae7f` |
+| Merged `xsht` | `2,210,433 B`, SHA-256 `d9244629e34316ef1ab86253881fc13fc83f0a522691b57fc53f60302d03dc5f` |
+
+Merged-tree gates (same commands as below):
+
+- Build: `dev-store HIT 5e9418e7...`, wrapper `rc=0`, both `bxsh.main` and
+  `bxsht.main` `ok:true` with 0 diagnostics.
+- `stage4 --json check` (fresh DB `db-lb4-check`): `ok: true`, 0 diagnostics.
+- `stage4 --json test bxsh` uncached (fresh DB `db-lb4-test`,
+  `BLOOD_NO_VERDICT_CACHE=1 BLOOD_OBJ_CACHE=0`): picked 119, executed 119,
+  cached 0, passed 119, failed 0, skipped 0, refused 0 (99 main + 13
+  `frontier_mismatch_*` + 7 `frontier_lower_b_*`).
+- S1 oracle: `pass: true`, problems `[]`, verdicts `{"match": 7}`.
+- x12a oracle: `pass: true`, problems `[]`, verdicts `{"match": 2}`.
+- argv oracle (`x10cli-argv-selection.tsv`, `receipts/TRF-39/argv-reference-set.json`):
+  `pass: true`, problems `[]`, verdicts `{"match": 12}`.
+- Scoped strict-340 protected sweep (`--baseline
+  apps/bxsh/compat/frontier/baseline.json`, 100 protected files, 1,024 tests,
+  `--jobs 4 --timeout 10 --memory-mb 512`, elapsed 527.6 s, `problems: []`):
+  `matched 372` (all passed), `refused 0`, `differ 652`; **protected 340/340
+  matched, `regressed []`**. First-cause buckets: `match 372`,
+  `outcome/passed-to-failed 651`, `error/memory-limit 1`. The lane matches one
+  more protected-file test than main `a8074258`'s own scoped sweep (371 matched
+  / 653 differ); the known `test-boot-clock` live-clock flake did not fire on
+  this run.
+
+An earlier pre-dedupe build of the same merge (`xsh` `f173e4d8...`, `xsht`
+`d86d3c51...`, before removing the duplicate `system`/`shlex` runtime
+registration) scored the same gates and a scoped sweep of `matched 371`,
+`refused 0`, `differ 653`, where the protected id
+`core/tests/test-boot-clock.xsh::test_the_live_boot_clock_is_ahead_of_the_process_monotonic_origin`
+hit the known same-ms timing flake (`assertion failed: boot.ns > stamp.ns`);
+rerunning `core/tests/test-boot-clock.xsh` alone passed that id (4 matched, 1
+differ: the non-protected `test_a_boot_reading_is_neither_a_stamp_nor_wall_time`
+also differs there). No time code was changed; the final build passed clean.
+A full 17,829-test sweep was not rerun for this merge (scoped sweep + oracles
+only, matching PR #54's own verification scope); the last full sweep was the
+`f0ff3609` merge (`.work/frontier/lower-b-full2`, matched 573, refused 14,879,
+differ 2,377).
+
 ## Merged-tree update (`origin/main` `f0ff3609`, merge `99ccb729`)
 
 The lane was merged with `origin/main` `f0ff3609` (PR #53 repomod-runtime) in
@@ -285,6 +367,13 @@ none are protected ids.
   `EVAL_UNSUPPORTED`; `test.mock`/`test.calls`/`test.timeout` remain
   unimplemented.
 - `process.argv_words` remains unsupported at runtime.
+- Nested `test.run_script`/`test.expect` scripts resolve `use` imports through
+  file-relative lookup and the call's `XSH_MODULE_PATH` env overlay only; the
+  outer `xsht-config.ini` `module_path` roots are not inherited (the reference
+  test runner passes its module root to the child). This is why the
+  non-protected `core/tests/test-boot-clock.xsh::test_a_boot_reading_is_neither_a_stamp_nor_wall_time`
+  differs (it expects `[check.type-mismatch]` from an inner script that imports
+  `core.lib.*`).
 - One non-protected `signaled/signal-11` (stack overflow in
   `tests/xsh/defer-blocks.xsh`) remains; `refused/check.unknown-method` 19 and
   `refused/check.slice-type` 209 come from main's newer checker surface, not
