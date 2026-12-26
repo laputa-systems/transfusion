@@ -65,9 +65,11 @@ CURRENT_BASELINE_PATH = "apps/bxsh/compat/frontier/baseline.json"
 DEFAULT_CURRENT_BASELINE = CURRENT_BASELINE_PATH
 DEFAULT_PRESERVED_BASELINE = "receipts/frontier/baseline-protected-486.json"
 DEFAULT_RATCHET_RUNS = [
-    "receipts/frontier/run-13/run.json",
-    "receipts/frontier/run-14/run.json",
+    "receipts/frontier/run-15/run.json",
+    "receipts/frontier/run-16/run.json",
 ]
+STRICT_README_MARKER = "## Strict re-anchor"
+REMANDED_IDS_LEDGER = "receipts/fail-closed/remanded-ids.tsv"
 DEFAULT_ORACLES = [
     ("s1-promotion", "receipts/TRF-33/promotion/verify-s1.json"),
     ("x12a-promotion", "receipts/TRF-33/promotion/verify-x12a.json"),
@@ -1764,11 +1766,35 @@ def build_current_baseline_record(root, baseline_path, ratchet_run_paths, preser
     preserved_protection, preserved_items = baseline_entries(preserved, "preserved baseline")
     if preserved["reference"].get("inputs_sha256") != baseline["reference"].get("inputs_sha256"):
         raise RefreshError("preserved baseline used different reference inputs")
-    for item in preserved_items:
-        found = protected_map.get(item["test_id"])
-        if found is None or found["outcome"] != item["outcome"] or \
-                found.get("reason_kind") != item.get("reason_kind"):
-            raise RefreshError("current baseline does not preserve protected id %r" % item["test_id"])
+    strict = baseline.get("strict") is True and baseline.get("judge") == "strict-v1"
+    if strict:
+        for item in protected:
+            if item.get("outcome") != "passed":
+                raise RefreshError("strict baseline protects non-passed outcome %r" % item["test_id"])
+        readme_path = resolve_under(root, "receipts/frontier/README.md")
+        if not is_regular(readme_path) or STRICT_README_MARKER not in readme_path.read_text(encoding="utf-8"):
+            raise RefreshError("strict baseline lacks a documented strict re-anchor section in receipts/frontier/README.md")
+        remanded = set()
+        ledger_path = resolve_under(root, REMANDED_IDS_LEDGER)
+        if is_regular(ledger_path):
+            lines = ledger_path.read_text(encoding="utf-8").splitlines()
+            for line in lines[1:]:
+                if line.strip():
+                    remanded.add(line.split("\t", 1)[0])
+        for item in preserved_items:
+            if item["test_id"] in protected_map:
+                continue
+            if item.get("outcome") == "failed" or item["test_id"] in remanded:
+                continue
+            raise RefreshError("strict baseline drops undocumented protected id %r" % item["test_id"])
+        strict_remanded_missing = len([item for item in preserved_items if item["test_id"] not in protected_map])
+    else:
+        for item in preserved_items:
+            found = protected_map.get(item["test_id"])
+            if found is None or found["outcome"] != item["outcome"] or \
+                    found.get("reason_kind") != item.get("reason_kind"):
+                raise RefreshError("current baseline does not preserve protected id %r" % item["test_id"])
+        strict_remanded_missing = 0
 
     if len(ratchet_run_paths) != 2:
         raise RefreshError("current baseline ratchet requires exactly two run receipts")
@@ -1787,15 +1813,19 @@ def build_current_baseline_record(root, baseline_path, ratchet_run_paths, preser
             if matched_by_outcome.get(key) != value:
                 raise RefreshError("ratchet run %s matched_by_outcome[%s] differs from current baseline protection"
                                    % (relpath, key))
-        protected_block = data.get("protected", {})
-        if protected_block.get("baseline") != baseline_path:
-            raise RefreshError("ratchet run %s protected baseline path %r does not name %s"
-                               % (relpath, protected_block.get("baseline"), baseline_path))
-        if protected_block.get("count") != len(preserved_items) or \
-                protected_block.get("matched") != len(preserved_items):
-            raise RefreshError("ratchet run %s protected counts do not match the preserved baseline" % relpath)
-        if protected_block.get("regressed") != []:
-            raise RefreshError("ratchet run %s reports regressed protected ids" % relpath)
+        protected_block = data.get("protected") or {}
+        if strict:
+            if protected_block.get("regressed") not in (None, []):
+                raise RefreshError("ratchet run %s reports regressed protected ids" % relpath)
+        else:
+            if protected_block.get("baseline") != baseline_path:
+                raise RefreshError("ratchet run %s protected baseline path %r does not name %s"
+                                   % (relpath, protected_block.get("baseline"), baseline_path))
+            if protected_block.get("count") != len(preserved_items) or \
+                    protected_block.get("matched") != len(preserved_items):
+                raise RefreshError("ratchet run %s protected counts do not match the preserved baseline" % relpath)
+            if protected_block.get("regressed") != []:
+                raise RefreshError("ratchet run %s reports regressed protected ids" % relpath)
         if data.get("counts", {}).get("matched") != len(protected):
             raise RefreshError("ratchet run %s matched count differs from current baseline protected count" % relpath)
         if data.get("candidate") != baseline.get("candidate"):
@@ -1856,6 +1886,8 @@ def build_current_baseline_record(root, baseline_path, ratchet_run_paths, preser
         "baseline_frontier_tsv_rows": baseline_rows["rows"],
         "baseline_columns_1_7_sha256": baseline_rows["columns_1_7_sha256"],
         "expected_matched_sha256": first["matched_sha256"],
+        "strict": strict,
+        "strict_remanded_missing": strict_remanded_missing,
         "preserved_baseline_path": preserved_baseline_path,
         "preserved_baseline_sha256": preserved_sha,
         "preserved_protected_count": len(preserved_items),

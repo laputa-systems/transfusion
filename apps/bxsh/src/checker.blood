@@ -538,7 +538,7 @@ pub fn is_displayable_type(p: Program, ty: u32) -> bool {
     let i = ty.to_u64()
     if i >= p.ty_kind.len() { return false }
     let k = p.ty_kind[i]
-    k == TY_INT || k == TY_STR || k == TY_BOOL || k == TY_PATH || k == TY_INFER
+    k == TY_INT || k == TY_STR || k == TY_BOOL || k == TY_PATH || k == TY_OPTION || k == TY_INFER
 }
 
 pub fn find_module(p: Program, name_id: u32) -> u32 {
@@ -1310,6 +1310,14 @@ fn add_builtin_record_fields(mut p: Program, rec: u32, name: view str) {
         let any = p.ty_any()
         p.add_record_field(rec, "data", by)
         p.add_record_field(rec, "address", any)
+    } else if name == "FsEntry" {
+        let s = p.ty_str()
+        let pa = p.ty_path()
+        let it = p.ty_int()
+        p.add_record_field(rec, "path", pa)
+        p.add_record_field(rec, "name", s)
+        p.add_record_field(rec, "kind", s)
+        p.add_record_field(rec, "size", it)
     } else if name == "TestScriptOutput" {
         let bo = p.ty_bool()
         let it = p.ty_int()
@@ -2093,6 +2101,197 @@ fn Checker.check_arg_type(mut c: Checker, mut p: Program, val: u32, pty: u32) ->
     at
 }
 
+struct CopyScan {
+    copies: Vec<u32>,
+    reqs: Vec<u32>,
+}
+
+fn storage_req_expr_type(mut p: Program, node: u32, pbase: u32, nparams: u32) -> u32 {
+    if node == NONE { return NONE }
+    let k = p.ast_kind[node.to_u64()]
+    if k == NK_STR || k == NK_WORD || k == NK_FSTR { return p.ty_str() }
+    if k == NK_INT || k == NK_DURATION { return p.ty_int() }
+    if k == NK_UNARY {
+        let op = p.ast_a[node.to_u64()]
+        if op == SYM_MINUS.to_u32() { return p.ty_int() }
+        return NONE
+    }
+    if k == NK_BOOL { return p.ty_bool() }
+    if k == NK_PATH || k == NK_PATHFMT { return p.ty_path() }
+    if k == NK_IDENT {
+        let nid = p.ast_a[node.to_u64()]
+        let i: u32 = 0u32
+        while i < nparams {
+            if p.text(p.fn_param_name[(pbase + i).to_u64()]) == p.text(nid) {
+                let pt = p.fn_param_type[(pbase + i).to_u64()]
+                if ty_kind_is(p, pt, TY_ANY) || ty_kind_is(p, pt, TY_ERROR) || ty_kind_is(p, pt, TY_INFER) { return NONE }
+                return pt
+            }
+            i = i + 1u32
+        }
+        return NONE
+    }
+    if k == NK_LIST {
+        let n = p.child_count(node)
+        let elem: u32 = NONE
+        let i: u32 = 0u32
+        while i < n {
+            let ch = p.child(node, i)
+            let et = storage_req_expr_type(mut p, ch, pbase, nparams)
+            if et == NONE { return NONE }
+            if elem == NONE { elem = et } else if !ty_eq(p, elem, et) { elem = p.ty_any() }
+            i = i + 1u32
+        }
+        let inner: u32 = if elem == NONE { p.ty_any() } else { elem }
+        return p.ty_list(inner)
+    }
+    if k == NK_RECORD {
+        let rec = p.add_record("Record", NONE)
+        let n = p.child_count(node)
+        let i: u32 = 0u32
+        while i < n {
+            let f = p.child(node, i)
+            if p.ast_kind[f.to_u64()] == NK_FIELDINIT && p.ast_b[f.to_u64()] != 1u32 {
+                let fc = p.child_count(f)
+                if fc >= 1u32 {
+                    let fname = p.ast_a[f.to_u64()]
+                    if fname != 0u32 {
+                        let val = p.child(f, if fc > 1u32 { 1u32 } else { 0u32 })
+                        let ft = storage_req_expr_type(mut p, val, pbase, nparams)
+                        if ft != NONE {
+                            let nm = p.text(fname).to_owned()
+                            p.add_record_field(rec, nm, ft)
+                        }
+                    }
+                }
+            }
+            i = i + 1u32
+        }
+        return p.ty_record(rec)
+    }
+    NONE
+}
+
+fn copied_storage_walk(mut p: Program, node: u32, pbase: u32, nparams: u32, pname: u32, mut sc: CopyScan) {
+    if node == NONE { return }
+    let k = p.ast_kind[node.to_u64()]
+    if k == NK_FN || k == NK_TEST { return }
+    if k == NK_LET && (p.ast_flags[node.to_u64()] & 1u8) != 0u8 {
+        let lname = p.ast_a[node.to_u64()]
+        let init = p.child(node, 0u32)
+        if lname != 0u32 && init != NONE && p.ast_kind[init.to_u64()] == NK_IDENT {
+            let iname = p.ast_a[init.to_u64()]
+            if p.text(iname) == p.text(pname) {
+                let found = false
+                let pi: u32 = 0u32
+                while pi < nparams {
+                    if p.text(p.fn_param_name[(pbase + pi).to_u64()]) == p.text(pname) {
+                        if ty_kind_is(p, p.fn_param_type[(pbase + pi).to_u64()], TY_ANY) || ty_kind_is(p, p.fn_param_type[(pbase + pi).to_u64()], TY_INFER) { found = true }
+                        break
+                    }
+                    pi = pi + 1u32
+                }
+                if found { sc.copies.push(lname) }
+            }
+        }
+    }
+    if k == NK_ASSIGN && p.ast_a[node.to_u64()] == SYM_EQ.to_u32() {
+        let lhs = p.child(node, 0u32)
+        let rhs = p.child(node, 1u32)
+        if lhs != NONE && rhs != NONE && p.ast_kind[lhs.to_u64()] == NK_IDENT {
+            let lname = p.ast_a[lhs.to_u64()]
+            let matched = false
+            let ci: u64 = 0u64
+            while ci < sc.copies.len() {
+                if p.text(sc.copies[ci]) == p.text(lname) { matched = true }
+                ci = ci + 1u64
+            }
+            if matched {
+                let req = storage_req_expr_type(mut p, rhs, pbase, nparams)
+                if req != NONE { sc.reqs.push(req) }
+            }
+        }
+    }
+    let n = p.child_count(node)
+    let i: u32 = 0u32
+    while i < n {
+        let ch = p.child(node, i)
+        copied_storage_walk(mut p, ch, pbase, nparams, pname, mut sc)
+        i = i + 1u32
+    }
+}
+
+fn copied_storage_reqs(mut p: Program, f: u32, pindex: u32) -> Vec<u32> {
+    let out: Vec<u32> = Vec.new()
+    let nparams = p.fn_param_len[f.to_u64()]
+    if pindex >= nparams { return out }
+    let pbase = p.fn_param_start[f.to_u64()]
+    if !ty_kind_is(p, p.fn_param_type[(pbase + pindex).to_u64()], TY_ANY) && !ty_kind_is(p, p.fn_param_type[(pbase + pindex).to_u64()], TY_INFER) { return out }
+    let body = p.fn_body[f.to_u64()]
+    if body == NONE { return out }
+    let pname = p.fn_param_name[(pbase + pindex).to_u64()]
+    let sc = CopyScan { copies: Vec.new(), reqs: Vec.new() }
+    copied_storage_walk(mut p, body, pbase, nparams, pname, mut sc)
+    sc.reqs
+}
+
+fn storage_record_fields_ok(p: Program, got_rec: u32, req_rec: u32) -> bool {
+    if got_rec == req_rec { return true }
+    let rstart = p.rec_field_start[req_rec.to_u64()]
+    let rlen = p.rec_field_len[req_rec.to_u64()]
+    let i: u32 = 0u32
+    while i < rlen {
+        let rname = p.rec_field_name[(rstart + i).to_u64()]
+        let rty = p.rec_field_type[(rstart + i).to_u64()]
+        let gidx = find_record_field(p, got_rec, rname)
+        if gidx == NONE { return false }
+        let gty = p.rec_field_type[(p.rec_field_start[got_rec.to_u64()] + gidx).to_u64()]
+        if !storage_req_ok(p, gty, rty) { return false }
+        i = i + 1u32
+    }
+    true
+}
+
+fn storage_req_ok(p: Program, got: u32, req: u32) -> bool {
+    if req == NONE { return true }
+    if ty_eq(p, got, req) { return true }
+    if ty_kind_is(p, got, TY_ERROR) || ty_kind_is(p, got, TY_ANY) { return true }
+    if ty_kind_is(p, req, TY_ERROR) || ty_kind_is(p, req, TY_ANY) { return true }
+    if ty_kind_is(p, got, TY_OPTION) {
+        let inner = p.ty_a[got.to_u64()]
+        if ty_kind_is(p, inner, TY_ANY) { return true }
+        return storage_req_ok(p, inner, req)
+    }
+    if ty_kind_is(p, req, TY_OPTION) {
+        let inner = p.ty_a[req.to_u64()]
+        return storage_req_ok(p, got, inner)
+    }
+    if ty_kind_is(p, req, TY_RECORD) && ty_kind_is(p, got, TY_RECORD) {
+        let rr = p.ty_a[req.to_u64()]
+        let rg = p.ty_a[got.to_u64()]
+        if p.rec_field_len[rr.to_u64()] == 0u32 { return true }
+        return storage_record_fields_ok(p, rg, rr)
+    }
+    false
+}
+
+fn Checker.check_arg_for_param(mut c: Checker, mut p: Program, val: u32, f: u32, pindex: u32, pty: u32) -> u32 {
+    if !ty_kind_is(p, pty, TY_ANY) && !ty_kind_is(p, pty, TY_INFER) {
+        return c.check_arg_type(mut p, val, pty)
+    }
+    let at: u32 = if ty_kind_is(p, pty, TY_INFER) { c.check_arg_type(mut p, val, pty) } else { c.expr(mut p, val, NONE) }
+    let reqs = copied_storage_reqs(mut p, f, pindex)
+    let i: u64 = 0u64
+    while i < reqs.len() {
+        if !storage_req_ok(p, at, reqs[i]) {
+            c.type_mismatch(mut p, val, reqs[i], at)
+            return at
+        }
+        i = i + 1u64
+    }
+    at
+}
+
 fn Checker.check_call_fn(mut c: Checker, mut p: Program, call: u32, f: u32) -> u32 {
     let want = p.fn_param_len[f.to_u64()]
     let min_want = p.fn_min_arity[f.to_u64()]
@@ -2141,7 +2340,7 @@ fn Checker.check_call_fn(mut c: Checker, mut p: Program, call: u32, f: u32) -> u
                             } else {
                                 bound[pindex.to_u64()] = 1u8
                                 let pty = p.fn_param_type[(pbase + pindex).to_u64()]
-                                c.check_arg_type(mut p, fval, pty)
+                                c.check_arg_for_param(mut p, fval, f, pindex, pty)
                             }
                         } else {
                             let _ = c.expr(mut p, fval, NONE)
@@ -2166,7 +2365,7 @@ fn Checker.check_call_fn(mut c: Checker, mut p: Program, call: u32, f: u32) -> u
             if variadic && pos_idx + 1u32 >= want {
                 let pty0 = p.fn_param_type[(pbase + want - 1u32).to_u64()]
                 let ety: u32 = if ty_kind_is(p, pty0, TY_LIST) { p.ty_a[pty0.to_u64()] } else { pty0 }
-                let at = c.check_arg_type(mut p, val, ety)
+                let at = c.check_arg_for_param(mut p, val, f, want - 1u32, ety)
                 if ty_kind_is(p, pty0, TY_INFER) {
                     let last = want - 1u32
                     if arg_tys[last.to_u64()] == NONE { arg_tys[last.to_u64()] = at }
@@ -2181,7 +2380,7 @@ fn Checker.check_call_fn(mut c: Checker, mut p: Program, call: u32, f: u32) -> u
             } else {
                 bound[pos_idx.to_u64()] = 1u8
                 let pty = p.fn_param_type[(pbase + pos_idx).to_u64()]
-                let at = c.check_arg_type(mut p, val, pty)
+                let at = c.check_arg_for_param(mut p, val, f, pos_idx, pty)
                 arg_tys[pos_idx.to_u64()] = at
             }
             if !(variadic && pos_idx + 1u32 >= want) { pos_idx = pos_idx + 1u32 }
@@ -2211,7 +2410,7 @@ fn Checker.check_call_fn(mut c: Checker, mut p: Program, call: u32, f: u32) -> u
                 let ety: u32 = if variadic && pindex + 1u32 == want {
                     if ty_kind_is(p, pty, TY_LIST) { p.ty_a[pty.to_u64()] } else { pty }
                 } else { pty }
-                let at = c.check_arg_type(mut p, val, ety)
+                let at = c.check_arg_for_param(mut p, val, f, pindex, ety)
                 arg_tys[pindex.to_u64()] = at
             }
         }
@@ -3047,9 +3246,7 @@ fn Checker.assign_stmt(mut c: Checker, mut p: Program, node: u32) -> u32 {
     p.set_ty(lhs, lty)
     if op == SYM_EQ.to_u32() {
         let got = c.expr(mut p, rhs, lty)
-        if ty_kind_is(p, lty, TY_INFER) && !ty_kind_is(p, got, TY_INFER) && !ty_kind_is(p, got, TY_ANY) && !ty_kind_is(p, got, TY_ERROR) {
-            c.type_mismatch(mut p, rhs, lty, got)
-        } else if !ty_ctx_ok(p, got, lty) {
+        if !ty_ctx_ok(p, got, lty) {
             c.type_mismatch(mut p, rhs, lty, got)
         } else {
             if ty_contains_infer_nested(p, lty, 0u32) && !ty_contains_infer_nested(p, got, 0u32) && !ty_kind_is(p, got, TY_ANY) && !ty_kind_is(p, got, TY_ERROR) {
@@ -4249,6 +4446,25 @@ fn Checker.record_lit_expr(mut c: Checker, mut p: Program, node: u32, expected: 
         c.depth = c.depth + 1u32
         c.record_lit_clauses(mut p, node, n)
     }
+    if is_comp && n > 1u32 {
+        let f0 = p.child(node, 0u32)
+        if p.ast_kind[f0.to_u64()] == NK_FIELDINIT && p.ast_b[f0.to_u64()] != 1u32 {
+            let fname = p.ast_a[f0.to_u64()]
+            if fname != 0u32 {
+                let slot = c.lookup(p, fname)
+                if slot != NONE {
+                    p.ast_aux[f0.to_u64()] = slot + 1u32
+                    p.set_ty(f0, c.loc_ty[slot.to_u64()])
+                }
+            }
+            let fc0 = p.child_count(f0)
+            if p.ast_b[f0.to_u64()] != 1u32 && fc0 > 0u32 {
+                let valn = p.child(f0, if fc0 > 1u32 && fname == 0u32 { 1u32 } else { 0u32 })
+                let vt0 = c.expr(mut p, valn, NONE)
+                p.set_ty(valn, vt0)
+            }
+        }
+    }
     if expected_map || computed_map {
         let kt_exp: u32 = if expected_map { p.ty_a[expected.to_u64()] } else { NONE }
         let vt_exp: u32 = if expected_map { p.ty_b[expected.to_u64()] } else { NONE }
@@ -5288,6 +5504,24 @@ fn Checker.bin_expr(mut c: Checker, mut p: Program, node: u32) -> u32 {
         p.set_ty(node, ty)
         return ty
     }
+    if sym == SYM_SLASH {
+        let lt0 = c.expr(mut p, lhs, NONE)
+        if ty_kind_is(p, lt0, TY_PATH) {
+            let rt0 = c.expr(mut p, rhs, NONE)
+            let okr = ty_kind_is(p, rt0, TY_STR) || ty_kind_is(p, rt0, TY_PATH) || ty_kind_is(p, rt0, TY_ANY) || ty_kind_is(p, rt0, TY_ERROR)
+            if !okr { let sty = p.ty_str(); c.type_mismatch(mut p, rhs, sty, rt0) }
+            let ty = p.ty_path()
+            p.set_ty(node, ty)
+            return ty
+        }
+        let it0 = p.ty_int()
+        if !ty_eq(p, lt0, it0) { c.type_mismatch(mut p, lhs, it0, lt0) }
+        let rt0 = c.expr(mut p, rhs, it0)
+        if !ty_eq(p, rt0, it0) { c.type_mismatch(mut p, rhs, it0, rt0) }
+        let ty = p.ty_int()
+        p.set_ty(node, ty)
+        return ty
+    }
     let it = p.ty_int()
     let lt = c.expr(mut p, lhs, it)
     if !ty_eq(p, lt, it) { c.type_mismatch(mut p, lhs, it, lt) }
@@ -5421,7 +5655,8 @@ fn std_method_result(mut p: Program, rt: u32, recv: view str, member: view str) 
             return st
         }
         if member == "exists" || member == "is_dir" || member == "is_file" || member == "is_symlink" || member == "executable" {
-            return p.ty_result(bo, er)
+            if ty_kind_is(p, rt, TY_PATH) { return ty_result_bool_err(mut p) }
+            return p.ty_bool()
         }
         if member == "starts_with" || member == "ends_with" {
             return bo
@@ -5527,10 +5762,8 @@ fn std_method_result(mut p: Program, rt: u32, recv: view str, member: view str) 
         if member == "to_list" { return p.ty_list(p.ty_any()) }
     }
     if recv == "Status" {
-        if member == "exit_code" { return p.ty_result(it, er) }
-        if member == "exited" || member == "signaled" || member == "exited_with" { return bo }
-        if member == "shell_code" { return p.ty_result(it, er) }
-        if member == "signal_number" { return p.ty_result(it, er) }
+        if member == "exit_code" || member == "signal_number" || member == "shell_code" { return p.ty_result(p.ty_int(), p.ty_error()) }
+        if member == "exited" || member == "signaled" || member == "exited_with" { return p.ty_bool() }
     }
     p.ty_any()
 }
@@ -5611,6 +5844,14 @@ fn std_module_result(mut p: Program, modname: view str, member: view str) -> u32
     if modname == "set" && (member == "empty" || member == "from") {
         return record_ty(mut p, "Set")
     }
+    if modname == "codec" {
+        if member == "encode" { return ty_result_str_err(mut p) }
+        if member == "decode" || member == "read" { return ty_result_any_err(mut p) }
+    }
+    if modname == "toml" {
+        if member == "decode" || member == "read" { return ty_result_any_err(mut p) }
+        if member == "declared_keys" { return p.ty_result(p.ty_list(p.ty_str()), p.ty_error()) }
+    }
     if modname == "json" {
         if member == "encode" || member == "encode_lines" {
             return p.ty_result(st, er)
@@ -5660,7 +5901,12 @@ fn std_module_result(mut p: Program, modname: view str, member: view str) -> u32
         if member == "stat" { return p.ty_result(record_ty(mut p, "FileStat"), er) }
         if member == "mount_for" { return p.ty_result(record_ty(mut p, "MountRecord"), er) }
         if member == "mounts" { return p.ty_result(p.ty_list(record_ty(mut p, "MountRecord")), er) }
-        if member == "walk" || member == "files" || member == "dirs" || member == "children" {
+        if member == "children" {
+            let rec0 = ensure_builtin_record(mut p, "FsEntry")
+            let lt = p.ty_list(p.ty_record(rec0))
+            return p.ty_result(lt, er)
+        }
+        if member == "walk" || member == "files" || member == "dirs" {
             return p.ty_result(p.ty_list(record_ty(mut p, "FileInfo")), er)
         }
         if member == "statvfs" { return p.ty_result(record_ty(mut p, "StatVfs"), er) }
@@ -5801,6 +6047,9 @@ fn std_module_result(mut p: Program, modname: view str, member: view str) -> u32
             return p.ty_result(ut, er)
         }
     }
+    if modname == "regex" {
+        if member == "compile" { return p.ty_result(p.ty_regex(), p.ty_error()) }
+    }
     if modname == "cpu" {
         if member == "count" { return it }
     }
@@ -5902,6 +6151,10 @@ fn std_module_has_runtime(name: view str) -> bool {
     if name == "test" { return true }
     if name == "env" { return true }
     if name == "process" { return true }
+    if name == "codec" { return true }
+    if name == "toml" { return true }
+    if name == "set" { return true }
+    if name == "json" { return true }
     false
 }
 
@@ -6220,6 +6473,31 @@ fn Checker.method_call(mut c: Checker, mut p: Program, call: u32, recv: u32, mem
             return c.std_set(mut p, call, SM_STATUS_SIGNALED, ty)
         }
     }
+    if ty_kind_is(p, rt, TY_RECORD) {
+        let rec0 = p.ty_a[rt.to_u64()]
+        if p.rec_module[rec0.to_u64()] == NONE && p.str_is(p.rec_name[rec0.to_u64()], "Set") {
+            if m == "len" && argc == 0u32 {
+                let it = p.ty_int()
+                return c.std_set(mut p, call, XM_SET_LEN, it)
+            }
+            if m == "is_empty" && argc == 0u32 {
+                let bt = p.ty_bool()
+                return c.std_set(mut p, call, XM_SET_IS_EMPTY, bt)
+            }
+            if m == "to_list" && argc == 0u32 {
+                let at = p.ty_any()
+                let lt = p.ty_list(at)
+                return c.std_set(mut p, call, XM_SET_TO_LIST, lt)
+            }
+            if (m == "add" || m == "remove") && argc == 1u32 {
+                let arg = p.child(call, 1u32)
+                let val = p.child(arg, 0u32)
+                let _ = c.expr(mut p, val, NONE)
+                let sel: u32 = if m == "add" { XM_SET_ADD } else { XM_SET_REMOVE }
+                return c.std_set(mut p, call, sel, rt)
+            }
+        }
+    }
     if ty_kind_is(p, rt, TY_PATH) {
         if m == "lines" && argc == 0u32 {
             let ok = p.ty_list(p.ty_str())
@@ -6237,8 +6515,37 @@ fn Checker.method_call(mut c: Checker, mut p: Program, call: u32, recv: u32, mem
             let ty = p.ty_result(ut, er)
             return c.std_set(mut p, call, SM_PATH_MKDIR, ty)
         }
-        if (m == "exists" || m == "executable" || m == "is_dir" || m == "is_file" || m == "is_symlink") && argc >= 0u32 {
-            let ty = p.ty_bool()
+        if (m == "exists" || m == "executable" || m == "is_dir" || m == "is_file" || m == "is_symlink") && argc == 0u32 {
+            let bt = p.ty_bool()
+            let er = p.ty_error()
+            let ty = p.ty_result(bt, er)
+            p.ast_aux[call.to_u64()] = CK_CALL_METHOD_NATIVE
+            p.set_ty(call, ty)
+            return ty
+        }
+        if (m == "relative_to" || m == "strip_prefix") && argc == 1u32 {
+            let arg = p.child(call, 1u32)
+            let val = p.child(arg, 0u32)
+            let _ = c.expr(mut p, val, NONE)
+            let pt = p.ty_path()
+            p.ast_aux[call.to_u64()] = CK_CALL_METHOD_NATIVE
+            p.set_ty(call, pt)
+            return pt
+        }
+        if (m == "ext" || m == "ext_or") && argc <= 1u32 {
+            let st = p.ty_str()
+            p.ast_aux[call.to_u64()] = CK_CALL_METHOD_NATIVE
+            p.set_ty(call, st)
+            return st
+        }
+        if m == "glob" && argc >= 1u32 {
+            let arg = p.child(call, 1u32)
+            let val = p.child(arg, 0u32)
+            let _ = c.expr(mut p, val, NONE)
+            let pt = p.ty_path()
+            let lt = p.ty_list(pt)
+            let er = p.ty_error()
+            let ty = p.ty_result(lt, er)
             p.ast_aux[call.to_u64()] = CK_CALL_METHOD_NATIVE
             p.set_ty(call, ty)
             return ty
@@ -6339,17 +6646,17 @@ fn Checker.method_call(mut c: Checker, mut p: Program, call: u32, recv: u32, mem
             return ty
         }
         if m == "signal_number" && argc == 0u32 {
+            let er = p.ty_error()
             let it = p.ty_int()
-            let ty = p.ty_result(it, p.ty_error())
+            let ty = p.ty_result(it, er)
             p.ast_aux[call.to_u64()] = CK_CALL_METHOD_NATIVE
             p.set_ty(call, ty)
             return ty
         }
         if m == "shell_code" && argc == 0u32 {
-            let bt = p.ty_bool()
-            let _ = bt
+            let er = p.ty_error()
             let it = p.ty_int()
-            let ty = p.ty_result(it, p.ty_error())
+            let ty = p.ty_result(it, er)
             p.ast_aux[call.to_u64()] = CK_CALL_METHOD_NATIVE
             p.set_ty(call, ty)
             return ty
