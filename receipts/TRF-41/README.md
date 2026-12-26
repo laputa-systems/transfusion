@@ -289,3 +289,21 @@ candidate-plan rejection).
   (tools absent, Python 3.9 floor), full `design-cli` help examples/version/footer and
   enum-typed JSON wire keys, matching existing `scripts/{frontier,oracle,corpus}.py`
   conventions; no formatters or CI changes were run.
+
+## Strict re-anchor refresh (2026-12-26T08:40Z)
+
+Main `0d112410` (the landed mismatch/typing, Repomod check, ident, pipeline,
+time-clocks, lower-a wave) ratcheted the strict protected baseline from 340 to
+**882** (runs 17–18 in `receipts/frontier/run-17`/`run-18`, agreeing on
+`counts`, `first_cause` and `matched_sha256`
+`e66ec88e04fa4c1da9e55d4eccdf0a373ee8b5949092f6a37e88a255b35f2228`; all 882
+`passed`; judge `strict-v1`; baseline sha256
+`0e800ff04e785aeb82596d90e9290c77d8d8d7da32d78a3e490bff8c146a8d74`). The
+time-clocks fix removed the boot-clock timing flake so the pair agrees
+exactly. `scripts/refresh.py` `DEFAULT_RATCHET_RUNS` now points at `run-17`/
+`run-18`. Sample receipts were regenerated with `--recorded-utc
+2026-12-26T08:40:00Z`: plan sha256
+`1d221d84790d5bcfa9972d99ab39e9f721a645efe715e3f017f59dcf91a22e77` (noop),
+verify 17/17 PASS sha256
+`036c27245c3f299492b5e6a112fbc9833dd769ca4fbe7a149c61ae8dc21272ed`,
+selftest 31/31 re-run.
