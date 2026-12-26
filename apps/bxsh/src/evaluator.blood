@@ -110,6 +110,7 @@ pub const EVAL_UNSUPPORTED: u8 = 2u8;
 pub const EVAL_CANCELLED: u8 = 3u8;
 pub const EVAL_WITHIN: u8 = 4u8;
 pub const EVAL_INVALID_IR: u8 = 4u8;
+pub const EVAL_SKIP: u8 = 5u8;
 
 pub struct Outcome {
     status: u8,
@@ -4655,9 +4656,21 @@ fn Machine.call_module_core(mut m: Machine, p: Program, modname: view str, membe
             let ph = xa_arg(p, names, vals, 0u64, "path")
             let path = m.abs_path(xa_text_of(m, ph))
             let txt = ""
-            let okr: bool = try { txt = std.sys.Fs.read_text(path)?; true } catch { _ => false }
+            let failed_encoding = false
+            let okr: bool = try { txt = std.sys.Fs.read_text(path)?; true } catch {
+                std.sys.IoError { .. } => false,
+                std.Malformed { .. } => { failed_encoding = true; false },
+            }
+            if failed_encoding { return m.xa_codec_error(p, "Encoding", path, 0i64, "JSON input is not valid UTF-8") }
             if !okr { return xa_err(mut m, "json.read failed") }
-            return m.store.x12a_json_value(txt)
+            let parsed = m.store.x12a_json_value(txt)
+            if m.store.kind(parsed) == VK_RESULT && m.store.result_tag(parsed) == 1u32 {
+                let eh = m.store.result_payload(parsed)
+                let emsg = m.unwind_message_of(eh)
+                let _ = m.store.destroy(parsed)
+                return m.xa_codec_error(p, "Syntax", path, 0i64, emsg)
+            }
+            return parsed
         }
         if member == "write" {
             let ph = xa_arg(p, names, vals, 0u64, "path")
@@ -5524,13 +5537,13 @@ fn Machine.call_module_core(mut m: Machine, p: Program, modname: view str, membe
         if member == "fail" {
             let h = xa_arg(p, names, vals, 0u64, "message")
             let msg = xa_text_of(m, h).clone()
-            let mm = if msg.len() > 0u64 { msg } else { "test.fail".clone() }
+            let mm = if msg.len() > 0u64 { msg } else { "test failed".clone() }
             return m.store.x12a_make_err_kind(HOST_ERR_FAMILY, mm, "AssertionError.Failed")
         }
         if member == "skip" {
             let h = xa_arg(p, names, vals, 0u64, "message")
             let msg = xa_text_of(m, h).clone()
-            let mm = if msg.len() > 0u64 { msg } else { "test.skip".clone() }
+            let mm = if msg.len() > 0u64 { msg } else { "test skipped".clone() }
             return m.store.x12a_make_err_kind(HOST_ERR_FAMILY, mm, "test-skip")
         }
         if member == "timeout" { return 0u32 }
@@ -15655,6 +15668,113 @@ fn x12a_two_levels_above(file: view str, cwd: view str) -> str {
     x12a_strip_last_segment(a)
 }
 
+fn xa_find_err_family(p: Program, name: view str) -> u32 {
+    let i: u64 = 0u64
+    while i < p.err_name.len() {
+        if p.str_is(p.err_name[i], name) { return i.to_u32() }
+        i = i + 1u64
+    }
+    NONE_U32
+}
+
+fn xa_find_err_variant(p: Program, fam: u32, name: view str) -> u32 {
+    let i: u64 = 0u64
+    while i < p.var_name.len() {
+        if p.var_owner[i] == fam && p.str_is(p.var_name[i], name) { return i.to_u32() }
+        i = i + 1u64
+    }
+    NONE_U32
+}
+
+fn Machine.xa_codec_error(mut m: Machine, p: Program, variant: view str, path: str, offset: i64, msg: str) -> u32 {
+    let fam = xa_find_err_family(p, "CodecError")
+    let vid: u32 = if fam != NONE_U32 { xa_find_err_variant(p, fam, variant) } else { NONE_U32 }
+    if fam == NONE_U32 || vid == NONE_U32 {
+        return m.store.x12a_make_err_kind(HOST_ERR_FAMILY, msg, "CodecError")
+    }
+    let msg_h = m.store.new_str(msg)
+    let fmt_h = m.store.new_str("json")
+    let raw_path = m.store.new_path(path)
+    let ip_opt = m.store.new_option_some(raw_path)
+    let _ = m.store.destroy(raw_path)
+    let line_opt = m.store.new_option_none()
+    let col_opt = m.store.new_option_none()
+    let off_int = m.store.new_int(offset)
+    let off_opt = m.store.new_option_some(off_int)
+    let _ = m.store.destroy(off_int)
+    let vp_opt = m.store.new_option_none()
+    let fields: Vec<u32> = Vec.new()
+    fields.push(msg_h)
+    fields.push(fmt_h)
+    fields.push(ip_opt)
+    fields.push(line_opt)
+    fields.push(col_opt)
+    fields.push(off_opt)
+    fields.push(vp_opt)
+    let vh = m.store.new_variant(fam, vid, fields)
+    let rh = m.store.new_result_err(fam, vid, vh)
+    let _ = m.store.destroy(msg_h)
+    let _ = m.store.destroy(fmt_h)
+    let _ = m.store.destroy(ip_opt)
+    let _ = m.store.destroy(line_opt)
+    let _ = m.store.destroy(col_opt)
+    let _ = m.store.destroy(off_opt)
+    let _ = m.store.destroy(vp_opt)
+    let _ = m.store.destroy(vh)
+    rh
+}
+
+enum XaTestErrorClass {
+    Skipped,
+    Failed,
+}
+
+fn xa_test_error_class(kind: view str) -> XaTestErrorClass {
+    match std.text.cmp(kind, "test-skip") {
+        Ordering.Equal => XaTestErrorClass.Skipped,
+        Ordering.Less => XaTestErrorClass.Failed,
+        Ordering.Greater => XaTestErrorClass.Failed,
+    }
+}
+
+struct XaTestErrorInfo {
+    class: XaTestErrorClass,
+    label: str,
+    message: str,
+}
+
+fn Machine.xa_test_error_info(m: Machine, p: Program, eh: u32) -> XaTestErrorInfo {
+    let kind = "error"
+    let msg = ""
+    if eh != 0u32 {
+        let ek = m.store.kind(eh)
+        if ek == VK_VARIANT {
+            let fam = m.store.variant_family(eh)
+            let vid = m.store.variant_id(eh)
+            let flen = m.store.variant_field_len(eh)
+            if fam == HOST_ERR_FAMILY {
+                if flen > 1u32 {
+                    let kh = m.store.variant_field(eh, 1u32)
+                    if m.store.kind(kh) == VK_STR { kind = m.store.text(kh).to_owned() }
+                }
+            } else if fam < p.err_name.len().to_u32() && vid < p.var_name.len().to_u32() {
+                let kn = ""
+                kn.push(p.text(p.err_name[fam.to_u64()]))
+                kn.push(".")
+                kn.push(p.text(p.var_name[vid.to_u64()]))
+                kind = kn
+            }
+            if flen > 0u32 {
+                let mh = m.store.variant_field(eh, 0u32)
+                if m.store.kind(mh) == VK_STR { msg = m.store.text(mh).to_owned() }
+            }
+        } else if ek == VK_STR {
+            msg = m.store.text(eh).to_owned()
+        }
+    }
+    XaTestErrorInfo { class: xa_test_error_class(kind), label: kind, message: msg }
+}
+
 pub fn eval_fn_entry(mut p: Program, fn_id: u32, limits: Limits) -> Outcome needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, std.os.Libc } {
     eval_fn_entry_clock(mut p, fn_id, limits, 0i64, false)
 }
@@ -15767,6 +15887,34 @@ pub fn eval_fn_entry_clock(mut p: Program, fn_id: u32, limits: Limits, wall_offs
         }
         let tmsg = m.test_message.clone()
         return outcome_from(mut m, EVAL_TRAP, 3u8, tmsg)
+    }
+    if m.code == 0u8 && rh != 0u32 {
+        let rk = m.store.kind(rh)
+        if rk == VK_RESULT && m.store.result_tag(rh) == 1u32 {
+            let info = m.xa_test_error_info(p, m.store.result_payload(rh))
+            let _ = m.store.destroy(rh)
+            match info.class {
+                XaTestErrorClass.Skipped => return outcome_from(mut m, EVAL_SKIP, 2u8, info.message),
+                XaTestErrorClass.Failed => {
+                    let fail = info.label.clone()
+                    if info.message.len() > 0u64 {
+                        fail.push(": ")
+                        fail.push(info.message.clone())
+                    }
+                    return outcome_from(mut m, EVAL_TRAP, 3u8, fail)
+                },
+            }
+        }
+        if rk == VK_RESULT {
+            let ph = m.store.result_payload(rh)
+            if ph != 0u32 && m.store.kind(ph) != VK_UNIT {
+                let _ = m.store.destroy(rh)
+                return outcome_from(mut m, EVAL_TRAP, 3u8, "test declaration returned Ok value, expected Ok(Unit)")
+            }
+        } else if rk != VK_UNIT {
+            let _ = m.store.destroy(rh)
+            return outcome_from(mut m, EVAL_TRAP, 3u8, "test declaration returned a value, expected Result[Unit]")
+        }
     }
     if m.code == 0u8 {
         if rh != 0u32 {
