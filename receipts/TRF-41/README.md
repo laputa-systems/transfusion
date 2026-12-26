@@ -24,6 +24,16 @@ its `runs/`, `controls.log` and `trf41-*.sh` scripts remain in place and still r
 | `docs/toolchain.md` | Refresh tasks listed as implemented (pointing at `scripts/refresh.py` and these receipts); stale v0.0.19 dev-store digest sentence updated to the v0.0.22 constants and shared-store entries. |
 | `receipts/TRF-41/` | This receipt, sanitized v0.0.22 plan/verify samples, selftest, `controls.sh` + `control-mutations.py`, negative controls, task logs, `dev-populate.log`, warm-HIT and dev-store-check logs; prior README renamed `devbuild-reconfirmation.md`. |
 
+## Refresh after scripts/frontier.py changed (PR #50)
+
+`scripts/frontier.py` is one of the 35 working-tree inputs; PR #50 (strict failure
+judge, 2026-12-26T00:32Z) changed it, so the sample plan/verify receipts were
+regenerated on main at `--recorded-utc 2026-12-26T00:36:00Z` with the same flags
+(plan sha256 `ac862e81d77798f474d613a6f875e62bf6b0ad9a5a1b6f4e86649476c5e35ddf`; `verify` 17/17 pass, receipt
+[`verify-v0.0.22.json`](verify-v0.0.22.json) sha256
+`2ad1421a6fed579571ab6a6eb12b83efdd796a0a9c45ba04889540ab1b5b80b9`). The previous
+samples remain in git history.
+
 ## Inputs
 
 | Input | Value |
@@ -34,7 +44,7 @@ its `runs/`, `controls.log` and `trf41-*.sh` scripts remain in place and still r
 | Current tree dev-build identity (sealed) | `5e9418e7aad93f581ccfa2e62e9f1ac3c62b936e1dc39af84679fa0d7eeedb1c` (wired `build.xsh` sha256 `92fea2d2…`, `scripts/bootstrap-chain.sh` `6532ce0d…`) |
 | Promotion dev-store entry (preserved) | identity `6b2ddd248b46432b8963289ab38ba552fe9b0e332ca375b7b29b043523e1a7b5`; stage4 45679059 B sha256 `c3ee21e9…`; sealed std-store manifest `345972e6…`, `sysroot.k2` 9295 B `76653b87…` |
 | Rollback entry (preserved) | identity `c580e06dc39b6550c04071477f3f0db493c24fd50b55a7bf7194e15fa868c770` (v0.0.19); stage4 41742035 B `fc7812ca…`; std-store manifest `f644ab0b…`; seed `blood-0.0.19-macos-arm64.tar.gz` 121604720 B sha256 `7cbb55da…` |
-| Working-tree input digest | 35 files (`locks/`, `provenance/`, `scripts/`, `bootstrap/`, `build.xsh`), `2d8adc8c6f3284363f5e96bed3b531a885a60824c1dad32cc7674ee43002e9c7` |
+| Working-tree input digest | 35 files (`locks/`, `provenance/`, `scripts/`, `bootstrap/`, `build.xsh`), `9c79d5f32377d44f117e9c0a1bf844e1ae434578e166e21608ec2566e0c73693` (refreshed 2026-12-26T00:36Z after PR #50 changed `scripts/frontier.py`; original sample digest `2d8adc8c…`) |
 | Bootstrap closure | 6 packages (`std`, `compiler`, `pkg/{binfmt,core,diff,verify}`), 2984 files, digest `ddbc23fddfa7934b2c87725b0547558350e6ee2fb0144792426f086be9ad3823` |
 | Current tree baseline | `apps/bxsh/compat/frontier/baseline.json` sha256 `8fcc21adecd0f15918acc19c800a6e2008d8fdb8f6bfb6c836314b84ffc365e1`; 610 protected (579 passed + 31 failed); `frontier.tsv.gz` sha256 `8577ef47…` |
 | Preserved promotion baseline | `receipts/frontier/baseline-protected-486.json` sha256 `cd3f245b375dff69c5e4d4b2718576d29a4cd82015fd2ea5bf87d3ea6b24dfd0`; 486 protected (469 passed + 17 failed) |
