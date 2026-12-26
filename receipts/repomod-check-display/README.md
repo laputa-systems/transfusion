@@ -328,3 +328,23 @@ pass vacuously:
 - The full strict 17,829 sweep was not run; only the 100-file /
   1,024-test protected-340 scope. Linux, musl and ELF are deferred and
   unrun.
+
+## Captain merged-tree verification (main `d8b2e8e1`)
+
+The lane branch `f7d84528` (base `0d112410`) merged cleanly with `origin/main`
+`ee4b1446` (spawn-postfix + strict ratchet 882); the merge commit `d8b2e8e1`
+was fast-forwarded to main and rebuilt:
+
+- Build `dev-apps-build` HIT `5e9418e7`: `xsh` `1045516f6cbacd69c1670a1465f396f0bc311bf4a53799cfcfa65f485316d540`
+  (2,160,784 B), `xsht` `0d46b9333ccb658d6352f33da7a77c0d6770f07ed3e6383174013845fdc81795` (2,408,977 B).
+- stage4 `--json check`: `ok: true`, 0 diagnostics.
+- stage4 `--json test bxsh` (fresh DB, uncached): picked 177, executed 177,
+  passed 177, failed 0, skipped 0, refused 0 (167 base + 10 lane tests).
+- S1 7/7, x12a 2/2, x10cli argv 12/12.
+- Scoped protected strict-882 sweep (231 baseline files, 2,561 tests):
+  matched 886, refused 0, differ 1,675; protected count 882, matched 882,
+  regressed `[]`, problems `[]`.
+- `cli.xsh` check probe on the merged binary (staged Stuff/Buildlib pin):
+  exit 2 with **0** `err[check.*]` diagnostics and one lowering refusal
+  `err[lower.unsupported]: NK_CALL: standard module call is not lowered` at
+  `xsh/repomod/cli.xsh:766:6` (`path.absolute`).
