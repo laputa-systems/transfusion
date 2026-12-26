@@ -27,6 +27,70 @@ shared cache.
 | Host | macOS arm64 (Darwin/arm64) |
 | Frontier baseline | `apps/bxsh/compat/frontier/baseline.json` (strict-v1, protected **882** over **231** files) |
 
+## Merged tree 3 (origin/main `052413b3` + lane `eb659e47`)
+
+`origin/main` advanced to `052413b3`
+(`052413b32291f3335650ed22838dbfd2af6a60ea`, merge of
+`frontier-type-mismatch` on top of `ea240a5e`, changing general checker
+rules in `checker.blood` plus `core.blood`/`parser.blood` and adding
+`frontier_type_mismatch_tests.blood`) and was merged into
+`lane/std-module-more` in merge commit `eb659e47`
+(`eb659e470ae32a17acb2270755775b11c27aa90f`; its parent is the `ea240a5e`
+merge `af0591d5`, test-control fix `c51293a7`, and the `ea240a5e` receipt commit
+`f99db14f`).
+
+Conflict resolution summary (keeping both sides):
+
+- `apps/bxsh/src/checker.blood` `std_module_result` `modname == "linux"`
+  block was the only conflict: this lane's fuller member table (all
+  `linux` net/capability/mount/block members added in `9120e463`, including
+  `socket`, `netlink_open`, `netlink_request`, `netlink_route_request`,
+  `getsockopt_int`/`bytes`, `ioctl`, `privileges`, `namespaces`,
+  `run_in_namespaces`/`run_confined`, and the `Result[Unit, Error]` ops)
+  already contains every member and type returned by main's side
+  (`socket`/`netlink_open` -> `Result[Int, Error]`,
+  `netlink_route_request` -> `Result[LinuxNetlinkAck, Error]`,
+  `netlink_request` -> `Result[List[LinuxNetlinkMessage], Error]`,
+  `bind`/`listen`/`connect`/`close`/`shutdown` -> `Result[Unit, Error]`);
+  member-name set diff of theirs minus ours was empty, so the merged block
+  takes this lane's superset. All other `052413b3` checker changes
+  (nominal records, Error boundaries, std record schemas, pipeline/fold/
+  where typing, try/retry contexts, and this lane's `std_module_result`/
+  `std_module_arg_type`/`std_module_has_runtime`/record fields/`tui`/`mime`/
+  `diff`/`ini`/`env`/`linux` typing) auto-merged or were retained; verified
+  no missing functions and no duplicate function definitions in
+  `checker.blood`, `evaluator.blood`, `lower.blood`, `x12a_std.blood`,
+  `parser.blood`, `core.blood`, `ir.blood`, `lexer.blood`.
+- `apps/bxsh/src/evaluator.blood`, `lower.blood`, `parser.blood`,
+  `core.blood`, `x12a_std.blood` auto-merged with both sides intact.
+
+Merged-tree inputs and binaries:
+
+| Input | Value |
+| --- | --- |
+| Merged main | `052413b32291f3335650ed22838dbfd2af6a60ea` |
+| Merge commit | `eb659e470ae32a17acb2270755775b11c27aa90f` |
+| Compiler identity | `5e9418e7aad93f581ccfa2e62e9f1ac3c62b936e1dc39af84679fa0d7eeedb1c` (`dev-store HIT`) |
+| Built `xsh` | 2,707,536 B, raw SHA-256 `f354d53e52f3ec93765fc9c24fb549d284ba950c8302fd28a7f18186342271a3` (normalized `7dbc1879f0e1cfffc8e9dbf48bad922e2a91b49551900329ece7e6e9fbfe4731`, content `d786d60a2aad157586f3f130c0f7eff1b3956d2dec24cd5754f602fa83fe32e5`) |
+| Built `xsht` | 3,154,449 B, raw SHA-256 `f7ca44d2229da58cccf3b85cd45828ee201bef2572864d0a48edbe8191ed50da` (normalized `95b7bd78f15967c2fc13f77ca28724f0095c5e1fa39b5ae5103cac72530f5f25`, content `695d04282ddbcf04f861ebbb83375693b9b4fe6ddaffdc0b964e644865c39beb`) |
+
+Merged-tree gates (fresh DBs `db-0524-check` / `db-0524-test`,
+`BLOOD_NO_VERDICT_CACHE=1 BLOOD_OBJ_CACHE=0`):
+
+| Gate | Result |
+| --- | --- |
+| `dev-apps-build` | `dev-store HIT 5e9418e7...`, `bxsh.main` and `bxsht.main` `ok:true`, 0 diagnostics, `dev-apps-build: ok` (70 s) |
+| `stage4 --json check` | `ok: true`, `diagnostics: []` (0 diagnostics) |
+| `stage4 --json test bxsh` uncached | picked **231**, executed 231, cached 0, passed **231**, failed 0, skipped 0, refused 0, exit 0 (main `052413b3`'s 228 + this lane's 3 `frontier_std_module_more_*` tests) |
+| S1 oracle | `pass: true`, `problems: []`, `verdict_counts: {"match": 7}` |
+| x12a parity oracle | first attempt hit the known transient reference-setup flake (`invalid-reference: 1, match: 1`); retry `pass: true`, `problems: []`, `verdict_counts: {"match": 2}` |
+| x10cli argv oracle | `pass: true`, `problems: []`, `verdict_counts: {"match": 12}` |
+| Protected strict-882 sweep (231 files / 2,561 tests, `--baseline apps/bxsh/compat/frontier/baseline.json --jobs 8 --timeout 10 --memory-mb 512`, elapsed 210.7 s) | matched **1,038** (882 protected + 156 extra), refused 0, differ 1,523; protected count **882**, matched **882**, regressed `[]`, problems `[]` |
+
+Reference probes were re-run on the `ea240a5e` merged binary and all nine
+remain byte-identical to the reference output; the `052413b3` merge changed
+only checker typing, not probe behavior.
+
 ## Merged tree 2 (origin/main `ea240a5e` + lane `c51293a7`)
 
 `origin/main` advanced to `ea240a5e`
