@@ -680,3 +680,56 @@ cause `failure-class-only`. `ratchet` refuses any non-strict match and records
 host-blocked, 2 failure-class-only; 0 strict failure matches), and records 23
 self-test controls passing. The current 610 baseline predates the strict judge
 and will be re-anchored after frontier-failclosed lands.
+
+
+## Strict re-anchor — `main` `0d112410` (runs 17–18, strict-v1 judge)
+
+After the wave of landed slices (#54 mismatch/display typing, #56 Repomod check
+parser forms, #57 test-helper options + system/shlex/json modules, #58 Repomod
+check flow typing, frontier-ident, repomod-check-pipeline, time-clocks real
+clock fix, frontier-lower-a), the strict baseline was **ratcheted from the
+preserved 340** (all retained) to the full-sweep-verified count from two
+agreeing complete runs on `main` `0d112410`:
+
+- `xsh`  `6208499f6706fd8983ea51e0d1e6a87703de0b7063a6f3aec06921737221fcb1` (2,144,192 B)
+- `xsht` `7419aae4895df32635d5f1ee305f594b3a6d514a4de09a52242d6bbda568e7f0` (2,409,009 B)
+
+| run | elapsed s | scope | matched | refused | differ | problems | run.json |
+|---|---|---|---|---|---|---|---|
+| 17 | 2048.9 | 1,235 files / 17,829 tests (complete, full scope) | 882 | 13,278 | 3,669 | none | [`run-17/run.json`](run-17/run.json) |
+| 18 | 2053.2 | 1,235 files / 17,829 tests (complete, full scope) | 882 | 13,278 | 3,669 | none | [`run-18/run.json`](run-18/run.json) |
+
+Both runs agree on `counts`, `first_cause`, `matched_sha256`
+(`e66ec88e04fa4c1da9e55d4eccdf0a373ee8b5949092f6a37e88a255b35f2228`) and
+protected results; rows sha256 differ only in free-text detail. The
+boot-clock timing flake is gone (real clocks from the time-clocks lane), so the
+two runs agree exactly. `python3 scripts/frontier.py ratchet` wrote:
+
+- **matched 882 / 17,829, protected outcomes: 882** — all `passed` (0 failed;
+  strict-v1 requires normalized failure-detail equality for failed matches and
+  refuses host-blocked failures entirely); the previous 340 are all retained,
+  542 strict ids added
+- judge `strict-v1`, `strict: true`, `classification_only: []`
+- refused 13,278, differ 3,669; `python3 scripts/frontier.py verify` → `verify: ok`, protected 882
+- baseline sha256 `0e800ff04e785aeb82596d90e9290c77d8d8d7da32d78a3e490bff8c146a8d74`
+
+First-cause distribution (non-matching rows):
+
+| first cause | tests | share |
+|---|---:|---:|
+| `refused/lower.unsupported` | 9,231 | 54.5% |
+| `outcome/passed-to-failed` | 3,518 | 20.8% |
+| `refused/check.type-mismatch` | 2,384 | 14.1% |
+| `refused/check.display-conversion` | 595 | 3.5% |
+| `refused/check.unknown-field` | 591 | 3.5% |
+| `refused/check.unresolved-call` | 151 | 0.9% |
+| `outcome/skipped-to-failed` | 106 | 0.6% |
+| `refused/check.unresolved-name` | 92 | 0.5% |
+| `refused/check.slice-type` | 69 | 0.4% |
+| `refused/check.unknown-method` | 48 | 0.3% |
+| `refused/check.unknown-type` | 46 | 0.3% |
+| `host-blocked/failed` | 27 | 0.2% |
+| other | 70 | 0.4% |
+| `match` | 882 | 5.2% |
+
+`scripts/refresh.py` `DEFAULT_RATCHET_RUNS` now points at `run-17`/`run-18`.
