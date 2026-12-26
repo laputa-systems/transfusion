@@ -192,6 +192,12 @@
   next token. No shell-style short options beyond `-h`.
 - `test.expect` option enforcement and `test.*` `error_kind` lowering are owned
   by `lane/frontier-failclosed`; this lane did not touch them.
+- With #52 fail-closed lowering merged, pipeline stages outside the lowered
+  set (`sort`, `sort-by`, `map`, `par-map`, `where`, `each`, `collect`) now
+  fail closed with `lower.unsupported NK_PIPE: pipe stages are not lowered`
+  (previously silently dropped). `sum`, `min`, `max`, `reduce-by`, `fold`,
+  `group-by`, `first`, `last`, `take`, `drop`, `unique-by`, `count` and stream
+  adapters are therefore still unavailable at runtime.
 - Repomod `casefold.xsh`, `scalar.xsh` and `printable.xsh` are pure XSH helper
   tables over std.text/unicode and were not replayed in this lane; only the
   runtime APIs they import were probed.
