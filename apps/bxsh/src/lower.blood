@@ -379,6 +379,7 @@ fn Lower.bind_pattern(mut lw: Lower, mut p: Program, pat: u32, val: u32, span: u
         }
         return
     }
+    if pk == PK_ALT { return }
     lw.fail(mut p, p.ast_kind[pat.to_u64()], span, "pattern kind is not lowered in bindings")
 }
 
@@ -590,11 +591,24 @@ fn Lower.test_pattern(mut lw: Lower, mut p: Program, pat: u32, scrut: u32, mut f
     }
     if pk == PK_IS {
         let t = p.ast_aux2[pat.to_u64()]
+        let bt = p.ty_bool()
+        let uty = p.ty_unit()
         if t != 0u32 && t != NONE {
-            let bt = p.ty_bool()
-            let uty = p.ty_unit()
             let r = lw.emit(mut p, OP_IS_TYPE, bt, t, 0u32, 0u32, 0, span)
             p.ir_arg(r, scrut)
+            let jf = lw.emit(mut p, OP_JMP_IF_FALSE, uty, r, 0u32, 0u32, 0, span)
+            fj.push(jf)
+        } else {
+            let n = p.child_count(pat)
+            let tc: u32 = if n >= 2u32 { p.child(pat, n - 1u32) } else if n == 1u32 { p.child(pat, 0u32) } else { NONE }
+            let fc: u32 = if tc != NONE && p.ast_kind[tc.to_u64()] == NK_TYPE && p.ast_a[tc.to_u64()] == TYK_NAMED {
+                facet_code_of(p, p.ast_b[tc.to_u64()])
+            } else { 0u32 }
+            if fc == 0u32 {
+                lw.fail(mut p, p.ast_kind[pat.to_u64()], span, "is pattern target is not resolved")
+                return
+            }
+            let r = lw.emit_is_facet(mut p, fc, scrut, bt, span)
             let jf = lw.emit(mut p, OP_JMP_IF_FALSE, uty, r, 0u32, 0u32, 0, span)
             fj.push(jf)
         }
@@ -628,6 +642,33 @@ fn Lower.test_pattern(mut lw: Lower, mut p: Program, pat: u32, scrut: u32, mut f
             }
             i = i + 1u32
         }
+        return
+    }
+    if pk == PK_ALT {
+        let n = p.child_count(pat)
+        let ends: Vec<u32> = Vec.new()
+        let i: u32 = 0u32
+        while i < n && !lw.failed {
+            let alt = p.child(pat, i)
+            if i + 1u32 < n {
+                let alt_fail: Vec<u32> = Vec.new()
+                lw.test_pattern(mut p, alt, scrut, mut alt_fail, span)
+                if lw.failed { return }
+                lw.bind_pattern(mut p, alt, scrut, span)
+                let uty = p.ty_unit()
+                let je = lw.emit(mut p, OP_JMP, uty, 0u32, 0u32, 0u32, 0, span)
+                ends.push(je)
+                let next_l = p.ir_count()
+                lw.patch_jumps(mut p, alt_fail, next_l)
+            } else {
+                lw.test_pattern(mut p, alt, scrut, mut fj, span)
+                if lw.failed { return }
+                lw.bind_pattern(mut p, alt, scrut, span)
+            }
+            i = i + 1u32
+        }
+        let end_l = p.ir_count()
+        lw.patch_jumps(mut p, ends, end_l)
         return
     }
     lw.fail(mut p, p.ast_kind[pat.to_u64()], span, "pattern kind is not lowered in tests")
@@ -705,6 +746,9 @@ fn Lower.print_item(mut lw: Lower, mut p: Program, item: u32) -> u32 {
 }
 
 fn Lower.stmt_expr_result(mut lw: Lower, mut p: Program, e: u32, span: u32) -> u32 {
+    if p.ast_kind[e.to_u64()] == NK_RUN && p.ast_a[e.to_u64()] == RUN_PLAIN {
+        return lw.run_form_expr(mut p, e, 9u32)
+    }
     let r = lw.expr(mut p, e)
     if lw.failed || r == NONE { return r }
     let et = p.ast_ty[e.to_u64()]
@@ -732,6 +776,10 @@ fn Lower.block(mut lw: Lower, mut p: Program, block: u32) -> u32 {
             } else {
                 let _ = lw.stmt_expr_result(mut p, e, p.ast_span[st.to_u64()])
             }
+        } else if i + 1u32 == n && k == NK_WITH {
+            last = lw.with_expr(mut p, st, p.ast_span[st.to_u64()])
+        } else if i + 1u32 == n && k == NK_SCOPE && p.ast_a[st.to_u64()] == 4u32 {
+            last = lw.expr(mut p, st)
         } else {
             lw.stmt(mut p, st)
         }
@@ -788,6 +836,139 @@ fn Lower.is_cmp_sym(sym: i64) -> bool {
     sym == SYM_EQQ || sym == SYM_NEQ || sym == SYM_LT || sym == SYM_LE || sym == SYM_GT || sym == SYM_GE
 }
 
+fn Lower.with_expr(mut lw: Lower, mut p: Program, node: u32, span: u32) -> u32 {
+    if p.ast_a[node.to_u64()] != 1u32 {
+        return lw.unsupported_expr(mut p, NK_WITH, span, "with/resource scopes are not implemented")
+    }
+    let n = p.child_count(node)
+    if n < 2u32 { return lw.unsupported_expr(mut p, NK_WITH, span, "tempdir scope is missing its binding or body") }
+    let bnode = p.child(node, 0u32)
+    let slot = p.ast_aux[bnode.to_u64()]
+    let init = p.child(bnode, 0u32)
+    let body = p.child(node, n - 1u32)
+    let anyt = p.ty_any()
+    let uty = p.ty_unit()
+    let inty = p.ty_int()
+    let path_ty = p.ty_path()
+    let mode: u32 = if init != NONE { 1u32 } else { 0u32 }
+    let parg: u32 = if init != NONE { lw.expr(mut p, init) } else { lw.unit_const(mut p, span) }
+    let openr = lw.emit(mut p, OP_TEMPDIR_OPEN, anyt, mode, 0u32, 0u32, 0, span)
+    p.ir_arg(openr, parg)
+    let jerr = lw.emit(mut p, OP_JMP_IF_ERR, uty, openr, 0u32, 0u32, 0, span)
+    let pathr = lw.emit1(mut p, OP_RESULT_OK_PAYLOAD, path_ty, openr, span)
+    if slot != NONE && slot != 0u32 {
+        let _ = lw.emit(mut p, OP_SET_LOCAL, uty, slot, pathr, 0u32, 0, span)
+    }
+    let body_val = lw.block(mut p, body)
+    let _ = lw.emit1(mut p, OP_PATH_REMOVE_TREE, uty, pathr, span)
+    let ty = p.ast_ty[node.to_u64()]
+    let phi_ty: u32 = if ty_kind_is(p, ty, TY_RESULT) { ty } else { ty_result_any(mut p) }
+    let okr = lw.emit1(mut p, OP_MAKE_RESULT_OK, phi_ty, body_val, span)
+    let jend = lw.emit(mut p, OP_JMP, uty, 0u32, 0u32, 0u32, 0, span)
+    let err_l = p.ir_count()
+    p.set_ir_target(jerr, err_l)
+    let end_l = p.ir_count()
+    p.set_ir_target(jend, end_l)
+    let phi = lw.emit(mut p, OP_PHI, phi_ty, 0u32, 0u32, 0u32, 0, span)
+    p.ir_arg(phi, okr)
+    p.ir_arg(phi, openr)
+    if p.span_ends_with(span, 63u8) {
+        return lw.emit1(mut p, OP_QUESTION, ty, phi, span)
+    }
+    phi
+}
+
+fn ty_result_any(mut p: Program) -> u32 {
+    let er = p.ty_error()
+    p.ty_result(p.ty_unit(), er)
+}
+
+fn Lower.wait_until_stmt(mut lw: Lower, mut p: Program, node: u32) {
+    let span = p.ast_span[node.to_u64()]
+    let cond = p.ast_a[node.to_u64()]
+    let lim_node = p.ast_b[node.to_u64()]
+    if cond == NONE || lim_node == NONE {
+        lw.fail(mut p, NK_WAIT_UNTIL, span, "wait until is missing its condition or limit")
+        return
+    }
+    let inty = p.ty_int()
+    let uty = p.ty_unit()
+    let bt = p.ty_bool()
+    let lim = lw.expr(mut p, lim_node)
+    let mut_ev = p.ast_c[node.to_u64()]
+    let mut_bf = p.ast_d[node.to_u64()]
+    let mut_bc = p.ast_aux[node.to_u64()]
+    let ev_node: u32 = if mut_ev == 0u32 { NONE } else { mut_ev }
+    let bf_node: u32 = if mut_bf == 0u32 { NONE } else { mut_bf }
+    let bc_node: u32 = if mut_bc == 0u32 { NONE } else { mut_bc }
+    let delay_slot = lw.new_slot(mut p)
+    let start_slot = lw.new_slot(mut p)
+    let sleep_slot = lw.new_slot(mut p)
+    let mut_interval: u32 = 0u32
+    let mut_cap: u32 = 0u32
+    let mut_has_backoff = false
+    if ev_node != NONE {
+        mut_interval = lw.expr(mut p, ev_node)
+    } else if bf_node != NONE {
+        mut_has_backoff = true
+        let bf = lw.expr(mut p, bf_node)
+        let _ = lw.emit(mut p, OP_SET_LOCAL, uty, delay_slot, bf, 0u32, 0, span)
+        mut_cap = if bc_node != NONE { lw.expr(mut p, bc_node) } else { lw.int_const(mut p, 0, span) }
+    }
+    let start_r = lw.emit(mut p, OP_NOW_MS, inty, 0u32, 0u32, 0u32, 0, span)
+    let _ = lw.emit(mut p, OP_SET_LOCAL, uty, start_slot, start_r, 0u32, 0, span)
+    let loop_start = p.ir_count()
+    let cond_bool = lw.bool_value(mut p, cond)
+    if lw.failed { return }
+    let jfalse = lw.emit(mut p, OP_JMP_IF_FALSE, uty, cond_bool, 0u32, 0u32, 0, span)
+    let jdone = lw.emit(mut p, OP_JMP, uty, 0u32, 0u32, 0u32, 0, span)
+    let wait_l = p.ir_count()
+    p.set_ir_target(jfalse, wait_l)
+    let nowr = lw.emit(mut p, OP_NOW_MS, inty, 0u32, 0u32, 0u32, 0, span)
+    let stget = lw.emit(mut p, OP_GET_LOCAL, inty, start_slot, 0u32, 0u32, 0, span)
+    let elapsed = lw.emit(mut p, OP_SUB, inty, nowr, stget, 0u32, 0, span)
+    let late = lw.emit(mut p, OP_GE, bt, elapsed, lim, 0u32, 0, span)
+    let jnotlate = lw.emit(mut p, OP_JMP_IF_FALSE, uty, late, 0u32, 0u32, 0, span)
+    let tr = lw.emit(mut p, OP_WITHIN_TIMEOUT, uty, 0u32, 0u32, 0u32, 0, span)
+    p.ir_arg(tr, lim)
+    let _ = lw.emit1(mut p, OP_QUESTION, uty, tr, span)
+    let notlate_l = p.ir_count()
+    p.set_ir_target(jnotlate, notlate_l)
+    if ev_node != NONE {
+        let _ = lw.emit(mut p, OP_SET_LOCAL, uty, sleep_slot, mut_interval, 0u32, 0, span)
+    } else if bf_node != NONE {
+        let dget = lw.emit(mut p, OP_GET_LOCAL, inty, delay_slot, 0u32, 0u32, 0, span)
+        let _ = lw.emit(mut p, OP_SET_LOCAL, uty, sleep_slot, dget, 0u32, 0, span)
+    } else {
+        let def = lw.int_const(mut p, 100, span)
+        let _ = lw.emit(mut p, OP_SET_LOCAL, uty, sleep_slot, def, 0u32, 0, span)
+    }
+    let sget = lw.emit(mut p, OP_GET_LOCAL, inty, sleep_slot, 0u32, 0u32, 0, span)
+    let rem = lw.emit(mut p, OP_SUB, inty, lim, elapsed, 0u32, 0, span)
+    let toobig = lw.emit(mut p, OP_GT, bt, sget, rem, 0u32, 0, span)
+    let jclamp = lw.emit(mut p, OP_JMP_IF_FALSE, uty, toobig, 0u32, 0u32, 0, span)
+    let _ = lw.emit(mut p, OP_SET_LOCAL, uty, sleep_slot, rem, 0u32, 0, span)
+    let clamp_l = p.ir_count()
+    p.set_ir_target(jclamp, clamp_l)
+    let sget2 = lw.emit(mut p, OP_GET_LOCAL, inty, sleep_slot, 0u32, 0u32, 0, span)
+    let slp = lw.emit(mut p, OP_SLEEP, uty, 0u32, 0u32, 0u32, 0, span)
+    p.ir_arg(slp, sget2)
+    if mut_has_backoff {
+        let dget2 = lw.emit(mut p, OP_GET_LOCAL, inty, delay_slot, 0u32, 0u32, 0, span)
+        let two = lw.int_const(mut p, 2, span)
+        let dbl = lw.emit(mut p, OP_MUL, inty, dget2, two, 0u32, 0, span)
+        let overc = lw.emit(mut p, OP_GT, bt, dbl, mut_cap, 0u32, 0, span)
+        let _ = lw.emit(mut p, OP_SET_LOCAL, uty, delay_slot, dbl, 0u32, 0, span)
+        let jskip = lw.emit(mut p, OP_JMP_IF_FALSE, uty, overc, 0u32, 0u32, 0, span)
+        let _ = lw.emit(mut p, OP_SET_LOCAL, uty, delay_slot, mut_cap, 0u32, 0, span)
+        let skip_l = p.ir_count()
+        p.set_ir_target(jskip, skip_l)
+    }
+    let _ = lw.emit(mut p, OP_JMP, uty, 0u32, 0u32, 0u32, loop_start.to_i64(), span)
+    let end_l = p.ir_count()
+    p.set_ir_target(jdone, end_l)
+}
+
 fn Lower.stmt(mut lw: Lower, mut p: Program, node: u32) {
     let k = p.ast_kind[node.to_u64()]
     let span = p.ast_span[node.to_u64()]
@@ -838,7 +1019,15 @@ fn Lower.stmt(mut lw: Lower, mut p: Program, node: u32) {
     }
 
     if k == NK_WITH {
-        lw.fail(mut p, k, span, "with/resource scopes are not implemented")
+        let r = lw.with_expr(mut p, node, span)
+        if !lw.failed && ty_kind_is(p, p.ast_ty[node.to_u64()], TY_RESULT) {
+            let uty = p.ty_unit()
+            let _ = lw.emit1(mut p, OP_QUESTION, uty, r, span)
+        }
+        return
+    }
+    if k == NK_WAIT_UNTIL {
+        lw.wait_until_stmt(mut p, node)
         return
     }
     if k == NK_PRINT || k == NK_EPRINT {
@@ -1007,7 +1196,11 @@ fn Lower.stmt(mut lw: Lower, mut p: Program, node: u32) {
         return
     }
     if k == NK_SCOPE {
-        let _ = lw.expr(mut p, node);
+        let r = lw.expr(mut p, node)
+        if !lw.failed && p.ast_a[node.to_u64()] == 4u32 && ty_kind_is(p, p.ast_ty[node.to_u64()], TY_RESULT) {
+            let uty = p.ty_unit()
+            let _ = lw.emit1(mut p, OP_QUESTION, uty, r, span)
+        }
         return
     }
     lw.fail(mut p, k, span, "statement kind is not lowered")
@@ -1381,18 +1574,27 @@ fn Lower.yield_stmt(mut lw: Lower, mut p: Program, node: u32) {
         return
     }
     let acc_slot = lw.collect_slots[lw.collect_slots.len() - 1u64]
-    let item: u32 = if p.child_count(node) > 0u32 {
-        lw.expr(mut p, p.child(node, 0u32))
-    } else {
-        lw.unit_const(mut p, span)
-    }
     let anyt = p.ty_any()
-    let one = lw.emit(mut p, OP_MAKE_LIST, anyt, 0u32, 0u32, 0u32, 0, span)
-    p.ir_arg(one, item)
+    let piece: u32 = if p.child_count(node) > 0u32 {
+        let en = p.child(node, 0u32)
+        if p.ast_kind[en.to_u64()] == NK_SPREAD {
+            lw.expr(mut p, p.child(en, 0u32))
+        } else {
+            let item = lw.expr(mut p, en)
+            let one = lw.emit(mut p, OP_MAKE_LIST, anyt, 0u32, 0u32, 0u32, 0, span)
+            p.ir_arg(one, item)
+            one
+        }
+    } else {
+        let item = lw.unit_const(mut p, span)
+        let one = lw.emit(mut p, OP_MAKE_LIST, anyt, 0u32, 0u32, 0u32, 0, span)
+        p.ir_arg(one, item)
+        one
+    }
     let acc = lw.emit(mut p, OP_GET_LOCAL, anyt, acc_slot, 0u32, 0u32, 0, span)
     let inst = lw.emit(mut p, OP_LIST_CONCAT, anyt, 0u32, 0u32, 0u32, 0, span)
     p.ir_arg(inst, acc)
-    p.ir_arg(inst, one)
+    p.ir_arg(inst, piece)
     let uty = p.ty_unit()
     let _ = lw.emit(mut p, OP_SET_LOCAL, uty, acc_slot, inst, 0u32, 0, span)
 }
@@ -1654,6 +1856,49 @@ fn Lower.record_path_set(mut lw: Lower, mut p: Program, cur: u32, segs: Vec<u32>
     inst
 }
 
+fn lw_record_default(p: Program, rec: u32, fname: u32) -> u32 {
+    if rec.to_u64() >= p.rec_name.len() { return NONE }
+    let mod_id = p.rec_module[rec.to_u64()]
+    if mod_id == NONE || mod_id.to_u64() >= p.mod_root.len() { return NONE }
+    let root = p.mod_root[mod_id.to_u64()]
+    if root == NONE { return NONE }
+    let tname = p.rec_name[rec.to_u64()]
+    let fname_text = p.text(fname).to_owned()
+    let n = p.child_count(root)
+    let i: u32 = 0u32
+    while i < n {
+        let it = p.child(root, i)
+        if p.ast_kind[it.to_u64()] == NK_TYPEDECL && p.str_is(p.ast_a[it.to_u64()], p.text(tname)) {
+            let rhs = p.child(it, 0u32)
+            if rhs != NONE && p.ast_kind[rhs.to_u64()] == NK_TYPE && p.ast_a[rhs.to_u64()] == TYK_RECORD {
+                let fn_n = p.child_count(rhs)
+                let k: u32 = 0u32
+                while k < fn_n {
+                    let fnode = p.child(rhs, k)
+                    if p.ast_kind[fnode.to_u64()] == NK_FIELDDECL && p.str_is(p.ast_a[fnode.to_u64()], fname_text) && p.child_count(fnode) > 0u32 {
+                        return p.child(fnode, 0u32)
+                    }
+                    k = k + 1u32
+                }
+            }
+        }
+        i = i + 1u32
+    }
+    NONE
+}
+
+fn find_record_field_lw(p: Program, rec: u32, fname: u32) -> u32 {
+    if rec.to_u64() >= p.rec_field_len.len() { return NONE }
+    let fstart = p.rec_field_start[rec.to_u64()]
+    let flen = p.rec_field_len[rec.to_u64()]
+    let i: u32 = 0u32
+    while i < flen {
+        if p.text(p.rec_field_name[(fstart + i).to_u64()]) == p.text(fname) { return i }
+        i = i + 1u32
+    }
+    NONE
+}
+
 fn Lower.record_lit(mut lw: Lower, mut p: Program, node: u32) -> u32 {
     let span = p.ast_span[node.to_u64()]
     let ty = p.ast_ty[node.to_u64()]
@@ -1767,12 +2012,117 @@ fn Lower.run_argv(mut lw: Lower, mut p: Program, node: u32, span: u32) -> u32 {
     acc
 }
 
+fn Lower.retry_expr(mut lw: Lower, mut p: Program, node: u32, span: u32) -> u32 {
+    let mode = p.ast_a[node.to_u64()]
+    let body = p.child(node, 0u32)
+    let ty = p.ast_ty[node.to_u64()]
+    let inty = p.ty_int()
+    let uty = p.ty_unit()
+    let bt = p.ty_bool()
+    let anyt = p.ty_any()
+    let res_slot = lw.new_slot(mut p)
+    let u0 = lw.unit_const(mut p, span)
+    let _ = lw.emit(mut p, OP_SET_LOCAL, uty, res_slot, u0, 0u32, 0, span)
+    let on_pat = p.ast_b[node.to_u64()]
+    let give_up_jumps: Vec<u32> = Vec.new()
+    let k_slot = lw.new_slot(mut p)
+    let len_slot = lw.new_slot(mut p)
+    let delay_slot = lw.new_slot(mut p)
+    let start_slot = lw.new_slot(mut p)
+    let mut_delays: u32 = 0u32
+    let mut_cap: u32 = 0u32
+    let mut_lim: u32 = 0u32
+    if mode == 1u32 {
+        let lst_node = if p.child_count(node) >= 2u32 { p.child(node, 1u32) } else { NONE }
+        mut_delays = if lst_node != NONE {
+            lw.expr(mut p, lst_node)
+        } else {
+            let lty = p.ty_list(inty)
+            lw.emit(mut p, OP_MAKE_LIST, lty, 0u32, 0u32, 0u32, 0, span)
+        }
+        let lenr = lw.emit1(mut p, OP_LIST_LEN, inty, mut_delays, span)
+        let _ = lw.emit(mut p, OP_SET_LOCAL, uty, len_slot, lenr, 0u32, 0, span)
+        let zero = lw.int_const(mut p, 0, span)
+        let _ = lw.emit(mut p, OP_SET_LOCAL, uty, k_slot, zero, 0u32, 0, span)
+    } else if mode == 2u32 {
+        let first_r = if p.child_count(node) >= 2u32 { lw.expr(mut p, p.child(node, 1u32)) } else { lw.int_const(mut p, 0, span) }
+        mut_cap = if p.child_count(node) >= 3u32 { lw.expr(mut p, p.child(node, 2u32)) } else { lw.int_const(mut p, 0, span) }
+        mut_lim = if p.child_count(node) >= 4u32 { lw.expr(mut p, p.child(node, 3u32)) } else { lw.int_const(mut p, 0, span) }
+        let _ = lw.emit(mut p, OP_SET_LOCAL, uty, delay_slot, first_r, 0u32, 0, span)
+        let start_r = lw.emit(mut p, OP_NOW_MS, inty, 0u32, 0u32, 0u32, 0, span)
+        let _ = lw.emit(mut p, OP_SET_LOCAL, uty, start_slot, start_r, 0u32, 0, span)
+    } else {
+        return lw.unsupported_expr(mut p, NK_TRY, span, "retry mode is not lowered")
+    }
+    let loop_start = p.ir_count()
+    let push = lw.emit(mut p, OP_TRY_PUSH, uty, 0u32, 0u32, 0u32, 0, span)
+    let val = lw.block(mut p, body)
+    let _ = lw.emit(mut p, OP_TRY_POP, uty, 0u32, 0u32, 0u32, 0, span)
+    let okv = lw.emit1(mut p, OP_MAKE_RESULT_OK, ty, val, span)
+    let _ = lw.emit(mut p, OP_SET_LOCAL, uty, res_slot, okv, 0u32, 0, span)
+    let jend = lw.emit(mut p, OP_JMP, uty, 0u32, 0u32, 0u32, 0, span)
+    let catch_l = p.ir_count()
+    p.set_ir_target(push, catch_l)
+    let errr = lw.emit(mut p, OP_TRY_RESULT, ty, 0u32, 0u32, 0u32, 0, span)
+    if on_pat != NONE && on_pat != 0u32 {
+        let ep = lw.emit1(mut p, OP_RESULT_ERR_PAYLOAD, anyt, errr, span)
+        lw.test_pattern(mut p, on_pat, ep, mut give_up_jumps, span)
+        if lw.failed { return lw.unit_const(mut p, span) }
+    }
+    if mode == 1u32 {
+        let one = lw.int_const(mut p, 1, span)
+        let kget = lw.emit(mut p, OP_GET_LOCAL, inty, k_slot, 0u32, 0u32, 0, span)
+        let lenget = lw.emit(mut p, OP_GET_LOCAL, inty, len_slot, 0u32, 0u32, 0, span)
+        let more = lw.emit(mut p, OP_LT, bt, kget, lenget, 0u32, 0, span)
+        let jno = lw.emit(mut p, OP_JMP_IF_FALSE, uty, more, 0u32, 0u32, 0, span)
+        let d = lw.emit(mut p, OP_LIST_AT, anyt, 0u32, 0u32, 0u32, 0, span)
+        p.ir_arg(d, mut_delays)
+        p.ir_arg(d, kget)
+        let slp = lw.emit(mut p, OP_SLEEP, uty, 0u32, 0u32, 0u32, 0, span)
+        p.ir_arg(slp, d)
+        let k2 = lw.emit(mut p, OP_ADD, inty, kget, one, 0u32, 0, span)
+        let _ = lw.emit(mut p, OP_SET_LOCAL, uty, k_slot, k2, 0u32, 0, span)
+        let _ = lw.emit(mut p, OP_JMP, uty, 0u32, 0u32, 0u32, loop_start.to_i64(), span)
+        let give_l = p.ir_count()
+        p.set_ir_target(jno, give_l)
+        lw.patch_jumps(mut p, give_up_jumps, give_l)
+        let _ = lw.emit(mut p, OP_SET_LOCAL, uty, res_slot, errr, 0u32, 0, span)
+        let end_l = p.ir_count()
+        p.set_ir_target(jend, end_l)
+    } else {
+        let dget = lw.emit(mut p, OP_GET_LOCAL, inty, delay_slot, 0u32, 0u32, 0, span)
+        let nowr = lw.emit(mut p, OP_NOW_MS, inty, 0u32, 0u32, 0u32, 0, span)
+        let stget = lw.emit(mut p, OP_GET_LOCAL, inty, start_slot, 0u32, 0u32, 0, span)
+        let elapsed = lw.emit(mut p, OP_SUB, inty, nowr, stget, 0u32, 0, span)
+        let endat = lw.emit(mut p, OP_ADD, inty, elapsed, dget, 0u32, 0, span)
+        let fits = lw.emit(mut p, OP_LE, bt, endat, mut_lim, 0u32, 0, span)
+        let jnofit = lw.emit(mut p, OP_JMP_IF_FALSE, uty, fits, 0u32, 0u32, 0, span)
+        let slp = lw.emit(mut p, OP_SLEEP, uty, 0u32, 0u32, 0u32, 0, span)
+        p.ir_arg(slp, dget)
+        let two = lw.int_const(mut p, 2, span)
+        let dbl = lw.emit(mut p, OP_MUL, inty, dget, two, 0u32, 0, span)
+        let overc = lw.emit(mut p, OP_GT, bt, dbl, mut_cap, 0u32, 0, span)
+        let _ = lw.emit(mut p, OP_SET_LOCAL, uty, delay_slot, dbl, 0u32, 0, span)
+        let jskip = lw.emit(mut p, OP_JMP_IF_FALSE, uty, overc, 0u32, 0u32, 0, span)
+        let _ = lw.emit(mut p, OP_SET_LOCAL, uty, delay_slot, mut_cap, 0u32, 0, span)
+        let skip_l = p.ir_count()
+        p.set_ir_target(jskip, skip_l)
+        let _ = lw.emit(mut p, OP_JMP, uty, 0u32, 0u32, 0u32, loop_start.to_i64(), span)
+        let give_l = p.ir_count()
+        p.set_ir_target(jnofit, give_l)
+        lw.patch_jumps(mut p, give_up_jumps, give_l)
+        let _ = lw.emit(mut p, OP_SET_LOCAL, uty, res_slot, errr, 0u32, 0, span)
+        let end_l = p.ir_count()
+        p.set_ir_target(jend, end_l)
+    }
+    lw.emit(mut p, OP_GET_LOCAL, ty, res_slot, 0u32, 0u32, 0, span)
+}
+
 fn Lower.try_expr(mut lw: Lower, mut p: Program, node: u32) -> u32 {
     let span = p.ast_span[node.to_u64()]
     let ty = p.ast_ty[node.to_u64()]
-    let raw = Lower.span_text(mut p, node)
-    if std.text.starts_with(raw, "retry") {
-        return lw.unsupported_expr(mut p, NK_TRY, span, "retry form is not lowered")
+    if p.ast_a[node.to_u64()] != 0u32 {
+        return lw.retry_expr(mut p, node, span)
     }
     let child = p.child(node, 0u32)
     if child == NONE {
@@ -1781,7 +2131,7 @@ fn Lower.try_expr(mut lw: Lower, mut p: Program, node: u32) -> u32 {
     let ck = p.ast_kind[child.to_u64()]
     if ck == NK_RUN {
         let code = p.ast_a[child.to_u64()]
-        if code != RUN_CAPTURE_TEXT && code != RUN_CAPTURE_BYTES && code != RUN_TEXT && code != RUN_BYTES && code != RUN_STATUS {
+        if code < 1u32 || code > 8u32 {
             return lw.unsupported_expr(mut p, NK_RUN, span, "unknown run form is not lowered")
         }
         let argv = lw.run_argv(mut p, child, span)
@@ -1810,11 +2160,10 @@ fn Lower.try_expr(mut lw: Lower, mut p: Program, node: u32) -> u32 {
     lw.unsupported_expr(mut p, NK_TRY, span, "try form is not lowered")
 }
 
-fn Lower.run_expr(mut lw: Lower, mut p: Program, node: u32) -> u32 {
+fn Lower.run_form_expr(mut lw: Lower, mut p: Program, node: u32, code: u32) -> u32 {
     let span = p.ast_span[node.to_u64()]
-    let code = p.ast_a[node.to_u64()]
     let ty = p.ast_ty[node.to_u64()]
-    if code != RUN_CAPTURE_TEXT && code != RUN_CAPTURE_BYTES && code != RUN_TEXT && code != RUN_BYTES && code != RUN_STATUS {
+    if code < 1u32 || code > 9u32 {
         return lw.unsupported_expr(mut p, NK_RUN, span, "unknown run form is not lowered")
     }
     let acc = lw.run_argv(mut p, node, span)
@@ -1822,6 +2171,11 @@ fn Lower.run_expr(mut lw: Lower, mut p: Program, node: u32) -> u32 {
     let inst = lw.emit(mut p, OP_RUN_CAPTURE, ty, code, 0u32, 0u32, 0, span)
     p.ir_arg(inst, acc)
     inst
+}
+
+fn Lower.run_expr(mut lw: Lower, mut p: Program, node: u32) -> u32 {
+    let code = p.ast_a[node.to_u64()]
+    return lw.run_form_expr(mut p, node, code)
 }
 
 fn Lower.fail_expr(mut lw: Lower, mut p: Program, node: u32, span: u32) -> u32 {
@@ -1908,12 +2262,24 @@ fn Lower.stage_call_node(p: Program, stage: u32) -> u32 {
     NONE
 }
 
+fn lw_expr_has_placeholder(p: Program, node: u32) -> bool {
+    if node == NONE { return false }
+    if p.ast_kind[node.to_u64()] == NK_PLACEHOLDER { return true }
+    let n = p.child_count(node)
+    let i: u32 = 0u32
+    while i < n {
+        if lw_expr_has_placeholder(p, p.child(node, i)) { return true }
+        i = i + 1u32
+    }
+    false
+}
+
 fn Lower.is_cb_val(p: Program, val: u32) -> bool {
     if val == NONE { return false }
     let k = p.ast_kind[val.to_u64()]
     if k == NK_BLOCK || k == NK_PLACEHOLDER { return true }
     if k == NK_IDENT && p.ast_aux2[val.to_u64()] == 3u32 { return true }
-    false
+    lw_expr_has_placeholder(p, val)
 }
 
 fn Lower.find_cb_arg(p: Program, calln: u32) -> u32 {
@@ -1923,7 +2289,8 @@ fn Lower.find_cb_arg(p: Program, calln: u32) -> u32 {
     while i < argc {
         let arg = p.child(calln, 1u32 + i)
         let val = p.child(arg, 0u32)
-        if lw_is_cb(p, val) { return i }
+        let an = p.ast_a[arg.to_u64()]
+        if (an == 0u32 || p.str_is(an, "block")) && lw_is_cb(p, val) { return i }
         i = i + 1u32
     }
     NONE
@@ -1934,7 +2301,7 @@ fn lw_is_cb(p: Program, val: u32) -> bool {
     let k = p.ast_kind[val.to_u64()]
     if k == NK_BLOCK || k == NK_PLACEHOLDER { return true }
     if k == NK_IDENT && p.ast_aux2[val.to_u64()] == 3u32 { return true }
-    false
+    lw_expr_has_placeholder(p, val)
 }
 
 fn Lower.count_holes(p: Program, node: u32) -> u32 {
@@ -2040,7 +2407,11 @@ fn Lower.pipe_cb(mut lw: Lower, mut p: Program, arg_val: u32, first: u32, second
         if last == NONE { last = lw.unit_const(mut p, span) }
         return last
     }
-    if vk == NK_PLACEHOLDER || vk == NK_CALL {
+    if vk == NK_PLACEHOLDER || vk == NK_CALL || lw_expr_has_placeholder(p, arg_val) {
+        if two {
+            lw.fail(mut p, NK_PIPE, span, "pipe stage inline callback takes one item")
+            return 0u32
+        }
         let saved_active = lw.ph_active
         let saved_reg = lw.ph_reg
         lw.ph_active = true
@@ -2665,13 +3036,40 @@ fn Lower.pipe_method_call(mut lw: Lower, mut p: Program, stage: u32, src: u32, s
         argregs.push(z0)
         argregs.push(src)
         let i: u32 = 0u32
-        while i < argc {
+        while i < argc && !lw.failed {
             let arg = p.child(stage, 1u32 + i)
             let aname = p.ast_a[arg.to_u64()]
-            let nm = lw.int_const(mut p, aname.to_i64(), span)
-            argregs.push(nm)
-            let r = lw.expr(mut p, p.child(arg, 0u32))
-            argregs.push(r)
+            let val = p.child(arg, 0u32)
+            if val != NONE && p.ast_kind[val.to_u64()] == NK_SPREAD {
+                let inner = p.child(val, 0u32)
+                if inner != NONE && p.ast_kind[inner.to_u64()] == NK_RECORD {
+                    let fc = p.child_count(inner)
+                    let fi: u32 = 0u32
+                    while fi < fc && !lw.failed {
+                        let fnode = p.child(inner, fi)
+                        if p.ast_kind[fnode.to_u64()] == NK_FIELDINIT && p.ast_b[fnode.to_u64()] != 1u32 {
+                            let fname = p.ast_a[fnode.to_u64()]
+                            let fval = p.child(fnode, 0u32)
+                            if fname == 0u32 || fval == NONE {
+                                lw.fail(mut p, NK_PIPE, span, "method spread field is not resolved")
+                            } else {
+                                let nm = lw.int_const(mut p, fname.to_i64(), span)
+                                argregs.push(nm)
+                                let r = lw.expr(mut p, fval)
+                                argregs.push(r)
+                            }
+                        }
+                        fi = fi + 1u32
+                    }
+                } else {
+                    lw.fail(mut p, NK_PIPE, span, "method spread argument is not a record literal")
+                }
+            } else {
+                let nm = lw.int_const(mut p, aname.to_i64(), span)
+                argregs.push(nm)
+                let r = lw.expr(mut p, val)
+                argregs.push(r)
+            }
             i = i + 1u32
         }
         let inst = lw.emit(mut p, OP_CALL_METHOD, ty, member_sid, 0u32, 0u32, 0, span)
@@ -2799,63 +3197,134 @@ fn Lower.call_expr(mut lw: Lower, mut p: Program, node: u32) -> u32 {
         let want = p.fn_param_len[aux.to_u64()]
         let pbase = p.fn_param_start[aux.to_u64()]
         let variadic = p.fn_variadic[aux.to_u64()] != 0u8
-        if variadic && want >= 1u32 {
-            let fixed = want - 1u32
-            let i: u32 = 0u32
-            while i < fixed {
-                if i < argc {
-                    let arg = p.child(node, 1u32 + i)
-                    let r = lw.expr(mut p, p.child(arg, 0u32))
-                    regs.push(r)
-                } else {
-                    let dflt = p.fn_param_default[(pbase + i).to_u64()]
-                    let r: u32 = if dflt != NONE { lw.expr(mut p, dflt) } else { lw.unsupported_expr(mut p, NK_CALL, span, "missing required argument") }
-                    regs.push(r)
-                }
-                i = i + 1u32
-            }
-            let items: Vec<u32> = Vec.new()
-            let j: u32 = fixed
-            while j < argc {
-                let arg = p.child(node, 1u32 + j)
-                let r = lw.expr(mut p, p.child(arg, 0u32))
-                items.push(r)
-                j = j + 1u32
-            }
-            let lty = p.fn_param_type[(pbase + fixed).to_u64()]
-            let linst = lw.emit(mut p, OP_MAKE_LIST, lty, 0u32, 0u32, 0u32, 0, span)
-            let k: u64 = 0u64
-            while k < items.len() {
-                p.ir_arg(linst, items[k])
-                k = k + 1u64
-            }
-            regs.push(linst)
-        } else {
-            let i: u32 = 0u32
-            while i < argc {
-                let arg = p.child(node, 1u32 + i)
-                let argn = p.child(arg, 0u32)
-                let r0 = lw.expr(mut p, argn)
-                let pty = p.fn_param_type[(pbase + i).to_u64()]
-                let r = lw.coerce_reg(mut p, r0, p.ast_ty[argn.to_u64()], pty, span)
-                regs.push(r)
-                i = i + 1u32
-            }
-            while i < want {
-                let dflt = p.fn_param_default[(pbase + i).to_u64()]
-                let pty = p.fn_param_type[(pbase + i).to_u64()]
-                let r: u32 = if dflt != NONE {
-                    let d0 = lw.expr(mut p, dflt)
-                    lw.coerce_reg(mut p, d0, p.ast_ty[dflt.to_u64()], pty, span)
-                } else { lw.unsupported_expr(mut p, NK_CALL, span, "missing required argument") }
-                regs.push(r)
-                i = i + 1u32
-            }
+        let fixed: u32 = if variadic && want >= 1u32 { want - 1u32 } else { want }
+        let li: u32 = 0u32
+        while li < want {
+            regs.push(NONE)
+            li = li + 1u32
         }
+        let rest_items: Vec<u32> = Vec.new()
+        let rest_lists: Vec<u32> = Vec.new()
+        let pos_idx: u32 = 0u32
+        let ai: u32 = 0u32
+        while ai < argc && !lw.failed {
+            let arg = p.child(node, 1u32 + ai)
+            let aname = p.ast_a[arg.to_u64()]
+            let val = p.child(arg, 0u32)
+            if val == NONE { lw.fail(mut p, NK_CALL, span, "call argument has no value") }
+            else if p.ast_kind[val.to_u64()] == NK_SPREAD {
+                let inner = p.child(val, 0u32)
+                if inner != NONE && p.ast_kind[inner.to_u64()] == NK_RECORD {
+                    let fc = p.child_count(inner)
+                    let fi: u32 = 0u32
+                    while fi < fc && !lw.failed {
+                        let fnode = p.child(inner, fi)
+                        if p.ast_kind[fnode.to_u64()] == NK_FIELDINIT && p.ast_b[fnode.to_u64()] != 1u32 {
+                            let fname = p.ast_a[fnode.to_u64()]
+                            let fval = p.child(fnode, 0u32)
+                            let pindex: u32 = want
+                            let k: u32 = 0u32
+                            while k < fixed {
+                                if pindex == want && p.text(p.fn_param_name[(pbase + k).to_u64()]) == p.text(fname) { pindex = k }
+                                k = k + 1u32
+                            }
+                            if pindex == want || fval == NONE {
+                                lw.fail(mut p, NK_CALL, span, "spread argument names an unknown parameter")
+                            } else if regs[pindex.to_u64()] != NONE {
+                                lw.fail(mut p, NK_CALL, span, "parameter supplied more than once")
+                            } else {
+                                let r0 = lw.expr(mut p, fval)
+                                let pty = p.fn_param_type[(pbase + pindex).to_u64()]
+                                regs[pindex.to_u64()] = lw.coerce_reg(mut p, r0, p.ast_ty[fval.to_u64()], pty, span)
+                            }
+                        }
+                        fi = fi + 1u32
+                    }
+                } else if variadic {
+                    let lr = lw.expr(mut p, inner)
+                    rest_lists.push(lr)
+                } else {
+                    lw.fail(mut p, NK_CALL, span, "spread argument requires a variadic parameter")
+                }
+            } else if aname == 0u32 {
+                if variadic && pos_idx >= fixed {
+                    let r = lw.expr(mut p, val)
+                    rest_items.push(r)
+                } else if pos_idx < fixed {
+                    if regs[pos_idx.to_u64()] != NONE {
+                        lw.fail(mut p, NK_CALL, span, "parameter supplied more than once")
+                    } else {
+                        let r0 = lw.expr(mut p, val)
+                        let pty = p.fn_param_type[(pbase + pos_idx).to_u64()]
+                        regs[pos_idx.to_u64()] = lw.coerce_reg(mut p, r0, p.ast_ty[val.to_u64()], pty, span)
+                    }
+                    pos_idx = pos_idx + 1u32
+                } else {
+                    lw.fail(mut p, NK_CALL, span, "too many positional arguments")
+                }
+            } else {
+                let pindex: u32 = want
+                let k: u32 = 0u32
+                while k < fixed {
+                    if pindex == want && p.text(p.fn_param_name[(pbase + k).to_u64()]) == p.text(aname) { pindex = k }
+                    k = k + 1u32
+                }
+                if pindex == want {
+                    lw.fail(mut p, NK_CALL, span, "unknown named parameter")
+                } else if regs[pindex.to_u64()] != NONE {
+                    lw.fail(mut p, NK_CALL, span, "parameter supplied more than once")
+                } else {
+                    let r0 = lw.expr(mut p, val)
+                    let pty = p.fn_param_type[(pbase + pindex).to_u64()]
+                    regs[pindex.to_u64()] = lw.coerce_reg(mut p, r0, p.ast_ty[val.to_u64()], pty, span)
+                }
+            }
+            ai = ai + 1u32
+        }
+        let i: u32 = 0u32
+        while i < fixed && !lw.failed {
+            if regs[i.to_u64()] == NONE {
+                let dflt = p.fn_param_default[(pbase + i).to_u64()]
+                if dflt != NONE {
+                    let pty = p.fn_param_type[(pbase + i).to_u64()]
+                    let d0 = lw.expr(mut p, dflt)
+                    regs[i.to_u64()] = lw.coerce_reg(mut p, d0, p.ast_ty[dflt.to_u64()], pty, span)
+                } else {
+                    lw.fail(mut p, NK_CALL, span, "missing required argument")
+                }
+            }
+            i = i + 1u32
+        }
+        if variadic && want >= 1u32 && !lw.failed {
+            let lty = p.fn_param_type[(pbase + fixed).to_u64()]
+            let list_ty: u32 = if ty_kind_is(p, lty, TY_LIST) { lty } else { p.ty_list(lty) }
+            let anyt = p.ty_any()
+            let acc0 = lw.emit(mut p, OP_MAKE_LIST, list_ty, 0u32, 0u32, 0u32, 0, span)
+            let acc = acc0
+            let ri: u32 = 0u32
+            while ri < rest_items.len().to_u32() {
+                let one = lw.emit(mut p, OP_MAKE_LIST, list_ty, 0u32, 0u32, 0u32, 0, span)
+                p.ir_arg(one, rest_items[ri.to_u64()])
+                let cat = lw.emit(mut p, OP_LIST_CONCAT, list_ty, 0u32, 0u32, 0u32, 0, span)
+                p.ir_arg(cat, acc)
+                p.ir_arg(cat, one)
+                acc = cat
+                ri = ri + 1u32
+            }
+            let rl: u32 = 0u32
+            while rl < rest_lists.len().to_u32() {
+                let cat = lw.emit(mut p, OP_LIST_CONCAT, list_ty, 0u32, 0u32, 0u32, 0, span)
+                p.ir_arg(cat, acc)
+                p.ir_arg(cat, rest_lists[rl.to_u64()])
+                acc = cat
+                rl = rl + 1u32
+            }
+            regs[fixed.to_u64()] = lw.coerce_reg(mut p, acc, anyt, lty, span)
+        }
+        if lw.failed { return lw.unit_const(mut p, span) }
         let inst = lw.emit(mut p, OP_CALL_FN, ty, aux, 0u32, 0u32, 0, span)
-        let total = if regs.len().to_u32() > want { regs.len().to_u32() } else { want }
         let j: u32 = 0u32
-        while j < total && j < regs.len().to_u32() {
+        while j < want {
             p.ir_arg(inst, regs[j.to_u64()])
             j = j + 1u32
         }
@@ -3215,15 +3684,43 @@ fn Lower.call_expr(mut lw: Lower, mut p: Program, node: u32) -> u32 {
         argregs.push(z0)
         argregs.push(recv)
         let i: u32 = 0u32
-        while i < argc {
+        while i < argc && !lw.failed {
             let arg = p.child(node, 1u32 + i)
             let aname = p.ast_a[arg.to_u64()]
-            let nm = lw.int_const(mut p, aname.to_i64(), span)
-            argregs.push(nm)
-            let r = lw.expr(mut p, p.child(arg, 0u32))
-            argregs.push(r)
+            let val = p.child(arg, 0u32)
+            if val != NONE && p.ast_kind[val.to_u64()] == NK_SPREAD {
+                let inner = p.child(val, 0u32)
+                if inner != NONE && p.ast_kind[inner.to_u64()] == NK_RECORD {
+                    let fc = p.child_count(inner)
+                    let fi: u32 = 0u32
+                    while fi < fc && !lw.failed {
+                        let fnode = p.child(inner, fi)
+                        if p.ast_kind[fnode.to_u64()] == NK_FIELDINIT && p.ast_b[fnode.to_u64()] != 1u32 {
+                            let fname = p.ast_a[fnode.to_u64()]
+                            let fval = p.child(fnode, 0u32)
+                            if fname == 0u32 || fval == NONE {
+                                lw.fail(mut p, NK_CALL, span, "method spread field is not resolved")
+                            } else {
+                                let nm = lw.int_const(mut p, fname.to_i64(), span)
+                                argregs.push(nm)
+                                let r = lw.expr(mut p, fval)
+                                argregs.push(r)
+                            }
+                        }
+                        fi = fi + 1u32
+                    }
+                } else {
+                    lw.fail(mut p, NK_CALL, span, "method spread argument is not a record literal")
+                }
+            } else {
+                let nm = lw.int_const(mut p, aname.to_i64(), span)
+                argregs.push(nm)
+                let r = lw.expr(mut p, val)
+                argregs.push(r)
+            }
             i = i + 1u32
         }
+        if lw.failed { return lw.unit_const(mut p, span) }
         let inst = lw.emit(mut p, OP_CALL_METHOD, ty, member_sid, 0u32, 0u32, 0, span)
         let j: u64 = 0u64
         while j < argregs.len() {
@@ -3240,12 +3737,74 @@ fn Lower.call_expr(mut lw: Lower, mut p: Program, node: u32) -> u32 {
         let recv_node = p.child(callee, 0u32)
         let recv = lw.expr(mut p, recv_node)
         let argregs: Vec<u32> = Vec.new()
-        let i: u32 = 0u32
-        while i < argc {
-            let arg = p.child(node, 1u32 + i)
-            let r = lw.expr(mut p, p.child(arg, 0u32))
-            argregs.push(r)
-            i = i + 1u32
+        if aux == SM_REPLACE && argc == 2u32 {
+            let slots: Vec<u32> = Vec.new()
+            slots.push(NONE)
+            slots.push(NONE)
+            let i: u32 = 0u32
+            while i < argc && !lw.failed {
+                let arg = p.child(node, 1u32 + i)
+                let aname = p.ast_a[arg.to_u64()]
+                let val = p.child(arg, 0u32)
+                if val != NONE && p.ast_kind[val.to_u64()] == NK_SPREAD {
+                    let inner = p.child(val, 0u32)
+                    if inner != NONE && p.ast_kind[inner.to_u64()] == NK_RECORD {
+                        let fc = p.child_count(inner)
+                        let fi: u32 = 0u32
+                        while fi < fc && !lw.failed {
+                            let fnode = p.child(inner, fi)
+                            if p.ast_kind[fnode.to_u64()] == NK_FIELDINIT && p.ast_b[fnode.to_u64()] != 1u32 {
+                                let fname = p.ast_a[fnode.to_u64()]
+                                let fval = p.child(fnode, 0u32)
+                                if fname == 0u32 || fval == NONE {
+                                    lw.fail(mut p, NK_CALL, span, "replace spread field is not resolved")
+                                } else if p.str_is(fname, "with") {
+                                    slots[1] = lw.expr(mut p, fval)
+                                } else if p.str_is(fname, "from") {
+                                    slots[0] = lw.expr(mut p, fval)
+                                } else if slots[0] == NONE {
+                                    slots[0] = lw.expr(mut p, fval)
+                                } else if slots[1] == NONE {
+                                    slots[1] = lw.expr(mut p, fval)
+                                } else {
+                                    lw.fail(mut p, NK_CALL, span, "replace spread has too many fields")
+                                }
+                            }
+                            fi = fi + 1u32
+                        }
+                    } else {
+                        lw.fail(mut p, NK_CALL, span, "replace spread argument is not a record literal")
+                    }
+                } else {
+                    let r = lw.expr(mut p, val)
+                    if aname != 0u32 && p.str_is(aname, "with") {
+                        slots[1] = r
+                    } else if aname != 0u32 && p.str_is(aname, "from") {
+                        slots[0] = r
+                    } else if aname == 0u32 && slots[0] == NONE {
+                        slots[0] = r
+                    } else if aname == 0u32 && slots[1] == NONE {
+                        slots[1] = r
+                    } else {
+                        lw.fail(mut p, NK_CALL, span, "replace argument label is not lowered")
+                    }
+                }
+                i = i + 1u32
+            }
+            if slots[0] == NONE || slots[1] == NONE {
+                lw.fail(mut p, NK_CALL, span, "replace requires both arguments")
+            }
+            if lw.failed { return lw.unit_const(mut p, span) }
+            argregs.push(slots[0])
+            argregs.push(slots[1])
+        } else {
+            let i: u32 = 0u32
+            while i < argc {
+                let arg = p.child(node, 1u32 + i)
+                let r = lw.expr(mut p, p.child(arg, 0u32))
+                argregs.push(r)
+                i = i + 1u32
+            }
         }
         let inst = lw.emit(mut p, OP_STD_METHOD, ty, aux, 0u32, 0u32, 0, span)
         p.ir_arg(inst, recv)
@@ -3282,44 +3841,146 @@ fn Lower.call_expr(mut lw: Lower, mut p: Program, node: u32) -> u32 {
         let rec = aux
         let fstart = p.rec_field_start[rec.to_u64()]
         let flen = p.rec_field_len[rec.to_u64()]
+        let explicit: Vec<u8> = Vec.new()
         let assigned: Vec<u8> = Vec.new()
         let ak: u32 = 0u32
         while ak < flen {
+            explicit.push(0u8)
             assigned.push(0u8)
             ak = ak + 1u32
+        }
+        let sj: u32 = 0u32
+        while sj < argc {
+            let sarg = p.child(node, 1u32 + sj)
+            let sval = p.child(sarg, 0u32)
+            if sval != NONE && p.ast_kind[sval.to_u64()] != NK_SPREAD {
+                let sf = p.ast_aux[sarg.to_u64()]
+                if sf != NONE && sf < flen { explicit[sf.to_u64()] = 1u8 }
+            }
+            sj = sj + 1u32
         }
         let cur = lw.emit(mut p, OP_MAP_EMPTY, ty, 0u32, 0u32, 0u32, 0, span)
         let i: u32 = 0u32
         while i < argc && !lw.failed {
             let arg = p.child(node, 1u32 + i)
-            let fidx = p.ast_aux[arg.to_u64()]
             let val = p.child(arg, 0u32)
-            if fidx == NONE || fidx >= flen || val == NONE {
-                lw.fail(mut p, NK_CALL, span, "record constructor field is not resolved")
-                break
+            if val != NONE && p.ast_kind[val.to_u64()] == NK_SPREAD {
+                let inner = p.child(val, 0u32)
+                if inner == NONE {
+                    lw.fail(mut p, NK_CALL, span, "record spread has no source")
+                } else if p.ast_kind[inner.to_u64()] == NK_RECORD {
+                    let fc = p.child_count(inner)
+                    let fi: u32 = 0u32
+                    while fi < fc && !lw.failed {
+                        let fnode = p.child(inner, fi)
+                        if p.ast_kind[fnode.to_u64()] == NK_FIELDINIT && p.ast_b[fnode.to_u64()] != 1u32 {
+                            let fname = p.ast_a[fnode.to_u64()]
+                            let fval = p.child(fnode, 0u32)
+                            let fidx = find_record_field_lw(p, rec, fname)
+                            if fidx == NONE || fval == NONE {
+                                lw.fail(mut p, NK_CALL, span, "record spread field is not resolved")
+                            } else {
+                                assigned[fidx.to_u64()] = 1u8
+                                let fty = p.rec_field_type[(fstart + fidx).to_u64()]
+                                let r0 = lw.expr(mut p, fval)
+                                let vr = lw.coerce_reg(mut p, r0, p.ast_ty[fval.to_u64()], fty, span)
+                                let sid = p.rec_field_name[(fstart + fidx).to_u64()]
+                                let kr = lw.str_const(mut p, sid, span)
+                                let inst = lw.emit(mut p, OP_MAP_SET, ty, 0u32, 0u32, 0u32, 0, span)
+                                p.ir_arg(inst, cur)
+                                p.ir_arg(inst, kr)
+                                p.ir_arg(inst, vr)
+                                cur = inst
+                            }
+                        }
+                        fi = fi + 1u32
+                    }
+                } else {
+                    let spr = lw.expr(mut p, inner)
+                    let fi: u32 = 0u32
+                    while fi < flen && !lw.failed {
+                        if explicit[fi.to_u64()] == 0u8 && assigned[fi.to_u64()] == 0u8 {
+                            assigned[fi.to_u64()] = 1u8
+                            let sid = p.rec_field_name[(fstart + fi).to_u64()]
+                            let kr = lw.str_const(mut p, sid, span)
+                            let bty = p.ty_bool()
+                            let has = lw.emit(mut p, OP_MAP_HAS, bty, sid, 0u32, 0u32, 0, span)
+                            p.ir_arg(has, spr)
+                            let uty = p.ty_unit()
+                            let jf = lw.emit(mut p, OP_JMP_IF_FALSE, uty, has, 0u32, 0u32, 0, span)
+                            let fr = lw.emit(mut p, OP_FIELD_GET, ty, sid, 0u32, 0u32, 0, span)
+                            p.ir_arg(fr, spr)
+                            let st_t = lw.emit(mut p, OP_MAP_SET, ty, 0u32, 0u32, 0u32, 0, span)
+                            p.ir_arg(st_t, cur)
+                            p.ir_arg(st_t, kr)
+                            p.ir_arg(st_t, fr)
+                            let jt = lw.emit(mut p, OP_JMP, uty, 0u32, 0u32, 0u32, 0, span)
+                            let miss_l = p.ir_count()
+                            p.set_ir_target(jf, miss_l)
+                            let dflt = lw_record_default(p, rec, sid)
+                            let fty = p.rec_field_type[(fstart + fi).to_u64()]
+                            let dv: u32 = if dflt != NONE {
+                                let d0 = lw.expr(mut p, dflt)
+                                lw.coerce_reg(mut p, d0, p.ast_ty[dflt.to_u64()], fty, span)
+                            } else {
+                                let fr2 = lw.emit(mut p, OP_FIELD_GET, ty, sid, 0u32, 0u32, 0, span)
+                                p.ir_arg(fr2, spr)
+                                fr2
+                            }
+                            let st_f = lw.emit(mut p, OP_MAP_SET, ty, 0u32, 0u32, 0u32, 0, span)
+                            p.ir_arg(st_f, cur)
+                            p.ir_arg(st_f, kr)
+                            p.ir_arg(st_f, dv)
+                            let end_l = p.ir_count()
+                            p.set_ir_target(jt, end_l)
+                            let phi = lw.emit(mut p, OP_PHI, ty, 0u32, 0u32, 0u32, 0, span)
+                            p.ir_arg(phi, st_t)
+                            p.ir_arg(phi, st_f)
+                            cur = phi
+                        }
+                        fi = fi + 1u32
+                    }
+                }
+            } else {
+                let fidx = p.ast_aux[arg.to_u64()]
+                if fidx == NONE || fidx >= flen || val == NONE {
+                    lw.fail(mut p, NK_CALL, span, "record constructor field is not resolved")
+                } else if assigned[fidx.to_u64()] != 0u8 {
+                    lw.fail(mut p, NK_CALL, span, "record constructor repeats a field")
+                } else {
+                    assigned[fidx.to_u64()] = 1u8
+                    let fty = p.rec_field_type[(fstart + fidx).to_u64()]
+                    let vr0 = lw.expr(mut p, val)
+                    let vr = lw.coerce_reg(mut p, vr0, p.ast_ty[val.to_u64()], fty, span)
+                    let sid = p.rec_field_name[(fstart + fidx).to_u64()]
+                    let kr = lw.str_const(mut p, sid, span)
+                    let inst = lw.emit(mut p, OP_MAP_SET, ty, 0u32, 0u32, 0u32, 0, span)
+                    p.ir_arg(inst, cur)
+                    p.ir_arg(inst, kr)
+                    p.ir_arg(inst, vr)
+                    cur = inst
+                }
             }
-            if assigned[fidx.to_u64()] != 0u8 {
-                lw.fail(mut p, NK_CALL, span, "record constructor repeats a field")
-                break
-            }
-            assigned[fidx.to_u64()] = 1u8
-            let vr0 = lw.expr(mut p, val)
-            let fty = p.rec_field_type[(fstart + fidx).to_u64()]
-            let vr = lw.coerce_reg(mut p, vr0, p.ast_ty[val.to_u64()], fty, span)
-            let sid = p.rec_field_name[(fstart + fidx).to_u64()]
-            let kr = lw.str_const(mut p, sid, span)
-            let inst = lw.emit(mut p, OP_MAP_SET, ty, 0u32, 0u32, 0u32, 0, span)
-            p.ir_arg(inst, cur)
-            p.ir_arg(inst, kr)
-            p.ir_arg(inst, vr)
-            cur = inst
             i = i + 1u32
         }
         let fk: u32 = 0u32
-        while fk < flen {
+        while fk < flen && !lw.failed {
             if assigned[fk.to_u64()] == 0u8 {
-                lw.fail(mut p, NK_CALL, span, "record constructor is missing a field")
-                break
+                let sid = p.rec_field_name[(fstart + fk).to_u64()]
+                let dflt = lw_record_default(p, rec, sid)
+                if dflt != NONE {
+                    let fty = p.rec_field_type[(fstart + fk).to_u64()]
+                    let d0 = lw.expr(mut p, dflt)
+                    let dv = lw.coerce_reg(mut p, d0, p.ast_ty[dflt.to_u64()], fty, span)
+                    let kr = lw.str_const(mut p, sid, span)
+                    let inst = lw.emit(mut p, OP_MAP_SET, ty, 0u32, 0u32, 0u32, 0, span)
+                    p.ir_arg(inst, cur)
+                    p.ir_arg(inst, kr)
+                    p.ir_arg(inst, dv)
+                    cur = inst
+                } else {
+                    lw.fail(mut p, NK_CALL, span, "record constructor is missing a field")
+                }
             }
             fk = fk + 1u32
         }
@@ -3740,6 +4401,30 @@ fn Lower.slice_expr(mut lw: Lower, mut p: Program, node: u32) -> u32 {
 }
 
 
+fn facet_code_of(p: Program, name_id: u32) -> u32 {
+    if p.str_is(name_id, "NotFound") { return 1u32 }
+    if p.str_is(name_id, "PermissionDenied") { return 2u32 }
+    if p.str_is(name_id, "NonzeroExit") { return 3u32 }
+    if p.str_is(name_id, "Signal") { return 4u32 }
+    if p.str_is(name_id, "Timeout") { return 5u32 }
+    if p.str_is(name_id, "Canceled") { return 6u32 }
+    if p.str_is(name_id, "CaptureLimit") { return 7u32 }
+    if p.str_is(name_id, "InvalidData") { return 8u32 }
+    if p.str_is(name_id, "HostIo") { return 9u32 }
+    if p.str_is(name_id, "ProcessFailure") { return 10u32 }
+    if p.str_is(name_id, "MissingExport") { return 11u32 }
+    if p.str_is(name_id, "MismatchedExport") { return 12u32 }
+    if p.str_is(name_id, "UnexpectedExport") { return 13u32 }
+    if p.str_is(name_id, "WouldBlock") { return 14u32 }
+    0u32
+}
+
+fn Lower.emit_is_facet(mut lw: Lower, mut p: Program, code: u32, scrut: u32, ty: u32, span: u32) -> u32 {
+    let inst = lw.emit(mut p, OP_IS_FACET, ty, code, 0u32, 0u32, 0, span)
+    p.ir_arg(inst, scrut)
+    inst
+}
+
 fn type_id_for_name(mut p: Program, name_id: u32) -> u32 {
     if p.str_is(name_id, "Unit") { return p.ty_unit() }
     if p.str_is(name_id, "Int") { return p.ty_int() }
@@ -3798,24 +4483,33 @@ fn Lower.is_expr(mut lw: Lower, mut p: Program, node: u32) -> u32 {
     let pk = p.ast_a[pat.to_u64()]
     if pk == PK_BIND {
         let tk = type_id_for_name(mut p, p.ast_b[pat.to_u64()])
-        if tk == NONE {
-            return lw.unsupported_expr(mut p, NK_IS, span, "type test target is not resolved")
+        if tk != NONE {
+            let inst = lw.emit(mut p, OP_IS_TYPE, ty, tk, 0u32, 0u32, 0, span)
+            p.ir_arg(inst, scrut)
+            return inst
         }
-        let inst = lw.emit(mut p, OP_IS_TYPE, ty, tk, 0u32, 0u32, 0, span)
-        p.ir_arg(inst, scrut)
-        return inst
+        let fc = facet_code_of(p, p.ast_b[pat.to_u64()])
+        if fc != 0u32 {
+            return lw.emit_is_facet(mut p, fc, scrut, ty, span)
+        }
+        return lw.unsupported_expr(mut p, NK_IS, span, "type test target is not resolved")
     }
     if pk == PK_IS {
         let tk = p.ast_aux2[pat.to_u64()]
-        if tk == 0u32 || tk == NONE || tk.to_u64() >= p.ty_kind.len() {
-            return lw.unsupported_expr(mut p, NK_IS, span, "type test target is not resolved")
+        if tk != 0u32 && tk != NONE && tk.to_u64() < p.ty_kind.len() {
+            let inst = lw.emit(mut p, OP_IS_TYPE, ty, tk, 0u32, 0u32, 0, span)
+            p.ir_arg(inst, scrut)
+            return inst
         }
-        let inst = lw.emit(mut p, OP_IS_TYPE, ty, tk, 0u32, 0u32, 0, span)
-        p.ir_arg(inst, scrut)
-        return inst
-    }
-    if pattern_has_bind(p, pat) {
-        return lw.unsupported_expr(mut p, NK_IS, span, "binding pattern in is expression is not lowered")
+        let n = p.child_count(pat)
+        let tc: u32 = if n >= 2u32 { p.child(pat, n - 1u32) } else if n == 1u32 { p.child(pat, 0u32) } else { NONE }
+        if tc != NONE && p.ast_kind[tc.to_u64()] == NK_TYPE && p.ast_a[tc.to_u64()] == TYK_NAMED {
+            let fc = facet_code_of(p, p.ast_b[tc.to_u64()])
+            if fc != 0u32 {
+                return lw.emit_is_facet(mut p, fc, scrut, ty, span)
+            }
+        }
+        return lw.unsupported_expr(mut p, NK_IS, span, "type test target is not resolved")
     }
     let fail_jumps: Vec<u32> = Vec.new()
     lw.test_pattern(mut p, pat, scrut, mut fail_jumps, span)
@@ -3883,6 +4577,9 @@ fn Lower.expr(mut lw: Lower, mut p: Program, node: u32) -> u32 {
     if k == NK_TRY {
         return lw.try_expr(mut p, node)
     }
+    if k == NK_WITH {
+        return lw.with_expr(mut p, node, span)
+    }
     if k == NK_SPAWN || k == NK_WAIT {
         return lw.unsupported_expr(mut p, k, span, "spawn/wait forms are not lowered")
     }
@@ -3930,6 +4627,27 @@ fn Lower.expr(mut lw: Lower, mut p: Program, node: u32) -> u32 {
             p.set_ir_target(tryp, catch_l)
             let errr = lw.emit(mut p, OP_TRY_RESULT, ty, 0u32, 0u32, 0u32, 0, span)
             let _ = lw.emit(mut p, OP_ENV_POP, uty, 0u32, 0u32, 0u32, 0, span)
+            let end_l = p.ir_count()
+            p.set_ir_target(jend, end_l)
+            let phi = lw.emit(mut p, OP_PHI, ty, 0u32, 0u32, 0u32, 0, span)
+            p.ir_arg(phi, okr)
+            p.ir_arg(phi, errr)
+            return phi
+        }
+        if flag == 4u32 && n == 2u32 {
+            let dur = lw.expr(mut p, p.child(node, 0u32))
+            let uty = p.ty_unit()
+            let push = lw.emit(mut p, OP_WITHIN_PUSH, uty, 0u32, 0u32, 0u32, 0, span)
+            p.ir_arg(push, dur)
+            let res: u32 = lw.block(mut p, p.child(node, 1u32))
+            let _ = lw.emit(mut p, OP_WITHIN_POP, uty, 0u32, 0u32, 0u32, 0, span)
+            let okr = lw.emit1(mut p, OP_MAKE_RESULT_OK, ty, res, span)
+            let jend = lw.emit(mut p, OP_JMP, uty, 0u32, 0u32, 0u32, 0, span)
+            let catch_l = p.ir_count()
+            p.set_ir_target(push, catch_l)
+            let _ = lw.emit(mut p, OP_WITHIN_POP, uty, 0u32, 0u32, 0u32, 0, span)
+            let errr = lw.emit(mut p, OP_WITHIN_TIMEOUT, ty, 0u32, 0u32, 0u32, 0, span)
+            p.ir_arg(errr, dur)
             let end_l = p.ir_count()
             p.set_ir_target(jend, end_l)
             let phi = lw.emit(mut p, OP_PHI, ty, 0u32, 0u32, 0u32, 0, span)
