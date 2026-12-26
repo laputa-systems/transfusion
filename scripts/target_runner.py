@@ -411,6 +411,22 @@ def session_rss(session):
     return total
 
 
+def note_exception(error, note):
+    """Attach a note to an exception on Python versions without BaseException.add_note."""
+    add_note = getattr(error, "add_note", None)
+    if add_note is not None:
+        add_note(note)
+        return
+    notes = getattr(error, "__notes__", None)
+    if notes is None:
+        notes = []
+        try:
+            error.__notes__ = notes
+        except AttributeError:
+            return
+    notes.append(note)
+
+
 def collect(child, timeout, problems, memory_limit_mb=None):
     """Read both streams while the child runs, stopping it when either
     exceeds OUTPUT_LIMIT, the watchdog fires, or its session exceeds
@@ -495,9 +511,9 @@ def collect(child, timeout, problems, memory_limit_mb=None):
     except BaseException as error:
         try:
             if not stop_session(child):
-                error.add_note("processes survived forced cleanup")
+                note_exception(error, "processes survived forced cleanup")
         except (OSError, ValueError, subprocess.SubprocessError) as cleanup_error:
-            error.add_note("could not verify process cleanup: %s" % cleanup_error)
+            note_exception(error, "could not verify process cleanup: %s" % cleanup_error)
         raise
     finally:
         selector.close()
