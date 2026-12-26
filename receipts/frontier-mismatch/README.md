@@ -9,12 +9,12 @@ builds under `<MAIN>/.work/ref`. No BPOZ source or harness file was copied.
 
 | Input | Value |
 | --- | --- |
-| Branch / merge | `lane/frontier-mismatch`; base `origin/main` `41319c2`; merged `origin/main` `4406da8e` at `dd39f103`, `origin/main` `cbe2fa20` at `a926e24b`, comment cleanup commit `c4f769e8`, then `origin/main` `93e50957` (PR #43 frontier-names + 610 protected ratchet) at `f0d1214a`; protected-outcome repair commit `97ce407d` |
-| Verified dev-store entry | identity `6b2ddd248b46432b8963289ab38ba552fe9b0e332ca375b7b29b043523e1a7b5`, HIT (new toolchain pin) |
+| Branch / merge | `lane/frontier-mismatch`; base `origin/main` `41319c2`; merged `origin/main` `4406da8e` at `dd39f103`, `origin/main` `cbe2fa20` at `a926e24b`, comment cleanup commit `c4f769e8`, `origin/main` `93e50957` at `f0d1214a`, protected-outcome repair `97ce407d`, then `origin/main` `1d51c132` (PRs #47-#52) at `38c12e13`; merged-tree repair `f9a17d5b` |
+| Verified dev-store entry | identity `5e9418e7aad93f581ccfa2e62e9f1ac3c62b936e1dc39af84679fa0d7eeedb1c`, HIT (Blood v0.0.22 pin; prior lane build used identity `6b2ddd24…`) |
 | `stage4` compiler | 45,679,059 B, SHA-256 `c3ee21e946aedfb12469d5bb210bc942593ff98e915c6a04df65faba6e66e348` |
 | Sealed std-store manifest | SHA-256 `345972e6124c3c35dcfa9df5095890a7af920673349419a5362148a933efc83d`; `sysroot.k2` 9,295 B SHA-256 `76653b87d6afc0ea716b385377d17257d6b012ccf1c10673d25b5f5ae229786a` |
-| Candidate `xsh` (`97ce407d`, final) | 1,332,544 B, SHA-256 `a39059c8171ab7cfce7b3526029a6c569cc3cc99c567279259904a8a97f9e363` |
-| Candidate `xsht` (`97ce407d`) | 1,580,705 B, SHA-256 `752cb0338ed340f8333f290909c6431af34cd0df3c63beaaf0dbc7f89f30b87b` |
+| Candidate `xsh` (`f9a17d5b`, final) | 1,614,544 B, SHA-256 `a25acafca91dd8d77e4834e9e9c99f71b23276ae07f3bc707a758baff058f27d` |
+| Candidate `xsht` (`f9a17d5b`) | 1,846,033 B, SHA-256 `fd49c07493d16fe005c01ff09d26c2da0c0be18df8b118a74415239af8bf95f0` |
 | Host | macOS arm64 (Darwin), dev build |
 
 All commands ran from `<WT>` with the shared offline cache:
@@ -26,7 +26,7 @@ export HOME="$PWD/.work/home" TMPDIR="$PWD/.work/tmp" BLOOD_COLOR=never
 sh scripts/bootstrap-chain.sh dev-apps-build
 ```
 
-`dev-store HIT` was observed for identity `6b2ddd24…`; the follow-up
+`dev-store HIT` was observed for identity `5e9418e7…`; the follow-up
 `bootstrap-macho.sh` note (`cached runtime missing`) is the known environment note
 and does not affect the verified binaries.
 
@@ -55,8 +55,55 @@ expected type anchors it, which would regress the protected reference test
 speculative inference changes in that diff were not verified independently.
 
 `origin/main` later advanced concurrently to `4478606c` (PRs #44-#48, including
-frontier-check2 #47 and frontier-eval #48); this lane's requested base is
-`93e50957` and that newer main is not merged here.
+frontier-check2 #47 and frontier-eval #48); that merge predates the final
+`1d51c132` merge below.
+
+## Merge with `origin/main` `1d51c132` (`38c12e13`) and merged-tree repair (`f9a17d5b`)
+
+`origin/main` `1d51c132` carries PRs #47 (frontier-check2: nested narrowing,
+membership/slice/iteration/pipeline), #48 (frontier-eval: evaluator/IR/stdlib
+dispatch), #49 (repomod-cli), #50 (strict failure judge), #51
+(frontier-methods: `std_method_lookup`, `std_module_has_runtime`,
+`CK_CALL_MODULE`/`CK_CALL_METHOD_NATIVE`) and #52 (frontier-failclosed:
+fail-closed lowering, test/assert semantics). Only `apps/bxsh/src/checker.blood`
+conflicted (47 conflict blocks); `core.blood`, `lower.blood`, `evaluator.blood`,
+`ir.blood`, `parser.blood`, `main.blood` and `x12a_std.blood` auto-merged.
+`lower.blood` was not edited by this lane.
+
+Resolution:
+
+- kept main's checker work: `narrow_slot`/`narrow_ty`/`narrow_condition` and
+  receiver narrowing in `dot_expr`, `iter_item_ty`, record-constructor
+  unknown-field checks, CLI entry typing (`FN_CLI`), `std_method_lookup`,
+  `std_module_has_runtime`, `std_method_arg_type`, `std_module_arg_type` and
+  `CK_CALL_MODULE`/`CK_CALL_METHOD_NATIVE` tagging;
+- integrated this lane's mismatch/display typing (facts and `active_fact`,
+  `infer_one_fn`, effect bounds, expected-context phantom generic constructors,
+  `record_lit_expr` computed-key/map inference and `for` index pattern order),
+  keeping main's `record_ctor_expr` unknown-field branch with `ty_ctx_ok`;
+- merged overlapping stdlib tables: main's `Int`/`Float` `format`/`format_number`
+  returns `Str`, `Float.floor`/`ceil`/`round` returns `Result[Int, Error]`,
+  `Path.exists`/`is_file`/etc. return `Bool`, `Map.get`/`Record.get` return
+  `Option` to match the evaluator's `OP_MAP_GET` runtime value (main's
+  `method_call`/`std_method_result` behavior), `env.get` uses main's
+  `CK_CALL_MODULE` and `Result[Str, Error]`; this lane's extra
+  bytes/unix/process/system/hash/module rows are kept;
+- spread record arguments are typed per field against the parameter type, while
+  non-record spreads are pre-typed before the variadic list check;
+- `f9a17d5b` restores main's strict matched outcomes that the lane's stricter
+  inference had rejected: block/lambda parameters use `ty_any` (fallback-block
+  handlers), anonymous record literals avoid duplicate fields and stay
+  compatible with inferred contexts, unannotated index arguments are not
+  rejected when the element type is still open, and the unanchored-callable
+  diagnostic uses `check.type-mismatch` (matching the reference test's expected
+  code). The seeded negative control `pure bad(p: Path) -> Bool { p.exists() }`
+  became `-> Str` because main #51 types `Path.exists()` as `Bool`; the
+  rejection contract is preserved with the `Str` return.
+
+`origin/main` advanced concurrently to `5d8e47a6` (strict re-anchor of the
+protected baseline to 340, runs 15-16) after this merge; this lane stays based
+on the requested `1d51c132` and reports raw strict first-cause counts rather than
+the stale 610 protected baseline.
 
 ## Protected-outcome repair (`97ce407d`)
 
@@ -96,23 +143,24 @@ python3 scripts/oracle.py verify --reference-dir <MAIN>/.work/ref \
   --path-receipts-dir .work/tmp/s1-verify/path --out .work/tmp/s1-verify.json --sanitize-receipts
 ```
 
-Results on the merged build (HEAD `97ce407d`, Blood v0.0.22 compiler pin,
-dev-store HIT identity `6b2ddd24…`):
+Results on the merged build (HEAD `f9a17d5b`, dev-store HIT identity `5e9418e7…`):
 
-- stage4 check: `ok: true`, 0 diagnostics (package set `bxsh`, `bxsht`, `bytes`,
-  `collections`, `formats`, `fsroot`, `hash`, `numeric`, `proc`, `time`, `unicode`).
-- stage4 test bxsh (uncached, fresh DB, `BLOOD_OBJ_CACHE=0`): `picked 80,
-  executed 80, cached 0, passed 80, failed 0, skipped 0, refused 0, omitted 0`
-  (67 tests from main including PR #42 frontier-types and PR #43
-  frontier-names, plus the 13 new seeded tests in
-  `frontier_mismatch_tests.blood`).
+- stage4 check: `ok: true`, 0 diagnostics.
+- stage4 test bxsh (uncached, fresh DB, `BLOOD_OBJ_CACHE=0`): `picked 104,
+  executed 104, cached 0, passed 104, failed 0, skipped 0, refused 0, omitted 0`
+  (91 tests from main including fail-closed, check2, eval, methods,
+  repomod-cli and the 13 new seeded tests in `frontier_mismatch_tests.blood`).
 - S1 oracle (`--sanitize-receipts`): `pass: true`, `problems: []`,
-  `warnings: []`, all 7 cases `match` (final build `97ce407d`; earlier attempts
-  during the lane hit a transient `ProcessLookupError` setup error in the
-  oracle harness and passed on retry).
+  `warnings: []`, all 7 cases `match`.
 - x12a parity selection (`apps/bxsh/parity/x12a-selection.tsv`, reference record
   `receipts/TRF-23/reference-set.json`): `pass: true`, `problems: []`, 2/2
   `match`.
+- x10cli argv selection (`apps/bxsh/parity/x10cli-argv-selection.tsv`, reference
+  record `receipts/TRF-39/argv-reference-set.json`): `pass: true`,
+  `problems: []`, 12/12 `match`.
+
+Prior build `97ce407d` (main `93e50957` base, identity `6b2ddd24…`) recorded
+stage4 test bxsh 80/80, S1 7/7 and x12a 2/2.
 
 ## Seeded tests and negative controls
 
@@ -135,7 +183,7 @@ expected diagnostic code (`check.type-mismatch` or `check.display-conversion`):
 
 - `let x: Int = "s"`, `let bad: Int? = "s"`, `pure f(s: Str) -> Int { s }`
 - `assert ok()` with `Result[Bool]` (assert is not a control position)
-- `pure bad(p: Path) -> Bool { p.exists() }`
+- `pure bad(p: Path) -> Str { p.exists() }` (main #51 types `Path.exists()` as `Bool`)
 - `pure f(m: Map[Str, Int]) -> Int { m.get("a") }` (Result not Int)
 - `let m: Map[Int, Str] = {["bad"]: "a"}` (wrong computed key)
 - `run.capture --bytes` `stdout` used as `Str`
@@ -145,72 +193,103 @@ expected diagnostic code (`check.type-mismatch` or `check.display-conversion`):
 
 ## Frontier result
 
-Before on the merged main base `93e50957` (`apps/bxsh/compat/frontier/frontier.tsv.gz`,
-368 affected files, 7,287 rows in those files): `refused/check.type-mismatch`
-5,246 (245 files), `refused/check.display-conversion` 2,041 (123 files).
-(The earlier lane baseline on main `48edd20` was 1,681 / 1,046.)
+Previous merge (main `93e50957`, HEAD `97ce407d`, protected baseline 610) is kept
+for history: full sweep `.work/frontier/mismatch-full` matched 940, refused 6,828,
+differ 10,061, protected 610/610; type-mismatch 5,246→1,138 and
+display-conversion 2,041→364. That baseline was the pre-strict-judge set and is
+superseded by main's strict re-anchor.
 
-After on `97ce407d`, full sweep (`.work/frontier/mismatch-full`,
-`--baseline apps/bxsh/compat/frontier/baseline.json`, 17,829 rows, elapsed
-3,144.8 s, `problems: []`): `matched 940` (791 passed + 148 failed + 1 timed
-out), `refused 6,828`, `differ 10,061`; **protected 610/610 matched,
-`regressed []`** (also 610/610 on the 199-file protected check, elapsed
-218.9 s).
+Strict result on main `1d51c132` + this lane (HEAD `f9a17d5b`): one full sweep
+without `--baseline` into `.work/frontier/mismatch-full2`
+(`--timeout 10 --memory-mb 512 --jobs 8`, 1,235 files / 17,829 tests, elapsed
+1,094.5 s, `problems: []`). No protected-baseline check is reported because
+main strictly re-anchored the baseline to 340 (commit `5d8e47a6`, runs 15-16)
+while this lane was in flight.
 
-Target buckets after the full sweep:
-
-| bucket | before rows / files | after rows / files | delta |
+| metric | main `1d51c132` strict runs 15-16 | merged `f9a17d5b` sweep | delta |
 | --- | ---: | ---: | ---: |
-| `refused/check.type-mismatch` | 5,246 / 245 | 1,138 / 59 | -4,108 (-78.3%) |
-| `refused/check.display-conversion` | 2,041 / 123 | 364 / 21 | -1,677 (-82.2%) |
-| combined (368 baseline-affected files) | 7,287 | 1,502 | -5,785 (-79.4%) |
+| strict matched (all `passed` on both) | 340 | 383 | +43 |
+| `refused/check.type-mismatch` | 7,833 | 2,141 (122 files) | -5,692 (-72.7%) |
+| `refused/check.display-conversion` | 2,140 | 1,001 (59 files) | -1,139 (-53.2%) |
+| `refused/lower.unsupported` | 5,498 | 9,778 (648 files) | +4,280 |
+| `outcome/passed-to-failed` | 1,686 | 1,817 (297 files) | +131 |
 
-Within the same 368 affected files after the sweep: `match` 166,
-`outcome/passed-to-failed` 3,098, `refused/check.unknown-method` 1,175,
-`refused/check.type-mismatch` 987, `outcome/skipped-to-failed` 312,
-`refused/verify.invalid-ir` 304, `refused/check.unknown-field` 289,
-`refused/check.display-conversion` 253; remaining rows moved to other causes
-shown by the full run (e.g. `refused/check.unknown-module-api` 1,223,
-`refused/check.unknown-variant` 608, `refused/check.for-source` 165,
-`refused/check.slice-type` 62, `refused/check.effect-violation` 6).
+Match identity against main's strict baseline: **340/340 kept, 0 lost, 43 new**
+(383 total, every one genuinely `passed`; refused 15,624, differ 1,822).
+Main's strict runs 15-16 used candidate `xsht`
+`e20477615333fc1b9758a1741adb3a39c076bcdae6ff83d4143dfd36b37a0484`
+(1,763,441 B); the captain's ~311 figure was an earlier in-flight estimate.
+
+Full first-cause distribution (`f9a17d5b`):
+
+| first cause | rows | main `1d51c132` rows | delta |
+| --- | ---: | ---: | ---: |
+| `refused/lower.unsupported` | 9,778 | 5,498 | +4,280 |
+| `refused/check.type-mismatch` | 2,141 | 7,833 | -5,692 |
+| `outcome/passed-to-failed` | 1,817 | 1,686 | +131 |
+| `refused/check.unknown-method` | 1,453 | 0 | +1,453 |
+| `refused/check.display-conversion` | 1,001 | 2,140 | -1,139 |
+| `refused/check.unknown-field` | 390 | 9 | +381 |
+| `match` | 383 | 340 | +43 |
+| `refused/check.unresolved-name` | 269 | 77 | +192 |
+| `refused/check.unresolved-call` | 185 | 145 | +40 |
+| `refused/check.slice-type` | 183 | 27 | +156 |
+| `refused/check.unknown-type` | 179 | 46 | +133 |
+| `refused/check.require-target` | 17 | 0 | +17 |
+| `refused/check.named-arg` | 14 | 14 | 0 |
+| `refused/check.effect-violation` | 6 | 0 | +6 |
+| `refused/check.unknown-variant` | 6 | 0 | +6 |
+| `error/memory-limit` | 3 | 3 | 0 |
+| `outcome/skipped-to-failed` | 2 | 2 | 0 |
+| `refused/check.bare-print-ident` | 2 | 0 | +2 |
+
+The mismatch/display reductions are real check-side gains, but many of those
+rows move to `refused/lower.unsupported` (fail-closed lowering now reports
+unsupported constructs instead of silently passing) or to other checker codes
+rather than to `match`; strict matched rises +43 while `lower.unsupported`
+rises +4,280. Higher `unknown-method`/`unknown-field`/`unknown-type` rows
+surface because main #50/#51/#52 strictness no longer hides them behind an
+earlier type-mismatch refusal.
 
 ## Files changed
 
 - `apps/bxsh/src/checker.blood` — mismatch/display typing, facts, patterns,
-  constructor/return inference, protected-outcome repair (`97ce407d`).
+  constructor/return inference (`97ce407d`), merge with main #47-#52 and
+  strict-match repairs (`38c12e13`, `f9a17d5b`).
 - `apps/bxsh/src/core.blood` — `TY_INFER`, span helpers, diagnostic truncation,
-  `fn_ret_missing`, `rec_phantom`, `fn_iter_mask`.
+  `fn_ret_missing`, `rec_phantom`, `fn_iter_mask` (auto-merged with main).
 - `apps/bxsh/tests/frontier_mismatch_tests.blood` — 13 seeded tests/negatives.
 - `receipts/frontier-mismatch/README.md` — this sanitized receipt.
 
 ## Gaps / deferred (honest)
 
-- This lane adds pragmatic protected-outcome checks rather than a full generic
-  inference solver: effect bounds track the `time` module and indirect callable
-  `io`, closure/stage parameters are not monomorphized, computed map-comprehension
-  keys are skipped when the old lowerer lacks comprehension support, and several
-  negative-inference cases are rejected by conservative parameter/completion rules.
-  These gaps are recorded for later inference/evaluation lanes.
-- Full 17,829-test sweep result is reported under Frontier result; protected
-  id coverage is 610/610 across all 199 protected files.
+- Old-main-only gaps now covered by merged main: frontier-check2 (#47)
+  membership/slice/iteration/pipeline checks, frontier-eval (#48)
+  evaluator/IR/stdlib dispatch, repomod-cli (#49), strict failure judge (#50),
+  frontier-methods (#51) standard methods/variants/module APIs, and
+  frontier-failclosed (#52) fail-closed lowering plus test/assert semantics.
+- This lane still adds pragmatic protected-outcome checks rather than a full
+  generic inference solver: effect bounds track the `time` module and indirect
+  callable `io`, closure/stage parameters are not monomorphized, and several
+  negative-inference cases are rejected by conservative parameter/completion
+  rules. These gaps are recorded for later inference/evaluation lanes.
+- Strict sweep on `f9a17d5b`: matched 383 (340/340 main strict matches kept, 0
+  lost, 43 new); type-mismatch 2,141 and display-conversion 1,001 remain; many
+  former mismatch rows are `refused/lower.unsupported` (9,778) rather than
+  matches, and `outcome/passed-to-failed` rose to 1,817 from 1,686.
 - `Union[...]`/union type narrowing is not modeled; files relying on union member
   subtraction (`union-types.xsh`, `linux_confined.xsh`, `verifier-corpus-witnesses.xsh`)
   still refuse in this bucket or move to another cause.
-- Checker-side workarounds compensate for parser/lower limitations that are outside
-  this lane's owned files: `()` parses as `NK_NULL` and is normalized via source
-  span to `NK_PLACEHOLDER`/Unit; `for index, item` parser field order is normalized
+- Checker-side workarounds compensate for parser/lower limitations outside this
+  lane's owned files: `()` parses as `NK_NULL` and is normalized via source span
+  to `NK_PLACEHOLDER`/Unit; `for index, item` parser field order is normalized
   in the AST for lowering's idempotent consumption. The canonical fixes belong in
   `parser.blood`/`lower.blood`.
-- Lowering still lacks index/dot assignment targets and record field extraction in
-  `bind_pattern`; the checker now types them, so these tests can execute/differ
-  rather than refuse, and are left for the lowering/eval lane.
+- Lowering in this lane does not add new assignment targets or record field
+  extraction; main #52 now fails closed (`lower.unsupported`) on unsupported
+  constructs instead of passing silently, leaving them as `refused/lower.unsupported`.
 - Optional chaining `?.` is parsed as an unwrap followed by `.`, so `Option[Result]`
   layering is approximated; some path/optional tests may still mismatch.
-- `Stream[...]` return types are approximated as `List[...]` where iteration is
-  required; map comprehensions (`{k: v for ...}`), `$name=value` env command words
-  with list values, and the `fail` keyword-variable parser conflict (`test-numfmt`)
-  remain unsupported.
-- Nested-loop `break`/`continue` validity issues surfaced as `verify.invalid-ir` in
-  three files whose checker refusals were removed (`test-stat`, `context-scopes`,
-  `generic-proc-statement-bodies`); the IR verifier rejects jump target 0 and the
-  lowering fix is outside this lane.
+- `Stream[...]` return types are approximated as `List[...]` where required;
+  `$name=value` env command words with list values and the `fail`
+  keyword-variable parser conflict (`test-numfmt`) remain unsupported.
