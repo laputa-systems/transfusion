@@ -10,12 +10,15 @@ Production XSH is unchanged; reference authority is pinned Rust XSH at
 | Input | Value |
 | --- | --- |
 | Base | `origin/main` `d8b2e8e16600c98f80f7894dcf14ab2308e8b8d4` |
+| Merged main | `origin/main` `aaee13ee5b09afe13da11ac13b607a5deeb3c28a` (std-unix-module `a5a2fb86` + std-module-members) merged into `lane/frontier-lower-b2` at merge commit `a498311c` |
 | Branch | `lane/frontier-lower-b2` |
 | Dev-store entry | identity `5e9418e7aad93f581ccfa2e62e9f1ac3c62b936e1dc39af84679fa0d7eeedb1c` (HIT) |
 | stage4 sha256 | `c3ee21e946aedfb12469d5bb210bc942593ff98e915c6a04df65faba6e66e348` |
 | std-store manifest sha256 | `345972e6124c3c35dcfa9df5095890a7af920673349419a5362148a933efc83d` |
-| Candidate `xsh` | 2,243,472 B, SHA-256 `598d9bc9a234f12f725e556b8ba248e4dd9a82805bf5f3b34885968014dcbade` |
-| Candidate `xsht` | 2,491,713 B, SHA-256 `2e622b7dce5b8133a0744b734ce0436f63b358150b6acdfc3943126d3e9b71c7` |
+| Candidate `xsh` (merged tree) | 2,392,624 B, SHA-256 `1d0a503c98a2c6cba778ca27d2c6528b6a4d27000e1fd19830f60e4f641b6c24` |
+| Candidate `xsht` (merged tree) | 2,657,489 B, SHA-256 `c9055cd48fbf12428f72e369bb2f067b9d4301d4d46dc8e485c2ed8b253a9a25` |
+| Candidate `xsh` (pre-merge) | SHA-256 `598d9bc9a234f12f725e556b8ba248e4dd9a82805bf5f3b34885968014dcbade` |
+| Candidate `xsht` (pre-merge) | SHA-256 `2e622b7dce5b8133a0744b734ce0436f63b358150b6acdfc3943126d3e9b71c7` |
 | Host | macOS arm64 (Darwin), dev build |
 
 Commands ran from `<WT>` with the shared offline cache:
@@ -98,13 +101,29 @@ sh bootstrap/buildlib-tasks build.xsh run apps/build
   `wait until` polls/timeout/backoff, `tempdir`/`tempdir at`, plain `run false`
   propagation, `run.text`, `run.stream --text | collect()`.
 
-## Gates (final binary)
+## Merge of `origin/main` `aaee13ee`
+
+- One conflict in `apps/bxsh/src/evaluator.blood` at the top of
+  `Machine.call_method_core` (after `let rk0 = m.store.kind(recv)`): kept both the
+  lane's `Str.replace` by named/spread `from`/`with` fallback and main's
+  `VK_DIGEST` `hex`/`base64` plus `VK_BYTES` `hex`/`base64`/`base32`/digest
+  members. All other main additions (unix.*/path.absolute and `call_module_core`/
+  `call_module_host` dispatch, `Path.parse_bytes`/`Path.bytes`, hash/user/group/
+  applet/bytes members, `VK_DIGEST`, `xa_map_put`/`xa_map_put_keep`,
+  `xa_str_list_of`/`xa_str_vec_to_list`, new tests and receipts) auto-merged.
+- Duplicate-definition scan across `apps/bxsh/src/*.blood` after resolution:
+  zero duplicate `fn`/`struct`/`const` names; compiler load/check accepted the
+  merged sources.
+
+## Gates (merged tree, final binary)
 
 - Build: `sh bootstrap/buildlib-tasks build.xsh run apps/build` with shared cache ->
-  `dev-store HIT 5e9418e7…`, `bxsh.main` and `bxsht.main` both `ok: true`.
+  `dev-store HIT 5e9418e7…`, `bxsh.main` and `bxsht.main` both `ok: true`
+  (wrapper rc 1 only from the existing `bootstrap-macho` cached-runtime note).
 - `stage4 --json check` (fresh DB): `ok: true`, 0 diagnostics.
-- `stage4 --json test bxsh` uncached fresh DB: picked 185, executed 185, cached 0,
-  passed 185, failed 0, skipped 0, refused 0 (177 main + 8 lane tests).
+- `stage4 --json test bxsh` uncached fresh DB: picked 192, executed 192, cached 0,
+  passed 192, failed 0, skipped 0, refused 0 (184 main incl. the 7 new
+  unix-path/std-module-members tests + 8 lane tests).
 - S1 oracle (`scripts/oracle.py verify`, `--sanitize-receipts`): `pass: true`,
   problems `[]`, 7/7 `match` (`receipts/frontier-lower-b2/verify-s1.json`).
 - x12a parity (`apps/bxsh/parity/x12a-selection.tsv`,
@@ -114,9 +133,15 @@ sh bootstrap/buildlib-tasks build.xsh run apps/build
   `match`.
 - Protected scoped strict-882 sweep (231 baseline files from
   `apps/bxsh/compat/frontier/baseline.json`, jobs 4, timeout 10, memory 512,
-  `.work/frontier/lower-b2-protected2`): `problems: []`, `protected: count 882,
-  matched 882, regressed []`; scope totals: reference 2561, matched 906 (all
-  `passed`), refused 0, differ 1655.
+  `.work/frontier/lower-b2-protected-merged`): `problems: []`, `protected: count
+  882, matched 882, regressed []`; scope totals: reference 2561, matched 909 (all
+  `passed`), refused 0, differ 1652.
+
+### Pre-merge gates (for the record, before merging `aaee13ee`)
+
+- Build HIT `5e9418e7`, check 0 diagnostics, test 185/185 (177 main + 8 lane),
+  S1 7/7, x12a 2/2, argv 12/12; protected 882/882 in
+  `.work/frontier/lower-b2-protected2` (matched 906, refused 0, differ 1655).
 
 ## Targeted frontier measurement
 
@@ -125,8 +150,9 @@ Before: main `0d112410` complete strict sweep
 is one of the lane's 12 `refused/lower.unsupported` family details: **783 tests,
 0 matched, 783 refused**.
 
-After: strict sweep over the same 69 files on the final candidate
-(`.work/frontier/lower-b2-targeted-final`, jobs 4, timeout 10, memory 512):
+After: strict sweep over the same 69 files on the pre-merge candidate
+(`.work/frontier/lower-b2-targeted-final`, jobs 4, timeout 10, memory 512); not
+rerun on the merged tree (`aaee13ee`) for this merge request:
 **783 tests — matched 113 (112 passed + 1 timed_out), refused 303, differ 367.**
 (The `--baseline` flag shows out-of-scope protected ids as regressed on this partial
 scope and exits 1; the protected gate above is the full 231-file sweep. Four
