@@ -367,17 +367,18 @@ Run after final changes (macOS arm64, shared cache, verified dev-store entry):
   `strict-v2` (elapsed 440.7 s). Summary in `results/gates.json` and
   `results/gates/protected-sweep.json`; raw gate receipts live in disposable
   `.work/tmp`.
-- Standards gate (`standards select --base 052413b3`): selected
+- Standards gate (`standards select --base 7efd6b0e` and
+  `standards gate --base 7efd6b0e` after the review-fix commit): selected
   `cli-interrupt`, `design-cli`, `executable-contracts`, `lifecycle-concurrency`,
   `os-boundaries`, `platform`, `portability`, `python`, `typed-values`;
-  `standards gate --base 052413b3` produced a review brief that the delegated
-  worker reviewed directly (no separate reviewer under the campaign policy) and
-  its detached worktree was retired. Recorded considerations not applied to
-  keep the audited binaries/gates unchanged: `xsht surface` has no top-level
-  help entry or example (`design-cli`), audit scripts have no SIGINT handling
-  (`cli-interrupt`) and mostly lack Python annotations (`python`); audit scripts
-  are deterministic and re-runnable, and only write results after completion;
-  macOS-only sandbox/PATH use is the documented campaign scope (`portability`).
+  the gate produced a review brief reviewed directly (no separate reviewer
+  under the campaign policy) and its detached worktree was retired. Recorded
+  considerations not applied to keep the audited binaries/gates unchanged:
+  `xsht surface` has no top-level help entry or example (`design-cli`), audit
+  scripts have no SIGINT handling (`cli-interrupt`) and mostly lack Python
+  annotations (`python`); audit scripts are deterministic and re-runnable, and
+  only write results after completion; macOS-only sandbox/PATH use is the
+  documented campaign scope (`portability`).
 
 ## Independent review round 1 disposition
 
