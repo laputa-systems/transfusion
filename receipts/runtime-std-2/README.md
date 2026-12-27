@@ -13,7 +13,7 @@ changed. Linux, musl and ELF are unqualified and deferred.
 | Input | Value |
 | --- | --- |
 | Base main | `ed6d264e0270c8d860fc2eed572f3f39c3f42fcf` at lane start |
-| Merged main | `d96e563d1d8b07574f3d8de1285431be9c4d8104` (`docs(frontier): classify passed-to-failed rows by cause (run-19)`), merged in `9e469a017480791a546c772b4eb26bd1508db076` (auto-merge, only `receipts/p2f-classification/*` added) |
+| Merged main | `d96e563d1d8b07574f3d8de1285431be9c4d8104` (`docs(frontier): classify passed-to-failed rows by cause (run-19)`) merged in `9e469a017480791a546c772b4eb26bd1508db076` (auto-merge, `receipts/p2f-classification/*` added); then `defc83af3bd4e27f1fb434f23d650630aeca6179` (`fix(frontier): tolerate slow ps during sweep cleanup and rss checks`) merged in `db082eea604d88f9a60fbb304dab35d6925625ea` (auto-merge, `scripts/frontier.py` + `scripts/target_runner.py` only; all gates re-run on `db082eea`) |
 | Implementation commit | `b05db9ebed49fa5878a8293eca5944dac02fc4f1` (`feat(bxsh): implement system long double and locale runtime`) |
 | Branch | `lane/tier-a-runtime-std2` |
 | Base binaries | xsh `276ac79790fcc6fba01f2b6f7a2c24cbaf462643cbf76d52d38f037ccd4499ed`, xsht `7785037bc9ce05d9bf0546a64dccb518305de97bb1f565f3629a02689cd1e6ab` |
@@ -167,13 +167,13 @@ timeouts are pre-existing (`test_uu_printf_partial_char_posixly_correct`,
 
 | Gate | Result |
 | --- | --- |
-| `apps/build` | `dev-store HIT 5e9418e7…`, `rc=0`, 0 diagnostics, 47 s bxsh + 42 s bxsht, binaries `f1e9bdaf…` / `dca5d226…` |
+| `apps/build` | `dev-store HIT 5e9418e7…`, `rc=0`, 0 diagnostics, 45 s bxsh + 38 s bxsht, binaries `f1e9bdaf…` / `dca5d226…` |
 | `stage4 --json check` (fresh DB `db-final-check`) | `ok: true`, `diagnostics: []` |
 | `stage4 --json test bxsh` uncached (fresh DB `db-final-test`, `BLOOD_NO_VERDICT_CACHE=1`, `BLOOD_OBJ_CACHE=0`) | picked **296**, executed 296, cached 0, passed **296**, failed 0, skipped 0, refused 0, exit 0 |
 | S1 oracle (`scripts/oracle.py verify`, sanitized) | `pass: true`, problems `[]`, verdicts `{"match": 7}` (`verify-s1.json`) |
 | x12a parity (`x12a-selection.tsv`, `receipts/TRF-23/reference-set.json`) | `pass: true`, problems `[]`, verdicts `{"match": 2}` (`verify-x12a.json`) |
 | x10cli argv parity (`x10cli-argv-selection.tsv`, `receipts/TRF-39/argv-reference-set.json`) | `pass: true`, problems `[]`, verdicts `{"match": 12}` (`verify-argv.json`) |
-| Protected strict-v2 sweep (882-protected / 231-file baseline content from `d42c4fca`, `--baseline`, `--jobs 4 --timeout 10 --memory-mb 512`, 2,561 tests) | matched **1,308** (1,288 passed + 20 skipped), differ 1,253, refused 0, timeouts excluded 16, problems `[]`; **protected count 882, matched 882, regressed `[]`** (elapsed 1545.7 s under shared-host load; `<WT>/.work/tmp/frontier-std2-protected`) |
+| Protected strict-v2 sweep (882-protected / 231-file baseline content from `d42c4fca`, `--baseline`, `--jobs 4 --timeout 10 --memory-mb 512`, 2,561 tests) | matched **1,308** (1,288 passed + 20 skipped), differ 1,253, refused 0, timeouts excluded 16, problems `[]`; **protected count 882, matched 882, regressed `[]`** (elapsed 1361.9 s on final merged tree `db082eea`; an identical result was recorded before the second merge at 1545.7 s; `<WT>/.work/tmp/frontier-std2-protected`) |
 
 ## Negative controls
 
