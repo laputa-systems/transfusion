@@ -99,6 +99,9 @@ struct Checker {
     any_call_depth: u32,
     narrow_slot: Vec<u32>,
     narrow_ty: Vec<u32>,
+    stream_fn: bool,
+    collect_depth: u32,
+    stage_collect_base: Vec<u32>,
 }
 
 fn checker_new() -> Checker {
@@ -151,6 +154,9 @@ fn checker_new() -> Checker {
         any_call_depth: 0u32,
         narrow_slot: Vec.new(),
         narrow_ty: Vec.new(),
+        stream_fn: false,
+        collect_depth: 0u32,
+        stage_collect_base: Vec.new(),
     }
 }
 
@@ -471,10 +477,13 @@ fn Checker.stage_callable(mut c: Checker, mut p: Program, node: u32, arg: u32, l
     if vk == NK_BLOCK {
         let saved_loops = c.loop_depth
         c.stage_blocks = c.stage_blocks + 1u32
+        c.stage_collect_base.push(c.collect_depth)
         c.loop_depth = 0u32
         let bty = c.expr(mut p, val, NONE)
         c.loop_depth = saved_loops
         c.stage_blocks = c.stage_blocks - 1u32
+        let scl = c.stage_collect_base.len()
+        if scl > 0u64 { c.stage_collect_base.truncate(scl - 1u64) }
         c.implicit_ty = saved_impl
         return bty
     }
@@ -4735,8 +4744,19 @@ fn Checker.yield_stmt(mut c: Checker, mut p: Program, node: u32) -> u32 {
         p.diag("check.yield-stream", msg, p.ast_span[node.to_u64()], msg)
         c.errs = c.errs + 1u64
     }
-    if c.stage_blocks > 0u32 {
-        let msg = "yield inside a stream stage does not append to an enclosing collect"
+    let mut_stage_cut = false
+    if c.stage_blocks > 0u32 && c.stage_collect_base.len() > 0u64 {
+        if c.collect_depth <= c.stage_collect_base[c.stage_collect_base.len() - 1u64] { mut_stage_cut = true }
+    }
+    let stage_cut = mut_stage_cut
+    if stage_cut {
+        let msg = "`yield` is valid only in stream producers"
+        p.diag("check.yield", msg, p.ast_span[node.to_u64()], msg)
+        c.errs = c.errs + 1u64
+    }
+    let in_stream = c.stream_fn && c.collect_depth == 0u32
+    if !in_stream && c.collect_depth == 0u32 && !stage_cut {
+        let msg = "`yield` is valid only in stream producers"
         p.diag("check.yield", msg, p.ast_span[node.to_u64()], msg)
         c.errs = c.errs + 1u64
     }
@@ -4753,6 +4773,14 @@ fn Checker.yield_stmt(mut c: Checker, mut p: Program, node: u32) -> u32 {
                 } else {
                     c.collect_elem = elem
                 }
+            } else if c.collect_depth > 0u32 && ty_collection_name_is(p, got, "Stream") {
+                let msg = "`yield @` in a `collect` block takes a List; collect the stream first with `.collect()`"
+                p.diag("check.yield-delegation", msg, p.ast_span[inner.to_u64()], msg)
+                c.errs = c.errs + 1u64
+            } else if ty_collection_name_is(p, got, "Stream") {
+                let elem = collection_elem_ty(p, got)
+                if want != NONE && elem != NONE && !ty_ctx_ok(p, elem, want) { c.type_mismatch(mut p, inner, want, elem) }
+                if want == NONE && elem != NONE { c.collect_elem = elem }
             } else if ty_kind_is(p, got, TY_ERROR) || ty_kind_is(p, got, TY_ANY) {
             } else {
                 let msg = "yield delegation requires a List or Stream; handle Results explicitly"
@@ -6597,7 +6625,9 @@ fn Checker.collect_expr(mut c: Checker, mut p: Program, node: u32, expected: u32
     let acc_slot = c.push_local(mut p, 0u32, acc_ty)
     p.ast_aux[node.to_u64()] = acc_slot
     let body = p.child(node, 0u32)
+    c.collect_depth = c.collect_depth + 1u32
     let _ = c.block(mut p, body, NONE)
+    c.collect_depth = c.collect_depth - 1u32
     let et = c.collect_elem
     c.collect_elem = saved
     c.restore_locals(coll_saved)
@@ -6615,9 +6645,76 @@ fn Checker.run_expr(mut c: Checker, mut p: Program, node: u32, expected: u32) ->
         p.diag("check.effect-violation", msg, p.ast_span[node.to_u64()], msg)
         c.errs = c.errs + 1u64
     }
+    let stdin_sources: u32 = 0u32
+    let bytes_input = false
     let i: u32 = 0u32
     while i < n {
         let arg = p.child(node, i)
+        let ak = p.ast_kind[arg.to_u64()]
+        if ak == NK_RUN_OPT {
+            let okind = p.ast_a[arg.to_u64()]
+            let val = p.child(arg, 0u32)
+            if val != NONE {
+                let gt = c.expr(mut p, val, NONE)
+                if okind == RUN_OPT_TIMEOUT || okind == RUN_OPT_CPUMAX {
+                    if !(ty_kind_is(p, gt, TY_INT) || ty_kind_is(p, gt, TY_INFER) || ty_kind_is(p, gt, TY_ANY) || ty_kind_is(p, gt, TY_ERROR)) {
+                        let it = p.ty_int()
+                        c.type_mismatch(mut p, val, it, gt)
+                    }
+                } else if okind == RUN_OPT_ACCEPT {
+                    let lt = p.ty_list(p.ty_int())
+                    if !(ty_kind_is(p, gt, TY_LIST) || ty_kind_is(p, gt, TY_INFER) || ty_kind_is(p, gt, TY_ANY) || ty_kind_is(p, gt, TY_ERROR)) {
+                        c.type_mismatch(mut p, val, lt, gt)
+                    }
+                }
+            }
+            i = i + 1u32
+            continue
+        }
+        if ak == NK_RUN_REDIR {
+            let rkind = p.ast_a[arg.to_u64()]
+            let target = p.child(arg, 0u32)
+            if target != NONE {
+                if p.ast_kind[target.to_u64()] == NK_IDENT {
+                    let name_id = p.ast_a[target.to_u64()]
+                    let bound_local = c.lookup(p, name_id) != NONE
+                    let limit: u32 = if c.cur_is_script { c.cur_top_decl } else { c.cur_fn_decl }
+                    let bound_top = p.find_top_let(c.cur_mod, name_id, limit) != NONE
+                    if !bound_local && !bound_top {
+                        p.ast_kind[target.to_u64()] = NK_WORD
+                        p.set_ty(target, p.ty_str())
+                    }
+                }
+                let gt = c.expr(mut p, target, NONE)
+                if rkind == REDIR_STDIN_READ {
+                    stdin_sources = stdin_sources + 1u32
+                    if ty_kind_is(p, gt, TY_BYTES) {
+                        bytes_input = true
+                    } else if !(ty_kind_is(p, gt, TY_STR) || ty_kind_is(p, gt, TY_PATH) || ty_kind_is(p, gt, TY_ANY) || ty_kind_is(p, gt, TY_ERROR)) {
+                        let pt = p.ty_path()
+                        c.type_mismatch(mut p, target, pt, gt)
+                    }
+                } else if rkind == REDIR_STDIN_DUP {
+                    stdin_sources = stdin_sources + 1u32
+                    let it = p.ty_int()
+                    if !ty_kind_is(p, gt, TY_INT) { c.type_mismatch(mut p, target, it, gt) }
+                } else if rkind == REDIR_STDOUT_DUP {
+                    let it = p.ty_int()
+                    if !ty_kind_is(p, gt, TY_INT) { c.type_mismatch(mut p, target, it, gt) }
+                } else {
+                    if ty_kind_is(p, gt, TY_BYTES) {
+                        let msg = "redirection target must be a Path"
+                        p.diag("check.type-mismatch", msg, p.ast_span[target.to_u64()], msg)
+                        c.errs = c.errs + 1u64
+                    } else if !(ty_kind_is(p, gt, TY_STR) || ty_kind_is(p, gt, TY_PATH) || ty_kind_is(p, gt, TY_ANY) || ty_kind_is(p, gt, TY_ERROR)) {
+                        let pt = p.ty_path()
+                        c.type_mismatch(mut p, target, pt, gt)
+                    }
+                }
+            }
+            i = i + 1u32
+            continue
+        }
         let val = p.child(arg, 0u32)
         if p.ast_kind[val.to_u64()] == NK_SPREAD {
             let inner = p.child(val, 0u32)
@@ -6638,6 +6735,11 @@ fn Checker.run_expr(mut c: Checker, mut p: Program, node: u32, expected: u32) ->
             }
         }
         i = i + 1u32
+    }
+    if bytes_input && stdin_sources > 1u32 {
+        let msg = "Bytes input cannot compete with another stdin source"
+        p.diag("check.stdin-source", msg, p.ast_span[node.to_u64()], msg)
+        c.errs = c.errs + 1u64
     }
     let ty: u32 = p.ty_status()
     if code == RUN_CAPTURE_TEXT { ty = record_ty(mut p, "RunCaptureText") }
@@ -7299,6 +7401,22 @@ fn Checker.bin_expr(mut c: Checker, mut p: Program, node: u32) -> u32 {
     if sym == SYM_AMP || sym == SYM_PIPE {
         let lt = c.expr(mut p, lhs, NONE)
         let rt = c.expr(mut p, rhs, NONE)
+        if sym == SYM_PIPE && p.ast_kind[lhs.to_u64()] == NK_RUN && p.ast_kind[rhs.to_u64()] == NK_RUN {
+            let rn = p.child_count(rhs)
+            let ri: u32 = 0u32
+            while ri < rn {
+                let rc = p.child(rhs, ri)
+                if p.ast_kind[rc.to_u64()] == NK_RUN_REDIR {
+                    let rk = p.ast_a[rc.to_u64()]
+                    if rk == REDIR_STDIN_READ || rk == REDIR_STDIN_DUP {
+                        let msg = "stdin redirection is only valid on the first byte pipeline segment"
+                        p.diag("check.pipeline-stdin", msg, p.ast_span[rc.to_u64()], msg)
+                        c.errs = c.errs + 1u64
+                    }
+                }
+                ri = ri + 1u32
+            }
+        }
         let lset = ty_kind_is(p, lt, TY_RECORD) && ty_collection_name_is(p, lt, "Set")
         let rset = ty_kind_is(p, rt, TY_RECORD) && ty_collection_name_is(p, rt, "Set")
         if lset || rset {
@@ -8443,6 +8561,12 @@ fn std_module_arg_type(mut p: Program, modname: view str, member: view str, argn
 }
 
 fn Checker.std_call(mut c: Checker, mut p: Program, node: u32, modname: view str, member: view str, expected: u32) -> u32 {
+    if c.cur_fn != NONE && (p.fn_flags[c.cur_fn.to_u64()] & FN_PURE) != 0u8 && pure_effect_module_api(modname, member) {
+        let msg = "effectful module API is not allowed in pure functions"
+        p.diag("check.pure-effect", msg, p.ast_span[node.to_u64()], msg)
+        c.errs = c.errs + 1u64
+    }
+
     let argc = p.child_count(node) - 1u32
     let i: u32 = 0u32
     while i < argc {
@@ -8450,6 +8574,26 @@ fn Checker.std_call(mut c: Checker, mut p: Program, node: u32, modname: view str
         let aname = p.ast_a[arg.to_u64()]
         let val = p.child(arg, 0u32)
         let mut_want = std_module_arg_type(mut p, modname, member, aname, i)
+        if mut_want == NONE && modname == "process" && member == "command_argv" && aname != 0u32 {
+            if p.str_is(aname, "stdout") || p.str_is(aname, "stderr") {
+                let got = c.expr(mut p, val, NONE)
+                if !(ty_kind_is(p, got, TY_STR) || ty_kind_is(p, got, TY_PATH) || ty_kind_is(p, got, TY_ANY) || ty_kind_is(p, got, TY_ERROR)) {
+                    let pt = p.ty_path()
+                    c.type_mismatch(mut p, val, pt, got)
+                }
+                i = i + 1u32
+                continue
+            }
+            if p.str_is(aname, "stdin") {
+                let got = c.expr(mut p, val, NONE)
+                if !(ty_kind_is(p, got, TY_STR) || ty_kind_is(p, got, TY_PATH) || ty_kind_is(p, got, TY_BYTES) || ty_kind_is(p, got, TY_ANY) || ty_kind_is(p, got, TY_ERROR)) {
+                    let pt = p.ty_path()
+                    c.type_mismatch(mut p, val, pt, got)
+                }
+                i = i + 1u32
+                continue
+            }
+        }
         if mut_want == NONE && modname == "set" && member == "from" && i == 0u32 && ty_collection_name_is(p, expected, "Set") {
             let ee = collection_elem_ty(p, expected)
             if ee != NONE && !ty_kind_is(p, ee, TY_INFER) && !ty_kind_is(p, ee, TY_ANY) { mut_want = p.ty_list(ee) }
@@ -10888,6 +11032,7 @@ fn Checker.register_function_node(mut c: Checker, mut p: Program, mod_id: u32, f
     let name_tok = p.ast_d[fn_node.to_u64()]
     let ret_ty: u32 = if rt_node != NONE { c.resolve_type_ref(mut p, rt_node) }
         else if (flags & FN_CLI) != 0u8 { p.ty_result(p.ty_unit(), p.ty_error()) }
+        else if (flags & FN_STREAM) != 0u8 { ty_collection(mut p, "Stream", p.ty_infer()) }
         else if (flags & FN_PROC) != 0u8 && fn_proc_unit_like(p, fn_node) { p.ty_result(p.ty_unit(), p.ty_error()) }
         else { p.ty_error() }
     let body: u32 = if p.child_count(fn_node) > 0u32 { p.child(fn_node, p.child_count(fn_node) - 1u32) } else { NONE }
@@ -11040,6 +11185,12 @@ fn Checker.infer_one_fn(mut c: Checker, mut p: Program, f: u32) -> u32 {
     c.loc_base = p.loc_ty.len()
     c.loc_high = 0u32
     c.collect_elem = NONE
+    c.stream_fn = (p.fn_flags[f.to_u64()] & FN_STREAM) != 0u8
+    c.collect_depth = 0u32
+    if c.stream_fn && ty_collection_name_is(p, p.fn_ret[f.to_u64()], "Stream") {
+        let se0 = collection_elem_ty(p, p.fn_ret[f.to_u64()])
+        if se0 != NONE && !ty_kind_is(p, se0, TY_ERROR) && !ty_kind_is(p, se0, TY_INFER) { c.collect_elem = se0 }
+    }
     let arity = p.fn_param_len[f.to_u64()]
     let pbase = p.fn_param_start[f.to_u64()]
     let i: u32 = 0u32
@@ -11138,6 +11289,7 @@ fn Checker.check_one_fn(mut c: Checker, mut p: Program, f: u32) {
     let body0 = p.fn_body[f.to_u64()]
     c.cur_is_script = body0 != NONE && p.ast_kind[body0.to_u64()] != NK_BLOCK
     c.stage_blocks = 0u32
+    c.stage_collect_base.clear()
     c.loop_depth = 0u32
     c.without_depth = 0u32
     c.loc_count = 0u32
@@ -11163,6 +11315,12 @@ fn Checker.check_one_fn(mut c: Checker, mut p: Program, f: u32) {
         i = i + 1u32
     }
     c.cur_ret = p.fn_ret[f.to_u64()]
+    c.stream_fn = (p.fn_flags[f.to_u64()] & FN_STREAM) != 0u8
+    c.collect_depth = 0u32
+    if c.stream_fn && ty_collection_name_is(p, c.cur_ret, "Stream") {
+        let se = collection_elem_ty(p, c.cur_ret)
+        if se != NONE && !ty_kind_is(p, se, TY_ERROR) && !ty_kind_is(p, se, TY_INFER) { c.collect_elem = se }
+    }
     c.ret_unit_seen = false
     c.ret_value_seen = false
     c.assigned_names.clear()
@@ -11220,6 +11378,10 @@ fn Checker.check_one_fn(mut c: Checker, mut p: Program, f: u32) {
             }
         }
     }
+    if c.stream_fn && p.fn_ret_missing[f.to_u64()] == 1u8 && c.collect_elem != NONE && !ty_kind_is(p, c.collect_elem, TY_ERROR) {
+        p.fn_ret[f.to_u64()] = ty_collection(mut p, "Stream", c.collect_elem)
+    }
+    c.stream_fn = false
     p.fn_loc_len[f.to_u64()] = c.loc_high
 }
 
@@ -11379,6 +11541,22 @@ fn effect_cap_bit(p: Program, name_id: u32) -> u32 {
     0u32
 }
 
+fn pure_effect_module_api(modname: view str, member: view str) -> bool {
+    if modname == "time" {
+        return !(member == "millis" || member == "seconds" || member == "duration_compact")
+    }
+    if modname == "process" {
+        return !(member == "command_argv" || member == "argv_words")
+    }
+    if modname == "system" {
+        return member == "hostname" || member == "uname" || member == "os_release" || member == "memory" || member == "execution_units" || member == "locale_numeric_info" || member == "locale_time_info"
+    }
+    if modname == "user" || modname == "group" {
+        return true
+    }
+    false
+}
+
 fn effect_module_bit(name: view str) -> u32 {
     if name == "time" { return 32u32 }
     0u32
@@ -11515,6 +11693,7 @@ fn Checker.resolve_defaults(mut c: Checker, mut p: Program) {
                 c.active_scope = 0u32
                 c.next_scope = 0u32
                 c.stage_blocks = 0u32
+    c.stage_collect_base.clear()
                 c.loop_depth = 0u32
                 c.without_depth = 0u32
                 c.implicit_ty = NONE
