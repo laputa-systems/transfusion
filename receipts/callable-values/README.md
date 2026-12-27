@@ -218,10 +218,13 @@ now also exits 0 on both (previously 7 and 1 diagnostics respectively), and on
   `tests/xsh/within.xsh::test_within_timeout_is_not_captured_by_try`.
 - Infra recheck of those 28 ids (`--protected-baseline <WT>/.work/tmp/recheck28-baseline.json
   --timeout 180 --jobs 2 --memory-mb 2048`, `.work/frontier/protected-recheck28`):
-  `problems: []`, elapsed `470.923` s, counts reference 28, matched 28 (all
-  `passed`), differ 0, `timeouts_excluded` 0; protected `count 28, in_scope 28,
-  matched 28, regressed []`. Combined: every one of the 5355 protected ids
-  matched (5327 in the 30 s/1 GiB gate + 28 rechecked at 180 s/2 GiB).
+  `problems: []`, elapsed `765.416` s, counts reference 28, matched 27 (all
+  `passed`), differ 1 (`timeout/candidate`), `timeouts_excluded` 1; protected
+  `count 28, in_scope 28, matched 27, regressed [tests/xsh/test-selection-cli.xsh::test_exact_ids_file_accepts_selection_larger_than_argument_limit]`.
+  That one id was rechecked alone at `--timeout 600 --jobs 1 --memory-mb 2048`
+  (`.work/frontier/protected-recheck1`): `problems: []`, elapsed `109.073` s,
+  matched 1/1 (`passed`), regressed `[]`. Combined: all 5355 protected ids
+  matched (5327 in the 30 s/1 GiB gate + 27 at 180 s/2 GiB + 1 at 600 s/2 GiB).
 - Earlier gates on intermediate binaries: `c4fd9f0e`-era (`592.053` s) matched
   5339/5355 with 16 infra rows (14 timeouts + 2 memory-limit) all rechecked clean
   at 16/16 (`203.036` s); the pre-`io`-fix `856663ce…` gate's one non-infra
