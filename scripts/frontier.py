@@ -1262,7 +1262,7 @@ def cmd_self_test(args):
         # Runner memory cap: a candidate session that exceeds the cap is killed,
         # reported as memory_capped, and leaves no live process behind.
         hog = subprocess.Popen(
-            [sys.executable, "-c", "import time; x = bytearray(200 * 1024 * 1024); time.sleep(10)"],
+            [sys.executable, "-c", "import time; x = bytearray(200 * 1024 * 1024); x[0::4096] = bytes([1]) * (len(x) // 4096); time.sleep(10)"],
             stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True, restore_signals=True)
         cap_problems = []
         capped = tr.collect(hog, 10.0, cap_problems, memory_limit_mb=64)
