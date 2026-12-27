@@ -29,6 +29,11 @@ const DEFAULT_MAX_STEPS: u64 = 16000000u64;
 const DEFAULT_MAX_DEPTH: u32 = 128u32;
 const DEFAULT_MAX_LIVE: u64 = 65536u64;
 
+pub struct XaMockHit {
+    hit: bool,
+    value: u32,
+}
+
 pub struct HostRegistry {
     ids: Vec<u32>,
     calls: Vec<u64>,
@@ -275,6 +280,21 @@ pub struct Machine {
     root_next_id: i64,
     root_closed: Vec<i64>,
     root_lets: Vec<u32>,
+    lock_next_id: i64,
+    lock_closed: Vec<i64>,
+    mock_ops: Vec<str>,
+    mock_matchers: Vec<u32>,
+    mock_results: Vec<u32>,
+    mock_remaining: Vec<i64>,
+    mock_calls_ops: Vec<str>,
+    mock_calls_args: Vec<u32>,
+    linux_fake_active: bool,
+    linux_fake_keys: Vec<str>,
+    linux_fake_vals: Vec<str>,
+    unix_fake_active: bool,
+    unix_fake_keys: Vec<str>,
+    unix_fake_vals: Vec<str>,
+    netjob_live: Vec<u8>,
     stream_frames: Vec<XaStreamFrame>,
     resume_frame: u32,
     stream_paused: bool,
@@ -334,6 +354,21 @@ fn machine_new(limits: Limits) -> Machine {
         root_next_id: 0i64,
         root_closed: Vec.new(),
         root_lets: Vec.new(),
+        lock_next_id: 0i64,
+        lock_closed: Vec.new(),
+        mock_ops: Vec.new(),
+        mock_matchers: Vec.new(),
+        mock_results: Vec.new(),
+        mock_remaining: Vec.new(),
+        mock_calls_ops: Vec.new(),
+        mock_calls_args: Vec.new(),
+        linux_fake_active: false,
+        linux_fake_keys: Vec.new(),
+        linux_fake_vals: Vec.new(),
+        unix_fake_active: false,
+        unix_fake_keys: Vec.new(),
+        unix_fake_vals: Vec.new(),
+        netjob_live: Vec.new(),
         stream_frames: Vec.new(),
         resume_frame: NONE_U32,
         stream_paused: false,
@@ -4434,6 +4469,342 @@ fn xa_bytes_resize(mut m: Machine, path: str, size: i64, create: bool, exclusive
     xa_ok_unit(mut m)
 }
 
+fn xa_fs_umask(mut m: Machine) -> u32 needs { std.sys.Process } {
+    let text = xa_process_run_text("/bin/sh", "-c", "umask")
+    if text.len() == 0u64 || text.len() > 8u64 { return m.host_result_err("umask failed", "fs-umask", -1i64) }
+    let val: i64 = 0i64
+    let i: u64 = 0u64
+    while i < text.len() {
+        let b = std.text.byte(text, i)
+        if b < 48u8 || b > 55u8 { return m.host_result_err("umask failed", "fs-umask", -1i64) }
+        val = val * 8i64 + (b - 48u8).to_i64()
+        i = i + 1u64
+    }
+    xa_ok_int(mut m, val)
+}
+
+fn xa_mode_access_bits(st: std.sys.CStat, read: bool, write: bool, execute: bool) -> bool {
+    let bits = std.sys.stat_mode(st).to_i64() & 511i64
+    let euid = -1i64
+    match std.os.current_euid() {
+        std.Option.Some { value } => euid = value.to_u64().to_i64(),
+        std.Option.None => euid = -1i64,
+    }
+    let uid = std.sys.stat_uid(st).to_i64()
+    let mut_eff = bits & 7i64
+    if euid == 0i64 {
+        if execute { return (bits & 73i64) != 0i64 }
+        return true
+    }
+    if euid == uid { mut_eff = (bits >> 6i64) & 7i64 }
+    if read && (mut_eff & 4i64) == 0i64 { return false }
+    if write && (mut_eff & 2i64) == 0i64 { return false }
+    if execute && (mut_eff & 1i64) == 0i64 { return false }
+    true
+}
+
+fn xa_fs_access(mut m: Machine, path: str, read: bool, write: bool, execute: bool, follow: bool) -> u32 needs { std.os.Libc } {
+    let mode: i32 = 0i32
+    if read { mode = mode | 4i32 }
+    if write { mode = mode | 2i32 }
+    if execute { mode = mode | 1i32 }
+    let sr = xa_read_stat(path, follow)
+    if !sr.ok {
+        let code = sr.code
+        if code == std.os.EACCES.to_i64() || code == std.os.EPERM.to_i64() { return xa_ok_bool(mut m, false) }
+        return m.host_result_err(xa_prefixed(path, xa_oserr_text(code)), "fs-access", code)
+    }
+    if mode == 0i32 { return xa_ok_bool(mut m, true) }
+    if !follow {
+        let is_link = (std.sys.stat_mode(sr.st).to_i64() & 61440i64) == 40960i64
+        if is_link { return xa_ok_bool(mut m, true) }
+        return xa_ok_bool(mut m, xa_mode_access_bits(sr.st, read, write, execute))
+    }
+    let parent = x12a_path_parent_str(path)
+    let base = xa_path_name(path)
+    if base.len() == 0u64 {
+        return xa_ok_bool(mut m, xa_mode_access_bits(sr.st, read, write, execute))
+    }
+    let pdir = if parent.len() == 0u64 { ".".clone() } else { parent }
+    let rb: [u8] = base
+    let dres: std.os.DirFd = try { std.os.DirFd.open_dir(pdir)? } catch { std.os.Errno { code: c } => return m.host_result_err(xa_prefixed(path, xa_oserr_text(c.to_i64())), "fs-access", c.to_i64()) }
+    let ok = dres.access_bytes(rb, mode)
+    std.os.DirFd.close_quiet(move dres)
+    xa_ok_bool(mut m, ok)
+}
+
+fn xa_strip_trailing_slashes(path: str) -> str {
+    let n = path.len()
+    let end = n
+    while end > 1u64 && std.text.byte(path, end - 1u64) == 47u8 { end = end - 1u64 }
+    if end == n { return path.clone() }
+    let v: view str = path[0u64..end]
+    v.to_owned()
+}
+
+fn xa_make_lock_handle(mut m: Machine, path: str, shared: bool, fd: i32, id: i64) -> u32 {
+    let mp = m.store.new_map()
+    let kp = m.store.new_str("path")
+    let vp = m.store.new_path(path)
+    let m1 = m.store.new_map_with(mp, -1i64, kp, vp)
+    let _ = m.store.destroy(mp)
+    let _ = m.store.destroy(kp)
+    let _ = m.store.destroy(vp)
+    let m2 = xa_put_bool(mut m, m1, "shared", shared)
+    let m3 = xa_put_int(mut m, m2, "__x12a_lock_fd", fd.to_i64())
+    xa_put_int(mut m, m3, "__x12a_lock_id", id)
+}
+
+fn xa_map_int_or(m: Machine, h: u32, key: view str, def: i64) -> i64 {
+    let vh = xa_map_get(m, h, key)
+    if vh == 0u32 || m.store.kind(vh) != VK_INT { return def }
+    m.store.int(vh)
+}
+
+fn xa_lock_is_closed(m: Machine, id: i64) -> bool {
+    let i = m.lock_closed.len()
+    while i > 0u64 {
+        i = i - 1u64
+        if m.lock_closed[i] == id { return true }
+    }
+    false
+}
+
+fn xa_fs_lock(mut m: Machine, path_in: str, shared: bool, nonblocking: bool) -> u32 needs { std.os.Libc } {
+    if xa_has_nul(path_in) { return m.host_result_err("paths cannot contain NUL bytes", "fs-lock", -1i64) }
+    let path = xa_strip_trailing_slashes(path_in)
+    let flags: i32 = std.os.O_RDWR | std.os.O_CREAT | std.os.o_nofollow() | std.os.O_CLOEXEC
+    let mut_raw = xa_libc_open_raw(path, flags, 438u32)
+    let mut_used = path.clone()
+    if mut_raw == 0i64 - std.os.EISDIR.to_i64() {
+        let dflags: i32 = std.os.O_RDONLY | std.os.o_directory() | std.os.o_nofollow() | std.os.O_CLOEXEC
+        mut_raw = xa_libc_open_raw(path, dflags, 0u32)
+    }
+    if mut_raw < 0i64 {
+        let code = 0i64 - mut_raw
+        if code == std.os.ELOOP.to_i64() || code == std.os.ENOTDIR.to_i64() {
+            let s1 = xa_read_stat(path_in, false)
+            let s2 = xa_read_stat(path, false)
+            let is_link = (s1.ok && (std.sys.stat_mode(s1.st).to_i64() & 61440i64) == 40960i64) || (s2.ok && (std.sys.stat_mode(s2.st).to_i64() & 61440i64) == 40960i64)
+            if is_link {
+                let msg = "lock path is a symlink: ".clone()
+                msg.push(xa_oserr_text(std.os.ELOOP.to_i64()))
+                return m.host_result_err(msg, "fs-lock", std.os.ELOOP.to_i64())
+            }
+        }
+        return m.host_result_err(xa_oserr_text(code), "fs-lock", code)
+    }
+    let fd = mut_raw.to_i32()
+    let op: i32 = if shared { 1i32 } else { 2i32 }
+    let fop: i32 = if nonblocking { op | 4i32 } else { op }
+    let ferr: i64 = 0i64
+    let fok = false
+    fok = try { let _r = std.os.Libc.flock(fd, fop)?; true } catch { std.os.Errno { code: c } => { ferr = c.to_i64(); false } }
+    if !fok {
+        let _ = xa_libc_close_raw(fd)
+        return m.host_result_err(xa_oserr_text(ferr), "fs-lock", ferr)
+    }
+    m.lock_next_id = m.lock_next_id + 1i64
+    let id = m.lock_next_id
+    let h = xa_make_lock_handle(mut m, mut_used, shared, fd, id)
+    let rr = m.store.new_result_ok(h)
+    let _ = m.store.destroy(h)
+    rr
+}
+
+fn xa_lock_lookup(m: Machine, lock_h: u32) -> i64 {
+    if lock_h == 0u32 || m.store.kind(lock_h) != VK_MAP { return 0i64 }
+    xa_map_int_or(m, lock_h, "__x12a_lock_id", 0i64)
+}
+
+fn xa_fs_lock_is_active(m: Machine, lock_h: u32) -> bool {
+    let id = xa_lock_lookup(m, lock_h)
+    if id <= 0i64 { return false }
+    !xa_lock_is_closed(m, id)
+}
+
+fn xa_fs_unlock_handle(mut m: Machine, lock_h: u32, if_held: bool) -> u32 needs { std.os.Libc } {
+    let id = xa_lock_lookup(m, lock_h)
+    if id <= 0i64 { return m.host_result_err("lock handle is not active", "fs-lock", -1i64) }
+    if xa_lock_is_closed(m, id) {
+        if if_held { return xa_ok_unit(mut m) }
+        return m.host_result_err("lock handle is not active", "fs-lock", -1i64)
+    }
+    let fd_i = xa_map_int_or(m, lock_h, "__x12a_lock_fd", -1i64)
+    if fd_i < 0i64 { return m.host_result_err("lock handle is not active", "fs-lock", -1i64) }
+    let fd = fd_i.to_i32()
+    let uerr: i64 = 0i64
+    let uok = false
+    uok = try { let _r = std.os.Libc.flock(fd, 8i32)?; true } catch { std.os.Errno { code: c } => { uerr = c.to_i64(); false } }
+    if !uok { return m.host_result_err(xa_oserr_text(uerr), "fs-lock", uerr) }
+    let _ = xa_libc_close_raw(fd)
+    m.lock_closed.push(id)
+    xa_ok_unit(mut m)
+}
+
+fn xa_fs_lock_identity(mut m: Machine, lock_h: u32) -> u32 needs { std.os.Libc } {
+    if !xa_fs_lock_is_active(m, lock_h) { return m.host_result_err("lock handle is not active", "fs-lock", -1i64) }
+    let fd_i = xa_map_int_or(m, lock_h, "__x12a_lock_fd", -1i64)
+    if fd_i < 0i64 { return m.host_result_err("lock handle is not active", "fs-lock", -1i64) }
+    let st: std.sys.CStat = std.sys.zero_stat()
+    let errc: i64 = 0i64
+    let ok = false
+    ok = try { let _r = std.os.Libc.fstat(fd_i.to_i32(), mut st)?; true } catch { std.os.Errno { code: c } => { errc = c.to_i64(); false } }
+    if !ok { return m.host_result_err(xa_oserr_text(errc), "fs-lock", errc) }
+    let mp = m.store.new_map()
+    let mp2 = xa_put_int(mut m, mp, "dev", std.sys.stat_dev(st).to_i64())
+    let mp3 = xa_put_int(mut m, mp2, "ino", std.sys.stat_ino(st).to_i64())
+    let rr = m.store.new_result_ok(mp3)
+    let _ = m.store.destroy(mp3)
+    rr
+}
+
+fn xa_fs_rewrite_locked(mut m: Machine, lock_h: u32, data_h: u32) -> u32 needs { std.os.Libc } {
+    if !xa_fs_lock_is_active(m, lock_h) { return m.host_result_err("lock handle is not active", "fs-lock", -1i64) }
+    let fd_i = xa_map_int_or(m, lock_h, "__x12a_lock_fd", -1i64)
+    if fd_i < 0i64 { return m.host_result_err("lock handle is not active", "fs-lock", -1i64) }
+    let shared_h = xa_map_get(m, lock_h, "shared")
+    let shared = shared_h != 0u32 && m.store.kind(shared_h) == VK_BOOL && m.store.flag_bool(shared_h)
+    let fd = fd_i.to_i32()
+    let st: std.sys.CStat = std.sys.zero_stat()
+    let ferr: i64 = 0i64
+    let fok = false
+    fok = try { let _r = std.os.Libc.fstat(fd, mut st)?; true } catch { std.os.Errno { code: c } => { ferr = c.to_i64(); false } }
+    if !fok { return m.host_result_err(xa_oserr_text(ferr), "fs-lock", ferr) }
+    let regular = (std.sys.stat_mode(st).to_i64() & 61440i64) == 32768i64
+    if shared || !regular { return m.host_result_err("rewrite requires an exclusive regular-file lock", "fs-lock", -1i64) }
+    let data: Vec<u8> = Vec.new()
+    if data_h != 0u32 && m.store.kind(data_h) == VK_BYTES {
+        let bv = m.store.byte_view(data_h)
+        data.push_bytes(bv)
+    }
+    let f: std.os.Fd = std.os.from_raw(fd)
+    let serr: i64 = 0i64
+    let sok = false
+    sok = try { let _p = f.lseek(0i64, std.os.SEEK_SET)?; true } catch { std.os.Errno { code: c } => { serr = c.to_i64(); false } }
+    let _ = std.os.into_raw(move f)
+    if !sok { return m.host_result_err(xa_oserr_text(serr), "fs-lock", serr) }
+    let flat: [u8] = data.view_of()
+    let written: u64 = 0u64
+    let werr: i64 = 0i64
+    let wok = true
+    while written < flat.len {
+        let rest: [u8] = flat[written..flat.len]
+        let step: i64 = try { std.os.Libc.write(fd, rest)? } catch { std.os.Errno { code: c } => { werr = c.to_i64(); wok = false; 0i64 } }
+        if !wok { break }
+        if step <= 0i64 { werr = 5i64; wok = false; break }
+        written = written + step.to_u64()
+    }
+    if !wok { return m.host_result_err(xa_oserr_text(werr), "fs-lock", werr) }
+    let terr: i64 = 0i64
+    let tok = false
+    let tf: std.os.Fd = std.os.from_raw(fd)
+    tok = try { let _r = std.os.ftruncate(mut tf, data.len())?; true } catch { std.os.Errno { code: c } => { terr = c.to_i64(); false } }
+    let _ = std.os.into_raw(move tf)
+    if !tok { return m.host_result_err(xa_oserr_text(terr), "fs-lock", terr) }
+    let yerr: i64 = 0i64
+    let yok = false
+    yok = try { let _r = std.os.Libc.fsync(fd)?; true } catch { std.os.Errno { code: c } => { yerr = c.to_i64(); false } }
+    if !yok { return m.host_result_err(xa_oserr_text(yerr), "fs-lock", yerr) }
+    xa_ok_unit(mut m)
+}
+
+fn xa_bytes_read_at(mut m: Machine, path: str, offset: i64, length: i64, regular: bool) -> u32 needs { std.os.Libc } {
+    if offset < 0i64 { return m.host_result_err("offset cannot be negative", "bytes-read-at", -1i64) }
+    if length < 0i64 { return m.host_result_err("length must fit a non-negative byte count", "bytes-read-at", -1i64) }
+    let flags = std.os.O_RDONLY
+    if regular { flags = flags | std.os.O_NONBLOCK }
+    let raw = xa_libc_open_raw(path, flags, 0u32)
+    if raw < 0i64 { return m.host_result_err(xa_oserr_text(0i64 - raw), "bytes-read-at", 0i64 - raw) }
+    let fd = raw.to_i32()
+    if regular {
+        let st: std.sys.CStat = std.sys.zero_stat()
+        let ferr: i64 = 0i64
+        let fok = false
+        fok = try { let _r = std.os.Libc.fstat(fd, mut st)?; true } catch { std.os.Errno { code: c } => { ferr = c.to_i64(); false } }
+        if !fok {
+            let _ = xa_libc_close_raw(fd)
+            return m.host_result_err(xa_oserr_text(ferr), "bytes-read-at", ferr)
+        }
+        let regular_file = (std.sys.stat_mode(st).to_i64() & 61440i64) == 32768i64
+        if !regular_file {
+            let _ = xa_libc_close_raw(fd)
+            return m.host_result_err(xa_oserr_text(std.os.ENOTSUP.to_i64()), "bytes-read-at", std.os.ENOTSUP.to_i64())
+        }
+    }
+    let n = length.to_u64()
+    let buf = std.bytes.Bytes.zeroed(n)
+    let got: u64 = 0u64
+    while got < n {
+        let tail = std.bytes.Bytes.slice_mut(mut buf, got, n - got)
+        let step: i64 = try { std.os.Libc.pread(fd, mut tail, offset + got.to_i64())? } catch { std.os.Errno { code: c } => if c == std.os.EINTR { 4294967296i64 } else { 0i64 - c.to_i64() } }
+        if step == 4294967296i64 { continue }
+        if step < 0i64 {
+            let _ = xa_libc_close_raw(fd)
+            return m.host_result_err(xa_oserr_text(0i64 - step), "bytes-read-at", 0i64 - step)
+        }
+        if step == 0i64 {
+            let _ = xa_libc_close_raw(fd)
+            return m.host_result_err("failed to fill whole buffer", "bytes-read-at", -1i64)
+        }
+        got = got + step.to_u64()
+    }
+    let _ = xa_libc_close_raw(fd)
+    let piece: [u8] = std.bytes.Bytes.view_range(buf, 0u64, n)
+    xa_ok_bytes_slice(mut m, piece)
+}
+
+fn xa_bytes_zero_at(mut m: Machine, path: str, offset: i64, length: i64, create: bool, regular: bool) -> u32 needs { std.os.Libc } {
+    if offset < 0i64 || length < 0i64 { return m.host_result_err("offset and length cannot be negative", "bytes-zero-at", -1i64) }
+    let flags: i32 = std.os.O_WRONLY | std.os.o_nofollow()
+    let fl: i32 = if create { flags | std.os.O_CREAT } else { flags }
+    let fl2: i32 = if regular { fl | std.os.O_NONBLOCK } else { fl }
+    let raw = xa_libc_open_raw(path, fl2, 438u32)
+    if raw < 0i64 { return m.host_result_err(xa_oserr_text(0i64 - raw), "bytes-zero-at", 0i64 - raw) }
+    let fd = raw.to_i32()
+    if regular {
+        let st: std.sys.CStat = std.sys.zero_stat()
+        let ferr: i64 = 0i64
+        let fok = false
+        fok = try { let _r = std.os.Libc.fstat(fd, mut st)?; true } catch { std.os.Errno { code: c } => { ferr = c.to_i64(); false } }
+        if !fok {
+            let _ = xa_libc_close_raw(fd)
+            return m.host_result_err(xa_oserr_text(ferr), "bytes-zero-at", ferr)
+        }
+        let regular_file = (std.sys.stat_mode(st).to_i64() & 61440i64) == 32768i64
+        if !regular_file {
+            let _ = xa_libc_close_raw(fd)
+            return m.host_result_err(xa_oserr_text(std.os.ENOTSUP.to_i64()), "bytes-zero-at", std.os.ENOTSUP.to_i64())
+        }
+    }
+    let f: std.os.Fd = std.os.from_raw(fd)
+    let serr: i64 = 0i64
+    let sok = false
+    sok = try { let _p = f.lseek(offset, std.os.SEEK_SET)?; true } catch { std.os.Errno { code: c } => { serr = c.to_i64(); false } }
+    let _ = std.os.into_raw(move f)
+    if !sok {
+        let _ = xa_libc_close_raw(fd)
+        return m.host_result_err(xa_oserr_text(serr), "bytes-zero-at", serr)
+    }
+    let zeros = std.bytes.Bytes.zeroed(65536u64)
+    let remaining: u64 = length.to_u64()
+    let done: u64 = 0u64
+    let werr: i64 = 0i64
+    let wok = true
+    while done < remaining {
+        let left = remaining - done
+        let count: u64 = if left > 65536u64 { 65536u64 } else { left }
+        let zv: [u8] = std.bytes.Bytes.view_range(zeros, 0u64, count)
+        let step: i64 = try { std.os.Libc.write(fd, zv)? } catch { std.os.Errno { code: c } => { werr = c.to_i64(); wok = false; 0i64 } }
+        if !wok { break }
+        if step <= 0i64 { werr = 5i64; wok = false; break }
+        done = done + step.to_u64()
+    }
+    let _ = xa_libc_close_raw(fd)
+    if !wok { return m.host_result_err(xa_oserr_text(werr), "bytes-zero-at", werr) }
+    xa_ok_int(mut m, length)
+}
+
 fn xa_fs_sync_path(mut m: Machine, path: str, mode: str) -> u32 needs { std.os.Libc, std.sys.Fs } {
     if mode != "all" && mode != "data" && mode != "filesystem" {
         return m.host_result_err("mode must be `all`, `data`, or `filesystem`", "fs-sync-path", -1i64)
@@ -6052,7 +6423,453 @@ fn Machine.fsroot_call(mut m: Machine, p: Program, member: view str, recv: u32, 
     0u32
 }
 
+fn Machine.xa_mock_intercept(mut m: Machine, p: Program, modname: view str, member: view str, names: Vec<u32>, vals: Vec<u32>) -> XaMockHit {
+    let out = XaMockHit { hit: false, value: 0u32 }
+    let op = modname.to_owned()
+    op.push(".")
+    op.push(member)
+    let mut_any = false
+    let si: u64 = 0u64
+    while si < m.mock_ops.len() {
+        if m.mock_ops[si] == op { mut_any = true }
+        si = si + 1u64
+    }
+    if !mut_any { return out }
+    let args_h = xa_mock_args_record(mut m, p, modname, member, names, vals)
+    let op_saved = op.clone()
+    m.mock_calls_ops.push(op_saved)
+    m.mock_calls_args.push(args_h)
+    let mi: u64 = 0u64
+    while mi < m.mock_ops.len() {
+        if m.mock_ops[mi] == op && m.mock_remaining[mi] > 0i64 {
+            if xa_mock_matches(m, m.mock_matchers[mi], args_h) {
+                m.mock_remaining[mi] = m.mock_remaining[mi] - 1i64
+                let result_h = m.store.alias(m.mock_results[mi])
+                if op == "net.start" {
+                    let rk = m.store.kind(result_h)
+                    if rk == VK_RESULT && m.store.result_tag(result_h) == 0u32 {
+                        let mbh = xa_map_get(m, args_h, "max_body_bytes")
+                        let mb: i64 = if mbh != 0u32 && m.store.kind(mbh) == VK_INT { m.store.int(mbh) } else { 0i64 }
+                        let live_count: u64 = 0u64
+                        let li: u64 = 0u64
+                        while li < m.netjob_live.len() {
+                            if m.netjob_live[li] == 1u8 { live_count = live_count + 1u64 }
+                            li = li + 1u64
+                        }
+                        if mb > 67108864i64 || live_count >= 64u64 {
+                            let _ = m.store.destroy(result_h)
+                            out.hit = true
+                            out.value = m.host_result_err("net job capacity exceeded", "net-overload", -1i64)
+                            return out
+                        }
+                        let payload = m.store.result_payload(result_h)
+                        m.netjob_live.push(1u8)
+                        let jid = m.netjob_live.len().to_i64()
+                        let jm = xa_make_netjob(mut m, payload, jid)
+                        let jr = m.store.new_result_ok(jm)
+                        let _ = m.store.destroy(jm)
+                        let _ = m.store.destroy(result_h)
+                        out.hit = true
+                        out.value = jr
+                        return out
+                    }
+                }
+                out.hit = true
+                out.value = result_h
+                return out
+            }
+        }
+        mi = mi + 1u64
+    }
+    let msg = "no mock matched host operation `".clone()
+    msg.push(op)
+    msg.push("`")
+    out.hit = true
+    out.value = m.host_result_err(msg, "test-unmatched-mock", -1i64)
+    out
+}
+
+fn xa_make_netjob(mut m: Machine, payload_h: u32, jid: i64) -> u32 {
+    let mp = m.store.new_map()
+    let np = xa_put_int(mut m, mp, "__x12a_netjob_id", jid)
+    xa_map_put_keep(mut m, np, "__x12a_netjob_resp", payload_h)
+}
+
+fn xa_mock_matches(m: Machine, matcher_h: u32, actual_h: u32) -> bool {
+    if matcher_h == 0u32 || m.store.kind(matcher_h) != VK_MAP {
+        return m.value_eq(matcher_h, actual_h)
+    }
+    if actual_h == 0u32 || m.store.kind(actual_h) != VK_MAP { return false }
+    let n = m.store.map_len(matcher_h)
+    let i: u32 = 0u32
+    while i < n {
+        let kh = m.store.map_key(matcher_h, i)
+        let vh = m.store.map_val(matcher_h, i)
+        let key = m.store.text(kh).to_owned()
+        let ah = xa_map_get(m, actual_h, key)
+        if ah == 0u32 { return false }
+        if m.store.kind(vh) == VK_MAP {
+            if !xa_mock_matches(m, vh, ah) { return false }
+        } else if !m.value_eq(vh, ah) {
+            return false
+        }
+        i = i + 1u32
+    }
+    true
+}
+
+fn xa_mock_args_record(mut m: Machine, p: Program, modname: view str, member: view str, names: Vec<u32>, vals: Vec<u32>) -> u32 {
+    if modname == "net" && (member == "request" || member == "request_many" || member == "download" || member == "download_many" || member == "upload" || member == "start") {
+        let h = xa_arg(p, names, vals, 0u64, "request")
+        if h != 0u32 && m.store.kind(h) == VK_MAP { return m.store.alias(h) }
+        let hb = xa_arg(p, names, vals, 0u64, "batch")
+        if hb != 0u32 && m.store.kind(hb) == VK_MAP { return m.store.alias(hb) }
+        return m.store.new_map()
+    }
+    let mp = m.store.new_map()
+    if modname == "dns" && member == "lookup" {
+        let nh = xa_arg(p, names, vals, 0u64, "name")
+        let rh = xa_arg(p, names, vals, 1u64, "record")
+        let sh = xa_arg(p, names, vals, 2u64, "server")
+        let th = xa_arg(p, names, vals, 3u64, "timeout_ms")
+        let record = if rh != 0u32 && m.store.kind(rh) == VK_STR { xa_text_of(m, rh) } else { "A".clone() }
+        let server = if sh != 0u32 && m.store.kind(sh) == VK_STR { xa_text_of(m, sh) } else { "".clone() }
+        let timeout_ms: i64 = if th != 0u32 && m.store.kind(th) == VK_INT { m.store.int(th) } else { 0i64 }
+        let m1 = xa_put_str(mut m, mp, "name", xa_text_of(m, nh))
+        let m2 = xa_put_str(mut m, m1, "record", record)
+        let m3 = xa_put_str(mut m, m2, "server", server)
+        return xa_put_int(mut m, m3, "timeout_ms", timeout_ms)
+    }
+    if modname == "dns" && member == "resolve_host" {
+        let nh = xa_arg(p, names, vals, 0u64, "name")
+        let fh = xa_arg(p, names, vals, 1u64, "family")
+        let family = if fh != 0u32 && m.store.kind(fh) == VK_STR { xa_text_of(m, fh) } else { "any".clone() }
+        let m1 = xa_put_str(mut m, mp, "name", xa_text_of(m, nh))
+        return xa_put_str(mut m, m1, "family", family)
+    }
+    if modname == "dns" && member == "reverse" {
+        let ah = xa_arg(p, names, vals, 0u64, "addr")
+        return xa_put_str(mut m, mp, "addr", xa_text_of(m, ah))
+    }
+    if modname == "dns" && member == "nameservers" { return mp }
+    let i: u64 = 0u64
+    while i < names.len() && i < vals.len() {
+        let sid = names[i]
+        let key = if sid != 0u32 { p.text(sid).to_owned() } else { xa_i64_text(i.to_i64()) }
+        mp = xa_map_put_keep(mut m, mp, key, vals[i])
+        i = i + 1u64
+    }
+    mp
+}
+
+fn Machine.xa_resource_release(mut m: Machine, vals: Vec<u32>) -> u32 needs { std.os.Libc, std.sys.Fs } {
+    let failed = false
+    let fmsg = ""
+    let fkind = ""
+    let i: u64 = 0u64
+    while i < vals.len() {
+        let h = vals[i]
+        let mut_handled = false
+        if h != 0u32 && m.store.kind(h) == VK_MAP {
+            let root_id = xa_map_get(m, h, "__x12a_fsroot_id")
+            if root_id != 0u32 && m.store.kind(root_id) == VK_INT {
+                mut_handled = true
+                if !xa_fsroot_closed(m, h) {
+                    let root = xa_fsroot_path(m, h)
+                    m.root_closed.push(m.store.int(root_id))
+                    if xa_fsroot_is_temp(m, h) {
+                        let _ok: bool = try { std.sys.Fs.remove_tree(root)?; true } catch { std.sys.IoError { .. } => false }
+                    }
+                }
+            } else {
+                let lock_id = xa_map_get(m, h, "__x12a_lock_id")
+                if lock_id != 0u32 && m.store.kind(lock_id) == VK_INT {
+                    mut_handled = true
+                    let rr = xa_fs_unlock_handle(mut m, h, true)
+                    if m.code != 0u8 { return rr }
+                    let rk = m.store.kind(rr)
+                    if rk == VK_RESULT && m.store.result_tag(rr) == 1u32 {
+                        if !failed {
+                            failed = true
+                            let eh = m.store.result_payload(rr)
+                            if eh != 0u32 && m.store.kind(eh) == VK_VARIANT && m.store.variant_field_len(eh) > 0u32 {
+                                let mh = m.store.variant_field(eh, 0u32)
+                                if mh != 0u32 && m.store.kind(mh) == VK_STR { fmsg = m.store.text(mh).to_owned() }
+                                if m.store.variant_field_len(eh) > 1u32 {
+                                    let kh = m.store.variant_field(eh, 1u32)
+                                    if kh != 0u32 && m.store.kind(kh) == VK_STR { fkind = m.store.text(kh).to_owned() }
+                                }
+                            }
+                        }
+                    }
+                    let _ = m.store.destroy(rr)
+                }
+            }
+        }
+        if !mut_handled {
+            if !failed { failed = true; fmsg = "resource handle is not active".clone(); fkind = "resource-release".clone() }
+        }
+        i = i + 1u64
+    }
+    if failed { return m.host_result_err(fmsg, fkind, -1i64) }
+    xa_ok_unit(mut m)
+}
+
+struct XaFakeSettings {
+    ok: bool,
+    message: str,
+    keys: Vec<str>,
+    vals: Vec<str>,
+}
+
+fn xa_fake_key_allowed(key: view str, keys: Vec<str>) -> bool {
+    let i: u64 = 0u64
+    while i < keys.len() {
+        if keys[i] == key { return true }
+        i = i + 1u64
+    }
+    false
+}
+
+fn xa_fake_apply(mut m: Machine, settings_h: u32, linux: bool) -> XaFakeSettings needs { std.os.Libc } {
+    let out = XaFakeSettings { ok: true, message: "", keys: Vec.new(), vals: Vec.new() }
+    let module = if linux { "linux".clone() } else { "unix".clone() }
+    if settings_h != 0u32 && m.store.kind(settings_h) != VK_MAP {
+        out.ok = false
+        out.message = module.clone(); out.message.push(" fake settings must be a record")
+        return out
+    }
+    let known: Vec<str> = Vec.new()
+    if linux {
+        known.push("log".clone()); known.push("storage_fixture".clone()); known.push("netlink_fixture".clone())
+        known.push("network_replay".clone()); known.push("root_device".clone()); known.push("sysctl_value".clone())
+        known.push("file_attrs_flags".clone()); known.push("file_version".clone()); known.push("file_project".clone()); known.push("hwclock_epoch_ms".clone())
+    } else {
+        known.push("log".clone()); known.push("replay".clone()); known.push("tty".clone()); known.push("event_kind".clone())
+        known.push("signal".clone()); known.push("pid".clone()); known.push("child_pid".clone()); known.push("status_kind".clone())
+        known.push("status_code".clone()); known.push("ready".clone())
+    }
+    if settings_h != 0u32 {
+        let n = m.store.map_len(settings_h)
+        let i: u32 = 0u32
+        while i < n {
+            let kh = m.store.map_key(settings_h, i)
+            let vh = m.store.map_val(settings_h, i)
+            let key = m.store.text(kh).to_owned()
+            if !xa_fake_key_allowed(key, known) {
+                out.ok = false
+                out.message = "unknown ".clone(); out.message.push(module.clone()); out.message.push(" fake setting `"); out.message.push(key); out.message.push("`")
+                return out
+            }
+            let vk = m.store.kind(vh)
+            let text = ""
+            if vk == VK_STR || vk == VK_PATH { text = m.store.text(vh).to_owned() }
+            else if vk == VK_INT { text = xa_i64_text(m.store.int(vh)) }
+            else {
+                out.ok = false
+                out.message = module.clone(); out.message.push(" fake setting `"); out.message.push(key); out.message.push("` must be Str, Int, or Path, found "); out.message.push(xa_json_value_name(m, vh))
+                return out
+            }
+            if linux && key == "file_project" {
+                let pv = text
+                if pv.len() == 0u64 || pv.len() > 10u64 {
+                    out.ok = false; out.message = "linux fake file_project must fit in u32".clone(); return out
+                }
+                let bi: u64 = 0u64
+                while bi < pv.len() {
+                    let b = std.text.byte(pv, bi)
+                    if b < 48u8 || b > 57u8 { out.ok = false; out.message = "linux fake file_project must fit in u32".clone(); return out }
+                    bi = bi + 1u64
+                }
+            }
+            out.keys.push(key)
+            out.vals.push(text)
+            i = i + 1u32
+        }
+    }
+    if !linux {
+        let has_replay = xa_fake_key_allowed("replay".clone(), out.keys)
+        if has_replay {
+            let ri = 0u64
+            let other = false
+            while ri < out.keys.len() {
+                if out.keys[ri] != "replay" && out.keys[ri] != "log" { other = true }
+                ri = ri + 1u64
+            }
+            if other {
+                out.ok = false; out.message = "unix fake replay cannot be combined with fixed result settings".clone(); return out
+            }
+            let rpath = ""
+            let ri2 = 0u64
+            while ri2 < out.keys.len() {
+                if out.keys[ri2] == "replay" { rpath = out.vals[ri2].clone() }
+                ri2 = ri2 + 1u64
+            }
+            let sr = xa_read_stat(rpath, true)
+            if !sr.ok {
+                out.ok = false; out.message = "unix fake replay `".clone(); out.message.push(rpath); out.message.push("` is unreadable")
+                return out
+            }
+        }
+    }
+    out
+}
+
+fn xa_sysctl_name_valid(name: view str) -> bool {
+    let n = name.len()
+    if n == 0u64 || std.text.byte(name, 0u64) == 47u8 { return false }
+    let seg_start: u64 = 0u64
+    let i: u64 = 0u64
+    while i <= n {
+        if i == n || std.text.byte(name, i) == 46u8 {
+            if i == seg_start { return false }
+            if i + 1u64 < n && std.text.byte(name, i + 1u64) == 46u8 { return false }
+            seg_start = i + 1u64
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+fn xa_signal_name_valid(name: view str) -> bool {
+    let names: Vec<str> = Vec.new()
+    names.push("TERM".clone()); names.push("KILL".clone()); names.push("INT".clone()); names.push("HUP".clone())
+    names.push("USR1".clone()); names.push("USR2".clone()); names.push("QUIT".clone()); names.push("STOP".clone())
+    names.push("CONT".clone()); names.push("ALRM".clone()); names.push("CHLD".clone()); names.push("PIPE".clone())
+    let i: u64 = 0u64
+    while i < names.len() {
+        if names[i] == name { return true }
+        i = i + 1u64
+    }
+    false
+}
+
+fn xa_linux_file_attrs_record(mut m: Machine, flags: i64) -> u32 {
+    let mp = m.store.new_map()
+    let p1 = xa_put_int(mut m, mp, "flags", flags)
+    let p2 = xa_put_bool(mut m, p1, "indexed_directory", (flags & 4096i64) != 0i64)
+    let p3 = xa_put_bool(mut m, p2, "secure_deletion", (flags & 1i64) != 0i64)
+    let p4 = xa_put_bool(mut m, p3, "undelete", (flags & 2i64) != 0i64)
+    let p5 = xa_put_bool(mut m, p4, "sync", (flags & 8i64) != 0i64)
+    let p6 = xa_put_bool(mut m, p5, "dirsync", (flags & 65536i64) != 0i64)
+    let p7 = xa_put_bool(mut m, p6, "immutable", (flags & 16i64) != 0i64)
+    let p8 = xa_put_bool(mut m, p7, "append_only", (flags & 32i64) != 0i64)
+    let p9 = xa_put_bool(mut m, p8, "no_dump", (flags & 64i64) != 0i64)
+    let p10 = xa_put_bool(mut m, p9, "no_atime", (flags & 128i64) != 0i64)
+    let p11 = xa_put_bool(mut m, p10, "compression_requested", (flags & 4i64) != 0i64)
+    let p12 = xa_put_bool(mut m, p11, "journaled_data", (flags & 16384i64) != 0i64)
+    let p13 = xa_put_bool(mut m, p12, "no_tailmerging", (flags & 32768i64) != 0i64)
+    xa_put_bool(mut m, p13, "top_of_directory_hierarchies", (flags & 131072i64) != 0i64)
+}
+
+fn xa_fake_value(m: Machine, keys: Vec<str>, vals: Vec<str>, key: view str, def: str) -> str {
+    let i: u64 = 0u64
+    while i < keys.len() && i < vals.len() {
+        if keys[i] == key { return vals[i].clone() }
+        i = i + 1u64
+    }
+    def.clone()
+}
+
+fn xa_linux_fake_log(mut m: Machine, op: view str) -> bool needs { std.os.Libc, std.sys.Fs } {
+    let logp = xa_fake_value(m, m.linux_fake_keys, m.linux_fake_vals, "log", "")
+    if logp.len() == 0u64 { return true }
+    let parent = x12a_path_parent_str(logp)
+    if parent.len() > 0u64 {
+        let _okp: bool = try { std.sys.Fs.make_dir_all(parent)?; true } catch { std.sys.IoError { .. } => false }
+    }
+    let line = "{\"op\":\"".clone()
+    line.push(op)
+    line.push("\"}\n")
+    let flags: i32 = std.os.O_WRONLY | std.os.O_CREAT | std.os.O_APPEND
+    let raw = xa_libc_open_raw(logp, flags, 420u32)
+    if raw < 0i64 { return false }
+    let fd = raw.to_i32()
+    let lb: [u8] = line
+    let written: u64 = 0u64
+    let ok = true
+    while written < lb.len {
+        let rest: [u8] = lb[written..lb.len]
+        let step: i64 = try { std.os.Libc.write(fd, rest)? } catch { std.os.Errno { .. } => { ok = false; 0i64 } }
+        if !ok { break }
+        if step <= 0i64 { ok = false; break }
+        written = written + step.to_u64()
+    }
+    let _ = xa_libc_close_raw(fd)
+    ok
+}
+
+fn xa_fake_int(m: Machine, keys: Vec<str>, vals: Vec<str>, key: view str, def: i64) -> i64 {
+    let text = xa_fake_value(m, keys, vals, key, "")
+    if text.len() == 0u64 { return def }
+    let pr = xa_parse_i64(text)
+    if pr.ok { pr.value } else { def }
+}
+
+fn xa_test_fake_setting(mut m: Machine, p: Program, names: Vec<u32>, vals: Vec<u32>, linux: bool) -> u32 needs { std.os.Libc } {
+    let ctx_h = xa_arg(p, names, vals, 0u64, "ctx")
+    let settings_h = xa_arg(p, names, vals, 1u64, "settings")
+    let fs = xa_fake_apply(mut m, settings_h, linux)
+    if !fs.ok { return m.host_result_err(fs.message, if linux { "test-linux-fake" } else { "test-unix-fake" }, -1i64) }
+    if linux {
+        m.linux_fake_active = true
+        m.linux_fake_keys = fs.keys
+        m.linux_fake_vals = fs.vals
+    } else {
+        m.unix_fake_active = true
+        m.unix_fake_keys = fs.keys
+        m.unix_fake_vals = fs.vals
+    }
+    xa_ok_unit(mut m)
+}
+
+fn xa_test_calls_list(mut m: Machine, ctx_h: u32, op_h: u32) -> u32 {
+    let filter = if op_h != 0u32 && m.store.kind(op_h) == VK_STR { xa_text_of(m, op_h) } else { "".clone() }
+    let hs: Vec<u32> = Vec.new()
+    let i: u64 = 0u64
+    while i < m.mock_calls_ops.len() {
+        if filter.len() == 0u64 || m.mock_calls_ops[i] == filter {
+            let rec = m.store.new_map()
+            let r1 = xa_put_str(mut m, rec, "op", m.mock_calls_ops[i])
+            let r2 = xa_map_put_keep(mut m, r1, "args", m.mock_calls_args[i])
+            hs.push(r2)
+        }
+        i = i + 1u64
+    }
+    let lh = m.store.new_list(hs)
+    let j: u64 = 0u64
+    while j < hs.len() {
+        let _ = m.store.destroy(hs[j])
+        j = j + 1u64
+    }
+    lh
+}
+
 fn Machine.call_module_core(mut m: Machine, p: Program, modname: view str, member: view str, names: Vec<u32>, vals: Vec<u32>) -> u32 needs { std.sys.Fs, std.sys.Stdio, std.os.Libc } {
+    let mhit = m.xa_mock_intercept(p, modname, member, names, vals)
+    if mhit.hit { return mhit.value }
+    if modname == "resource" {
+        if member == "release" { return m.xa_resource_release(vals) }
+        if member == "errdefer" { return xa_ok_unit(mut m) }
+    }
+    if modname == "net" {
+        if member == "pool" {
+            let nh = xa_arg(p, names, vals, 0u64, "name")
+            let mh = xa_arg(p, names, vals, 1u64, "max_idle_per_host")
+            let ih = xa_arg(p, names, vals, 2u64, "idle_timeout")
+            let nm = if nh != 0u32 && (m.store.kind(nh) == VK_STR || m.store.kind(nh) == VK_PATH) { xa_text_of(m, nh) } else { "default".clone() }
+            let maxi = xa_int_default(m, mh, 8i64)
+            let idlem = xa_int_default(m, ih, 0i64)
+            let mp = m.store.new_map()
+            let p1 = xa_put_str(mut m, mp, "name", nm)
+            let p2 = xa_put_int(mut m, p1, "max_idle_per_host", maxi)
+            let p3 = xa_put_int(mut m, p2, "idle_timeout", idlem)
+            let rr = m.store.new_result_ok(p3)
+            let _ = m.store.destroy(p3)
+            return rr
+        }
+        if member == "close_pool" || member == "close_all_pools" { return xa_ok_unit(mut m) }
+    }
     if modname == "Path" && member == "parse_bytes" {
         let h = xa_arg(p, names, vals, 0u64, "bytes")
         let hk = if h == 0u32 { VK_UNIT } else { m.store.kind(h) }
@@ -6265,6 +7082,45 @@ fn Machine.call_module_core(mut m: Machine, p: Program, modname: view str, membe
         }
     }
     if modname == "unix" {
+        if m.unix_fake_active {
+            if member == "wait_pid1_event" {
+                let kind = xa_fake_value(m, m.unix_fake_keys, m.unix_fake_vals, "event_kind", "timeout".clone())
+                let mp = m.store.new_map()
+                let mp2 = xa_put_str(mut m, mp, "kind", kind)
+                let rr = m.store.new_result_ok(mp2)
+                let _ = m.store.destroy(mp2)
+                return rr
+            }
+            if member == "reap_child_events" {
+                let kind = xa_fake_value(m, m.unix_fake_keys, m.unix_fake_vals, "event_kind", "".clone())
+                let hs: Vec<u32> = Vec.new()
+                if kind == "child" {
+                    let cpid = xa_fake_int(m, m.unix_fake_keys, m.unix_fake_vals, "child_pid", 0i64)
+                    let skind = xa_fake_value(m, m.unix_fake_keys, m.unix_fake_vals, "status_kind", "exit".clone())
+                    let scode = xa_fake_int(m, m.unix_fake_keys, m.unix_fake_vals, "status_code", 0i64)
+                    let st = m.store.new_map()
+                    let st1 = if skind == "signal" {
+                        let a = xa_put_int(mut m, st, "code", -1i64)
+                        xa_put_int(mut m, a, "signal", scode)
+                    } else {
+                        let a = xa_put_int(mut m, st, "code", scode)
+                        xa_put_int(mut m, a, "signal", -1i64)
+                    }
+                    let ev = m.store.new_map()
+                    let e1 = xa_put_int(mut m, ev, "pid", cpid)
+                    let e2 = xa_map_put_keep(mut m, e1, "status", st1)
+                    let _ = m.store.destroy(st1)
+                    hs.push(e2)
+                }
+                let lh = m.store.new_list(hs)
+                let i: u64 = 0u64
+                while i < hs.len() { let _ = m.store.destroy(hs[i]); i = i + 1u64 }
+                let rr = m.store.new_result_ok(lh)
+                let _ = m.store.destroy(lh)
+                return rr
+            }
+            return m.store.x12a_make_err_kind(HOST_ERR_FAMILY, "unix fake operations are not implemented", "unix-fake-unsupported")
+        }
         if member == "cpu_features" {
             let hs: Vec<u32> = Vec.new()
             hs.push(m.store.new_str("asimd"))
@@ -7708,6 +8564,65 @@ fn Machine.call_module_core(mut m: Machine, p: Program, modname: view str, membe
             return m.store.x12a_make_err_kind(HOST_ERR_FAMILY, mm, "test-skip")
         }
         if member == "timeout" { return 0u32 }
+        if member == "linux_fake" { return xa_test_fake_setting(mut m, p, names, vals, true) }
+        if member == "unix_fake" { return xa_test_fake_setting(mut m, p, names, vals, false) }
+        if member == "mock" {
+            let ctx_h = xa_arg(p, names, vals, 0u64, "ctx")
+            let op_h = xa_arg(p, names, vals, 1u64, "op")
+            let matcher_h = xa_arg(p, names, vals, 2u64, "matcher")
+            let result_h = xa_arg(p, names, vals, 3u64, "result")
+            let times_h = xa_arg(p, names, vals, 4u64, "times")
+            let times = xa_int_default(m, times_h, 1i64)
+            if times < 1i64 { return m.host_result_err("times must be at least 1", "test-mock", -1i64) }
+            let op = xa_text_of(m, op_h)
+            let mh = m.store.alias(matcher_h)
+            let rh0 = m.store.alias(result_h)
+            m.mock_ops.push(op)
+            m.mock_matchers.push(mh)
+            m.mock_results.push(rh0)
+            m.mock_remaining.push(times)
+            return xa_ok_unit(mut m)
+        }
+        if member == "calls" {
+            let ctx_h = xa_arg(p, names, vals, 0u64, "ctx")
+            let op_h = xa_arg(p, names, vals, 1u64, "op")
+            return xa_test_calls_list(mut m, ctx_h, op_h)
+        }
+        if member == "run_xsht_trace" {
+            let ctx_h = xa_arg(p, names, vals, 0u64, "ctx")
+            let sh = xa_arg(p, names, vals, 1u64, "source")
+            if sh == 0u32 || m.store.kind(sh) != VK_STR { return m.host_result_err("test.run_xsht_trace source is not a Str", "test-run-xsht-trace", -1i64) }
+            let trace_h = xa_arg(p, names, vals, 2u64, "trace_args")
+            let trace_args = xa_args_from_reg(m, trace_h)
+            if trace_args.len() > 0u64 {
+                m.set_status(EVAL_UNSUPPORTED, "test.run_xsht_trace trace flags are not supported")
+                return 0u32
+            }
+            let args_h = xa_arg(p, names, vals, 3u64, "script_args")
+            let script_args = xa_args_from_reg(m, args_h)
+            let env_h = xa_arg(p, names, vals, 4u64, "env")
+            let envp = xa_parse_env_overlay(m, env_h)
+            if !envp.ok { return m.host_result_err(envp.message, "test-run-xsht-trace", -1i64) }
+            let stdin_h = xa_arg(p, names, vals, 5u64, "stdin")
+            let stdin: Vec<u8> = Vec.new()
+            if stdin_h != 0u32 {
+                let sk = m.store.kind(stdin_h)
+                if sk == VK_BYTES { stdin = m.store.byte_owned(stdin_h) }
+                else if sk == VK_STR { stdin = xa_byte_data(m, stdin_h) }
+            }
+            let name_h = xa_arg(p, names, vals, 6u64, "name")
+            let name = if name_h != 0u32 && m.store.kind(name_h) == VK_STR { xa_text_of(m, name_h) } else { "".clone() }
+            let script_path = m.test_script_path(ctx_h, name)
+            let test_file = xa_ctx_path_or_empty(m, ctx_h, "file")
+            if ctx_h != 0u32 && m.store.kind(ctx_h) == VK_MAP {
+                let _ = host_fs_write(script_path, xa_text_of(m, sh), 420u32)
+            }
+            let nr = x12a_run_nested_plain(xa_text_of(m, sh), script_args, envp.keys, envp.vals, stdin, script_path, test_file, m.wall_offset_ns, m.wall_set)
+            let out_map = m.store.x12a_test_output_map(nr.status == 0, nr.status, nr.stdout, nr.stderr)
+            let h = m.store.new_result_ok(out_map)
+            let _ = m.store.destroy(out_map)
+            return h
+        }
     }
     if modname == "env" {
         if m.env_stack.len() == 0u64 && m.env_overlay_keys.len() == 0u64 && !m.stdin_active {
@@ -7743,6 +8658,121 @@ fn Machine.call_module_core(mut m: Machine, p: Program, modname: view str, membe
         }
     }
     if modname == "linux" {
+        if m.linux_fake_active {
+            if member == "namespaces" || member == "run_in_namespaces" {
+                return m.store.x12a_make_err_kind(HOST_ERR_FAMILY, "linux namespaces are not part of the linux fake", "linux-fake-unsupported")
+            }
+            if member == "meminfo" {
+                if !xa_linux_fake_log(mut m, "meminfo") { return m.host_result_err("linux fake log failed", "linux-fake-log", -1i64) }
+                let rec = m.store.new_map()
+                let r1 = xa_put_int(mut m, rec, "total", 1073741824i64)
+                let r2 = xa_put_int(mut m, r1, "free", 268435456i64)
+                let r3 = xa_put_int(mut m, r2, "available", 536870912i64)
+                let r4 = xa_put_int(mut m, r3, "buffers", 67108864i64)
+                let r5 = xa_put_int(mut m, r4, "cached", 134217728i64)
+                let r6 = xa_put_int(mut m, r5, "swap_total", 536870912i64)
+                let r7 = xa_put_int(mut m, r6, "swap_free", 402653184i64)
+                let rr = m.store.new_result_ok(r7)
+                let _ = m.store.destroy(r7)
+                return rr
+            }
+            if member == "modules" {
+                if !xa_linux_fake_log(mut m, "modules") { return m.host_result_err("linux fake log failed", "linux-fake-log", -1i64) }
+                let used: Vec<u32> = Vec.new()
+                used.push(m.store.new_str("xsh_dep"))
+                let ul = m.store.new_list(used)
+                let _ = m.store.destroy(used[0u64])
+                let rec = m.store.new_map()
+                let r1 = xa_put_str(mut m, rec, "name", "xsh_demo".clone())
+                let r2 = xa_put_int(mut m, r1, "size", 4096i64)
+                let r3 = xa_map_put_keep(mut m, r2, "used_by", ul)
+                let _ = m.store.destroy(ul)
+                let hs: Vec<u32> = Vec.new()
+                hs.push(r3)
+                let lh = m.store.new_list(hs)
+                let _ = m.store.destroy(hs[0u64])
+                let rr = m.store.new_result_ok(lh)
+                let _ = m.store.destroy(lh)
+                return rr
+            }
+            if member == "disk_usage" {
+                let ph = xa_arg(p, names, vals, 0u64, "path")
+                let path = if ph != 0u32 { m.abs_path(xa_text_of(m, ph)) } else { "/".clone() }
+                let mount = if path == "/tmp" { "/tmp".clone() } else { "/".clone() }
+                let rec = m.store.new_map()
+                let r1 = xa_put_str(mut m, rec, "device", "rootfs".clone())
+                let r2 = xa_put_str(mut m, r1, "mount", mount)
+                let r3 = xa_put_str(mut m, r2, "fstype", "tmpfs".clone())
+                let r4 = xa_put_int(mut m, r3, "total", 1073741824i64)
+                let r5 = xa_put_int(mut m, r4, "used", 268435456i64)
+                let r6 = xa_put_int(mut m, r5, "available", 805306368i64)
+                let hs: Vec<u32> = Vec.new()
+                hs.push(r6)
+                let lh = m.store.new_list(hs)
+                let _ = m.store.destroy(hs[0u64])
+                let rr = m.store.new_result_ok(lh)
+                let _ = m.store.destroy(lh)
+                return rr
+            }
+            if member == "is_mountpoint" {
+                let ph = xa_arg(p, names, vals, 0u64, "path")
+                let path = m.abs_path(xa_text_of(m, ph))
+                return xa_ok_bool(mut m, path == "/proc")
+            }
+            if member == "sysctl_get" {
+                let kh = xa_arg(p, names, vals, 0u64, "name")
+                let key = xa_text_of(m, kh)
+                if !xa_sysctl_name_valid(key) { return m.host_result_err("invalid sysctl name", "linux-sysctl", -1i64) }
+                return xa_ok_str(mut m, xa_fake_value(m, m.linux_fake_keys, m.linux_fake_vals, "sysctl_value", "65535".clone()))
+            }
+            if member == "sysctl_set" {
+                let kh = xa_arg(p, names, vals, 0u64, "name")
+                let key = xa_text_of(m, kh)
+                if !xa_sysctl_name_valid(key) { return m.host_result_err("invalid sysctl name", "linux-sysctl", -1i64) }
+                return xa_ok_unit(mut m)
+            }
+            if member == "file_attrs" {
+                let flags = xa_fake_int(m, m.linux_fake_keys, m.linux_fake_vals, "file_attrs_flags", 0i64)
+                let rec = xa_linux_file_attrs_record(mut m, flags)
+                let rr = m.store.new_result_ok(rec)
+                let _ = m.store.destroy(rec)
+                return rr
+            }
+            if member == "file_version" {
+                let ver = xa_fake_int(m, m.linux_fake_keys, m.linux_fake_vals, "file_version", 0i64)
+                return xa_ok_int(mut m, ver)
+            }
+            if member == "set_file_attrs" {
+                let fh = xa_arg(p, names, vals, 1u64, "flags")
+                let flags = xa_int_of(m, fh)
+                if flags < 0i64 || flags > 4294967295i64 {
+                    return m.host_result_err("flags must be between 0 and 4294967295", "linux-file-attrs", -1i64)
+                }
+                return xa_ok_unit(mut m)
+            }
+            if member == "set_file_version" {
+                let vh = xa_arg(p, names, vals, 1u64, "version")
+                let ver = xa_int_of(m, vh)
+                if ver < 0i64 || ver > 4294967295i64 {
+                    return m.host_result_err("version must be between 0 and 4294967295", "linux-file-version", -1i64)
+                }
+                return xa_ok_unit(mut m)
+            }
+            if member == "kill_all" {
+                let sh = xa_arg(p, names, vals, 0u64, "signal")
+                let sig = xa_text_of(m, sh)
+                if !xa_signal_name_valid(sig) { return m.host_result_err("unknown signal name", "invalid-signal", -1i64) }
+                return m.host_result_err("linux kill_all is not implemented under the fake", "linux-fake-unsupported", -1i64)
+            }
+            if member == "mknod" {
+                let kh = xa_arg(p, names, vals, 1u64, "kind")
+                let kind = xa_text_of(m, kh)
+                if kind != "char" && kind != "block" {
+                    return m.host_result_err("node kind must be `char` or `block`", "linux-mknod", -1i64)
+                }
+                return xa_ok_unit(mut m)
+            }
+        }
         if member == "net_constants" { return m.store.x12a_linux_net_constants() }
         let nk = xa_linux_net_kind(member)
         if nk.len() > 0u64 {
@@ -8169,6 +9199,26 @@ fn Machine.env_path_call(mut m: Machine, p: Program, member: view str, names: Ve
 
 fn Machine.call_method_core(mut m: Machine, p: Program, member: view str, recv: u32, names: Vec<u32>, vals: Vec<u32>) -> u32 needs { std.sys.Fs, std.sys.Stdio, std.os.Libc } {
     let rk0 = m.store.kind(recv)
+    if rk0 == VK_MAP {
+        let njh = xa_map_get(m, recv, "__x12a_netjob_id")
+        if njh != 0u32 && m.store.kind(njh) == VK_INT {
+            let jid = m.store.int(njh)
+            if jid <= 0i64 || jid.to_u64() > m.netjob_live.len() { return m.host_result_err("net job is not live", "net-job-not-live", -1i64) }
+            let idx = (jid - 1i64).to_u64()
+            if member == "wait" {
+                if m.netjob_live[idx] == 0u8 { return m.host_result_err("net job is not live", "net-job-not-live", -1i64) }
+                m.netjob_live[idx] = 0u8
+                let rh = xa_map_get(m, recv, "__x12a_netjob_resp")
+                if rh == 0u32 { return m.host_result_err("net job is not live", "net-job-not-live", -1i64) }
+                return m.store.new_result_ok(rh)
+            }
+            if member == "cancel" {
+                if m.netjob_live[idx] == 0u8 { return m.host_result_err("net job is not live", "net-job-not-live", -1i64) }
+                m.netjob_live[idx] = 0u8
+                return xa_ok_unit(mut m)
+            }
+        }
+    }
     if rk0 == VK_MAP && xa_map_get(m, recv, "__x12a_fsroot_path") != 0u32 {
         return m.fsroot_call(p, member, recv, names, vals)
     }
@@ -9599,6 +10649,53 @@ fn Machine.call_module_host(mut m: Machine, p: Program, modname: view str, membe
         let path = m.abs_path(xa_text_of(m, ph))
         return m.xa_fs_open_root(path)
     }
+    if modname == "fs" && member == "umask" { return xa_fs_umask(mut m) }
+    if modname == "fs" && member == "access" {
+        let ph = xa_arg(p, names, vals, 0u64, "path")
+        let path = m.abs_path(xa_text_of(m, ph))
+        let read = xa_bool_default(m, xa_arg(p, names, vals, 1u64, "read"), false)
+        let write = xa_bool_default(m, xa_arg(p, names, vals, 2u64, "write"), false)
+        let execute = xa_bool_default(m, xa_arg(p, names, vals, 3u64, "execute"), false)
+        let follow = xa_bool_default(m, xa_arg(p, names, vals, 4u64, "follow_symlinks"), true)
+        return xa_fs_access(mut m, path, read, write, execute, follow)
+    }
+    if modname == "fs" && member == "lock" {
+        let ph = xa_arg(p, names, vals, 0u64, "path")
+        let path = m.abs_path(xa_text_of(m, ph))
+        let shared = xa_bool_default(m, xa_arg(p, names, vals, 1u64, "shared"), false)
+        let nonblocking = xa_bool_default(m, xa_arg(p, names, vals, 2u64, "nonblocking"), false)
+        return xa_fs_lock(mut m, path, shared, nonblocking)
+    }
+    if modname == "fs" && member == "unlock" {
+        let lh = xa_arg(p, names, vals, 0u64, "lock")
+        return xa_fs_unlock_handle(mut m, lh, false)
+    }
+    if modname == "fs" && member == "lock_identity" {
+        let lh = xa_arg(p, names, vals, 0u64, "lock")
+        return xa_fs_lock_identity(mut m, lh)
+    }
+    if modname == "fs" && member == "rewrite_locked" {
+        let lh = xa_arg(p, names, vals, 0u64, "lock")
+        let dh = xa_arg(p, names, vals, 1u64, "data")
+        return xa_fs_rewrite_locked(mut m, lh, dh)
+    }
+    if modname == "bytes" && member == "read_at" {
+        let ph = xa_arg(p, names, vals, 0u64, "path")
+        let path = m.abs_path(xa_text_of(m, ph))
+        let oh = xa_arg(p, names, vals, 1u64, "offset")
+        let lh = xa_arg(p, names, vals, 2u64, "length")
+        let regular = xa_bool_default(m, xa_arg(p, names, vals, 3u64, "regular"), false)
+        return xa_bytes_read_at(mut m, path, xa_int_of(m, oh), xa_int_of(m, lh), regular)
+    }
+    if modname == "bytes" && member == "zero_at" {
+        let ph = xa_arg(p, names, vals, 0u64, "path")
+        let path = m.abs_path(xa_text_of(m, ph))
+        let oh = xa_arg(p, names, vals, 1u64, "offset")
+        let lh = xa_arg(p, names, vals, 2u64, "length")
+        let create = xa_bool_default(m, xa_arg(p, names, vals, 3u64, "create"), false)
+        let regular = xa_bool_default(m, xa_arg(p, names, vals, 4u64, "regular"), false)
+        return xa_bytes_zero_at(mut m, path, xa_int_of(m, oh), xa_int_of(m, lh), create, regular)
+    }
     if modname == "bytes" && member == "write_at" {
         let ph = xa_arg(p, names, vals, 0u64, "path")
         let path = m.abs_path(xa_text_of(m, ph))
@@ -9770,6 +10867,7 @@ fn xa_host_facet_from_errno(code: i64) -> u32 {
     if code == 13i64 || code == 1i64 { return 2u32 }
     if code == 60i64 { return 5u32 }
     if code == 22i64 { return 8u32 }
+    if code == std.os.EAGAIN.to_i64() { return 14u32 }
     0u32
 }
 
@@ -9887,10 +10985,13 @@ fn Machine.is_facet(m: Machine, p: Program, vh: u32, code: u32) -> bool {
             let kf = m.store.variant_field(vh, 1u32)
             if kf != 0u32 && m.store.kind(kf) == VK_STR {
                 let ks = m.store.text(kf)
-                if code == 9u32 {
-                    let fd = xa_host_facet_from_errno(xa_facet_opt_int(m, vh, flen))
-                    if fd != 0u32 { return true }
+                let errno = xa_facet_opt_int(m, vh, flen)
+                let ef = xa_host_facet_from_errno(errno)
+                if ef != 0u32 {
+                    if code == 9u32 { return true }
+                    if ef == code { return true }
                 }
+                if code == 9u32 && errno >= 0i64 { return true }
                 let fc0 = xa_facet_code(ks)
                 let fc = if fc0 != 0u32 { fc0 } else { xa_facet_code_norm(xa_kind_leaf_norm(ks)) }
                 if fc != 0u32 {
@@ -19236,6 +20337,20 @@ fn Machine.release_root_lets(mut m: Machine) {
 
 fn outcome_from(mut m: Machine, status_in: u8, exit_in: u8, msg_in: str) -> Outcome needs { std.os.Libc } {
     m.release_root_lets()
+    let mi: u64 = 0u64
+    while mi < m.mock_matchers.len() {
+        let _ = m.store.destroy(m.mock_matchers[mi])
+        let _ = m.store.destroy(m.mock_results[mi])
+        mi = mi + 1u64
+    }
+    m.mock_matchers.clear()
+    m.mock_results.clear()
+    let ci: u64 = 0u64
+    while ci < m.mock_calls_args.len() {
+        let _ = m.store.destroy(m.mock_calls_args[ci])
+        ci = ci + 1u64
+    }
+    m.mock_calls_args.clear()
     m.xa_proc_cleanup()
     let clean = m.store.is_clean() && m.store.double_free_count() == 0u64
     let mut_status = status_in
