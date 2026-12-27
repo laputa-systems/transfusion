@@ -138,15 +138,15 @@ under `<WT>/.work/tmp/refprobe`):
 
 | Input | Value |
 | --- | --- |
-| Base main SHA | `d96e563d1d8b07574f3d8de1285431be9c4d8104`; origin/main moved and was merged before final gates: `defc83af3bd4e27f1fb434f23d650630aeca6179` (frontier ps tolerance), `a2b52ab771a0f99aee03bbad191583b4ae045523` (run-pipes lane), `e4d5dab102e8f08a2b0930fb0e44304e61e0460c` (runtime-std-2 lane), then `c76e740f4611457b039b38a01f7dff58bf8a7fe7` (`--protected-baseline` landing-gate script, final merge `303b50d6`) |
+| Base main SHA | `d96e563d1d8b07574f3d8de1285431be9c4d8104`; origin/main moved and was merged before final gates: `defc83af3bd4e27f1fb434f23d650630aeca6179` (frontier ps tolerance), `a2b52ab771a0f99aee03bbad191583b4ae045523` (run-pipes lane), `e4d5dab102e8f08a2b0930fb0e44304e61e0460c` (runtime-std-2 lane), `f8e58677c0bcf580dca896686ae6e4c10bfc7c4d` (`--protected-baseline` + libproc frontier perf, merged as `d62145b5`), then `5689b98e771cd70c7a872ab0e5e6741d3ce103e1` (tier-a-expect-2 lane, final merge `bd8e5292`) |
 | Branch | `lane/tier-a-xsht-tooling2` (worktree `.work/wt/xsht-tooling-2`) |
 | Host | macOS arm64 (Darwin, `aarch64-apple-darwin`) |
 | Dev store identity | `5e9418e7aad93f581ccfa2e62e9f1ac3c62b936e1dc39af84679fa0d7eeedb1c` (`dev-store HIT`) |
 | `stage4_sha256` | `c3ee21e946aedfb12469d5bb210bc942593ff98e915c6a04df65faba6e66e348` (45,679,059 B) |
 | `std_store_manifest_sha256` | `345972e6124c3c35dcfa9df5095890a7af920673349419a5362148a933efc83d` |
 | `std_store_sysroot_k2_sha256` | `76653b87d6afc0ea716b385377d17257d6b012ccf1c10673d25b5f5ae229786a` |
-| Built `.work/chain/out/xsh` | 3,502,032 B, SHA-256 `5ccc39d266dc65704e4cbf8a7247a9bc31db0bd509d400a01b7b5412d09ff6f6` |
-| Built `.work/chain/out/xsht` | 4,147,393 B, SHA-256 `356f8955117abc07440b97f908c24ab9f5ba3732939e5fcacb1913470cc406e2` |
+| Built `.work/chain/out/xsh` | 3,476,464 B, SHA-256 `9b2fbe393eeda45eb2c902a0596d896616fbf371805fa76c9adcc90e6248d4b2` |
+| Built `.work/chain/out/xsht` | 4,147,393 B, SHA-256 `8cde024df36526d93c711673e0e1cf846b7b1fc87d20880dcf07056d8a60aee4` |
 | Reference binary | `<MAIN>/.work/ref/xsht` (pinned Rust XSH, comparison only) |
 | Reference source | `<MAIN>/.work/xsh-ref` (pinned XSH `6aa5a740`) |
 
@@ -161,9 +161,9 @@ HOME=<WT>/.work/home TMPDIR=<WT>/.work/tmp BLOOD_COLOR=never`, `ENTRY` from
 ```sh
 sh bootstrap/buildlib-tasks build.xsh run apps/build
 (cd .work/chain/apps-ws && env BLOOD_NO_VERDICT_CACHE=1 BLOOD_STD_STORE="$STD_STORE" \
-  BLOOD_OBJ_CACHE=0 "$ENTRY/stage4" --db "$WT/.work/chain/db-final4-check" --json check)
+  BLOOD_OBJ_CACHE=0 "$ENTRY/stage4" --db "$WT/.work/chain/db-final6-check" --json check)
 (cd .work/chain/apps-ws && env BLOOD_NO_VERDICT_CACHE=1 BLOOD_STD_STORE="$STD_STORE" \
-  BLOOD_OBJ_CACHE=0 "$ENTRY/stage4" --db "$WT/.work/chain/db-final4-test" --json test bxsh)
+  BLOOD_OBJ_CACHE=0 "$ENTRY/stage4" --db "$WT/.work/chain/db-final6-test" --json test bxsh)
 python3 scripts/oracle.py verify --reference-dir <MAIN>/.work/ref --candidate-dir .work/chain/out \
   --reference-record apps/bxsh/compat/reference/reference-set.json \
   --build-record receipts/oracle/build/reference-build.json \
@@ -181,16 +181,16 @@ python3 scripts/oracle.py verify --selection apps/bxsh/parity/x10cli-argv-select
 ```
 
 - Build: `dev-store HIT 5e9418e7...`, `rc=0`, `dev-apps-build: ok`, total
-  elapsed 389s on the final merged worktree (previous builds 218s/171s/130s/259s);
-  both binaries listed above.
-- `stage4 --json check` (fresh DB `db-final4-check`, uncached): `ok: true`,
+  elapsed 182s on the final merged worktree (previous builds 389s/218s/171s/
+  130s/259s/350s); both binaries listed above.
+- `stage4 --json check` (fresh DB `db-final6-check`, uncached): `ok: true`,
   0 diagnostics.
-- `stage4 --json test bxsh` (fresh DB `db-final4-test`, `BLOOD_NO_VERDICT_CACHE=1
-  BLOOD_OBJ_CACHE=0`): picked 307, executed 307, cached 0, passed 307, failed
-  0, skipped 0, refused 0, exit 0. (Base main after run-pipes and runtime-std-2
-  lanes + 6 new `xsht_tooling2_tests` tests; `xsht_options_tests` and
-  `skip_parity_tests` expectations updated for newly reference-aligned
-  output.)
+- `stage4 --json test bxsh` (fresh DB `db-final6-test`, `BLOOD_NO_VERDICT_CACHE=1
+  BLOOD_OBJ_CACHE=0`): picked 315, executed 315, cached 0, passed 315, failed
+  0, skipped 0, refused 0, exit 0. (Base main after run-pipes, runtime-std-2
+  and tier-a-expect-2 lanes + 6 new `xsht_tooling2_tests` tests;
+  `xsht_options_tests` and `skip_parity_tests` expectations updated for
+  newly reference-aligned output.)
 - S1 oracle: `pass: true`, verdicts `{"match": 7}`, problems `[]`.
 - x12a oracle: `pass: true`, verdicts `{"match": 2}`, problems `[]`.
 - x10cli argv oracle: `pass: true`, verdicts `{"match": 12}`, problems `[]`
@@ -207,25 +207,38 @@ python3 <MAIN>/scripts/frontier.py run \
   --candidate "$PWD/.work/chain/out/xsht" --candidate-xsh "$PWD/.work/chain/out/xsh" \
   --source <MAIN>/.work/xsh-ref --reference-dir "$PWD/apps/bxsh/compat/reference/native" \
   --protected-baseline <MAIN>/apps/bxsh/compat/frontier/baseline.json \
-  --timeout 30 --jobs 8 --memory-mb 1024 --out-dir "$PWD/.work/frontier/protected-gate-final5"
+  --timeout 30 --jobs 8 --memory-mb 1024 --out-dir "$PWD/.work/frontier/protected-gate-final6"
 ```
 
-Result (`.work/frontier/protected-gate-final5/run.json`, candidate snapshot
+Result (`.work/frontier/protected-gate-final6/run.json`, candidate snapshot
 digests match the final binaries above):
 
-- `elapsed_seconds`: 797.888
+- `elapsed_seconds`: 1096.051
 - `problems`: `[]`
-- `counts`: `reference` 5355, `matched` 5302, `unmatched` 53, `differ` 28,
-  `refused` 25, `timeouts_excluded` 24, `matched_by_outcome`
-  `{passed: 4280, skipped: 1021, failed: 1, timed_out: 0, ...}` (the one matched
-  `failed` outcome is `test_uu_install_install_from_fifo`, now that the
-  `FAILED: <detail>` line supplies the judge's failure detail)
-- `protected`: `count` 5355, `in_scope` 5355 (== `count`), `matched` 5302,
-  `out_of_scope` 0, `regressed` 53 (exit 1)
-- Retrying the 24 `timeout/candidate` rows alone at `--timeout 120 --jobs 4
-  --memory-mb 1024` (`.work/frontier/timeouts-final5-retry`, elapsed
-  248.82 s): 24/24 matched, `regressed` 0, `problems` `[]` — all 24 were
-  30 s watchdog timeouts under shared-host load, not outcome regressions.
+- `counts`: `reference` 5355, `matched` 5286, `unmatched` 69, `differ` 44,
+  `refused` 25, `timeouts_excluded` 37, `matched_by_outcome`
+  `{passed: 4264, skipped: 1021, failed: 1, timed_out: 0, ...}`
+- `protected`: `count` 5355, `in_scope` 5355 (== `count`), `matched` 5286,
+  `out_of_scope` 0, `regressed` 69 (exit 1)
+- Retrying the 40 infrastructure rows (37 `timeout/candidate`, 2
+  `error/unknown`, 1 `error/memory-limit`) alone at `--timeout 120 --jobs 4
+  --memory-mb 1024` (`.work/frontier/final6-infra-retry`, elapsed 336.156 s):
+  40/40 matched, `regressed` 0, `problems` `[]` — all 40 were host-load
+  artifacts at the 30 s watchdog / 1024 MiB cap.
+- Remaining 29 regressed ids after the infra retry are all pre-existing main
+  failures: 25 refusals (5 `check.pure-effect`, 19 `check.effect-violation`,
+  1 `lower.unsupported`), 3 `outcome/passed-to-failed` (`test-uu-stdbuf`,
+  `test-core-cases` x2) and 1 `failure-class-only` (`test-px`
+  `check.type-mismatch`). They reproduce on main's binaries
+  (`.work/frontier/refusal-maincheck`, `.work/frontier/mainbin-check`) and
+  the captain reported main regress-fix lanes for them. None is a lane
+  regression.
+
+Previous run on the `f8e58677`-merged binary
+(`.work/frontier/protected-gate-final5/run.json`): `elapsed_seconds` 797.888,
+5302 matched, 53 regressed = the same 29 main failures + 24
+`timeout/candidate` that matched 24/24 on retry at `--timeout 120 --jobs 4`
+(`.work/frontier/timeouts-final5-retry`, elapsed 248.82 s).
 
 Earlier run on the pre-`FAILED: detail` merged binary
 (`.work/frontier/protected-gate-final/run.json`):
@@ -348,10 +361,10 @@ python3 scripts/frontier.py run --candidate .work/chain/out/xsht \
 | `lint2-records.xsh` | 2 / 16 / 0 | 2 / 16 / 0 |
 | `grep-tool.xsh` | 0 / 43 / 0 | 0 / 43 / 0 |
 | `check-compare.xsh` | 1 / 15 / 0 | 1 / 15 / 0 |
-| `tooling-check.xsh` | 25 / 33 / 0 | 25 / 33 / 0 |
+| `tooling-check.xsh` | 25 / 33 / 0 | 27 / 31 / 0 |
 | `tooling-trace.xsh` | 7 / 10 / 0 | 7 / 10 / 0 |
 | `coverage-decisions.xsh` | 0 / 5 / 0 | 0 / 5 / 0 |
-| total (233 tests) | 43 matched, 190 differ | 74 matched, 158 differ, 1 timeout (75 matched, 158 differ on the merged3 build) |
+| total (233 tests) | 43 matched, 190 differ | 76 matched, 155 differ, 2 timeouts (75 matched on merged3; 74 matched / 1 timeout on final5) |
 
 ## Remaining gaps (honest refusal / deferred)
 
