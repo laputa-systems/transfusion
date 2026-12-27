@@ -449,6 +449,16 @@ fn Machine.release_stream_frame(mut m: Machine, fid: u32) {
     let av = m.stream_frames[idx].args.clone()
     m.stream_frames[idx].args = Vec.new()
     m.release_stream_vec(av)
+    if m.stream_frames[idx].error != 0u32 {
+        let errh = m.stream_frames[idx].error
+        m.stream_frames[idx].error = 0u32
+        let _ = m.store.destroy(errh)
+    }
+    if m.stream_frames[idx].yield_val != 0u32 {
+        let yh = m.stream_frames[idx].yield_val
+        m.stream_frames[idx].yield_val = 0u32
+        let _ = m.store.destroy(yh)
+    }
     if m.stream_frames[idx].deleg_handle != 0u32 {
         let dh = m.stream_frames[idx].deleg_handle
         m.stream_frames[idx].deleg_handle = 0u32
@@ -457,6 +467,25 @@ fn Machine.release_stream_frame(mut m: Machine, fid: u32) {
     m.stream_frames[idx].deleg_active = false
     m.stream_frames[idx].deleg_mode = 0u8
     m.stream_frames[idx].deleg_idx = 0u32
+}
+
+fn Machine.release_dead_streams(mut m: Machine) {
+    let guard: u64 = 0u64
+    while m.store.dead_stream_count() > 0u64 && guard < 1000000u64 {
+        let dead = m.store.take_dead_streams()
+        let i: u64 = 0u64
+        while i < dead.len() {
+            let fid = dead[i]
+            if fid.to_u64() < m.stream_frames.len() {
+                let idx = fid.to_u64()
+                m.stream_frames[idx].finished = true
+                m.stream_frames[idx].cancelled = true
+                m.release_stream_frame(fid)
+            }
+            i = i + 1u64
+        }
+        guard = guard + dead.len()
+    }
 }
 
 fn Machine.stream_pull_core(mut m: Machine, p: Program, stream_h: u32) -> XaPull needs { std.sys.Fs, std.sys.Stdio, std.os.Libc } {
@@ -1341,6 +1370,17 @@ fn xa_variant_message_handle(mut m: Machine, vh: u32, base: str) -> u32 {
     out.push(ctx)
     out.push(")")
     m.store.new_str(out)
+}
+
+fn xa_env_text(m: Machine, h: u32) -> str {
+    if h != 0u32 && m.store.kind(h) == VK_BYTES {
+        let data = m.store.byte_owned(h)
+        let out = ""
+        let ok: bool = try { out = std.bytes.to_str(data.view_of())?; true } catch { std.Malformed { .. } => false }
+        if ok { return out }
+        return ""
+    }
+    xa_text_of(m, h)
 }
 
 fn xa_int_of(m: Machine, h: u32) -> i64 {
@@ -9880,15 +9920,6 @@ fn xa_str_vec_to_list(mut m: Machine, entries: Vec<str>) -> u32 {
     lh
 }
 
-fn xa_env_val_text(m: Machine, vh: u32) -> str {
-    let k = m.store.kind(vh)
-    if k == VK_BYTES {
-        let raw = m.store.byte_owned(vh)
-        return xa_utf8_lossy(raw.view_of())
-    }
-    if k == VK_STR || k == VK_PATH { return m.store.text(vh).to_owned() }
-    ""
-}
 
 fn xa_int_vec_to_list(mut m: Machine, entries: Vec<i64>) -> u32 {
     let hs: Vec<u32> = Vec.new()
@@ -9918,7 +9949,7 @@ fn xa_plan_env_entries(m: Machine, env_h: u32) -> Vec<str> {
         if kk == VK_STR || kk == VK_PATH {
             let line = xa_text_of(m, kh)
             line.push("=")
-            line.push(xa_env_val_text(m, vh))
+            line.push(xa_env_text(m, vh))
             out.push(line)
         }
         i = i + 1u32
@@ -9947,19 +9978,34 @@ fn xa_put_bool(mut m: Machine, cur: u32, key: view str, value: bool) -> u32 {
     nl
 }
 
-fn xa_proc_is_exec(m: Machine, path: str) -> bool needs { std.sys.Fs } {
-    if path.len() == 0u64 { return false }
+fn xa_proc_exec_status(path: str) -> str needs { std.sys.Fs } {
+    if path.len() == 0u64 { return "not-found" }
     let is_file = false
     let mode: u32 = 0u32
+    let err_kind = "spawn"
     let looked: bool = try {
         let st = std.sys.Fs.stat(path)?
         is_file = st.kind is std.sys.FileKind.File
         mode = st.mode.to_u32()
         true
     } catch {
-        std.sys.IoError { .. } => false,
+        std.sys.IoError { kind, .. } => {
+            if kind is std.sys.IoKind.NotFound { err_kind = "not-found" }
+            else if kind is std.sys.IoKind.Denied { err_kind = "permission-denied" }
+            else { err_kind = "spawn" }
+            false
+        },
     }
-    looked && is_file && (mode & 73u32) != 0u32
+    if !looked { return err_kind }
+    if !is_file || (mode & 73u32) == 0u32 { return "not-executable" }
+    "ok"
+}
+
+fn xa_proc_missing_exec_msg(target: str) -> str {
+    let msg = "executable not found: \""
+    msg.push(target)
+    msg.push("\"")
+    msg
 }
 
 fn xa_put_handle(mut m: Machine, cur: u32, key: view str, val_h: u32) -> u32 {
@@ -10505,32 +10551,42 @@ fn Machine.call_module_host(mut m: Machine, p: Program, modname: view str, membe
         if member == "which" {
             let ph = xa_arg(p, names, vals, 0u64, "prog")
             let prog = xa_text_of(m, ph)
-            let found = ""
-            if prog.len() > 0u64 {
-                let has_slash = std.text.find_byte_in(prog, 0u64, prog.len(), 47u8) < prog.len()
-                if has_slash {
-                    let cand = m.abs_path(prog)
-                    if xa_proc_is_exec(m, cand) { found = cand }
-                } else {
-                    let path_val = m.env_lookup("PATH").value
-                    let dirs = x12a_fields_parts(path_val, ":", true)
-                    let i: u64 = 0u64
-                    while i < dirs.len() && found.len() == 0u64 {
-                        let dir = dirs[i].clone()
-                        let base = "."
-                        if dir.len() > 0u64 { base = dir }
-                        let mut_base = base
-                        if std.text.byte(mut_base, mut_base.len() - 1u64) != 47u8 { mut_base.push("/") }
-                        let cand = mut_base
-                        cand.push(prog)
-                        let cand_path = m.abs_path(cand)
-                        if xa_proc_is_exec(m, cand_path) { found = cand_path }
-                        i = i + 1u64
-                    }
-                }
+            if prog.len() == 0u64 || xa_has_nul(prog) {
+                return m.host_result_err("command name cannot be empty or contain NUL", "process-which", -1i64)
             }
-            if found.len() > 0u64 { return xa_ok_path(mut m, found) }
-            return m.host_result_err("program not found", "not-found", -1i64)
+            let has_slash = std.text.find_byte_in(prog, 0u64, prog.len(), 47u8) < prog.len()
+            if has_slash {
+                let cand = m.abs_path(prog)
+                let st = xa_proc_exec_status(cand)
+                if st == "ok" { return xa_ok_path(mut m, cand) }
+                if st == "not-found" { return m.host_result_err(xa_proc_missing_exec_msg(prog), "not-found", -1i64) }
+                if st == "not-executable" { return m.host_result_err("path is not an executable file", "not-executable", -1i64) }
+                if st == "permission-denied" { return m.host_result_err("permission denied resolving executable", "permission-denied", -1i64) }
+                return m.host_result_err("executable resolution failed", "spawn", -1i64)
+            }
+            let ev = m.env_lookup("PATH")
+            if !ev.found { return m.host_result_err(xa_proc_missing_exec_msg(prog), "not-found", -1i64) }
+            let dirs = x12a_fields_parts(ev.value, ":", true)
+            let found_non_executable = false
+            let i: u64 = 0u64
+            while i < dirs.len() {
+                let dir = dirs[i].clone()
+                let base = "."
+                if dir.len() > 0u64 { base = dir }
+                let prefix = base
+                if std.text.byte(prefix, prefix.len() - 1u64) != 47u8 { prefix.push("/") }
+                let cand = prefix
+                cand.push(prog)
+                let cand_path = m.abs_path(cand)
+                let st = xa_proc_exec_status(cand_path)
+                if st == "ok" { return xa_ok_path(mut m, cand_path) }
+                if st == "not-executable" || st == "permission-denied" { found_non_executable = true }
+                i = i + 1u64
+            }
+            if found_non_executable {
+                return m.host_result_err("executable was found but is not executable", "not-executable", -1i64)
+            }
+            return m.host_result_err(xa_proc_missing_exec_msg(prog), "not-found", -1i64)
         }
     }
     if modname == "unix" && member == "exec_env" {
@@ -10556,7 +10612,7 @@ fn Machine.call_module_host(mut m: Machine, p: Program, modname: view str, membe
                 return m.host_result_err("unix.exec_env expected Str or Bytes values", "type-error", -1i64)
             }
             let key = m.store.text(kh).to_owned()
-            let val = xa_env_val_text(m, vh)
+            let val = xa_env_text(m, vh)
             let bad_key = key.len() == 0u64 || xa_has_nul(key)
             let bad_k2 = false
             let ki: u64 = 0u64
@@ -10859,7 +10915,7 @@ fn xa_kind_leaf_norm(text: view str) -> str {
 
 fn xa_facet_code_norm(norm: view str) -> u32 {
     if norm == "notfound" { return 1u32 }
-    if norm == "permissiondenied" { return 2u32 }
+    if norm == "permissiondenied" || norm == "notexecutable" { return 2u32 }
     if norm == "nonzeroexit" { return 3u32 }
     if norm == "signal" { return 4u32 }
     if norm == "timeout" || norm == "timedout" { return 5u32 }
@@ -10963,7 +11019,10 @@ fn Machine.variant_matches(m: Machine, p: Program, vh: u32, vid: u32) -> bool {
     let ks = m.store.text(kf).to_owned()
     if xa_facet_prefix(ks, fname) && strip_after_dot(ks) == vname { return true }
     if ks == vname { return true }
-    if xa_kind_leaf_norm(ks) == xa_kind_leaf_norm(vname) { return true }
+    let ksn = xa_kind_leaf_norm(ks)
+    let vsn = xa_kind_leaf_norm(vname)
+    if ksn == vsn { return true }
+    if ksn == "notexecutable" && vsn == "permissiondenied" { return true }
     false
 }
 
@@ -12660,6 +12719,122 @@ fn Machine.run_capture_cfg(mut m: Machine, argv: Vec<str>, cfg: XaRunCfg) -> Cap
     }
 }
 
+fn Machine.run_stream_cfg(mut m: Machine, argv: Vec<str>, cfg: XaRunCfg) -> CapturedProc needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.os.Libc } {
+    let none = CapturedProc { spawned: false, ok: false, code: -1, signal: -1, timed_out: false, stdout: Vec.new(), stderr: Vec.new() }
+    if argv.len() == 0u64 { return none }
+    let start_ms = xa_mono_ms()
+    let deadline_ms: i64 = if cfg.timeout_ms > 0i64 { start_ms + cfg.timeout_ms } else { 0i64 }
+    let temp_paths: Vec<str> = Vec.new()
+    let scfg = m.xa_seg_cfg_from(cfg, mut temp_paths)
+    let out_redirect = scfg.stdout_path.len() > 0u64
+    let err_redirect = scfg.stderr_path.len() > 0u64
+    let out_pair = if !out_redirect { xa_pipe_pair() } else { std.sys.PipePair { read: -1i32, write: -1i32 } }
+    let err_pair = if !err_redirect { xa_pipe_pair() } else { std.sys.PipePair { read: -1i32, write: -1i32 } }
+    let pipes_ok = (out_redirect || (out_pair.read >= 0i32 && out_pair.write >= 0i32)) && (err_redirect || (err_pair.read >= 0i32 && err_pair.write >= 0i32))
+    if !pipes_ok {
+        xa_close_raw_if(out_pair.read)
+        xa_close_raw_if(out_pair.write)
+        xa_close_raw_if(err_pair.read)
+        xa_close_raw_if(err_pair.write)
+        let t0: u64 = 0u64
+        while t0 < temp_paths.len() { xa_run_remove(temp_paths[t0]); t0 = t0 + 1u64 }
+        return none
+    }
+    let out_read = out_pair.read
+    let out_write = out_pair.write
+    let err_read = err_pair.read
+    let err_write = err_pair.write
+    let stdout_kind: i64 = if out_redirect { 1i64 } else { 3i64 }
+    let stderr_kind: i64 = if err_redirect { 1i64 } else { 3i64 }
+    let envp: Vec<str> = m.child_env_entries()
+    let cwd = m.current_cwd()
+    let sp = m.xa_pipe_spawn(argv[0u64].clone(), argv, envp, cwd, scfg.stdin_kind, scfg.stdin_path.clone(), scfg.stdin_fd,
+        stdout_kind, scfg.stdout_path.clone(), scfg.stdout_append, out_write.to_i64(),
+        stderr_kind, scfg.stderr_path.clone(), scfg.stderr_append, err_write.to_i64())
+    xa_close_raw_if(out_write)
+    xa_close_raw_if(err_write)
+    let t1: u64 = 0u64
+    while t1 < temp_paths.len() { xa_run_remove(temp_paths[t1]); t1 = t1 + 1u64 }
+    if !sp.ok {
+        xa_close_raw_if(out_read)
+        xa_close_raw_if(err_read)
+        return none
+    }
+    let pid = sp.pid.to_i32()
+    if out_read >= 0i32 {
+        let fl = xa_libc_fcntl_raw(out_read, XA_F_GETFL, 0i32)
+        if fl >= 0i64 { let _ = xa_libc_fcntl_raw(out_read, XA_F_SETFL, (fl.to_i32() | std.os.O_NONBLOCK)) }
+    }
+    if err_read >= 0i32 {
+        let fl = xa_libc_fcntl_raw(err_read, XA_F_GETFL, 0i32)
+        if fl >= 0i64 { let _ = xa_libc_fcntl_raw(err_read, XA_F_SETFL, (fl.to_i32() | std.os.O_NONBLOCK)) }
+    }
+    let out_bytes: Vec<u8> = Vec.new()
+    let err_bytes: Vec<u8> = Vec.new()
+    let rbuf = std.bytes.Bytes.zeroed(8192u64)
+    let mut_ofd = out_read
+    let mut_efd = err_read
+    let reaped = false
+    let code: i64 = -1i64
+    let signal: i64 = -1i64
+    let timed_out = false
+    let running = true
+    while running {
+        let moved = false
+        if mut_ofd >= 0i32 {
+            let r = xa_read_pipe_chunk(mut_ofd, mut rbuf, mut out_bytes)
+            if r > 0i64 {
+                moved = true
+            } else if r == 0i64 || r < -2i64 {
+                xa_close_raw_if(mut_ofd)
+                mut_ofd = -1i32
+                moved = true
+            }
+        }
+        if mut_efd >= 0i32 {
+            let r = xa_read_pipe_chunk(mut_efd, mut rbuf, mut err_bytes)
+            if r > 0i64 {
+                moved = true
+            } else if r == 0i64 || r < -2i64 {
+                xa_close_raw_if(mut_efd)
+                mut_efd = -1i32
+                moved = true
+            }
+        }
+        if !reaped {
+            let w = xa_proc_waitpid(pid, true)
+            if w.kind == 2u8 {
+                reaped = true
+                code = w.code
+                signal = w.signal
+            } else if w.kind == 0u8 {
+                reaped = true
+            }
+        }
+        if reaped && mut_ofd < 0i32 && mut_efd < 0i32 { break }
+        if deadline_ms > 0i64 && xa_mono_ms() >= deadline_ms {
+            timed_out = true
+            break
+        }
+        if !moved { xa_proc_pause_ms(1i64) }
+    }
+    if timed_out {
+        xa_proc_kill(pid, true, 9i32)
+        if !reaped {
+            let rr = xa_proc_waitpid(pid, false)
+            if rr.kind == 2u8 {
+                code = rr.code
+                signal = rr.signal
+            }
+            reaped = true
+        }
+    }
+    xa_close_raw_if(mut_ofd)
+    xa_close_raw_if(mut_efd)
+    let okc = xa_cfg_accepts(cfg, code, signal)
+    CapturedProc { spawned: true, ok: okc, code: code, signal: signal, timed_out: timed_out, stdout: out_bytes, stderr: err_bytes }
+}
+
 fn Machine.run_inherit_cfg(mut m: Machine, argv: Vec<str>, cfg: XaRunCfg) -> CapturedProc needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.os.Libc } {
     if argv.len() == 0u64 {
         return CapturedProc { spawned: false, ok: false, code: -1, signal: -1, timed_out: false, stdout: Vec.new(), stderr: Vec.new() }
@@ -13271,29 +13446,11 @@ fn Machine.xa_proc_error(mut m: Machine, msg: str, kind: str) -> u32 {
 }
 
 fn xa_child_feed_stdin(mut child: std.sys.IoChild, data: [u8]) needs { std.sys.Process, std.os.Libc } {
-    let total = data.len()
-    let off: u64 = 0u64
-    let idle: u32 = 0u32
-    while off < total && idle < 50u32 {
-        let part = data[off..total]
-        let n: u64 = try {
-            std.sys.IoChild.write_some(mut child, part)?
-        } catch {
-            std.sys.IoError { kind, .. } => {
-                if kind is std.sys.IoKind.BrokenPipe { break }
-                if kind is std.sys.IoKind.WouldBlock {
-                    idle = idle + 1u32
-                    xa_proc_pause_ms(1i64)
-                    0u64
-                } else { break }
-            },
-        }
-        if n > 0u64 {
-            off = off + n
-            idle = 0u32
-        } else if idle == 0u32 {
-            idle = 1u32
-        }
+    let _ok: bool = try {
+        std.sys.IoChild.write_all(mut child, data)?;
+        true
+    } catch {
+        std.sys.IoError { .. } => false
     }
     std.sys.IoChild.close_stdin(mut child)
 }
@@ -16429,7 +16586,11 @@ fn Machine.eval_fn(mut m: Machine, p: Program, fn_id: u32, argv: Vec<u32>) -> u3
                         }
                     }
                     if !bad {
-                        let parts = x12a_fields_parts(text, delim, has_delim)
+                        let parts = if !has_delim || delim.len() == 0u64 {
+                            x12a_unicode_ws_parts(text)
+                        } else {
+                            x12a_fields_parts(text, delim, has_delim)
+                        }
                         h = m.store.x12a_list_of_strs(parts)
                     }
                 }
@@ -17494,6 +17655,7 @@ fn Machine.eval_fn(mut m: Machine, p: Program, fn_id: u32, argv: Vec<u32>) -> u3
             lj = lj + 1u64
         }
     }
+    m.release_dead_streams()
     let csn = m.call_stack.len()
     if csn > 0u64 { m.call_stack.truncate(csn - 1u64) }
     m.depth = m.depth - 1u32
@@ -18992,30 +19154,40 @@ fn Machine.eval_fn_host(mut m: Machine, p: Program, fn_id: u32, argv: Vec<u32>) 
                 inst = inst + 1u32
                 continue
             }
-            let cap: CapturedProc = if rcode == 6u32 || rcode == 9u32 { m.run_inherit_cfg(argv, cfg) } else { m.run_capture_cfg(argv, cfg) }
+            let cap: CapturedProc = if rcode == 6u32 || rcode == 9u32 {
+                m.run_inherit_cfg(argv, cfg)
+            } else if rcode == 7u32 || rcode == 8u32 {
+                m.run_stream_cfg(argv, cfg)
+            } else {
+                m.run_capture_cfg(argv, cfg)
+            }
             let h = 0u32
             if cap.timed_out {
-                let te = m.host_result_err("process timed out", "timeout", -1i64)
+                let eh = m.store.x12a_make_err_value(HOST_ERR_FAMILY, "process timed out", "timeout")
                 if try_mode {
-                    vals[ri] = te
+                    let rr = m.store.new_result_err(HOST_ERR_FAMILY, 0u32, eh)
+                    let _ = m.store.destroy(eh)
+                    vals[ri] = rr
                     seq[ri] = m.steps
                     inst = inst + 1u32
                     continue
                 }
                 if m.try_targets.len() > 0u64 {
-                    let t0 = m.throw_error(te)
-                    let _ = m.store.destroy(te)
+                    let t0 = m.throw_error(eh)
+                    let _ = m.store.destroy(eh)
                     if t0 == NONE { break }
                     inst = t0
                     continue
                 }
                 if ty_kind_is(p, p.fn_ret[fi], TY_RESULT) {
-                    ret = te
+                    let rr = m.store.new_result_err(HOST_ERR_FAMILY, 0u32, eh)
+                    let _ = m.store.destroy(eh)
+                    ret = rr
                     stopped = true
                     break
                 }
                 if m.unwind != 0u32 { let _ = m.store.destroy(m.unwind) }
-                m.unwind = te
+                m.unwind = eh
                 m.set_status(EVAL_TRAP, "uncaught error")
                 break
             }
@@ -19334,7 +19506,11 @@ fn Machine.eval_fn_host(mut m: Machine, p: Program, fn_id: u32, argv: Vec<u32>) 
                         }
                     }
                     if !bad {
-                        let parts = x12a_fields_parts(text, delim, has_delim)
+                        let parts = if !has_delim || delim.len() == 0u64 {
+                            x12a_unicode_ws_parts(text)
+                        } else {
+                            x12a_fields_parts(text, delim, has_delim)
+                        }
                         h = m.store.x12a_list_of_strs(parts)
                     }
                 }
@@ -20410,6 +20586,7 @@ fn Machine.eval_fn_host(mut m: Machine, p: Program, fn_id: u32, argv: Vec<u32>) 
             lj = lj + 1u64
         }
     }
+    m.release_dead_streams()
     let csn = m.call_stack.len()
     if csn > 0u64 { m.call_stack.truncate(csn - 1u64) }
     m.depth = m.depth - 1u32
@@ -20454,6 +20631,7 @@ fn Machine.release_root_lets(mut m: Machine) {
 
 fn outcome_from(mut m: Machine, status_in: u8, exit_in: u8, msg_in: str) -> Outcome needs { std.os.Libc } {
     m.release_root_lets()
+    m.release_dead_streams()
     m.xa_proc_cleanup()
     let clean = m.store.is_clean() && m.store.double_free_count() == 0u64
     let mut_status = status_in
@@ -22062,6 +22240,7 @@ pub fn eval_fn_entry_test(mut p: Program, fn_id: u32, limits: Limits, wall_offse
             let _ = m.store.destroy(rh)
         }
         m.release_root_lets()
+        m.release_dead_streams()
         let clean = m.store.is_clean() && m.store.double_free_count() == 0u64
         let code: u8 = if clean { EVAL_OK } else { EVAL_TRAP }
         let msg = if clean { "" } else { "value store not clean after function" }
