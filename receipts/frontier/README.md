@@ -883,6 +883,138 @@ module-alias fix and must stay identical on every subsequent revision.
 - `receipts/runtime-std/README.md`
 - `receipts/runtime-cli-args/README.md`
 
+## Strict re-anchor — `main` `d74c7f52` (runs 21–22, strict-v2 judge)
+
+Principal steering (req 61982cf0, review 9e3c246c's follow-up) asked to
+re-anchor the strict baseline on the combined revision with two agreeing complete
+strict-v2 sweeps after landing the delivered lanes, distinguishing genuine
+passing tests from matched skips and keeping the first-blocker classification
+for the remaining unfixed rows. Main `d74c7f52` combines tier-a-expect-2
+(`5689b98e`), xsht-tooling-2 (`ac5fcdfe`/`2d045c15`), regress-fix-checks
+(`7ffd9794`, restoring the 26 protected checker/lowering/typing contracts the
+first full 5,355 gate exposed) and regress-fix-runtime (`d74c7f52`, restoring
+the 5 runtime protected ids: stream timeout error kind/message, exec kind 126,
+stream-frame cleanup, stdin feed, Unicode word split). The strict baseline was
+**ratcheted from the preserved 5,355** (all retained, 0 outcome changed) to the
+full-sweep-verified count from two agreeing complete runs on the `d74c7f52`
+binaries:
+
+- `xsh`  `b2c775fd2b71580f119eafff25fee2b5362809cf86829e478add2f3c40ae6dbe` (3,617,936 B)
+- `xsht` `dadaff5eb47ab2c99d2916ade7538b8f24aceb7f7296199938e382adf030b989` (4,263,329 B)
+
+| run | elapsed s | scope | matched | refused | differ | problems | run.json |
+|---|---|---|---|---|---|---|---|
+| 21 | 3,009.7 | 1,235 files / 17,829 tests (complete, full scope) | 5,992 | 1,282 | 10,555 | none | [`run-21/run.json`](run-21/run.json) |
+| 22 | 2,588.5 | 1,235 files / 17,829 tests (complete, full scope) | 5,992 | 1,282 | 10,555 | none | [`run-22/run.json`](run-22/run.json) |
+
+Both runs agree exactly on `matched_sha256`
+(`f24a1d7d58b3fcbf03db5064097861ba1bb05858c9a891799e9e3a8678b495c1`),
+`by_root` totals and `classification_only` (335: 280 host-blocked, 55
+failure-class-only). `counts` agree except the load-dependent
+`timeouts_excluded` (42 vs 44); `first_cause` differs only in load-dependent
+buckets (`timeout/candidate` 31 vs 33, `error/unknown` 2 vs 1,
+`signaled/signal-9` 0 vs 2, and the corresponding `outcome/passed-to-failed`
+10,064 vs 10,061). A first attempt (run a, elapsed 3,003.8 s) matched 5,991:
+its one differing row was a 120 s watchdog timeout on
+`dev/tests/test-ci-changes.xsh::test_a_push_onto_a_passing_tip_is_diffed_and_everything_else_runs_in_full`,
+which matched in the agreeing runs; the tiebreak run (c) reproduced the exact
+matched digest. `python3 scripts/frontier.py ratchet --run run-21 --run run-22
+--out-dir apps/bxsh/compat/frontier` wrote:
+
+- **matched 5,992 / 17,829, protected outcomes: 5,992** — judge `strict-v2`,
+  `strict: true`
+- protection: **4,912 passed** (genuine passing), **1,078 skipped** (correctly
+  matched skips), **2 failed** (exact failure-detail matches)
+- previous 5,355 all retained; **637 added** (586 passed, 51 skipped); 0 removed
+- refused 1,282, differ 10,555; `python3 scripts/frontier.py verify` → `verify: ok`, protected 5,992
+- baseline sha256 `dbd405f7a6e79d4997cdaf770bdfde7a9058b774e4c5e1fe57fb91dfe672e09c`
+  (`frontier.tsv.gz` `1c6b922180147f5a497a4cdc4fbcf75a07ed6746e94b2abd17dce2dfa2f2f129`,
+  403,587 B; rows `c6b1d2ac3b9c80e0c3a3c2af4b5e2701a16574191bba15942c8ff59b6f723ce4`,
+  4,362,446 B; `passing.txt` `3e6c57f9d2a408fdf565b846dec80fb4e374fbdd5946edcf4a4762333d0eb48c`)
+
+### Five-part breakdown (strict-v2, runs 21–22)
+
+1. **Genuine passing tests: 4,912** (+586 beyond the preserved 5,355: 341 in
+   `tests/xsh`, 252 in `core/tests`, 39 in `dev/tests`, 3 in
+   `formal/tests/scripts`, 2 in `showcase/tests` — print spacing / `test.expect`
+   aggregation, xsht lint reachability + runner options, checker diagnostic
+   wording, callable-value typing/lowering/eval, and the restored protected
+   contracts).
+2. **Correctly matched skips: 1,078** (+51 newly matched skips). Counted
+   separately: outcome parity, not newly executable functionality.
+3. **Exact failure matches: 2** (reference and candidate failed with the same
+   normalized failure detail).
+4. **Remaining unsupported functionality and runtime divergences: 11,837 rows**
+   = refused 1,282 + differ 10,555:
+   - `outcome/passed-to-failed` 10,064 (runtime semantic divergences, now
+     classified by cause in `receipts/p2f-classification/README.md`)
+   - `refused/check.unresolved-call` 246, `refused/lower.unsupported` 221,
+     `refused/check.type-mismatch` 201, `refused/check.unresolved-name` 158,
+     `refused/check.unknown-field` 125, `refused/check.effect-violation` 102,
+     `refused/check.slice-type` 50, `refused/check.for-source` 44,
+     `refused/check.display-conversion` 40, `refused/check.record-constructor` 27,
+     `refused/parse.unexpected-token` 26, `refused/check.unknown-module-api` 18,
+     `refused/check.named-arg` 14, `refused/check.unknown-method` 10
+   - other differ: `failure-class-only` 55, `outcome/skipped-to-failed` 55,
+     `outcome/skipped-to-passed` 11, `outcome/passed-to-skipped` 8,
+     `outcome/failed-to-passed` 5, `outcome/failed-to-skipped` 1,
+     `error/exit-1` 7, `error/trap-integer_overflow` 7,
+     `error/trap-requires_violation` 3, `error/trap-bounds_check` 1
+5. **Infrastructure failures excluded from qualification: 42 timeouts**
+   (`timeouts_excluded`, either side timed out; never matched or protected), plus
+   among the non-matching rows: `host-blocked/failed` 280 (frozen reference
+   itself host-blocked under the sandbox), `timeout/candidate` 31,
+   `timeout/reference` 11, `error/memory-limit` 8, `signaled/signal-15` 6,
+   `error/unknown` 2. Timeout rows were never counted as matches.
+
+First-cause distribution (run 21; all rows):
+
+| first cause | tests | share |
+|---|---:|---:|
+| `outcome/passed-to-failed` | 10,064 | 56.4% |
+| `match` | 5,992 | 33.6% |
+| `host-blocked/failed` | 280 | 1.6% |
+| `refused/check.unresolved-call` | 246 | 1.4% |
+| `refused/lower.unsupported` | 221 | 1.2% |
+| `refused/check.type-mismatch` | 201 | 1.1% |
+| `refused/check.unresolved-name` | 158 | 0.9% |
+| `refused/check.unknown-field` | 125 | 0.7% |
+| `refused/check.effect-violation` | 102 | 0.6% |
+| `failure-class-only` | 55 | 0.3% |
+| `outcome/skipped-to-failed` | 55 | 0.3% |
+| other | 506 | 2.8% |
+
+By root (matched / tests): `core/tests` 3,339/10,374, `tests/xsh` 2,277/6,032,
+`dev/tests` 341/1,216, `showcase/tests` 23/88, `bench/codemode/harness_xsh/tests`
+7/74, `formal/tests/scripts` 5/45.
+
+`scripts/refresh.py` `DEFAULT_RATCHET_RUNS` now points at `run-21`/`run-22`.
+
+Note: the pair was launched on the `d74c7f52` build; checker-callables
+(`d328521b`) landed while it ran and was verified separately against the 5,355
+gate (5,333 matched + 22 infra rows rechecked 22/22 at 180 s); runtime-methods
+and runtime-std-3 were in flight. The 5,992 baseline is the landing gate for
+every subsequent landing.
+
+### Permanent regression gates (unchanged Repomod workloads)
+
+All five unchanged Repomod workloads were re-run byte-identically on the
+`d74c7f52` binaries (`xsh b2c775fd…`) against the recorded D10 reference digests
+(exit, stdout/stderr bytes and sha256 identical: `workflows` 314 B
+`b1176c72f0fb…`, `languages` 237 B `47dd1e87aa97…`, `substitute` 77 B
+`869d4100abcc…`, `missing` exit 1 / 3 B `37517e5f3dc6…` / 54 B
+`48232cd8db89…`, `titles` 11,339 B `82f2214000f9…`).
+
+### Lane evidence (this re-anchor wave)
+
+- `receipts/tier-a-expect-2/README.md`
+- `receipts/xsht-tooling-2/README.md`
+- `receipts/regress-fix-checks/README.md`
+- `receipts/checker-strict/README.md`
+- `receipts/regress-fix-runtime/README.md`
+- `receipts/callable-values/README.md`
+- `receipts/frontier/landing-gate/main-9f0d8478.json` (first full 5,355 gate: 31 main-drift regressions exposed)
+
 ## Landing gate — protect the latest ratchet (5,355)
 
 Principal review 3a1c173a (2026-12-27): integration gates had been validating the
