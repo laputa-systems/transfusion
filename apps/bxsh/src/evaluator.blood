@@ -282,6 +282,12 @@ struct XaRunCfg {
     stdout_dup_fd: i64,
 }
 
+struct XaSignalHook {
+    sig: i64,
+    fn_id: u32,
+    roots: Vec<u32>,
+}
+
 pub struct Machine {
     store: Store,
     hosts: HostRegistry,
@@ -357,6 +363,16 @@ pub struct Machine {
     script_operand: str,
     call_stack: Vec<u32>,
     overflow_names: str,
+    hook_fd: i32,
+    hook_saved_nums: Vec<i64>,
+    hook_saved_acts: Vec<std.os.DarwinSigaction>,
+    hook_watch_mask: u8,
+    hook_ignored_mask: u8,
+    hook_armed_mask: u8,
+    hook_override_mask: u8,
+    hook_running: bool,
+    hook_pending: i64,
+    hooks: Vec<XaSignalHook>,
 }
 
 
@@ -436,6 +452,16 @@ fn machine_new(limits: Limits) -> Machine {
         call_stack: Vec.new(),
         overflow_names: "".clone(),
         script_operand: "",
+        hook_fd: -1i32,
+        hook_saved_nums: Vec.new(),
+        hook_saved_acts: Vec.new(),
+        hook_watch_mask: 0u8,
+        hook_ignored_mask: 0u8,
+        hook_armed_mask: 0u8,
+        hook_override_mask: 0u8,
+        hook_running: false,
+        hook_pending: 0i64,
+        hooks: Vec.new(),
     }
 }
 
@@ -4401,6 +4427,21 @@ fn xa_libc_write_raw(fd: i32, bytes: [u8]) -> i64 needs { std.os.Libc } {
         done = true
     }
     out
+}
+
+fn xa_write_all_fd(fd: i32, bytes: [u8]) -> i64 needs { std.os.Libc } {
+    let code: i64 = 0i64
+    let ok: bool = try {
+        std.os.write_raw_all(fd, bytes)?
+        true
+    } catch {
+        std.os.Errno { code: c } => {
+            code = c.to_i64()
+            false
+        },
+    }
+    if ok { return 0i64 }
+    code
 }
 
 fn xa_libc_poll_raw(mut batch: std.os.PollBatch, timeout: i32) -> i64 needs { std.os.Libc } {
@@ -12288,37 +12329,25 @@ fn Machine.call_module_host(mut m: Machine, p: Program, modname: view str, membe
         if member == "kill" {
             let ph = xa_arg(p, names, vals, 0u64, "pid")
             let pid = xa_int_of(m, ph)
-            if pid <= 0i64 {
-                return m.store.x12a_make_err_kind(HOST_ERR_FAMILY, "process.kill: pid is out of range", "pid-range")
-            }
             let sh = xa_arg(p, names, vals, 1u64, "signal")
-            let mut_sig = if sh == 0u32 { "TERM".clone() } else { xa_text_of(m, sh) }
-            let sigtext = std.text.trim(mut_sig)
-            let sig: i64 = -1i64
-            if sigtext.len() > 0u64 {
-                let pr = xa_parse_i64(sigtext)
-                if pr.ok {
-                    if pr.value >= 0i64 && pr.value <= 128i64 { sig = pr.value }
-                } else {
-                    let upper = m.store.x12a_upper(sigtext)
-                    let uname = m.store.text(upper).to_owned()
-                    let _ = m.store.destroy(upper)
-                    if uname == "EXIT" { sig = 0i64 } else {
-                        let base = if uname.len() > 3u64 && std.text.starts_with(uname, "SIG") { let v: view str = uname[3u64..uname.len()]; v.to_owned() } else { uname }
-                        let num = x12a_signal_number(base)
-                        if num > 0i64 { sig = num } else if base == "0" { sig = 0i64 }
-                    }
-                }
-            }
-            if sig < 0i64 {
-                return m.store.x12a_make_err_kind(HOST_ERR_FAMILY, "unknown signal", "invalid-signal")
-            }
-            let okk: bool = try {
-                std.sys.Process.kill(pid.to_u64(), sig.to_i32())?
-                true
-            } catch { std.os.Errno { .. } => false }
-            if okk { return xa_ok_unit(mut m) }
-            return m.store.x12a_make_err_kind(HOST_ERR_FAMILY, "process.kill failed", "process-kill")
+            let sig_raw = if sh == 0u32 { "TERM".clone() } else { xa_text_of(m, sh) }
+            return xa_process_kill_result(mut m, pid, sig_raw)
+        }
+        if member == "signals" {
+            return xa_signal_list_value(mut m)
+        }
+        if member == "signal" {
+            let sh = xa_arg(p, names, vals, 0u64, "signal")
+            return xa_process_signal_result(mut m, xa_text_of(m, sh))
+        }
+        if member == "signal_action" {
+            let sh = xa_arg(p, names, vals, 0u64, "signal")
+            return xa_signal_action_result(mut m, xa_text_of(m, sh))
+        }
+        if member == "set_signal_action" {
+            let sh = xa_arg(p, names, vals, 0u64, "signal")
+            let ah = xa_arg(p, names, vals, 1u64, "action")
+            return xa_set_signal_action_result(mut m, xa_text_of(m, sh), xa_text_of(m, ah))
         }
         if member == "command_argv" {
             let th = xa_arg(p, names, vals, 0u64, "target")
@@ -12447,44 +12476,6 @@ fn Machine.call_module_host(mut m: Machine, p: Program, modname: view str, membe
             let cmd_h = xa_arg(p, names, vals, 0u64, "command")
             return m.xa_proc_run_value(cmd_h)
         }
-        if member == "kill" {
-            let ph = xa_arg(p, names, vals, 0u64, "pid")
-            let pid = xa_int_of(m, ph)
-            let sh = xa_arg(p, names, vals, 1u64, "signal")
-            let sig_name = "TERM"
-            if sh != 0u32 { sig_name = xa_text_of(m, sh) }
-            let snum = x12a_signal_lookup(sig_name)
-            if snum < 0i64 {
-                return m.xa_proc_error(x12a_signal_lookup_message(snum), "invalid-signal")
-            }
-            if pid < 1i64 || pid > 2147483647i64 {
-                return m.xa_proc_error("pid must be a positive process id", "pid-range")
-            }
-            let killed = false
-            let err_code: i64 = 0i64
-            let tried: bool = try {
-                std.sys.Process.kill(pid.to_u64(), snum.to_i32())?
-                killed = true
-                true
-            } catch {
-                std.os.Errno { code } => {
-                    err_code = code.to_i64()
-                    true
-                },
-            }
-            let _ = tried
-            if killed { return xa_ok_unit(mut m) }
-            if err_code == std.os.ESRCH.to_i64() {
-                return m.xa_proc_error("process does not exist", "process-missing")
-            }
-            if err_code == std.os.EPERM.to_i64() {
-                return m.xa_proc_error("permission denied", "permission-denied")
-            }
-            if err_code == std.os.EINVAL.to_i64() {
-                return m.xa_proc_error("invalid signal", "invalid-signal")
-            }
-            return m.xa_proc_error("process kill failed", "process-kill")
-        }
         if member == "which" {
             let ph = xa_arg(p, names, vals, 0u64, "prog")
             let prog = xa_text_of(m, ph)
@@ -12572,9 +12563,16 @@ fn Machine.call_module_host(mut m: Machine, p: Program, modname: view str, membe
         plan.stdin_kind = 0i64
         plan.stdout_path = ""
         plan.stderr_path = ""
+        let chld_q = x12a_sigaction_query(20i64)
+        let chld_ignored = chld_q.ok && chld_q.handler == std.os.SIG_IGN
+        if chld_ignored { let _ = x12a_sigaction_install(20i64, std.os.SIG_DFL) }
         let c = m.xa_spawn_child(plan)
-        if !c.ok { return m.host_result_err(c.msg, "unix-exec-env", -1i64) }
+        if !c.ok {
+            if chld_ignored { let _ = x12a_sigaction_install(20i64, std.os.SIG_IGN) }
+            return m.host_result_err(c.msg, "unix-exec-env", -1i64)
+        }
         let w = xa_proc_wait_pid(c.pid.to_i32(), 0i64, true)
+        if chld_ignored { let _ = x12a_sigaction_install(20i64, std.os.SIG_IGN) }
         if !w.ok { return m.host_result_err("unix.exec_env wait failed", "unix-exec-env", -1i64) }
         if w.code >= 0i64 && w.code <= 255i64 { m.exit_code = w.code.to_u8() }
         else if w.signal >= 0i64 && w.signal <= 127i64 { m.exit_code = (128i64 + w.signal).to_u8() }
@@ -14672,7 +14670,7 @@ fn Machine.run_capture_cfg(mut m: Machine, argv: Vec<str>, cfg: XaRunCfg) -> Cap
     let out_stream: std.sys.Stream = std.sys.Stream.File { path: out_path.clone(), append: out_app }
     let err_stream: std.sys.Stream = std.sys.Stream.File { path: err_path.clone(), append: err_app }
     let smode: std.sys.StdinMode = if cfg.stdin_kind != 0i64 { std.sys.StdinMode.Pipe } else { std.sys.StdinMode.Inherit }
-    let options: std.sys.SpawnOptions = std.sys.SpawnOptions { stdin: smode, stdout: out_stream, stderr: err_stream, own_group: true, reset_sigpipe: true, detached: false }
+    let options: std.sys.SpawnOptions = std.sys.SpawnOptions { stdin: smode, stdout: out_stream, stderr: err_stream, own_group: true, reset_sigpipe: !x12a_sigpipe_disposition_ignored(), detached: false }
     let child_opt: std.Option<std.sys.IoChild> = try {
         std.Option.Some { value: std.sys.spawn_io(cmd, options)? }
     } catch {
@@ -14868,7 +14866,7 @@ fn Machine.run_inherit_cfg(mut m: Machine, argv: Vec<str>, cfg: XaRunCfg) -> Cap
     let out_stream: std.sys.Stream = if cfg.stdout_path.len() > 0u64 { std.sys.Stream.File { path: cfg.stdout_path.clone(), append: cfg.stdout_append } } else { std.sys.Stream.Inherit }
     let err_stream: std.sys.Stream = if cfg.stderr_path.len() > 0u64 { std.sys.Stream.File { path: cfg.stderr_path.clone(), append: cfg.stderr_append } } else { std.sys.Stream.Inherit }
     let smode: std.sys.StdinMode = if cfg.stdin_kind != 0i64 { std.sys.StdinMode.Pipe } else { std.sys.StdinMode.Inherit }
-    let options: std.sys.SpawnOptions = std.sys.SpawnOptions { stdin: smode, stdout: out_stream, stderr: err_stream, own_group: true, reset_sigpipe: true, detached: false }
+    let options: std.sys.SpawnOptions = std.sys.SpawnOptions { stdin: smode, stdout: out_stream, stderr: err_stream, own_group: true, reset_sigpipe: !x12a_sigpipe_disposition_ignored(), detached: false }
     let child_opt: std.Option<std.sys.IoChild> = try {
         std.Option.Some { value: std.sys.spawn_io(cmd, options)? }
     } catch {
@@ -15444,6 +15442,375 @@ fn Machine.xa_proc_error(mut m: Machine, msg: str, kind: str) -> u32 {
     m.host_result_err(msg, kind, -1i64)
 }
 
+fn xa_signal_list_value(mut m: Machine) -> u32 {
+    let hs: Vec<u32> = Vec.new()
+    let n = x12a_signal_table_count()
+    let i: i64 = 0i64
+    while i < n {
+        let num = x12a_signal_table_number(i)
+        let nm = x12a_signal_canonical_name(num)
+        let rec = m.store.x12a_signal_record(num, nm)
+        hs.push(rec)
+        i = i + 1i64
+    }
+    let lh = m.store.new_list(hs)
+    let j: u64 = 0u64
+    while j < hs.len() {
+        let _ = m.store.destroy(hs[j])
+        j = j + 1u64
+    }
+    lh
+}
+
+fn xa_process_signal_result(mut m: Machine, name: str) -> u32 {
+    let info = x12a_signal_info(name)
+    if !info.ok {
+        return m.store.x12a_make_err_kind(HOST_ERR_FAMILY, info.message, "invalid-signal")
+    }
+    let rec = m.store.x12a_signal_record(info.number, info.name)
+    let h = m.store.new_result_ok(rec)
+    let _ = m.store.destroy(rec)
+    h
+}
+
+fn xa_process_kill_result(mut m: Machine, pid: i64, sig_raw: str) -> u32 needs { std.sys.Process, std.os.Libc } {
+    if pid < 1i64 || pid > 2147483647i64 {
+        return m.xa_proc_error("pid must be a positive process id", "pid-range")
+    }
+    let info = x12a_signal_info(sig_raw)
+    if !info.ok {
+        return m.xa_proc_error(info.message, "invalid-signal")
+    }
+    let num = info.number
+    if num > 31i64 {
+        return m.xa_proc_error("invalid signal", "invalid-signal")
+    }
+    let bit = xa_hook_number_bit(num)
+    if bit != 0u8 && (m.hook_armed_mask & bit) != 0u8 && pid == std.sys.Process.pid().to_i64() {
+        m.hook_pending = num
+        return xa_ok_unit(mut m)
+    }
+    let killed = false
+    let err_code: i64 = 0i64
+    let tried: bool = try {
+        std.sys.Process.kill(pid.to_u64(), num.to_i32())?
+        killed = true
+        true
+    } catch {
+        std.os.Errno { code } => {
+            err_code = code.to_i64()
+            true
+        },
+    }
+    let _ = tried
+    if killed { return xa_ok_unit(mut m) }
+    if err_code == std.os.ESRCH.to_i64() {
+        return m.host_result_err("process does not exist", "process-missing", err_code)
+    }
+    if err_code == std.os.EPERM.to_i64() {
+        return m.host_result_err("permission denied", "permission-denied", err_code)
+    }
+    if err_code == std.os.EINVAL.to_i64() {
+        return m.host_result_err(xa_oserr_text(err_code), "invalid-signal", err_code)
+    }
+    return m.host_result_err(xa_oserr_text(err_code), "process-kill", err_code)
+}
+
+fn xa_signal_action_result(mut m: Machine, sig_raw: str) -> u32 needs { std.os.Libc } {
+    let info = x12a_signal_info(sig_raw)
+    if !info.ok {
+        return m.xa_proc_error(info.message, "invalid-signal")
+    }
+    if info.number == 0i64 {
+        return m.xa_proc_error("signal 0 has no disposition", "invalid-signal")
+    }
+    let bit = xa_hook_number_bit(info.number)
+    if bit != 0u8 && (m.hook_override_mask & bit) == 0u8 && ((m.hook_armed_mask & bit) != 0u8 || ((m.hook_watch_mask & bit) != 0u8 && (info.number == 2i64 || info.number == 15i64))) {
+        return xa_ok_str(mut m, "handler")
+    }
+    let q = x12a_sigaction_query(info.number)
+    if !q.ok {
+        return m.host_result_err(xa_oserr_text(q.code), "process-signal-action", q.code)
+    }
+    let act = "default"
+    if q.handler != std.os.SIG_IGN && q.handler != std.os.SIG_DFL {
+        act = "handler"
+    } else if q.handler == std.os.SIG_IGN {
+        act = "ignore"
+    }
+    xa_ok_str(mut m, act)
+}
+
+fn xa_set_signal_action_result(mut m: Machine, sig_raw: str, action: str) -> u32 needs { std.os.Libc } {
+    let info = x12a_signal_info(sig_raw)
+    if !info.ok {
+        return m.xa_proc_error(info.message, "invalid-signal")
+    }
+    if info.number == 0i64 {
+        return m.xa_proc_error("signal 0 has no disposition", "invalid-signal")
+    }
+    let handler: u64 = if action == "ignore" {
+        std.os.SIG_IGN
+    } else if action == "default" {
+        std.os.SIG_DFL
+    } else {
+        let msg = "action must be `ignore` or `default`, found `"
+        msg.push(action)
+        msg.push("`")
+        return m.xa_proc_error(msg, "invalid-argument")
+    }
+    let st = x12a_sigaction_install(info.number, handler)
+    if !st.ok {
+        return m.host_result_err(xa_oserr_text(st.code), "process-set-signal-action", st.code)
+    }
+    let bit = xa_hook_number_bit(info.number)
+    if bit != 0u8 {
+        m.hook_override_mask = m.hook_override_mask | bit
+        if (m.hook_armed_mask & bit) != 0u8 { m.hook_armed_mask = m.hook_armed_mask - bit }
+    }
+    xa_ok_unit(mut m)
+}
+
+fn xa_hook_open_failure() -> Outcome {
+    Outcome {
+        status: EVAL_UNSUPPORTED,
+        exit_code: 4u8,
+        message: "signal watcher setup failed",
+        steps: 0u64,
+        created: 0u64,
+        destroyed: 0u64,
+        peak_live: 0u64,
+        clean: true,
+        double_frees: 0u64,
+        host_calls: 0u64,
+        cap_out: "",
+        cap_err: "",
+        temp_root: "",
+    }
+}
+
+fn xa_hook_canonical(raw: str) -> str {
+    let up = ""
+    let i: u64 = 0u64
+    while i < raw.len() {
+        let b = std.text.byte(raw, i)
+        if b >= 97u8 && b <= 122u8 { std.text.push_byte(mut up, b - 32u8) } else { std.text.push_byte(mut up, b) }
+        i = i + 1u64
+    }
+    if std.text.starts_with(up, "SIG") {
+        let rest: view str = up[3u64..up.len()]
+        return rest.to_owned()
+    }
+    up
+}
+
+fn xa_hook_bit_of(canon: view str) -> u8 {
+    if canon == "HUP" { return 1u8 }
+    if canon == "INT" { return 2u8 }
+    if canon == "QUIT" { return 4u8 }
+    if canon == "TERM" { return 8u8 }
+    if canon == "USR1" { return 16u8 }
+    if canon == "USR2" { return 32u8 }
+    0u8
+}
+
+fn xa_hook_enum(canon: view str) -> std.sys.Signal {
+    if canon == "INT" { return std.sys.Signal.Int }
+    if canon == "TERM" { return std.sys.Signal.Term }
+    if canon == "HUP" { return std.sys.Signal.Hup }
+    if canon == "QUIT" { return std.sys.Signal.Quit }
+    if canon == "USR1" { return std.sys.Signal.Usr1 }
+    std.sys.Signal.Usr2
+}
+
+fn xa_hook_number(canon: view str) -> i64 {
+    let info = x12a_signal_info(canon)
+    if info.ok { return info.number }
+    0i64
+}
+
+fn xa_hook_number_bit(num: i64) -> u8 {
+    if num == 1i64 { return 1u8 }
+    if num == 2i64 { return 2u8 }
+    if num == 3i64 { return 4u8 }
+    if num == 15i64 { return 8u8 }
+    if num == 30i64 { return 16u8 }
+    if num == 31i64 { return 32u8 }
+    0u8
+}
+
+fn Machine.xa_hook_setup(mut m: Machine, p: Program) -> bool needs { std.os.Libc } {
+    let watch_mask: u8 = 0u8
+    let ignored_mask: u8 = 0u8
+    let nums: Vec<i64> = Vec.new()
+    let i: u64 = 0u64
+    while i < p.ir_op.len() {
+        if p.ir_op[i] == OP_SIGNAL_HOOK {
+            let canon = xa_hook_canonical(p.text(p.ir_a[i]))
+            let bit = xa_hook_bit_of(canon)
+            if bit != 0u8 && (watch_mask & bit) == 0u8 && (ignored_mask & bit) == 0u8 {
+                let num = xa_hook_number(canon)
+                let q = x12a_sigaction_get(num)
+                if q.ok && q.act.handler == std.os.SIG_IGN {
+                    ignored_mask = ignored_mask | bit
+                } else {
+                    watch_mask = watch_mask | bit
+                    nums.push(num)
+                }
+            }
+        }
+        i = i + 1u64
+    }
+    m.hook_watch_mask = watch_mask
+    m.hook_ignored_mask = ignored_mask
+    if nums.len() == 0u64 { return true }
+    let kq = x12a_kqueue_create()
+    if !kq.ok { return false }
+    m.hook_fd = kq.fd
+    let ni: u64 = 0u64
+    while ni < nums.len() {
+        let num = nums[ni]
+        let q = x12a_sigaction_get(num)
+        if !q.ok {
+            m.xa_hook_teardown()
+            return false
+        }
+        let reg = x12a_kqueue_register_signal(m.hook_fd, num)
+        if reg != 0i64 {
+            m.xa_hook_teardown()
+            return false
+        }
+        let st = x12a_sigaction_install_action(num, std.os.DarwinSigaction { handler: std.os.SIG_IGN, mask: 0u32, flags: 0i32 })
+        if !st.ok {
+            m.xa_hook_teardown()
+            return false
+        }
+        m.hook_saved_nums.push(num)
+        m.hook_saved_acts.push(q.act)
+        ni = ni + 1u64
+    }
+    true
+}
+
+fn Machine.xa_hook_teardown(mut m: Machine) needs { std.os.Libc } {
+    let i: u64 = 0u64
+    while i < m.hook_saved_nums.len() {
+        let num = m.hook_saved_nums[i]
+        let saved = m.hook_saved_acts[i]
+        let q = x12a_sigaction_get(num)
+        if q.ok && q.act.handler == std.os.SIG_IGN && q.act.mask == 0u32 && q.act.flags == 0i32 {
+            let _ = x12a_sigaction_install_action(num, saved)
+        }
+        i = i + 1u64
+    }
+    if m.hook_fd >= 0i32 {
+        x12a_kqueue_close(m.hook_fd)
+        m.hook_fd = -1i32
+    }
+    m.hook_saved_nums.clear()
+    m.hook_saved_acts.clear()
+    m.hook_watch_mask = 0u8
+    m.hook_ignored_mask = 0u8
+    m.hook_armed_mask = 0u8
+    m.hook_override_mask = 0u8
+    m.hook_pending = 0i64
+    let hi: u64 = 0u64
+    while hi < m.hooks.len() {
+        let roots = m.hooks[hi].roots
+        let ri: u64 = 0u64
+        while ri < roots.len() {
+            let h = roots[ri]
+            if h != 0u32 { let _ = m.store.destroy(h) }
+            ri = ri + 1u64
+        }
+        hi = hi + 1u64
+    }
+    m.hooks.clear()
+}
+
+fn Machine.xa_hook_poll(mut m: Machine, p: Program) -> i64 needs { std.os.Libc } {
+    let _ = p
+    if m.hook_fd < 0i32 { return 0i64 }
+    x12a_kqueue_poll_signal(m.hook_fd)
+}
+
+fn Machine.xa_hook_snapshot(mut m: Machine) -> Vec<u32> {
+    let out: Vec<u32> = Vec.new()
+    let i: u64 = 0u64
+    while i < m.root_lets.len() {
+        let h = m.root_lets[i]
+        if h != 0u32 { out.push(m.store.alias(h)) } else { out.push(0u32) }
+        i = i + 1u64
+    }
+    out
+}
+
+fn Machine.xa_forward_signal_to_children(mut m: Machine, num: i64) needs { std.os.Libc } {
+    let i: u64 = 0u64
+    while i < m.proc_pids.len() {
+        if i < m.proc_live.len() && m.proc_live[i] != 0u8 {
+            let pid = m.proc_pids[i]
+            if pid > 0i64 {
+                let group = i < m.proc_group.len() && m.proc_group[i] != 0u8
+                xa_proc_kill(pid.to_i32(), group, num.to_i32())
+            }
+        }
+        i = i + 1u64
+    }
+}
+
+fn Machine.xa_service_signals(mut m: Machine, p: Program) -> bool needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, std.os.Libc } {
+    if m.hook_running || m.hook_armed_mask == 0u8 { return false }
+    let num: i64 = 0i64
+    if m.hook_pending != 0i64 {
+        num = m.hook_pending
+        m.hook_pending = 0i64
+    } else {
+        let polled = m.xa_hook_poll(p)
+        if polled > 0i64 { num = polled }
+    }
+    if num == 0i64 { return false }
+    let bit = xa_hook_number_bit(num)
+    if bit == 0u8 || (m.hook_armed_mask & bit) == 0u8 { return false }
+    let idx: i64 = -1i64
+    let i: u64 = 0u64
+    while i < m.hooks.len() {
+        if m.hooks[i].sig == num { idx = i.to_i64() }
+        i = i + 1u64
+    }
+    if idx < 0i64 { return false }
+    let hi = idx.to_u64()
+    let fid = m.hooks[hi].fn_id
+    let temp: Vec<u32> = Vec.new()
+    let rn = m.hooks[hi].roots.len()
+    let ri: u64 = 0u64
+    while ri < rn {
+        let h = m.hooks[hi].roots[ri]
+        if h != 0u32 { temp.push(m.store.alias(h)) } else { temp.push(0u32) }
+        ri = ri + 1u64
+    }
+    let saved: Vec<u32> = std.mem.take(mut m.root_lets)
+    m.root_lets = temp
+    m.hook_running = true
+    let argv: Vec<u32> = Vec.new()
+    let ret = m.eval_fn_host(p, fid, argv)
+    if ret != 0u32 { let _ = m.store.destroy(ret) }
+    m.hook_running = false
+    let used: Vec<u32> = std.mem.take(mut m.root_lets)
+    m.root_lets = saved
+    let di: u64 = 0u64
+    while di < used.len() {
+        if used[di] != 0u32 { let _ = m.store.destroy(used[di]) }
+        di = di + 1u64
+    }
+    m.xa_forward_signal_to_children(num)
+    if m.exited || m.code != 0u8 || m.test_failed { return true }
+    let status: i64 = if num == 2i64 || num == 15i64 { 3i64 } else { 128i64 + num }
+    m.exit_code = if status > 255i64 { 255u8 } else { status.to_u8() }
+    m.exited = true
+    true
+}
+
 fn xa_child_feed_stdin(mut child: std.sys.IoChild, data: [u8]) needs { std.sys.Process, std.os.Libc } {
     let _ok: bool = try {
         std.sys.IoChild.write_all(mut child, data)?;
@@ -15527,7 +15894,7 @@ fn Machine.xa_spawn_child(mut m: Machine, plan: XaProcPlan) -> XaSpawnChild need
         stdout: out_stream,
         stderr: err_stream,
         own_group: !same_group,
-        reset_sigpipe: true,
+        reset_sigpipe: !x12a_sigpipe_disposition_ignored(),
         detached: detach_flag || new_session,
     }
     let spawn_kind = ""
@@ -16128,7 +16495,7 @@ fn Machine.xa_proc_run_raw(mut m: Machine, plan: XaProcPlan) -> u32 needs { std.
         stdout: out_stream,
         stderr: err_stream,
         own_group: !plan.same_group,
-        reset_sigpipe: true,
+        reset_sigpipe: !x12a_sigpipe_disposition_ignored(),
         detached: false,
     }
     let exit_code: i64 = -1i64
@@ -19431,20 +19798,10 @@ fn Machine.eval_fn(mut m: Machine, p: Program, fn_id: u32, argv: Vec<u32>) -> u3
                 break
             }
             let sname = m.store.text(nh).to_owned()
-            let snum = x12a_signal_lookup(sname)
-            if snum >= 0i64 {
-                let rec = m.store.x12a_signal_record(snum, sname)
-                let h = m.store.new_result_ok(rec)
-                let _ = m.store.destroy(rec)
-                vals[ri] = h
-                seq[ri] = m.steps
-                inst = inst + 1u32
-            } else {
-                let h = m.store.x12a_int_result_err(HOST_ERR_FAMILY, "unknown signal name")
-                vals[ri] = h
-                seq[ri] = m.steps
-                inst = inst + 1u32
-            }
+            let h = xa_process_signal_result(mut m, sname)
+            vals[ri] = h
+            seq[ri] = m.steps
+            inst = inst + 1u32
         } else if op == OP_RANGE {
             let argc = p.ir_arg_count(inst)
             let a0 = vals[(p.ir_arg_at(inst, 0u32) - start).to_u64()]
@@ -19903,6 +20260,9 @@ fn Machine.eval_fn_host(mut m: Machine, p: Program, fn_id: u32, argv: Vec<u32>) 
         if m.steps >= m.max_steps {
             m.set_status(EVAL_CANCELLED, "step budget exceeded")
             break
+        }
+        if m.hook_armed_mask != 0u8 && !m.hook_running && (m.steps & 31u64) == 0u64 {
+            if m.xa_service_signals(p) { break }
         }
         if m.store.live_count() > m.max_live {
             m.set_status(EVAL_CANCELLED, "value budget exceeded")
@@ -21981,8 +22341,17 @@ fn Machine.eval_fn_host(mut m: Machine, p: Program, fn_id: u32, argv: Vec<u32>) 
                 margs.push(vals[(vr - start).to_u64()])
                 k = k + 2u64
             }
+            if m.hook_armed_mask != 0u8 && !m.hook_running {
+                if m.xa_service_signals(p) { break }
+            }
             let ch = m.call_module_host(p, modname, member, mnames, margs)
             if m.code != 0u8 { break }
+            if m.hook_armed_mask != 0u8 && !m.hook_running {
+                if m.xa_service_signals(p) {
+                    if ch != 0u32 { let _ = m.store.destroy(ch) }
+                    break
+                }
+            }
             vals[ri] = ch
             seq[ri] = m.steps
             inst = inst + 1u32
@@ -22439,6 +22808,30 @@ fn Machine.eval_fn_host(mut m: Machine, p: Program, fn_id: u32, argv: Vec<u32>) 
             vals[ri] = cur
             seq[ri] = m.steps
             inst = inst + 1u32
+        } else if op == OP_SIGNAL_HOOK {
+            let raw = p.text(ia).to_owned()
+            let canon = xa_hook_canonical(raw)
+            let bit = xa_hook_bit_of(canon)
+            if bit == 0u8 {
+                let msg = "signal hook is not supported: "
+                msg.push(raw)
+                m.set_status(EVAL_UNSUPPORTED, msg)
+                break
+            }
+            if (m.hook_ignored_mask & bit) != 0u8 {
+                inst = inst + 1u32
+            } else if (m.hook_watch_mask & bit) == 0u8 {
+                let msg = "signal hook is not supported: "
+                msg.push(raw)
+                m.set_status(EVAL_UNSUPPORTED, msg)
+                break
+            } else {
+                let num = xa_hook_number(canon)
+                let roots = m.xa_hook_snapshot()
+                m.hooks.push(XaSignalHook { sig: num, fn_id: ib, roots: roots })
+                m.hook_armed_mask = m.hook_armed_mask | bit
+                inst = inst + 1u32
+            }
         } else if op == OP_PROCESS_SIGNAL {
             let a0 = p.ir_arg_at(inst, 0u32)
             let nh = vals[(a0 - start).to_u64()]
@@ -22447,20 +22840,10 @@ fn Machine.eval_fn_host(mut m: Machine, p: Program, fn_id: u32, argv: Vec<u32>) 
                 break
             }
             let sname = m.store.text(nh).to_owned()
-            let snum = x12a_signal_lookup(sname)
-            if snum >= 0i64 {
-                let rec = m.store.x12a_signal_record(snum, sname)
-                let h = m.store.new_result_ok(rec)
-                let _ = m.store.destroy(rec)
-                vals[ri] = h
-                seq[ri] = m.steps
-                inst = inst + 1u32
-            } else {
-                let h = m.store.x12a_int_result_err(HOST_ERR_FAMILY, "unknown signal name")
-                vals[ri] = h
-                seq[ri] = m.steps
-                inst = inst + 1u32
-            }
+            let h = xa_process_signal_result(mut m, sname)
+            vals[ri] = h
+            seq[ri] = m.steps
+            inst = inst + 1u32
         } else if op == OP_RANGE {
             let argc = p.ir_arg_count(inst)
             let a0 = vals[(p.ir_arg_at(inst, 0u32) - start).to_u64()]
@@ -22852,6 +23235,7 @@ fn Machine.release_root_lets(mut m: Machine) {
 }
 
 fn outcome_from(mut m: Machine, status_in: u8, exit_in: u8, msg_in: str) -> Outcome needs { std.os.Libc } {
+    m.xa_hook_teardown()
     m.release_root_lets()
     let mi: u64 = 0u64
     while mi < m.mock_matchers.len() {
@@ -23118,6 +23502,8 @@ fn eval_program_run_host_bytes(mut p: Program, limits: Limits, args: Vec<Vec<u8>
         return invalid_ir_outcome()
     }
     let m = machine_new(limits)
+    if !m.xa_hook_setup(p) { return xa_hook_open_failure() }
+    defer m.xa_hook_teardown()
     m.xacli_set_command_name(p)
     m.script_operand = p.entry_operand.clone()
     if wall_set {
@@ -23194,6 +23580,8 @@ fn eval_program_run_host(mut p: Program, limits: Limits, args: Vec<str>, wall_of
         return invalid_ir_outcome()
     }
     let m = machine_new(limits)
+    if !m.xa_hook_setup(p) { return xa_hook_open_failure() }
+    defer m.xa_hook_teardown()
     m.xacli_set_command_name(p)
     m.script_operand = p.entry_operand.clone()
     if wall_set {
