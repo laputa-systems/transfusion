@@ -20,8 +20,8 @@ Final binaries (`.work/chain/out`):
 
 | Binary | Bytes | sha256 |
 | --- | --- | --- |
-| `xsh` | 3551760 | `178cdb872a1fcf87272345fc6dbd3dcbd9c8c5d237d2e377a5d7179ded809103` |
-| `xsht` | 4147473 | `954c6669ab39c81960e5640a995b4bca2232fb5e92c4f94dec40ceacce37a1a9` |
+| `xsh` | 3551760 | `8b8bb3db770fdf95eeff49f3e2f1cea22221e87fedc1555a6d677010c58d7180` |
+| `xsht` | 4147473 | `6250dff7ab94ba258ebaad0d4ff0898f2d414976d42eabd1744a95135f98964d` |
 
 Commands ran from `<WT>` with:
 
@@ -58,7 +58,12 @@ export HOME="$PWD/.work/home" TMPDIR="$PWD/.work/tmp" BLOOD_COLOR=never
     `check.fold-seed` for untyped empty list fold seeds (including `init:`),
     `check.listcomp-iterator`, `check.listcomp-condition`, `check.mapcomp-iterator`;
   - `check.defer-control-flow` for `yield`/`return`/`break`/`continue` escaping a
-    defer cleanup block.
+    defer cleanup block;
+  - restored protected rules broken by merged main: `process.signals` is allowed in
+    pure functions, pure `time` reads (`millis`/`seconds`/`duration_compact`) do not
+    require the `time` effect bound while `time.now` does, and `process.threads`
+    returns `ProcessThread` (processed fields `owner_pid`/`thread_id`/`thread_name`)
+    instead of `ProcessEntry`.
 - `apps/bxsh/tests/checker_strict_tests.blood` (new, 4 tests) — positive accepts and
   negative controls for reserved words/keyword labels, parser operator/scope/run
   diagnostics, stream/fold/defer checker diagnostics, and reference probe rewrites.
@@ -99,10 +104,10 @@ and candidate `.work/chain/out/xsht check`:
 - Build (`sh bootstrap/buildlib-tasks build.xsh run apps/build`): `dev-store HIT`
   identity `5e9418e7…`, `bxsh.main` ok, `bxsht.main` ok, `bootstrap-macho` ok,
   total 166 s, rc 0; final binaries above.
-- Stage4 check (fresh DB `.work/tmp/db-check-final`,
+- Stage4 check (fresh DB `.work/tmp/db-check-final2`,
   `BLOOD_NO_VERDICT_CACHE=1 BLOOD_OBJ_CACHE=0 BLOOD_STD_STORE=.work/chain/dev-std-store`):
   `ok: true`, **0 diagnostics**, packages `bxsh,bxsht,bytes,collections,formats,fsroot,hash,numeric,proc,time,unicode`.
-- Stage4 test `bxsh` uncached fresh DB (`.work/tmp/db-test-final`):
+- Stage4 test `bxsh` uncached fresh DB (`.work/tmp/db-test-final2`):
   picked **305**, executed **305**, cached 0, passed **305**, failed **0**, skipped
   **0**, refused **0** (base 301 + 4 new lane tests).
 - S1 oracle (`scripts/oracle.py verify --sanitize-receipts`, `apps/bxsh/parity/selection.tsv`,
@@ -116,11 +121,11 @@ and candidate `.work/chain/out/xsht check`:
   script):
 
 ```sh
-python3 /Users/josh/repos/laputa-systems/transfusion/scripts/frontier.py run \
+python3 <MAIN>/scripts/frontier.py run \
   --candidate "$PWD/.work/chain/out/xsht" --candidate-xsh "$PWD/.work/chain/out/xsh" \
-  --source /Users/josh/repos/laputa-systems/transfusion/.work/xsh-ref \
+  --source <MAIN>/.work/xsh-ref \
   --reference-dir "$PWD/apps/bxsh/compat/reference/native" \
-  --protected-baseline /Users/josh/repos/laputa-systems/transfusion/apps/bxsh/compat/frontier/baseline.json \
+  --protected-baseline <MAIN>/apps/bxsh/compat/frontier/baseline.json \
   --timeout 30 --jobs 8 --memory-mb 1024 --out-dir "$PWD/.work/frontier/protected-gate"
 ```
 
