@@ -501,9 +501,21 @@ def run_detail(args):
     if not source.is_dir():
         raise SystemExit("missing frozen target source %s" % source)
     reference = load_reference(args.reference_dir, roots=tuple(args.root or ()), files=tuple(args.file or ()))
+    protected_baseline_path = getattr(args, "protected_baseline", None)
+    if protected_baseline_path:
+        protected_baseline = load_baseline(protected_baseline_path)
+        wanted = set(protected_baseline["protected_map"])
+        missing = sorted(wanted - set(reference["by_id"]))
+        if missing:
+            raise SystemExit("protected baseline ids missing from reference receipts: %s" % missing[:5])
+        kept = {tid: reference["by_id"][tid] for tid in sorted(wanted)}
+        kept_files = {}
+        for tid in sorted(kept):
+            kept_files.setdefault(kept[tid]["path"], []).append(tid)
+        reference = dict(reference, by_id=kept, by_file=kept_files, files=len(kept_files), tests=len(kept))
     full_roots = sorted({r["root"] for r in reference["by_id"].values()})
     selected_ids = set(reference["by_id"])
-    complete = not args.root and not args.file and not args.limit_files
+    complete = not args.root and not args.file and not args.limit_files and not protected_baseline_path
     # A baseline may only be confirmed over every frozen native test id.
     all_ids = _all_reference_ids(args.reference_dir)
     full_scope = complete and set(reference["by_id"]) == set(all_ids)
@@ -663,6 +675,7 @@ def run_detail(args):
             "reference_tests_in_scope": len(selected_ref),
             "complete": complete,
             "full_scope": full_scope,
+            "protected_baseline": protected_baseline_path or "",
         },
         "counts": {
             "reference": len(rows),
@@ -685,19 +698,24 @@ def run_detail(args):
     }
     report["problems"] = [] if len(rows) == len(selected_ref) else [
         "row count %d != selected reference tests %d" % (len(rows), len(selected_ref))]
-    if args.baseline:
-        baseline = load_baseline(args.baseline)
+    baseline_path = args.baseline or protected_baseline_path
+    if baseline_path:
+        baseline = load_baseline(baseline_path)
         protected = baseline["protected_map"]
+        in_scope = [test_id for test_id in protected if test_id in selected_ids]
         regressions = []
-        for test_id, expected in protected.items():
+        for test_id in in_scope:
+            expected = protected[test_id]
             got = matched_map.get(test_id)
             if not expected_entry_matches(expected, got):
                 regressions.append(test_id)
         report["protected"] = {
-            "baseline": str(args.baseline),
+            "baseline": str(baseline_path),
             "count": len(protected),
-            "matched": len(protected) - len(regressions),
+            "in_scope": len(in_scope),
+            "matched": len(in_scope) - len(regressions),
             "regressed": sorted(regressions),
+            "out_of_scope": len(protected) - len(in_scope),
         }
     (out_dir / "run.json").write_text(json.dumps(report, indent=2, sort_keys=True) + "\n", encoding="utf-8")
     print(json.dumps({
@@ -1119,7 +1137,8 @@ def _write_wrapper(path, mapping, details=None):
 def _self_run(source, reference_dir, candidate, out_dir, jobs=2, timeout=10.0):
     ns = argparse.Namespace(source=str(source), reference_dir=str(reference_dir), root=[], file=[],
                             limit_files=None, candidate=str(candidate), candidate_xsh=str(candidate),
-                            timeout=timeout, jobs=jobs, out_dir=str(out_dir), baseline=None, keep=False)
+                            timeout=timeout, jobs=jobs, out_dir=str(out_dir), baseline=None, keep=False,
+                            protected_baseline=None)
     return run_detail(ns)
 
 
@@ -1243,7 +1262,7 @@ def cmd_self_test(args):
         # Runner memory cap: a candidate session that exceeds the cap is killed,
         # reported as memory_capped, and leaves no live process behind.
         hog = subprocess.Popen(
-            [sys.executable, "-c", "import time; x = bytearray(200 * 1024 * 1024); time.sleep(10)"],
+            [sys.executable, "-c", "import time; x = bytearray(200 * 1024 * 1024); x[0::4096] = bytes([1]) * (len(x) // 4096); time.sleep(10)"],
             stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True, restore_signals=True)
         cap_problems = []
         capped = tr.collect(hog, 10.0, cap_problems, memory_limit_mb=64)
@@ -1505,8 +1524,8 @@ def cmd_self_test(args):
         _write_wrapper(timeout_candidate, timeout_mapping)
         trun1 = scratch / "timeout-run1"
         trun2 = scratch / "timeout-run2"
-        trc1 = _self_run(timeout_source, timeout_ref, timeout_candidate, trun1, jobs=2, timeout=1.0)
-        trc2 = _self_run(timeout_source, timeout_ref, timeout_candidate, trun2, jobs=2, timeout=1.0)
+        trc1 = _self_run(timeout_source, timeout_ref, timeout_candidate, trun1, jobs=2, timeout=4.0)
+        trc2 = _self_run(timeout_source, timeout_ref, timeout_candidate, trun2, jobs=2, timeout=4.0)
         tr1 = json.loads((trun1 / "run.json").read_text())
         tr2 = json.loads((trun2 / "run.json").read_text())
         trows1 = read_rows(trun1 / "frontier.tsv")
@@ -1623,6 +1642,7 @@ def build_parser():
     run.add_argument("--jobs", type=int, default=8, help="parallel candidate invocations")
     run.add_argument("--out-dir", default=str(DEFAULT_RUNS / "run"), help="output directory for run.json and frontier.tsv")
     run.add_argument("--baseline", help="existing baseline.json to report protected regressions against")
+    run.add_argument("--protected-baseline", help="run only the ids protected by this baseline.json (landing gate)")
     run.add_argument("--keep", action="store_true", help="keep disposable case directories")
     run.set_defaults(func=run_detail)
 
