@@ -312,8 +312,9 @@ def kill_group(pgid):
         pass
 
 
-PS_TIMEOUT = 5.0
-PS_ATTEMPTS = 3
+PS_TIMEOUT = 30.0
+PS_ATTEMPTS = 4
+PS_RSS_TIMEOUT = 5.0
 
 
 def session_groups(session):
@@ -329,7 +330,7 @@ def session_groups(session):
             break
         except (subprocess.SubprocessError, OSError) as caught:
             error = caught
-            time.sleep(0.1 * (attempt + 1))
+            time.sleep(0.5 * (attempt + 1))
     if stdout is None:
         raise ValueError("cannot inspect process session %s: %s" % (session, error))
     groups = set()
@@ -387,7 +388,7 @@ def session_rss(session):
     try:
         processes = subprocess.run(
             ["/bin/ps", "-A", "-o", "pid,rss,stat"], capture_output=True,
-            env={"LC_ALL": "C", "PATH": SYSTEM_PATH}, text=True, check=True, timeout=PS_TIMEOUT,
+            env={"LC_ALL": "C", "PATH": SYSTEM_PATH}, text=True, check=True, timeout=PS_RSS_TIMEOUT,
         )
     except (subprocess.SubprocessError, OSError):
         return None
@@ -497,10 +498,14 @@ def collect(child, timeout, problems, memory_limit_mb=None):
             while not overflow and group_alive(child.pid) and time.monotonic() < settled:
                 drain(0.02)
             sibling_deadline = min(deadline, time.monotonic() + 3 * SETTLE)
-            siblings = session_groups(child.pid)
-            while siblings and not overflow and not group_alive(child.pid) and time.monotonic() < sibling_deadline:
-                drain(0.05)
+            try:
                 siblings = session_groups(child.pid)
+                while siblings and not overflow and not group_alive(child.pid) and time.monotonic() < sibling_deadline:
+                    drain(0.05)
+                    siblings = session_groups(child.pid)
+            except ValueError as error:
+                problems.append("could not verify process session cleanup: %s" % error)
+                siblings = set()
             if group_alive(child.pid) or siblings:
                 problems.append("left processes running after exit")
                 if not stop_session(child):
