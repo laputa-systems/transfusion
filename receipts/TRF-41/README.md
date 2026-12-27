@@ -334,3 +334,25 @@ sha256 `c84e15e6820dfbe708e3994b917c90eded5123abe15f1837f3a9bfe49f4b5dd7`
 `0992561b4e8aa735ef077acecae7e220824b9c43ea002904f4e8f24ae21ed4a7`,
 selftest 31/31 re-run sha256
 `54840d66b2a076ea870177d0678dd7d5cf2ae776a8e9a827dc81dae2992380e0`.
+
+## Strict-v2 re-anchor refresh (2026-12-27T13:47Z)
+
+Main `d74c7f52` (tier-a-expect-2, xsht-tooling-2, regress-fix-checks,
+regress-fix-runtime — the wave that restored the 31 protected regressions the
+first full 5,355-id gate exposed) ratcheted the strict-v2 protected baseline
+from 5,355 to **5,992** (runs 21–22 in `receipts/frontier/run-21`/`run-22`,
+agreeing on `counts` minus `timeouts_excluded` and `matched_sha256`
+`f24a1d7d58b3fcbf03db5064097861ba1bb05858c9a891799e9e3a8678b495c1`; 4,912
+passed + 1,078 matched skips + 2 exact failure matches; judge `strict-v2`;
+baseline sha256
+`dbd405f7a6e79d4997cdaf770bdfde7a9058b774e4c5e1fe57fb91dfe672e09c`; old
+5,355 preserved, 637 added). `scripts/refresh.py` `DEFAULT_RATCHET_RUNS` now
+points at `run-21`/`run-22`. Sample receipts were regenerated with
+`--recorded-utc 2026-12-27T13:46:54Z`: plan sha256
+`ffe116f1ae29f9d5780557505e9ee0c3ad53f69606e037ab8c367ca4c506947b` (noop;
+working-tree input digest
+`a106573eb5dbf8859cbe35212200715963a1889daaa09dc49af837c5dae52f0f`), verify
+17/17 PASS sha256
+`52abad7f34ea234e2009ba07c82bcde99a57f9545c13df77ef7c2f5ac5bd35c7`,
+selftest 31/31 re-run sha256
+`54840d66b2a076ea870177d0678dd7d5cf2ae776a8e9a827dc81dae2992380e0`.
