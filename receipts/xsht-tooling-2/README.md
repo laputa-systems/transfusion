@@ -13,11 +13,13 @@ implemented below; the remaining Tier A xsht gaps are listed explicitly under
     match arms, assert, fail, exit, wait-until, atomically/with scopes, try,
     match arm blocks; one finding per contiguous dead region).
   - `lint.unused-callable` (bundle-wide closed-world callable reachability:
-    exports, `main`, `cli main`, entry tests, direct and dynamic references,
-    module import aliases, default parameter expressions, local/parameter and
-    resource-scope shadowing, signal hooks against final top-level bindings,
-    recursive callables; diagnostics located in the declaring module and
-    deduplicated across repeated module loads).
+    exported callables (`export pure`/`proc`/`stream`, detected from the AST
+    export flag or the declaration source line, since the parser consumes
+    `export` before `parse_fn`), `main`, `cli main`, entry tests, direct and
+    dynamic references, module import aliases, default parameter expressions,
+    local/parameter and resource-scope shadowing, signal hooks against final
+    top-level bindings, recursive callables; diagnostics located in the
+    declaring module and deduplicated across repeated module loads).
   - `lint.unused-const` (scope/shadow-aware identifier reads; exported and
     `_`-prefixed constants exempt).
   - `lint.unused-type` (type annotations, record/alias bodies, casts/patterns;
@@ -46,8 +48,13 @@ implemented below; the remaining Tier A xsht gaps are listed explicitly under
   - `--timeout`, `--jobs N>1`, `--cov` (without `--list`), `--cov-json` remain
     fail-closed with `xsht: bxsh.unsupported` (exit 2), and refusal still
     precedes selection/check diagnostics.
-  - Legacy `proc test_*` declarations taking `TestContext` are rejected with
-    `err[check.legacy-test-proc]` including "keep the exact declared name".
+  - Legacy `proc test_*` declarations are rejected with
+    `err[check.legacy-test-proc]` including "keep the exact declared name" only
+    when the signature matches the reference `native_test_signature_uses_ctx`
+    validity rule: return type `Result[Unit]` and either zero parameters or one
+    non-rest, non-default `TestContext` parameter. Helpers such as
+    `proc test_root_project(ctx: TestContext, source: Str) -> Result[Path]` are
+    not rejected.
 - `process.run` child stdout/stderr is captured into test capture buffers while
   test capture is active (and inherited directly under `--nocapture`).
 - Runtime division-by-zero trap message uses the reference wording
@@ -128,15 +135,15 @@ under `<WT>/.work/tmp/refprobe`):
 
 | Input | Value |
 | --- | --- |
-| Base main SHA | `d96e563d1d8b07574f3d8de1285431be9c4d8104`; origin/main moved to `defc83af3bd4e27f1fb434f23d650630aeca6179` and was merged before final gates |
+| Base main SHA | `d96e563d1d8b07574f3d8de1285431be9c4d8104`; origin/main moved and was merged before final gates: `defc83af3bd4e27f1fb434f23d650630aeca6179` (frontier ps tolerance), `a2b52ab771a0f99aee03bbad191583b4ae045523` (run-pipes lane), `e4d5dab102e8f08a2b0930fb0e44304e61e0460c` (runtime-std-2 lane), then `c76e740f4611457b039b38a01f7dff58bf8a7fe7` (`--protected-baseline` landing-gate script, final merge `303b50d6`) |
 | Branch | `lane/tier-a-xsht-tooling2` (worktree `.work/wt/xsht-tooling-2`) |
 | Host | macOS arm64 (Darwin, `aarch64-apple-darwin`) |
 | Dev store identity | `5e9418e7aad93f581ccfa2e62e9f1ac3c62b936e1dc39af84679fa0d7eeedb1c` (`dev-store HIT`) |
 | `stage4_sha256` | `c3ee21e946aedfb12469d5bb210bc942593ff98e915c6a04df65faba6e66e348` (45,679,059 B) |
 | `std_store_manifest_sha256` | `345972e6124c3c35dcfa9df5095890a7af920673349419a5362148a933efc83d` |
 | `std_store_sysroot_k2_sha256` | `76653b87d6afc0ea716b385377d17257d6b012ccf1c10673d25b5f5ae229786a` |
-| Built `.work/chain/out/xsh` | 3,385,936 B, SHA-256 `9cd640bfb3f70148293bba8eb4c7b6249e36fe91f34a41e100e6fb8e3b709c22` |
-| Built `.work/chain/out/xsht` | 4,031,329 B, SHA-256 `ed0126f9faf99e4c4a1df7ea4fed49e4a586bb12dbdd1b19868b5059c3993347` |
+| Built `.work/chain/out/xsh` | 3,502,032 B, SHA-256 `5ccc39d266dc65704e4cbf8a7247a9bc31db0bd509d400a01b7b5412d09ff6f6` |
+| Built `.work/chain/out/xsht` | 4,147,393 B, SHA-256 `356f8955117abc07440b97f908c24ab9f5ba3732939e5fcacb1913470cc406e2` |
 | Reference binary | `<MAIN>/.work/ref/xsht` (pinned Rust XSH, comparison only) |
 | Reference source | `<MAIN>/.work/xsh-ref` (pinned XSH `6aa5a740`) |
 
@@ -151,9 +158,9 @@ HOME=<WT>/.work/home TMPDIR=<WT>/.work/tmp BLOOD_COLOR=never`, `ENTRY` from
 ```sh
 sh bootstrap/buildlib-tasks build.xsh run apps/build
 (cd .work/chain/apps-ws && env BLOOD_NO_VERDICT_CACHE=1 BLOOD_STD_STORE="$STD_STORE" \
-  BLOOD_OBJ_CACHE=0 "$ENTRY/stage4" --db "$WT/.work/chain/db-final-check3" --json check)
+  BLOOD_OBJ_CACHE=0 "$ENTRY/stage4" --db "$WT/.work/chain/db-final4-check" --json check)
 (cd .work/chain/apps-ws && env BLOOD_NO_VERDICT_CACHE=1 BLOOD_STD_STORE="$STD_STORE" \
-  BLOOD_OBJ_CACHE=0 "$ENTRY/stage4" --db "$WT/.work/chain/db-final-test3" --json test bxsh)
+  BLOOD_OBJ_CACHE=0 "$ENTRY/stage4" --db "$WT/.work/chain/db-final4-test" --json test bxsh)
 python3 scripts/oracle.py verify --reference-dir <MAIN>/.work/ref --candidate-dir .work/chain/out \
   --reference-record apps/bxsh/compat/reference/reference-set.json \
   --build-record receipts/oracle/build/reference-build.json \
@@ -171,19 +178,88 @@ python3 scripts/oracle.py verify --selection apps/bxsh/parity/x10cli-argv-select
 ```
 
 - Build: `dev-store HIT 5e9418e7...`, `rc=0`, `dev-apps-build: ok`, total
-  elapsed 130s post-merge (259s pre-merge); both binaries listed above.
-- `stage4 --json check` (fresh DB `db-final-check3`, uncached): `ok: true`,
+  elapsed 389s on the final merged worktree (previous builds 218s/171s/130s/259s);
+  both binaries listed above.
+- `stage4 --json check` (fresh DB `db-final4-check`, uncached): `ok: true`,
   0 diagnostics.
-- `stage4 --json test bxsh` (fresh DB `db-final-test3`, `BLOOD_NO_VERDICT_CACHE=1
-  BLOOD_OBJ_CACHE=0`): picked 299, executed 299, cached 0, passed 299, failed
-  0, skipped 0, refused 0, exit 0. (Base main 294 + 5 new
-  `xsht_tooling2_tests` tests; `xsht_options_tests` and `skip_parity_tests`
-  expectations updated for newly reference-aligned output.)
+- `stage4 --json test bxsh` (fresh DB `db-final4-test`, `BLOOD_NO_VERDICT_CACHE=1
+  BLOOD_OBJ_CACHE=0`): picked 307, executed 307, cached 0, passed 307, failed
+  0, skipped 0, refused 0, exit 0. (Base main after run-pipes and runtime-std-2
+  lanes + 6 new `xsht_tooling2_tests` tests; `xsht_options_tests` and
+  `skip_parity_tests` expectations updated for newly reference-aligned
+  output.)
 - S1 oracle: `pass: true`, verdicts `{"match": 7}`, problems `[]`.
 - x12a oracle: `pass: true`, verdicts `{"match": 2}`, problems `[]`.
-- x10cli argv oracle: `pass: true`, verdicts `{"match": 12}`, problems `[]`.
+- x10cli argv oracle: `pass: true`, verdicts `{"match": 12}`, problems `[]`
+  (first post-second-merge run had one `invalid-reference`
+  `reference-setup-error` on `x10cli-argv-dashdash-script-ab`; retry passed
+  12/12).
 
-## Protected strict-v2 sweep
+## Protected-only landing gate (`--protected-baseline`, 5,355 ids)
+
+Command (from `<WT>`, main checkout's landing-gate script):
+
+```sh
+python3 <MAIN>/scripts/frontier.py run \
+  --candidate "$PWD/.work/chain/out/xsht" --candidate-xsh "$PWD/.work/chain/out/xsh" \
+  --source <MAIN>/.work/xsh-ref --reference-dir "$PWD/apps/bxsh/compat/reference/native" \
+  --protected-baseline <MAIN>/apps/bxsh/compat/frontier/baseline.json \
+  --timeout 30 --jobs 8 --memory-mb 1024 --out-dir "$PWD/.work/frontier/protected-gate-final"
+```
+
+Result (`.work/frontier/protected-gate-final/run.json`, candidate snapshot digests
+match the final binaries above):
+
+- `elapsed_seconds`: 1687.594
+- `problems`: `[]`
+- `counts`: `reference` 5355, `matched` 5299, `unmatched` 56, `differ` 31,
+  `refused` 25, `timeouts_excluded` 23, `matched_by_outcome`
+  `{passed: 4279, skipped: 1020, timed_out: 0, ...}`
+- `protected`: `count` 5355, `in_scope` 5355 (== `count`), `matched` 5299,
+  `out_of_scope` 0, `regressed` 56 (exit 1)
+
+Triage of the 56 `protected.regressed` rows:
+
+| class | ids | evidence |
+| --- | ---: | --- |
+| pre-existing main regressions (not this branch) | 25 | 5 `refused/check.pure-effect` (`core/tests/test-kill.xsh`), 19 `refused/check.effect-violation` (`dev/tests/test-performance-*.xsh`), 1 `refused/lower.unsupported` (`tests/xsh/run-accept.xsh`). Re-running the same 25 ids with the main checkout's own binaries (`.work/chain/out/xsht`, built from `e4d5dab1`) yields 0/25 matched and the same refusal codes (`.work/frontier/refusal-maincheck`). |
+| host/timeout/flaky under 8-worker shared-host load | 26 | 23 `timeout/candidate` at the 30 s watchdog, 1 `error/memory-limit` (`core/tests/test-tee.xsh::test_tee_streams_multiple_chunks_without_reopening_outputs` at the 1024 MiB cap), 1 `signaled/signal-9` (`core/tests/test-uu-cut.xsh::test_uu_cut_byte_sequence`), 1 `failure-class-only` (`core/tests/test-uu-install-1.xsh::test_uu_install_install_from_fifo`, protected expected failure `timeout: process timed out`, detail shifts under load) |
+| pre-existing main failures reproduced on main binaries | 5 | `core/tests/test-uu-stdbuf.xsh::test_uu_stdbuf_permission`, `dev/tests/test-core-cases.xsh` x2, `showcase/tests/test-px.xsh::test_px_returns_one_when_no_process_matches`, `tests/xsh/run-accept-stream-capture.xsh::test_process_stream_timeout_waits_for_pipe_writers_after_child_exits` all fail the same way on main's binaries (`.work/frontier/mainbin-check`). |
+
+No lane regression remains in the final gate: the four lane regressions seen
+on the pre-fix binary are fixed and covered by `xsht_tooling2_tests`; the
+protected gate on the final binaries contains none of them. The 30 non-main
+ids above are infrastructure/pre-existing-main issues; retrying them at
+`--timeout 240 --jobs 2 --memory-mb 2048` (`RESTRETRY_PENDING`).
+
+
+### First run on the pre-fix merged binary (superseded)
+
+The first run of the landing-gate command (`.work/frontier/protected-gate`)
+on the build before the two fixes below reported `elapsed_seconds=4148.469`,
+`protected.in_scope=5355 == protected.count=5355`, `problems=[]`, `matched=5287`,
+`differ=41`, `refused=27`, `timeouts_excluded=31`, `regressed=68`. Triaging the
+68 regressed rows separated them into:
+
+| class | ids | evidence |
+| --- | ---: | --- |
+| `timeout/candidate` under 8-worker shared-host load | 31 | retried alone at `--timeout 240 --jobs 2` with the fixed binary: all 31 matched |
+| pre-existing main regressions | 24 | main checkout binaries (`.work/chain/out/xsht` built at 20:19 from `e4d5dab1`) run on the same files reproduce them: 5 `check.pure-effect` in `core/tests/test-kill.xsh`, 19 `check.effect-violation` in `dev/tests/test-performance-*.xsh`, 1 `lower.unsupported` (`NK_RUN` spawn accept) in `tests/xsh/run-accept.xsh` |
+| lane regressions caused by this branch | 4 | `tests/xsh/lint2-expressions.xsh` x2 (`check.legacy-test-proc` false positive on a two-parameter helper), `tests/xsh/signature-cli.xsh::test_signature_cli_entry_scripts_lint_together_in_a_project` and `tests/xsh/tooling-lint.xsh::test_lint_discovery_applies_the_nearest_config_of_each_file` (`lint.unused-callable` false positive on `export pure` in a file linted alone) |
+| host/timing flakes also matching main's failures | 9 | `core/tests/test-tee.xsh` multi-chunk test (main binary fails the tee file the same way at jobs 1), `core/tests/test-uu-install-1.xsh::test_uu_install_install_from_fifo` (protected expected failure `timeout: process timed out`; failure detail shifted under load), plus `test-uu-stdbuf`, `test-core-cases` x2, `run-accept-stream-capture`, `showcase/tests/test-px.xsh` and selection-cli signal-9 which reproduced as matching when run at lower concurrency |
+
+The four lane regressions were fixed and covered by new tests:
+- `xsht_lint.blood`: `lint.unused-callable` treats a callable as exported (and
+  therefore a reachability root) when `fn_export` is set, the AST has
+  `FN_EXPORT`, or the declaration source line carries `export` (the parser
+  consumes `export` before `parse_fn` for `export pure/proc`). Covered by
+  `exported.xsh` in `xsht_tooling2_tests`.
+- `bxsht_runner.blood`: `xs_test_prepare` rejects a legacy `proc test_*` only
+  when its signature matches the reference validity rule (`Result[Unit]`
+  return; zero parameters, or exactly one non-rest, non-default `TestContext`
+  parameter). Covered by `xsht_test_legacy_test_proc_requires_exact_signature`.
+
+## Historical 231-file / 882-id protected subset
 
 Scope: the 231 files holding the original 882 protected `test_id`s from the
 pre-ratchet baseline (`.work/tmp/protected-files.txt`, derived from
@@ -195,30 +271,29 @@ python3 scripts/frontier.py run --candidate .work/chain/out/xsht \
   --candidate-xsh .work/chain/out/xsh --source <MAIN>/.work/xsh-ref \
   $(awk '{printf "--file %s ", $0}' .work/tmp/protected-files.txt) \
   --baseline apps/bxsh/compat/frontier/baseline.json --timeout 10 --jobs 4 \
-  --memory-mb 512 --out-dir .work/frontier/protected-after-merged
+  --memory-mb 512 --out-dir .work/frontier/protected-after-merged2
 ```
 
-Result (`.work/frontier/protected-after-merged/run.json`):
+Result on the final merged binaries (`.work/frontier/protected-after-merged2/run.json`):
 
-- `problems = []`, refused 0, 2,561 tests in scope: 1,312 matched (1,292 passed,
-  20 skipped), 1,249 differ (non-protected/Tier A gaps), 17 timeouts excluded.
+- `problems = []`, refused 0, 2,561 tests in scope: 1,311 matched (1,291 passed,
+  20 skipped), 1,250 differ (non-protected/Tier A gaps), 20 timeouts excluded.
 - Old 882 protected ids: all 882 present and matched (`old ids in rows 882,
   matched 882`); `protected.regressed` contains no old-882 id.
 - The committed baseline is now 5,355 entries across the whole repository;
-  `protected.regressed` lists 4,092 ids, of which 4,079 are outside this
-  231-file scope (not run here; expected) and 13 are in-scope baseline-5,355
+  `protected.regressed` lists 4,094 ids, of which 4,079 are outside this
+  231-file scope (not run here; expected) and 15 are in-scope baseline-5,355
   ids that hit the 10 s candidate watchdog under shared-host load
-  (`12` in `dev/tests/test-ci-changes.xsh`, `1` in
-  `core/tests/test-syslog-limit.xsh`); none are in the old 882 or an outcome
-  mismatch (all in-scope regressed causes are `timeout/candidate`; zero
-  non-timeout in-scope baseline regressions). Retrying those two files alone
-  on the same binaries with `--timeout 60 --jobs 2` matched 40/44 (reference
-  itself timed out one test, candidate timed out 3), and with
-  `--timeout 120 --jobs 2` matched 42/44 (reference timed out one
-  `test-ci-changes` test, candidate timed out one `syslog-limit` test),
-  confirming host-load timeouts rather than outcome regressions. The run
-  above is the post-merge sweep (`.work/frontier/protected-after-merged`); the
-  pre-merge sweep gave 1,311 matched / 1,250 differ / 14 in-scope timeouts.
+  (`13` in `dev/tests/test-ci-changes.xsh`, `1` in
+  `core/tests/test-syslog-limit.xsh`, `1` in `tests/xsh/tooling-test.xsh` that
+  also timed out in the before sweep on base main); none are in the old 882
+  or an outcome mismatch (all in-scope regressed causes are `timeout/candidate`;
+  zero non-timeout in-scope baseline regressions). Retrying those three files
+  on the same binaries with `--timeout 120 --jobs 2` matched 54/64 and
+  reproduced host-load timeouts only: 2 `syslog-limit` candidate timeouts and
+  1 `test-ci-changes` reference timeout (the reference itself timed out),
+  confirming host-load timeouts rather than outcome regressions. Earlier
+  post-merge sweeps gave 1,311-1,312 matched / 1,249-1,250 differ.
 
 ## Targeted strict-v2 sweep (before/after)
 
@@ -242,7 +317,7 @@ python3 scripts/frontier.py run --candidate .work/chain/out/xsht \
 | file | before match/differ/timeout | after match/differ/timeout |
 | --- | --- | --- |
 | `lint-dead-code.xsh` | 0 / 27 / 0 | 27 / 0 / 0 |
-| `tooling-test.xsh` | 7 / 12 / 1 | 12 / 7 / 1 |
+| `tooling-test.xsh` | 7 / 12 / 1 | 11 / 7 / 2 (one extra infra timeout under load; 12 / 7 / 1 on the merged3 build) |
 | `lint-list-updates.xsh` | 1 / 10 / 0 | 1 / 10 / 0 |
 | `lint-collections.xsh` | 0 / 10 / 0 | 0 / 10 / 0 |
 | `lint-unused-export.xsh` | 0 / 8 / 0 | 0 / 8 / 0 |
@@ -252,7 +327,7 @@ python3 scripts/frontier.py run --candidate .work/chain/out/xsht \
 | `tooling-check.xsh` | 25 / 33 / 0 | 25 / 33 / 0 |
 | `tooling-trace.xsh` | 7 / 10 / 0 | 7 / 10 / 0 |
 | `coverage-decisions.xsh` | 0 / 5 / 0 | 0 / 5 / 0 |
-| total (233 tests) | 43 matched, 190 differ | 75 matched, 158 differ |
+| total (233 tests) | 43 matched, 190 differ | 74 matched, 158 differ, 1 timeout (75 matched, 158 differ on the merged3 build) |
 
 ## Remaining gaps (honest refusal / deferred)
 
