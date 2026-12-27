@@ -1,0 +1,6 @@
+print ("a=" + rx"(https?://)[^/]+@".replace("https://user@host", with: r"$${1}[redacted]@"))
+print ("b=" + rx"a".replace("aaa", with: r"$$$$"))
+print ("c=" + rx"(a)".replace("a", with: r"$${1}"))
+print ("d=" + rx"(a)".replace("a", with: r"${1}x"))
+print ("e=" + rx"(a)".replace("a", with: r"$1x"))
+print ("f=" + rx"(a)".replace("a", with: r"$$1"))
