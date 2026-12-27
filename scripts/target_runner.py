@@ -315,6 +315,7 @@ def kill_group(pgid):
 PS_TIMEOUT = 30.0
 PS_ATTEMPTS = 4
 PS_RSS_TIMEOUT = 5.0
+MEMORY_CHECK_INTERVAL = 2.0
 
 
 def session_groups(session):
@@ -483,7 +484,7 @@ def collect(child, timeout, problems, memory_limit_mb=None):
                 timed_out = True
                 break
             if memory_limit_mb is not None and exited_at is None and now >= next_memory_check:
-                next_memory_check = now + 0.2
+                next_memory_check = now + MEMORY_CHECK_INTERVAL
                 rss = session_rss(child.pid)
                 if rss is not None and rss > memory_limit_mb * 1024:
                     problems.append("exceeded %d MiB memory cap (%d KiB RSS)" % (memory_limit_mb, rss))
