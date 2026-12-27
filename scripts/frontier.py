@@ -480,7 +480,19 @@ def invoke_candidate(candidate, test_id, case, profile, env, timeout, memory_mb=
         stdout=subprocess.PIPE, stderr=subprocess.PIPE,
         start_new_session=True, restore_signals=True,
     )
-    captured = tr.collect(child, timeout, problems, memory_limit_mb=memory_mb)
+    try:
+        captured = tr.collect(child, timeout, problems, memory_limit_mb=memory_mb)
+    except Exception as error:
+        try:
+            os.killpg(child.pid, signal.SIGKILL)
+        except OSError:
+            pass
+        try:
+            child.wait(timeout=5)
+        except Exception:
+            pass
+        problems.append("runner error: %s" % error)
+        captured = tr.Captured(None, b"", b"", False, False, False)
     return captured, problems
 
 
