@@ -128,7 +128,7 @@ under `<WT>/.work/tmp/refprobe`):
 
 | Input | Value |
 | --- | --- |
-| Base main SHA | `d96e563d1d8b07574f3d8de1285431be9c4d8104` (origin/main; did not move) |
+| Base main SHA | `d96e563d1d8b07574f3d8de1285431be9c4d8104`; origin/main moved to `defc83af3bd4e27f1fb434f23d650630aeca6179` and was merged before final gates |
 | Branch | `lane/tier-a-xsht-tooling2` (worktree `.work/wt/xsht-tooling-2`) |
 | Host | macOS arm64 (Darwin, `aarch64-apple-darwin`) |
 | Dev store identity | `5e9418e7aad93f581ccfa2e62e9f1ac3c62b936e1dc39af84679fa0d7eeedb1c` (`dev-store HIT`) |
@@ -171,7 +171,7 @@ python3 scripts/oracle.py verify --selection apps/bxsh/parity/x10cli-argv-select
 ```
 
 - Build: `dev-store HIT 5e9418e7...`, `rc=0`, `dev-apps-build: ok`, total
-  elapsed 259s; both binaries listed above.
+  elapsed 130s post-merge (259s pre-merge); both binaries listed above.
 - `stage4 --json check` (fresh DB `db-final-check3`, uncached): `ok: true`,
   0 diagnostics.
 - `stage4 --json test bxsh` (fresh DB `db-final-test3`, `BLOOD_NO_VERDICT_CACHE=1
@@ -195,27 +195,30 @@ python3 scripts/frontier.py run --candidate .work/chain/out/xsht \
   --candidate-xsh .work/chain/out/xsh --source <MAIN>/.work/xsh-ref \
   $(awk '{printf "--file %s ", $0}' .work/tmp/protected-files.txt) \
   --baseline apps/bxsh/compat/frontier/baseline.json --timeout 10 --jobs 4 \
-  --memory-mb 512 --out-dir .work/frontier/protected-after
+  --memory-mb 512 --out-dir .work/frontier/protected-after-merged
 ```
 
-Result (`.work/frontier/protected-after/run.json`):
+Result (`.work/frontier/protected-after-merged/run.json`):
 
-- `problems = []`, refused 0, 2,561 tests in scope: 1,311 matched (1,291 passed,
-  20 skipped), 1,250 differ (non-protected/Tier A gaps), 18 timeouts excluded.
+- `problems = []`, refused 0, 2,561 tests in scope: 1,312 matched (1,292 passed,
+  20 skipped), 1,249 differ (non-protected/Tier A gaps), 17 timeouts excluded.
 - Old 882 protected ids: all 882 present and matched (`old ids in rows 882,
   matched 882`); `protected.regressed` contains no old-882 id.
 - The committed baseline is now 5,355 entries across the whole repository;
-  `protected.regressed` lists 4,093 ids, of which 4,079 are outside this
-  231-file scope (not run here; expected) and 14 are in-scope baseline-5,355
+  `protected.regressed` lists 4,092 ids, of which 4,079 are outside this
+  231-file scope (not run here; expected) and 13 are in-scope baseline-5,355
   ids that hit the 10 s candidate watchdog under shared-host load
-  (`13` in `dev/tests/test-ci-changes.xsh`, `1` in
+  (`12` in `dev/tests/test-ci-changes.xsh`, `1` in
   `core/tests/test-syslog-limit.xsh`); none are in the old 882 or an outcome
-  mismatch. Retrying those two files alone with `--timeout 60 --jobs 2` matched
-  40/44 (reference itself timed out one test, candidate timed out 3), and with
+  mismatch (all in-scope regressed causes are `timeout/candidate`; zero
+  non-timeout in-scope baseline regressions). Retrying those two files alone
+  on the same binaries with `--timeout 60 --jobs 2` matched 40/44 (reference
+  itself timed out one test, candidate timed out 3), and with
   `--timeout 120 --jobs 2` matched 42/44 (reference timed out one
   `test-ci-changes` test, candidate timed out one `syslog-limit` test),
-  confirming host-load timeouts rather than outcome regressions; zero
-  non-timeout in-scope baseline regressions.
+  confirming host-load timeouts rather than outcome regressions. The run
+  above is the post-merge sweep (`.work/frontier/protected-after-merged`); the
+  pre-merge sweep gave 1,311 matched / 1,250 differ / 14 in-scope timeouts.
 
 ## Targeted strict-v2 sweep (before/after)
 
