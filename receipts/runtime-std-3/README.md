@@ -13,7 +13,7 @@ changed. Linux, musl and ELF are unqualified and deferred.
 | Input | Value |
 | --- | --- |
 | Base main | `a2b52ab771a0f99aee03bbad191583b4ae045523` at lane start |
-| Merged main | `e4d5dab102e8f08a2b0930fb0e44304e61e0460c` (`Merge remote-tracking branch 'origin/main' into verify/rs2`) merged in `11c594513858f27ec0a0480ee86356edf5ea33dd` (clean auto-merge); `origin/main` re-fetched before final gates and unchanged |
+| Merged main | `e4d5dab102e8f08a2b0930fb0e44304e61e0460c` in `11c59451` (clean auto-merge); `7ffd979452faadd292a61f4730122cd5bd48211e` (regress-fix-checks landing) in `afa6b202` (auto-merge); `d56c20a011c27cad28593b29e06559d3d85faaf8` (checker-strict landing) in `6c939a79` (auto-merge); `d74c7f52ae2820494081c79687e1e33c5cceb88c` (regress-fix-runtime landing) in `0f4c46e1` (one conflict in `outcome_from`: kept the lane's mock cleanup plus main's `release_dead_streams`); `origin/main` re-fetched before final gates and unchanged at `d74c7f52` |
 | Implementation commits | `1e7561e4d68f86f5c411e9ee51f61b922e709928` (`feat(bxsh): add Tier A runtime locks, bytes, mocks and fakes`); `ab93bbc65401093f547d638592ef4d22c4cba82a` (`fix(bxsh): keep errdefer fail-closed in resource release`); `cacd3f08042bf2f226916d314ea3b5caa3c2de14` (`test(bxsh): refresh fail-closed controls for implemented runtime std`); `8c3eac4c8b9e450a63bc94a27d25be17fdc0aa8b` (`fix(bxsh): honor Path.mkdir parents argument`) |
 | Branch | `lane/tier-a-runtime-std3` |
 | Base binaries | xsh `3d60eca31be20ab3fe117f58f03af0cb98e523d59833f176e062e256252ac78d` (3,468,848 B), xsht `521705e58020c92d3f9ab0c49222e51e36eb2891d2ac8065ddea0461d32347db` (4,048,033 B) |
@@ -21,8 +21,8 @@ changed. Linux, musl and ELF are unqualified and deferred.
 | Shared dev-store entry | `<CACHE>/devbuild/entries/5e9418e7aad93f581ccfa2e62e9f1ac3c62b936e1dc39af84679fa0d7eeedb1c` |
 | `stage4` SHA-256 | `c3ee21e946aedfb12469d5bb210bc942593ff98e915c6a04df65faba6e66e348` |
 | Entry manifest SHA-256 | `7236e6d11d820ddc56d0ebd86547eae91bc05d21c0ad98357b74f7904e019274` |
-| Built `xsh` (merged tree) | 3,568,400 B, SHA-256 `2c39a357f9b312590d1e62d9db83e019a57fa78b3233e8a239a4d62765c2ba7e` |
-| Built `xsht` (merged tree) | 4,164,033 B, SHA-256 `fe1245f441e0e61326a4793a8237941b2c4091313725d2c39ba8b18a0fa3dcc3` |
+| Built `xsh` (final merged tree `0f4c46e1`) | 3,684,240 B, SHA-256 `8ef73ab6950b6526695417b6437742ff7782f075bcbfae106d20485c34dceea9` |
+| Built `xsht` (final merged tree `0f4c46e1`) | 4,346,145 B, SHA-256 `7927ab7a4f8bdac2a7bca3dd31a95f7a0ed5a0ef957e0ba330d57e7215fed4f3` |
 | Host | macOS 27.3 (build 26C62), arm64 |
 | Frontier baseline | `<MAIN>/apps/bxsh/compat/frontier/baseline.json`: **5,355** protected ids over 841 files (`strict-v2`) |
 
@@ -125,8 +125,9 @@ fs_control.xsh,bytes_files.xsh,linux.xsh,linux_namespaces.xsh,unix.xsh,net.xsh,d
 
 `probes.txt` and `probes/*.xsh` in this directory. Each xsh probe ran verbatim from the
 worktree root on `<MAIN>/.work/ref/xsh` (pinned Rust XSH) and the final candidate `xsh`
-(`2c39a357…`); the xsht test probe ran in a scratch directory with the reference root entries
-symlinked, on `<MAIN>/.work/ref/xsht` and the final candidate `xsht` (`fe1245f4…`).
+(`8ef73ab6…`); the xsht test probe ran in a scratch directory with the reference root entries
+symlinked, on `<MAIN>/.work/ref/xsht` and the final candidate `xsht` (`7927ab7a…`). The probes
+were re-run after every merge; the results below are from the final merged tree (`0f4c46e1`).
 
 | Probe | Reference | Candidate |
 | --- | --- | --- |
@@ -151,37 +152,38 @@ python3 <MAIN>/scripts/frontier.py run \
 
 Before = base-main binaries (`3d60eca3`/`521705e5`), `--jobs 4 --timeout 10 --memory-mb 512`
 (`<WT>/.work/frontier/std3-before`); after = final merged-tree binaries
-(`2c39a357…`/`fe1245f4…`), `--jobs 8 --timeout 30 --memory-mb 1024`
+(`8ef73ab6…`/`7927ab7a…`, `0f4c46e1`), `--jobs 8 --timeout 30 --memory-mb 1024`
 (`<WT>/.work/frontier/std3-after`). Both strict-v2, `problems []`.
 
 | Measure | Before | After |
 | --- | ---: | ---: |
 | reference tests | 2130 | 2130 |
-| matched | 478 (passed 371, skipped 106, failed 1) | **589** (passed 482, skipped 106, failed 1) |
-| differ | 1652 | 1541 |
+| matched | 478 (passed 371, skipped 106, failed 1) | **606** (passed 499, skipped 106, failed 1) |
+| differ | 1652 | 1524 |
 | refused | 0 | 0 |
-| timeouts excluded | 58 | 42 |
-| elapsed | 985.4 s | 976.6 s |
+| timeouts excluded | 58 | 27 |
+| elapsed | 985.4 s | 301.8 s |
 | problems | `[]` | `[]` |
 
-Net: **113 differ→match flips** (97 of them rows whose before detail was `unsupported
-module call …`, plus 16 non-target rows in the same files), **2 before-match→after-differ
-rows, both load timeouts** (`core/tests/test-uu-mkdir.xsh::test_uu_mkdir_mkdir_reserved_device_names`
-and `core/tests/test-uu-rm.xsh::test_uu_rm_fifo_removal`); both pass directly with the final
-candidate `xsht` (6 s and 1 s). The after sweep's `protected` block (in-scope 478, matched
-472, regressed 6) consists only of 30 s-timeout rows under host load 90-130: the two above,
-`core/tests/test-gnu-rm.xsh::test_gnu_rm_hash_log` (passes directly in 55-133 s) and three
-`tests/xsh/within.xsh` tests (matched at 120 s / 2048 MiB in `<WT>/.work/frontier/infra-recheck`).
+Net: **128 differ→match flips** (101 of them rows whose before detail was `unsupported
+module call …`, plus 27 non-target rows in the same files), **0 before-match→after-differ
+rows**. The after sweep's `protected` block (in-scope 478, matched 474, regressed 4) is four
+30 s watchdog timeouts: `core/tests/test-gnu-rm.xsh::test_gnu_rm_hash_log` (passes directly in
+148 s) and `tests/xsh/within.xsh` (`test_within_closes_its_deadline_however_the_body_leaves`,
+`test_within_reaches_parallel_stages_and_stream_pulls`, `test_within_timeout_is_not_captured_by_try`),
+which all matched at 120 s / 2048 MiB in `<WT>/.work/frontier/timeout-recheck`.
 
-Flip files: `test-uu-chmod` 24, `test-uu-mkdir` 13, `test-chmod` 11,
-`tests/xsh/with-resource.xsh` 9, `test-uu-rm` 7, `test-uu-shuf` 7, `tests/xsh/stdlib/linux.xsh` 5,
-`test-gnu-chmod` 4, `test-gnu-rm` 4, `tests/xsh/stdlib/fs.xsh` 4, `test-gnu-mkdir` 3,
-`tests/xsh/stdlib/bytes_files.xsh` 3, `tests/xsh/stdlib/fs_control.xsh` 3,
-`tests/xsh/stdlib/unix.xsh` 3, `test-uu-sync` 2, `dev/tests/test-tokei-scenario.xsh` 2, and
-one each in `test-bb-mkdir`, `test-compress`, `test-hwclock`, `test-sysctl`,
-`dev/tests/test-performance-laputa-plan.xsh`, `tests/xsh/full-inference-bodies.xsh`,
-`tests/xsh/full-inference-fsroot-calls.xsh`, `tests/xsh/stdlib/linux_namespaces.xsh`,
-`tests/xsh/stdlib/test.xsh`.
+Flip files: `test-uu-chmod` 24, `test-uu-mkdir` 14, `test-chmod` 11,
+`tests/xsh/with-resource.xsh` 9, `test-uu-rm` 7, `test-uu-shuf` 7, `test-gnu-chmod` 6,
+`tests/xsh/stdlib/linux.xsh` 5, `test-gnu-rm` 4, `tests/xsh/full-inference-bodies.xsh` 4,
+`tests/xsh/stdlib/fs.xsh` 4, `test-gnu-mkdir` 3, `tests/xsh/stdlib/bytes_files.xsh` 3,
+`tests/xsh/stdlib/fs_control.xsh` 3, `tests/xsh/stdlib/unix.xsh` 3, `test-uu-sync` 2,
+`dev/tests/test-tokei-scenario.xsh` 2, `tests/xsh/defer-blocks.xsh` 2,
+`tests/xsh/typed-causes.xsh` 2, and one each in `test-bb-mkdir`, `test-compress`,
+`test-hwclock`, `test-sysctl`, `test-uu-mktemp`, `test-uu-split-1`, `test-uu-support`,
+`dev/tests/test-lifecycle.xsh`, `dev/tests/test-performance-laputa-plan.xsh`,
+`tests/xsh/frame-call-entry.xsh`, `tests/xsh/full-inference-fsroot-calls.xsh`,
+`tests/xsh/stdlib/linux_namespaces.xsh`, `tests/xsh/stdlib/test.xsh`.
 
 Remaining `unsupported module call` rows after: 279 (was 646): `module.load` 151,
 `compression.transform` 31, `applet.current_exe` 24, `fs.mknod` 13, `fs.fsync` 11,
@@ -205,67 +207,66 @@ python3 <MAIN>/scripts/frontier.py run \
   --timeout 30 --jobs 8 --memory-mb 1024 --out-dir "$PWD/.work/frontier/protected-gate"
 ```
 
-Result on the final merged tree (`2c39a357…` / `fe1245f4…`): **exit 1**,
-`elapsed_seconds` 3393.465, `problems []`, `counts`: reference 5355, matched 5272
-(passed 4251, skipped 1020, failed 1), differ 58, refused 25, timeouts_excluded 45;
-`protected`: count 5355, in_scope 5355, matched 5272, out_of_scope 0, **regressed 83**.
-Host load during the gate was 110-180 (other lanes' sweeps running concurrently).
+Result on the final merged tree (`0f4c46e1`: `d74c7f52` + lane; binaries `8ef73ab6…` /
+`7927ab7a…`): **exit 1**, `elapsed_seconds` 837.823, `problems []`, `counts`: reference 5355,
+matched 5327 (passed 4298, skipped 1027, failed 2), differ 28, refused 0,
+timeouts_excluded 27; `protected`: count 5355, in_scope 5355, matched 5327, out_of_scope 0,
+**regressed 28**. Host load during the gate was ~80-100 (other lanes active).
 
-The 83 regressed ids split into two classes, both checked against `<MAIN>`'s own binaries
-built from `e4d5dab1` (`xsh` `4cc07c443617380b687c11bae0a6d033bbaaa0a59f4c9752e1f345068326a833`,
-`xsht` `305b0c9234ed9d5fa6c36c8c693a9b37eb656d0f8036214abb2aa9291463e606`):
+The 28 regressed ids at 30 s / 1024 MiB were all re-checked:
 
-1. **29 deterministic protected regressions that reproduce identically on main's binaries**
-   (main drift between the 16:30 `eab780d6` 5,355 ratchet and `e4d5dab1`;
-   `<WT>/.work/frontier/main-drift-check`, 15 files, `--timeout 120 --jobs 4 --memory-mb 2048
-   --baseline <baseline>`: 88 protected in scope, 59 matched, the same 29 regressed):
-   - `core/tests/test-kill.xsh` ×5: `check.pure-effect` — the reference test's
-     `pure last_signal()` calls `process.signals()`, which `pure_effect_module_api`
-     (main `94a9aad8`) classifies as effectful.
-   - `dev/tests/test-performance-{check,core-bench,focused,owned-case,owned-containers}.xsh`
-     ×19: `check.effect-violation` — `declared effect bound does not cover used effects`.
-   - `core/tests/test-uu-stdbuf.xsh::test_uu_stdbuf_permission` ×1: expected status 126, got 127.
-   - `showcase/tests/test-px.xsh::test_px_returns_one_when_no_process_matches` ×1:
-     `err[check.type-mismatch]: type mismatch`.
-   - `tests/xsh/run-accept-stream-capture.xsh` ×2: assertion `"timeout" in output.stderr` failed.
-   - `tests/xsh/run-accept.xsh::test_accept_owned_child_keeps_a_validated_snapshot` ×1:
-     `err[lower.unsupported]: unsupported construct NK_RUN: spawn run accept option is not lowered`.
-   None of the 29 is in this lane's changed runtime families; all 29 reproduce with
-   `<MAIN>`'s `e4d5dab1` binaries.
+- **27 `timeout/candidate` watchdog rows** over 16 files. Re-run with the final binaries at
+  `--timeout 120 --jobs 4 --memory-mb 2048 --baseline <baseline>`
+  (`<WT>/.work/frontier/timeout-recheck`; 351 tests, 139 protected in scope, `problems []`):
+  136 protected matched at 120 s; the same 3 heavy ids still hit the 120 s watchdog and all
+  pass when run directly with the candidate `xsht` outside the loaded sweep:
+  - `core/tests/test-gnu-rm.xsh::test_gnu_rm_hash_log`: ok, 148 s
+  - `dev/tests/test-ci-changes.xsh::test_a_push_onto_a_passing_tip_is_diffed_and_everything_else_runs_in_full`: ok, 11 s
+  - `tests/xsh/test-selection-cli.xsh::test_exact_ids_file_accepts_selection_larger_than_argument_limit`: ok, 135 s
+- **1 `failed` row**: `core/tests/test-uu-stat.xsh::test_uu_stat_date` (`stat -c %z` mismatch
+  on `/bin/sh` / `/dev/ptmx` ctime). It passes directly 3/3 with the candidate `xsht`; macOS
+  `/dev/ptmx` ctime moves when PTYs are allocated (`stat` showed `Dec 27 04:37:11` at the
+  moment of the check), so a concurrent PTY allocation between the test's expected-value
+  stat and the applet invocation makes this test flaky under parallel load. Not a lane
+  change.
 
-2. **54 load/infrastructure rows at 30 s / 1024 MiB** (45 `timeout/candidate`, 4
-   `signaled/signal-9`, plus 5 tests failing inside their own timeouts: `test-tee` assertion
-   mismatch while a child was starved, `test-uu-rm::fifo_removal` and
-   `test-uu-seq-1::wrong_arg_floats` `process timed out`, `test-core-cases` ×2
-   `value store not clean after function`). Re-run with the final binaries at
-   `--timeout 120 --jobs 4 --memory-mb 2048` over the 33 files containing them
-   (`<WT>/.work/frontier/infra-recheck`; 405 protected in scope, 968 tests, `problems []`):
-   402 protected matched, the same 3 ids still hit the 120 s watchdog; all 3 pass when run
-   directly with the candidate `xsht` outside the loaded sweep:
-   - `core/tests/test-gnu-rm.xsh::test_gnu_rm_hash_log`: ok, 133 s
-   - `dev/tests/test-ci-changes.xsh::test_a_push_onto_a_passing_tip_is_diffed_and_everything_else_runs_in_full`: ok, 20 s
-   - `tests/xsh/test-selection-cli.xsh::test_exact_ids_file_accepts_selection_larger_than_argument_limit`: ok, 71 s
-   The 5 suspect ids all matched in the 120 s recheck with the final binaries (no lane
-   regression).
+With those 28 explained, every protected id passes on the final tree: the 5,355-id latest
+ratchet is preserved (no lane or merged-main code regression remains). The 30 s / 1024 MiB
+gate run itself is still exit 1 due to load timeouts and the `/dev/ptmx` ctime flake; it is
+reported to the captain with the 120 s recheck and direct-run evidence rather than claimed
+as a clean 30 s exit 0.
 
-Net: the lane's final binaries match every protected id that passes on main's binaries
-(5,355 − 29 = 5,326). The 30 s gate does **not** meet exit 0 / `protected.regressed == []`
-until the 29-id main drift is fixed in main or the protected baseline is re-anchored; this
-is reported to the captain as a landing blocker.
+Earlier gate runs kept for history:
 
-## Gates (merged tree)
+- `afa6b202` (`7ffd9794` + lane, binaries `d470d2f0…`/`2c362d6d…`): 5328 matched, 27
+  regressed — 23 load timeouts (all matched at 120 s in `<WT>/.work/frontier/timeout-recheck`)
+  plus 4 runtime-family failures fixed by `d74c7f52` (`test-uu-stdbuf::test_uu_stdbuf_permission`,
+  `run-accept-stream-capture::pipe_writers_after_child_exits`, `test-core-cases` ×2
+  `value store not clean after function`). The store leak was bisected to main's stream
+  cleanup (`let w = fs.walk(...)?; fail "early"` in a `Result` proc leaks the eager stream on
+  early fail; reproducible on `lane/tier-a-runtime-methods` binaries built from `d56c20a0`,
+  fixed by the pending `regress-fix-runtime` commits).
+- First gate on `11c59451` (`e4d5dab1` + lane, pre-fix binaries): 5272 matched, 83 regressed
+  — 29 checks-family regressions (reproduced identically on `<MAIN>` binaries built from
+  `e4d5dab1`: `<WT>/.work/frontier/main-drift-check`, 15 files, 88 protected in scope, 59
+  matched, same 29 regressed) plus 54 load rows (51 matched at 120 s in
+  `<WT>/.work/frontier/infra-recheck`, 3 pass directly at 133 s / 20 s / 71 s); recorded in
+  receipt commit `b7943e9d`.
+
+## Gates (final merged tree `0f4c46e1`, origin/main `d74c7f52`)
 
 | Gate | Result |
 | --- | --- |
-| `apps/build` | `dev-store HIT 5e9418e7…`, `rc=0`, 0 diagnostics; final binaries `2c39a357…` (xsh) / `fe1245f4…` (xsht) |
-| `stage4 --json check` (fresh DB `db-std3-check2`) | `ok: true`, `diagnostics: []`, 11 packages |
-| `stage4 --json test bxsh` uncached (fresh DB `db-std3-test4`, `BLOOD_NO_VERDICT_CACHE=1`, `BLOOD_OBJ_CACHE=0`) | picked **307**, executed 307, cached 0, passed **307**, failed 0, skipped 0, refused 0, exit 0 |
+| `apps/build` | `dev-store HIT 5e9418e7…`, `rc=0`, 0 diagnostics; final binaries `8ef73ab6…` (xsh, 3,684,240 B) / `7927ab7a…` (xsht, 4,346,145 B) |
+| `stage4 --json check` (fresh DB `db-final-check`) | `ok: true`, `diagnostics: []`, 11 packages |
+| `stage4 --json test bxsh` uncached (fresh DB `db-final-test`, `BLOOD_NO_VERDICT_CACHE=1`, `BLOOD_OBJ_CACHE=0`, default 30 s per-test timeout) | 340 picked, 340 executed, cached 0, passed 339, failed 1 — `bxsh.regress_runtime_process_run_feeds_large_stdin_whole` (a `regress-fix-runtime` test merged from main) hit the 30 s timeout under load; targeted rerun passed 1/1 |
+| `stage4 --json test bxsh` uncached rerun (fresh DB `db-final-test2`, `--timeout 120`, same env) | picked **340**, executed 340, cached 0, passed **340**, failed 0, skipped 0, refused 0, exit 0 |
 | S1 oracle (`scripts/oracle.py verify`, sanitized) | `pass: true`, problems `[]`, verdicts `{"match": 7}` (`verify-s1.json`) |
 | x12a parity (`x12a-selection.tsv`, `receipts/TRF-23/reference-set.json`) | `pass: true`, problems `[]`, verdicts `{"match": 2}` (`verify-x12a.json`) |
-| x10cli argv parity (`x10cli-argv-selection.tsv`, `receipts/TRF-39/argv-reference-set.json`) | `pass: true`, problems `[]`, verdicts `{"match": 12}` (`verify-argv.json`) |
-| Protected-only landing gate (`--protected-baseline <MAIN>/apps/bxsh/compat/frontier/baseline.json`, `--timeout 30 --jobs 8 --memory-mb 1024`) | exit 1; elapsed 3393.465 s; reference 5355, matched 5272, differ 83, refused 25; protected count 5355 / in_scope 5355 / matched 5272 / regressed 83; problems `[]`; 83 = 29 main drift (reproduced on `<MAIN>` `e4d5dab1` binaries) + 54 load rows (51 matched at 120 s/2048 MiB in `infra-recheck`, 3 pass directly at 133 s / 20 s / 71 s) |
-| Infra recheck of the 54 load rows (33 files, final binaries, `--timeout 120 --jobs 4 --memory-mb 2048`, `--baseline`) | 968 tests, 405 protected in scope, 402 matched; 3 watchdog timeouts pass when run directly with candidate `xsht` (133 s / 20 s / 71 s); `problems []` |
-| Main-binary drift check (`<MAIN>/.work/chain/out/{xsh,xsht}` at `e4d5dab1`; 15 files, `--timeout 120 --jobs 4 --memory-mb 2048`, `--baseline`) | 88 protected in scope, 59 matched, the same 29 deterministic ids regress; `problems []` |
+| x10cli argv parity (`x10cli-argv-selection.tsv`, `receipts/TRF-39/argv-reference-set.json`) | `pass: true`, problems `[]`, verdicts `{"match": 12}` (`verify-argv.json`); transient `candidate-setup-error` (`ProcessLookupError` in `oracle.py` under load) cleared on retry |
+| Protected-only landing gate (`--protected-baseline <MAIN>/apps/bxsh/compat/frontier/baseline.json`, `--timeout 30 --jobs 8 --memory-mb 1024`) | exit 1; elapsed 837.823 s; reference 5355, matched 5327, differ 28, refused 0, timeouts_excluded 27, problems `[]`; protected count 5355 / in_scope 5355 / matched 5327 / out_of_scope 0 / regressed 28 = 27 watchdog timeouts + 1 `/dev/ptmx` ctime flake, all of which pass on recheck/direct run |
+| Timeout recheck (16 files, final binaries, `--timeout 120 --jobs 4 --memory-mb 2048`, `--baseline`) | 351 tests, 139 protected in scope, 136 matched, 3 still watchdog; all 3 pass directly (148 s / 11 s / 135 s); `problems []` |
+| `test_uu_stat_date` direct run (final binaries) | 3/3 pass; macOS `/dev/ptmx` ctime changes on PTY allocation, making the test load-flaky |
 
 ## Negative controls
 
@@ -305,9 +306,14 @@ is reported to the captain as a landing blocker.
 - `fs.umask` shells out to `/bin/sh -c umask` because Blood std exposes no libc `umask` and
   this lane added no FFI.
 - The protected-only gate and affected-file sweep run under heavy shared-host load
-  (load average 120-180 from other lanes); timeout counts are load-sensitive.
-- The 231-file/882-id historical subset was not used as the landing gate; the gate below is
+  (load average 80-180 from other lanes); timeout counts are load-sensitive, and
+  `core/tests/test-uu-stat.xsh::test_uu_stat_date` is flaky under load because macOS
+  `/dev/ptmx` ctime moves on PTY allocation.
+- The 231-file/882-id historical subset was not used as the landing gate; the gate is
   the latest 5,355-id ratchet from `<MAIN>`.
+- The 30 s / 1024 MiB protected gate did not return exit 0 on this host at the time of
+  measurement; the 28 regressed rows are 27 load timeouts (120 s recheck + direct runs
+  pass) and the `/dev/ptmx` ctime flake (direct runs 3/3 pass).
 - Linux/musl/ELF qualification is not claimed; all evidence is macOS arm64 native.
 - Standards gate: `standards select --base a2b52ab7` selects `executable-contracts` and
   `typed-values` for the lane diff; met by the six native tests, reference probes and
