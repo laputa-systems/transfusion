@@ -1,0 +1,102 @@
+namespace bxsh
+
+fn rfr_prepare(source: view str) -> Program {
+    let p = program_new()
+    let _ = load_source(mut p, "regress-fix-runtime.xsh", source)
+    if p.has_errors() { return p }
+    check_program(mut p)
+    if p.has_errors() { return p }
+    let _ = lower_program(mut p)
+    if p.has_errors() { return p }
+    let _ = verify_program(mut p)
+    p
+}
+
+fn rfr_run(source: view str) -> Outcome needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, std.os.Libc } {
+    let p = rfr_prepare(source)
+    assert !p.has_errors()
+    let argv: Vec<str> = Vec.new()
+    eval_program_args(mut p, default_limits(), argv)
+}
+
+fn rfr_nested(source: view str) -> NestedRun needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, std.os.Libc } {
+    let args: Vec<str> = Vec.new()
+    let keys: Vec<str> = Vec.new()
+    let vals: Vec<str> = Vec.new()
+    let stdin: Vec<u8> = Vec.new()
+    x12a_run_nested(source.to_owned(), args, keys, vals, stdin, "rfr-nested.xsh", "rfr-nested.xsh", 0i64, false)
+}
+
+fn rfr_stdout() -> str needs { std.sys.Stdio.CaptureControl } {
+    try { std.sys.Stdio.Capture.stdout_text()? } catch { std.Malformed { .. } => "" }
+}
+
+fn rfr_clear() needs { std.sys.Stdio.CaptureControl } {
+    std.sys.Stdio.Capture.clear_stdout()
+    std.sys.Stdio.Capture.clear_stderr()
+}
+
+fn rfr_set_env(name: str, value: str) needs { std.sys.Env.TestControl } {
+    std.sys.Env.Test.set(name, value)
+}
+
+test "regress_runtime_stream_timeout_keeps_its_error_kind_and_message" {
+    provide { std.sys.Stdio.Capture, std.sys.SystemFs, std.sys.Env.Test, std.sys.SystemProcess, std.os.Libc } {
+        let closed = rfr_nested("let rows = run.stream --bytes --timeout=100ms sh -c \"exec 1>&-; exec sleep 10\" ?\nfor chunk in rows { io.write_stdout_bytes(chunk)? }\n")
+        assert closed.status == 3
+        assert std.text.contains(closed.stderr, "timeout")
+        assert std.text.contains(closed.stderr, "err: timeout: process timed out")
+        assert closed.stdout == ""
+
+        let writers = rfr_nested("let rows = run.stream --bytes --timeout=100ms sh -c \"sleep 10 & exit 0\" ?\nfor chunk in rows { io.write_stdout_bytes(chunk)? }\n")
+        assert writers.status == 3
+        assert std.text.contains(writers.stderr, "err: timeout: process timed out")
+        assert writers.stdout == ""
+
+        rfr_clear()
+        let matched = rfr_run("let r: Result[Unit, Error] = try {\n  let rows = run.stream --bytes --timeout=100ms sh -c \"exec 1>&-; exec sleep 10\" ?\n  for chunk in rows {}\n  Ok()\n}\nmatch r {\n  Ok(_) => print \"ok\"\n  Err(ProcessError.Timeout {..}) => print \"timeout\"\n  Err(_) => print \"other\"\n}\n")
+        assert matched.status == EVAL_OK
+        assert matched.clean && matched.double_frees == 0u64
+        assert rfr_stdout() == "timeout\n"
+
+        rfr_clear()
+        let within = rfr_run("let rows = run.stream --bytes --timeout=5s sh -c \"printf ok\"\nfor chunk in rows { io.write_stdout_bytes(chunk)? }\n")
+        assert within.status == EVAL_OK
+        assert within.clean && within.double_frees == 0u64
+        assert rfr_stdout() == "ok"
+    }
+}
+
+test "regress_runtime_process_which_classifies_exec_failures" {
+    provide { std.sys.Stdio.Capture, std.sys.SystemFs, std.sys.Env.Test, std.sys.SystemProcess, std.os.Libc } {
+        rfr_set_env("PATH", "/usr/bin:/bin")
+        rfr_clear()
+        let source = "match process.which(\".\") {\n  Ok(_) => print \"dot-ok\"\n  Err(is PermissionDenied) => print \"dot-denied\"\n  Err(is NotFound) => print \"dot-wrong\"\n  Err(_) => print \"dot-other\"\n}\nmatch process.which(\"/etc/passwd\") {\n  Ok(_) => print \"file-ok\"\n  Err(is PermissionDenied) => print \"file-denied\"\n  Err(is NotFound) => print \"file-wrong\"\n  Err(_) => print \"file-other\"\n}\nmatch process.which(\"nonexistent-xyz\") {\n  Ok(_) => print \"missing-ok\"\n  Err(is NotFound) => print \"missing-notfound\"\n  Err(_) => print \"missing-other\"\n}\nassert process.which(\"/bin/sh\") is Ok(_)\nassert process.which(\"sh\") is Ok(_)\nmatch process.which(\".\") {\n  Err(e) => {\n    assert e.message == \"executable was found but is not executable\"\n  }\n  Ok(_) => assert false\n}\nmatch process.which(\"/etc/passwd\") {\n  Err(e) => {\n    assert e.message == \"path is not an executable file\"\n  }\n  Ok(_) => assert false\n}\nmatch process.which(\"nonexistent-xyz\") {\n  Err(e) => {\n    assert e.message == \"executable not found: \\\"nonexistent-xyz\\\"\"\n  }\n  Ok(_) => assert false\n}\nassert process.which(\"\") is Err(_)\n"
+        let out = rfr_run(source)
+        assert out.status == EVAL_OK
+        assert out.clean && out.double_frees == 0u64
+        assert rfr_stdout() == "dot-denied\nfile-denied\nmissing-notfound\n"
+    }
+}
+
+test "regress_runtime_stream_frames_release_on_early_function_exit" {
+    provide { std.sys.Stdio.Capture, std.sys.SystemFs, std.sys.Env.Test, std.sys.SystemProcess, std.os.Libc } {
+        rfr_clear()
+        let source = "stream items() [] -> Stream[Int] {\n  yield 1\n  yield 2\n  yield 3\n}\nproc failed() [error] -> Result[Unit, Error] {\n  for x in items() {\n    fail \"stop\"\n  }\n  Ok()\n}\nproc early() -> Int {\n  for x in items() {\n    return x + 6\n  }\n  0\n}\nproc passthrough(s: Stream[Int]) -> Stream[Int] {\n  s\n}\nproc walkfail() [fs, error] -> Result[Unit, Error] {\n  for entry in fs.walk(\".\", gitignore: false, stat: false, hidden: true)? {\n    fail \"stop\"\n  }\n  Ok()\n}\nlet r = failed()\nassert r is Err(_)\nassert early() == 7\nlet live = passthrough(items())\nassert live.collect() == [1, 2, 3]\nlet w = walkfail()\nassert w is Err(_)\nlet leftover = items()\nassert leftover is Stream[Int]\nprint \"clean\"\n"
+        let out = rfr_run(source)
+        assert out.status == EVAL_OK
+        assert out.clean && out.double_frees == 0u64
+        assert rfr_stdout() == "clean\n"
+    }
+}
+
+test "regress_runtime_str_whitespace_helpers_split_unicode_space" {
+    provide { std.sys.Stdio.Capture, std.sys.SystemFs, std.sys.Env.Test, std.sys.SystemProcess, std.os.Libc } {
+        rfr_clear()
+        let source = "assert \"=\\u{a0}=\".count_words() == 2\nassert \"=\\u{a0}=\".words() == [\"=\", \"=\"]\nassert \"=\\u{a0}=\".fields() == [\"=\", \"=\"]\nassert \"a\\u{3000}b\\u{2007}c\".count_words() == 3\nassert \" a\\tb\\n\".words() == [\"a\", \"b\"]\nassert \"a\\u{2060}b\".count_words() == 1\nprint \"ok\"\n"
+        let out = rfr_run(source)
+        assert out.status == EVAL_OK
+        assert out.clean && out.double_frees == 0u64
+        assert rfr_stdout() == "ok\n"
+    }
+}
