@@ -20,6 +20,7 @@ import shutil
 import signal
 import stat
 import subprocess
+import ctypes
 import sys
 import time
 from pathlib import Path
@@ -295,6 +296,70 @@ def effect_changes(before, after):
     return changes
 
 
+class _ProcBsdInfo(ctypes.Structure):
+    _fields_ = [
+        ("pbi_flags", ctypes.c_uint32), ("pbi_status", ctypes.c_uint32),
+        ("pbi_xstatus", ctypes.c_uint32), ("pbi_pid", ctypes.c_uint32),
+        ("pbi_ppid", ctypes.c_uint32), ("pbi_uid", ctypes.c_uint32),
+        ("pbi_gid", ctypes.c_uint32), ("pbi_ruid", ctypes.c_uint32),
+        ("pbi_rgid", ctypes.c_uint32), ("pbi_svuid", ctypes.c_uint32),
+        ("pbi_svgid", ctypes.c_uint32), ("rfu_1", ctypes.c_uint32),
+        ("pbi_comm", ctypes.c_char * 16), ("pbi_name", ctypes.c_char * 32),
+        ("pbi_nfiles", ctypes.c_uint32), ("pbi_pgid", ctypes.c_uint32),
+        ("pbi_pjobc", ctypes.c_uint32), ("e_tdev", ctypes.c_uint32),
+        ("e_tpgid", ctypes.c_uint32), ("pbi_nice", ctypes.c_int32),
+        ("pbi_start_tvsec", ctypes.c_uint64), ("pbi_start_tvusec", ctypes.c_uint64),
+    ]
+
+
+class _ProcTaskInfo(ctypes.Structure):
+    _fields_ = [
+        ("pti_virtual_size", ctypes.c_uint64), ("pti_resident_size", ctypes.c_uint64),
+        ("pti_total_user", ctypes.c_uint64), ("pti_total_system", ctypes.c_uint64),
+        ("pti_threads_user", ctypes.c_uint64), ("pti_threads_system", ctypes.c_uint64),
+        ("pti_policy", ctypes.c_int32), ("pti_faults", ctypes.c_int32),
+        ("pti_pageins", ctypes.c_int32), ("pti_cow_faults", ctypes.c_int32),
+        ("pti_messages_sent", ctypes.c_int32), ("pti_messages_received", ctypes.c_int32),
+        ("pti_syscalls_mach", ctypes.c_int32), ("pti_syscalls_unix", ctypes.c_int32),
+        ("pti_csw", ctypes.c_int32), ("pti_threadnum", ctypes.c_int32),
+        ("pti_numrunning", ctypes.c_int32), ("pti_priority", ctypes.c_int32),
+    ]
+
+
+_LIBPROC = []
+
+
+def _libproc():
+    if not _LIBPROC:
+        lib = None
+        try:
+            lib = ctypes.CDLL("/usr/lib/libproc.dylib")
+            lib.proc_listallpids.argtypes = [ctypes.c_void_p, ctypes.c_int]
+            lib.proc_listallpids.restype = ctypes.c_int
+            lib.proc_pidinfo.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_uint64,
+                                         ctypes.c_void_p, ctypes.c_int]
+            lib.proc_pidinfo.restype = ctypes.c_int
+        except (OSError, AttributeError):
+            lib = None
+        _LIBPROC.append(lib)
+    return _LIBPROC[0]
+
+
+def _all_pids():
+    lib = _libproc()
+    if lib is None:
+        return None
+    capacity = 4096
+    while True:
+        buf = (ctypes.c_int * capacity)()
+        count = lib.proc_listallpids(ctypes.byref(buf), ctypes.sizeof(buf))
+        if count <= 0:
+            return None
+        if count < capacity:
+            return [buf[i] for i in range(count)]
+        capacity = count + 256
+
+
 def group_alive(pgid):
     try:
         os.killpg(pgid, 0)
@@ -315,9 +380,32 @@ def kill_group(pgid):
 PS_TIMEOUT = 30.0
 PS_ATTEMPTS = 4
 PS_RSS_TIMEOUT = 5.0
+MEMORY_CHECK_INTERVAL = 2.0
 
 
 def session_groups(session):
+    pids = _all_pids()
+    if pids is not None:
+        lib = _libproc()
+        info = _ProcBsdInfo()
+        groups = set()
+        for pid in pids:
+            try:
+                if os.getsid(pid) != session:
+                    continue
+            except ProcessLookupError:
+                continue
+            try:
+                got = lib.proc_pidinfo(pid, 3, 0, ctypes.byref(info), ctypes.sizeof(info))
+            except Exception:
+                got = 0
+            if got == ctypes.sizeof(info) and info.pbi_status == 5:
+                continue
+            try:
+                groups.add(os.getpgid(pid))
+            except ProcessLookupError:
+                pass
+        return groups
     error = None
     stdout = None
     for attempt in range(PS_ATTEMPTS):
@@ -385,6 +473,24 @@ class Captured(object):
 
 def session_rss(session):
     """Sum resident memory (KiB) of every live process in a session, or None."""
+    pids = _all_pids()
+    if pids is not None:
+        lib = _libproc()
+        task = _ProcTaskInfo()
+        total = 0
+        for pid in pids:
+            try:
+                if os.getsid(pid) != session:
+                    continue
+            except ProcessLookupError:
+                continue
+            try:
+                got = lib.proc_pidinfo(pid, 4, 0, ctypes.byref(task), ctypes.sizeof(task))
+            except Exception:
+                continue
+            if got == ctypes.sizeof(task):
+                total += task.pti_resident_size // 1024
+        return total
     try:
         processes = subprocess.run(
             ["/bin/ps", "-A", "-o", "pid,rss,stat"], capture_output=True,
@@ -483,7 +589,7 @@ def collect(child, timeout, problems, memory_limit_mb=None):
                 timed_out = True
                 break
             if memory_limit_mb is not None and exited_at is None and now >= next_memory_check:
-                next_memory_check = now + 0.2
+                next_memory_check = now + MEMORY_CHECK_INTERVAL
                 rss = session_rss(child.pid)
                 if rss is not None and rss > memory_limit_mb * 1024:
                     problems.append("exceeded %d MiB memory cap (%d KiB RSS)" % (memory_limit_mb, rss))
