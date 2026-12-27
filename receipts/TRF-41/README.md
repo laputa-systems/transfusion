@@ -307,3 +307,30 @@ exactly. `scripts/refresh.py` `DEFAULT_RATCHET_RUNS` now points at `run-17`/
 verify 17/17 PASS sha256
 `036c27245c3f299492b5e6a112fbc9833dd769ca4fbe7a149c61ae8dc21272ed`,
 selftest 31/31 re-run.
+
+## Strict-v2 re-anchor refresh (2026-12-27T00:30Z)
+
+Main `54b984ef` (the consolidated wave: check-ignored-display, frontier-lower-c,
+skip-parity, tier-a-runtime-expect, xsht-tooling-gaps, Repomod alias fix,
+std cli/cli_gnu/args runtime, std module runtimes) ratcheted the strict-v2
+protected baseline from 882 to **5,355** (runs 19–20 in
+`receipts/frontier/run-19`/`run-20`, agreeing on `counts`, `matched_sha256`
+`e837a164aa3a3e23d911d4a46917398884761b83eb9e80caaf58ea3fc19e9087`; 4,326
+passed + 1,027 matched skips + 2 exact failure matches; judge `strict-v2`;
+baseline sha256
+`61d29996f11338888b00a8cd70d9250edb08f43b9c5e2c3804b91d48e437a899`; old 882
+preserved). `scripts/refresh.py` was extended for this documented strict-v2
+re-anchor: `DEFAULT_RATCHET_RUNS` now points at `run-19`/`run-20`; strict
+baselines accept strict-v2 outcomes (`passed`, `skipped`, `failed`) with
+recorded candidate evidence (`candidate_outcome`/`candidate_reason_kind`);
+ratchet-run counts comparison ignores the load-dependent `timeouts_excluded`
+field; `read_columns_1_7` accepts both the legacy 8-column strict-v1 rows
+(TRF-33 `frontier-final2` runs) and the strict-v2 9-column rows. Sample
+receipts were regenerated with `--recorded-utc 2026-12-27T00:30:00Z`: plan
+sha256 `c84e15e6820dfbe708e3994b917c90eded5123abe15f1837f3a9bfe49f4b5dd7`
+(noop; working-tree input digest
+`7c4f98744b6687835c78dc54a45062966860a264d37b59c6093d62b3e5eab679`), verify
+17/17 PASS sha256
+`0992561b4e8aa735ef077acecae7e220824b9c43ea002904f4e8f24ae21ed4a7`,
+selftest 31/31 re-run sha256
+`54840d66b2a076ea870177d0678dd7d5cf2ae776a8e9a827dc81dae2992380e0`.

@@ -65,8 +65,8 @@ CURRENT_BASELINE_PATH = "apps/bxsh/compat/frontier/baseline.json"
 DEFAULT_CURRENT_BASELINE = CURRENT_BASELINE_PATH
 DEFAULT_PRESERVED_BASELINE = "receipts/frontier/baseline-protected-486.json"
 DEFAULT_RATCHET_RUNS = [
-    "receipts/frontier/run-17/run.json",
-    "receipts/frontier/run-18/run.json",
+    "receipts/frontier/run-19/run.json",
+    "receipts/frontier/run-20/run.json",
 ]
 STRICT_README_MARKER = "## Strict re-anchor"
 REMANDED_IDS_LEDGER = "receipts/fail-closed/remanded-ids.tsv"
@@ -1537,15 +1537,16 @@ def read_columns_1_7(path):
     if not lines:
         raise RefreshError("frontier rows file is empty: %s" % path.name)
     header = lines[0].split("\t")
-    expected_header = ["test_id", "root", "path", "reference_outcome", "candidate_outcome",
-                       "verdict", "first_cause", "detail", "candidate_reason_kind"]
-    if header != expected_header:
+    legacy_header = ["test_id", "root", "path", "reference_outcome", "candidate_outcome",
+                     "verdict", "first_cause", "detail"]
+    strict_header = legacy_header + ["candidate_reason_kind"]
+    if header not in (legacy_header, strict_header):
         raise RefreshError("unexpected frontier TSV header in %s" % path.name)
     digest = hashlib.sha256()
     digest.update(("\t".join(header[:7]) + "\n").encode("utf-8"))
     for line in lines[1:]:
         parts = line.split("\t")
-        if len(parts) != len(expected_header):
+        if len(parts) != len(header):
             raise RefreshError("bad frontier TSV row in %s" % path.name)
         digest.update(("\t".join(parts[:7]) + "\n").encode("utf-8"))
     return {
@@ -1768,9 +1769,15 @@ def build_current_baseline_record(root, baseline_path, ratchet_run_paths, preser
         raise RefreshError("preserved baseline used different reference inputs")
     strict = baseline.get("strict") is True and baseline.get("judge") in ("strict-v1", "strict-v2")
     if strict:
+        strict_outcomes = ("passed",) if baseline.get("judge") == "strict-v1" else ("passed", "skipped", "failed")
         for item in protected:
-            if item.get("outcome") != "passed":
-                raise RefreshError("strict baseline protects non-passed outcome %r" % item["test_id"])
+            if item.get("outcome") not in strict_outcomes:
+                raise RefreshError("strict baseline protects non-qualifying outcome %r" % item["test_id"])
+            if item.get("outcome") != "passed" and (
+                    item.get("candidate_outcome") != item.get("outcome") or
+                    item.get("candidate_reason_kind") != item.get("reason_kind")):
+                raise RefreshError("strict baseline %s outcome lacks matching candidate evidence %r"
+                                   % (item.get("outcome"), item["test_id"]))
         readme_path = resolve_under(root, "receipts/frontier/README.md")
         if not is_regular(readme_path) or STRICT_README_MARKER not in readme_path.read_text(encoding="utf-8"):
             raise RefreshError("strict baseline lacks a documented strict re-anchor section in receipts/frontier/README.md")
@@ -1852,7 +1859,8 @@ def build_current_baseline_record(root, baseline_path, ratchet_run_paths, preser
             "by_root_totals": by_root_totals,
         })
     first, second = runs
-    if first["counts"] != second["counts"]:
+    counted = lambda run: {key: value for key, value in run["counts"].items() if key != "timeouts_excluded"}
+    if counted(first) != counted(second):
         raise RefreshError("ratchet runs disagree on counts")
     if first["matched_sha256"] != second["matched_sha256"]:
         raise RefreshError("ratchet runs disagree on matched outcome digest")
