@@ -882,3 +882,58 @@ module-alias fix and must stay identical on every subsequent revision.
 - `receipts/xsht-tooling-gaps/README.md`
 - `receipts/runtime-std/README.md`
 - `receipts/runtime-cli-args/README.md`
+
+## Landing gate — protect the latest ratchet (5,355)
+
+Principal review 3a1c173a (2026-12-27): integration gates had been validating the
+historical 231-file / 882-id subset instead of the promoted 5,355-id baseline
+(83.5% of the protected set uncovered), and the full sweeps were too slow to be
+run per landing. Two changes:
+
+- **`scripts/frontier.py run --protected-baseline <baseline.json>`** runs only
+  the ids protected by the latest ratchet (no file filtering, one invocation per
+  id) and reports `protected{count, in_scope, matched, regressed, out_of_scope}`.
+  Landing acceptance: exit 0, `protected.in_scope == protected.count` (5,355),
+  `protected.regressed == []`, `problems == []`. Rows counted as
+  `timeouts_excluded` are infrastructure and never count as matches: re-run
+  them at a longer `--timeout` or list them as infra. Lane briefs
+  (`.work/briefs/common.md`, "Landing gate — latest protected baseline") and the
+  six active lanes were switched to this gate; receipts that validated only the
+  882 subset are no longer accepted as a landing gate.
+- **Runner cost.** The sweep runner was spending most of its time in `/bin/ps`:
+  `session_rss` polled `ps` every 0.2 s per worker and `session_groups` spawned
+  `ps` on every exit; under 100+ host load each `ps` took seconds. Fixes:
+  `MEMORY_CHECK_INTERVAL` 2.0 s; `session_groups`/`session_rss` use libproc
+  (`proc_listallpids` + `proc_pidinfo` via ctypes, ~5 ms vs ~500 ms; `ps`
+  fallback kept); `ps` retry (4×30 s) and runner-error containment; self-test
+  timeout scenario 4 s and page-touching memory-cap hog. `frontier.py self-test`
+  30/30 pass.
+
+Measured on the campaign host (18 cores, shared load 1–5 at measurement time):
+100-id protected sample at `--jobs 8`: 37.3 s → **27.0 s** after libproc; 10-id
+serial `--jobs 1`: 3.05 s (0.3 s/test); 3-id smoke 3.7 s. Full **5,355-id gate**
+at `--jobs 8 --timeout 30 --memory-mb 1024` on main `9f0d8478` binaries
+(`xsh 4cc07c44`, `xsht 305b0c92`): **elapsed 700.7 s** (wall 936 s under load
+~1–5; `timeouts_excluded` 24), matched 5,300 (4,280 passed + 1,019 skipped +
+1 failed), problems none.
+
+### First full 5,355-id gate result (main `9f0d8478`, receipts [`landing-gate/main-9f0d8478.json`](landing-gate/main-9f0d8478.json))
+
+The gate found **55 non-matching protected ids**: **24 `timeout/candidate`**
+(infrastructure at 30 s under load; re-run at 120 s) and **31 genuine
+regressions** hidden by the old 882 subset, all introduced by the streams-lower
+lane and its merge (main `e4d5dab1` binaries):
+
+| first cause | ids | roots | summary |
+|---|---:|---|---|
+| `refused/check.effect-violation` | 19 | `dev/tests/test-performance-*.xsh` | `run.capture --timeout=time.seconds(n)` in `[process, env, error]` procs flagged: candidate counts `time.seconds` as a `time` effect in option position; reference accepts |
+| `refused/check.pure-effect` | 5 | `core/tests/test-kill.xsh` | `process.signals()` inside `pure last_signal()` flagged; reference accepts (pure query API) |
+| `outcome/passed-to-failed` | 5 | `run-accept-stream-capture.xsh` (2), `test-core-cases.xsh` (2), `test-uu-stdbuf.xsh` (1) | stream timeout uncaught-error text lacks "timeout"; `value store not clean after function` leak; `stdbuf -o1 .` exit 127 vs 126 |
+| `failure-class-only` | 1 | `showcase/tests/test-px.xsh` | `process.threads(pid)` typed `ProcessEntry` instead of thread records |
+| `refused/lower.unsupported` | 1 | `tests/xsh/run-accept.xsh` | `spawn run --accept=[0]` lowering dropped |
+
+Fix lanes `regress-fix-checks` (checker/lowering/typing: 26 ids) and
+`regress-fix-runtime` (runtime: 5 ids + timeout re-verification) were spawned
+from `9f0d8478`; every landing and the re-anchor pair must pass the 5,355-id
+gate (`regressed == []`). The previous re-anchor pair on the regressed binary
+was stopped; runs 21–22 will be re-run once the fixes land.
