@@ -138,7 +138,7 @@ under `<WT>/.work/tmp/refprobe`):
 
 | Input | Value |
 | --- | --- |
-| Base main SHA | `d96e563d1d8b07574f3d8de1285431be9c4d8104`; origin/main moved and was merged before final gates: `defc83af3bd4e27f1fb434f23d650630aeca6179` (frontier ps tolerance), `a2b52ab771a0f99aee03bbad191583b4ae045523` (run-pipes lane), `e4d5dab102e8f08a2b0930fb0e44304e61e0460c` (runtime-std-2 lane), `f8e58677c0bcf580dca896686ae6e4c10bfc7c4d` (`--protected-baseline` + libproc frontier perf, merged as `d62145b5`), then `5689b98e771cd70c7a872ab0e5e6741d3ce103e1` (tier-a-expect-2 lane, final merge `bd8e5292`) |
+| Base main SHA | `d96e563d1d8b07574f3d8de1285431be9c4d8104`; origin/main moved and was merged before final gates: `defc83af3bd4e27f1fb434f23d650630aeca6179` (frontier ps tolerance), `a2b52ab771a0f99aee03bbad191583b4ae045523` (run-pipes lane), `e4d5dab102e8f08a2b0930fb0e44304e61e0460c` (runtime-std-2 lane), `f8e58677c0bcf580dca896686ae6e4c10bfc7c4d` (`--protected-baseline` + libproc frontier perf, merged as `d62145b5`), `5689b98e771cd70c7a872ab0e5e6741d3ce103e1` (tier-a-expect-2 lane, merge `bd8e5292`), then `ac5fcdfe2beb3b2901ef91c2fc0e5edda6a63617` (which already contains this lane's commits through `dc45db7b`; merged as `4cbb91d3`, app sources identical to the final6 build) |
 | Branch | `lane/tier-a-xsht-tooling2` (worktree `.work/wt/xsht-tooling-2`) |
 | Host | macOS arm64 (Darwin, `aarch64-apple-darwin`) |
 | Dev store identity | `5e9418e7aad93f581ccfa2e62e9f1ac3c62b936e1dc39af84679fa0d7eeedb1c` (`dev-store HIT`) |
@@ -232,7 +232,10 @@ digests match the final binaries above):
   `check.type-mismatch`). They reproduce on main's binaries
   (`.work/frontier/refusal-maincheck`, `.work/frontier/mainbin-check`) and
   the captain reported main regress-fix lanes for them. None is a lane
-  regression.
+  regression. As of `ac5fcdfe` (origin/main, which already contains this
+  lane's implementation commits through `dc45db7b`) those main families are
+  still present; the regress-fix lanes have local commits not yet on main, so
+  the full 5,355-id gate will read `regressed == []` only after they land.
 
 Previous run on the `f8e58677`-merged binary
 (`.work/frontier/protected-gate-final5/run.json`): `elapsed_seconds` 797.888,
