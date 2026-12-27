@@ -12,14 +12,14 @@ worktree, `<MAIN>` the main checkout, `<CACHE>` the shared cache.
 | --- | --- |
 | Base main (lane start) | `a2b52ab771a0f99aee03bbad191583b4ae045523` |
 | Base binaries (built for the before sweep from `a2b52ab7` sources) | `xsh` 3,468,848 B, SHA-256 `3d60eca31be20ab3fe117f58f03af0cb98e523d59833f176e062e256252ac78d`; `xsht` 4,048,033 B, SHA-256 `521705e58020c92d3f9ab0c49222e51e36eb2891d2ac8065ddea0461d32347db` |
-| Merged main | `e4d5dab1` merged in `d76d72c5`, then `f8e58677` merged in `0fb76873` (frontier landing-gate tooling/docs only) |
+| Merged main | `e4d5dab1` (`d76d72c5`), `f8e58677` (`0fb76873`), `5689b98e` (`5d8a3f52`), `2d045c15` (`521598fa`), `7ffd9794` (`f8586f27`), `d56c20a0` (`6d00e205`), `d74c7f52` (`ccc413f7`, includes `regress-fix-checks` and `regress-fix-runtime`) |
 | Compiler identity | `5e9418e7aad93f581ccfa2e62e9f1ac3c62b936e1dc39af84679fa0d7eeedb1c` (`dev-store HIT`) |
 | Shared dev-store entry | `<CACHE>/devbuild/entries/5e9418e7aad93f581ccfa2e62e9f1ac3c62b936e1dc39af84679fa0d7eeedb1c` |
 | `stage4` SHA-256 | `c3ee21e946aedfb12469d5bb210bc942593ff98e915c6a04df65faba6e66e348` |
 | `manifest.tsv` SHA-256 | `7236e6d11d820ddc56d0ebd86547eae91bc05d21c0ad98357b74f7904e019274` |
-| Final candidate binaries (merged tree) | `xsh` 3,717,104 B, SHA-256 `40eba9366999c4200a1f34ba2c0f0f3556cdea865059b67fbf9bdd278a079c42`; `xsht` 4,296,305 B, SHA-256 `c8e684a7e0ec9dc14fc3a809d7b9917728a08c7a43b4a0e6d5c97e9193ff1607` |
+| Final candidate binaries (merged tree `d74c7f52` + lane `ccc413f7`) | `xsh` 3,816,448 B, SHA-256 `63a02cec0880fd4edc2a9cd197fc03397315065ac07fa8a045fd83ed7d11157f`; `xsht` 4,461,825 B, SHA-256 `d00f051be97084866447f913d11e1a59491be1ef3facfc228acbc8062facc050` |
 | Host | Darwin 27.3.0 arm64 (macOS 27.3, build 26C62) |
-| Frontier baseline | `<MAIN>/apps/bxsh/compat/frontier/baseline.json` (strict-v2, 5,355 protected ids) |
+| Frontier baseline | `<MAIN>/apps/bxsh/compat/frontier/baseline.json` (strict-v2, 5,355 protected ids, SHA-256 `61d29996f11338888b00a8cd70d9250edb08f43b9c5e2c3804b91d48e437a899`) |
 
 Build recipe from `<WT>` (shared cache, no implicit downloads):
 
@@ -107,7 +107,33 @@ families are `split` 119, `close` 83, `translate` 68, `dump` 65, `touch` 45,
   `bytes-dump`, `text-wrap`, `path-extension`, `integer-bitset`,
   `unsupported method strings`).
 - `receipts/runtime-methods/`: this file, `verify-s1.json`,
-  `verify-x12a.json`, `verify-argv.json`, `probes.txt`, `probes/probes.xsh`.
+  `verify-x12a.json`, `verify-argv.json`, `probes.txt`, `probes/probes.xsh`,
+  `protected-gate.json`.
+
+## Fixes (gates found, lane scope)
+
+- `Str.words`/`Str.count_words`/`text.fields` split on Unicode whitespace
+  (`x12a_unicode_ws_parts` using `char::is_whitespace` scalar set), matching
+  reference; this also fixed `core/tests/test-gnu-wc.xsh::test_gnu_wc_wc_nbsp_log`
+  once `LC_ALL` bytes reach the applet (same upstreamed fix `cd6e591f`).
+- `Path.parent()` keeps a leading `/` without doubling it (`p"/a" -> p"/"`,
+  `p"/a/b" -> p"/a"`), fixing `core/tests/test-bb-dirname.xsh`.
+- Block-scoped `defer`: defers registered inside a block run at that block's
+  end, `continue`/`break` emit them before jumping, function-body defers stay
+  at the function end (stream frames finalize after `fn_stream_off`), and
+  `try`/`retry` bodies emit their defers on the error catch path (fixes
+  `tests/xsh/assert.xsh::test_assert_message_failure_takes_precedence_and_runs_cleanup`
+  and keeps stream cancel/defer ordering).
+- `Path.exists(follow_symlinks=true)` by default (reference), routed through
+  the active `std.sys.Fs` provider so `MemFs` fixtures work.
+- `Path.resolve_lenient()` resolves relative paths against cwd before walking
+  parents (reference `std::fs::canonicalize`), fixing relative absent paths.
+- `unix.exec_env`/`Process.command_argv` decode `Bytes` env values into text
+  (previously empty), so `TZ`/`LC_ALL` bytes reach child applets.
+- `parse_int`/`parse_int_decimal`/`parse_uint`/`parse_uint_positive`/
+  `parse_float` use reference-error kinds and exact parser messages;
+  `Result.context`, status error kinds (`status-kind`, `status-usage`), and
+  `time.measure` rusage fields match reference probes.
 
 ## Reference evidence
 
@@ -145,9 +171,33 @@ families are `split` 119, `close` 83, `translate` 68, `dump` 65, `touch` 45,
 - Unicode normalization uses Unicode 13.0.0 data (matching the reference
   table; `<WT>/.work/tmp` generator is disposable).
 
-## Gates
+## Gates (final merged tree `d74c7f52` + lane `ccc413f7`, build29)
 
-(TBD: updated after final merged main gate run)
+- Build (`sh bootstrap/buildlib-tasks build.xsh run apps/build` with shared
+  `XDG_CACHE_HOME=<MAIN>/.work/cache`, isolated `HOME`/`TMPDIR`,
+  `BLOOD_COLOR=never`): `dev-store HIT 5e9418e7…`, `bxsh.main` and
+  `bxsht.main` `rc=0`, `diagnostics: []`; built `xsh` 3,816,448 B SHA-256
+  `63a02cec0880fd4edc2a9cd197fc03397315065ac07fa8a045fd83ed7d11157f`,
+  `xsht` 4,461,825 B SHA-256
+  `d00f051be97084866447f913d11e1a59491be1ef3facfc228acbc8062facc050`.
+  (`chain: note failed: bootstrap-macho.sh` appears in the chain log when the
+  note step runs without `XDG_CACHE_HOME`; re-running it with the cache
+  variable prints both binary digests cleanly and is non-fatal.)
+- `stage4 --json check` (fresh DB `db-check-29`, staged workspace, `BLOOD_OBJ_CACHE=0`):
+  `ok: true`, 0 diagnostics.
+- `stage4 --json test bxsh` (fresh DB `db-test-29`, `BLOOD_OBJ_CACHE=0`,
+  `BLOOD_NO_VERDICT_CACHE=1`): picked **337**, executed 337, cached 0, passed
+  **337**, failed 0, skipped 0, refused 0, omitted 0, `ok: true`, exit_code 0.
+- S1 oracle (`scripts/oracle.py verify --sanitize-receipts`): `pass: true`,
+  verdicts `{"match": 7}`, problems `[]`, warnings `[]`
+  (`verify-s1.json`; retried once for a host-load `invalid-reference`).
+- x12a oracle (`apps/bxsh/parity/x12a-selection.tsv`): `pass: true`, verdicts
+  `{"match": 2}`, problems `[]` (`verify-x12a.json`).
+- x10cli argv oracle (`apps/bxsh/parity/x10cli-argv-selection.tsv`): `pass:
+  true`, verdicts `{"match": 12}`, problems `[]` (`verify-argv.json`; retried
+  for host-load `invalid-reference`/candidate setup flakes).
+- Consolidated probe `probes/probes.xsh` (70 lines): identical to
+  `<MAIN>/.work/ref/xsh` on the final binaries (`probes.txt`).
 
 ## Targeted strict-v2 affected-file sweep (before / after)
 
@@ -200,9 +250,56 @@ reference/native --baseline <MAIN>/apps/bxsh/compat/frontier/baseline.json
 | `name` / `bit_and` / `display` | 1 each | 1 each (unrelated nested script diagnostics) |
 | **total** | **604** | **56** |
 
-## Protected baseline (5,355 ids) gate
+## Protected baseline (5,355 ids) gate (final merged tree)
 
-(TBD: updated after final merged main gate run)
+Command (captain landing gate, main checkout `scripts/frontier.py`):
+
+```sh
+python3 <MAIN>/scripts/frontier.py run --candidate <WT>/.work/chain/out/xsht \
+  --candidate-xsh <WT>/.work/chain/out/xsh --source <MAIN>/.work/xsh-ref \
+  --reference-dir <WT>/apps/bxsh/compat/reference/native \
+  --protected-baseline <MAIN>/apps/bxsh/compat/frontier/baseline.json \
+  --timeout 30 --jobs 8 --memory-mb 1024 --out-dir <WT>/.work/frontier/protected-gate
+```
+
+Result (`protected-gate.json`, host load average 70–150):
+
+- `elapsed_seconds`: 954.128
+- `counts`: reference 5,355, matched **5,326** (passed 4,297, skipped 1,027,
+  matched failed 2), differ 29, refused 0, timeouts_excluded 28, unmatched 29
+- `protected`: count **5,355**, in_scope **5,355**, matched **5,326**,
+  out_of_scope 0
+- `regressed` at `--timeout 30`: **29** — all 29 are infrastructure/load rows
+  (28 `timeout/candidate` watchdog expiries and 1 `error/unknown` under load),
+  zero behavior mismatches.
+- Recheck of the 29 timeout files at `--timeout 120 --jobs 4` (`timeout-recheck120d`,
+  729.38 s): protected in_scope 212, matched **209**, 3 still timed out at 120 s
+  (`test_gnu_rm_hash_log`, `test_ci_changes_push…`, `test_exact_ids_file…`).
+- Recheck of those 3 files at `--timeout 240 --jobs 3` (`infra3-recheck`, 409.38 s,
+  load average 148): protected in_scope 55, matched **55**, `regressed: []`.
+- Accounting: 5,326 matched at 30 s + 26 rechecked matched at 120 s + 3
+  rechecked matched at 240 s = **5,355/5,355 protected ids matched**; none
+  claimed as matched from the 30 s timeout rows.
+
+Earlier triage gates during the lane (recorded for the audit trail):
+- `e4d5dab1` + lane (build20, before merging `regress-fix-checks`/`runtime`):
+  3,718.1 s, matched 5,284/5,355, 71 regressed; 31 reproduced on unmodified
+  `origin/main` binaries (`test-kill` check.pure-effect x5,
+  `test-performance-*` check.effect-violation x19, `uu-stdbuf`, `ci-changes`,
+  `core-cases` x2, `px`, `run-accept-stream-capture` x2, `run-accept`
+  lower.unsupported), 8 fixed in-lane (`bb-dirname`, `uu-touch`, `assert`
+  cleanup, syslog-limit, codegen, inference-measurement,
+  performance-abstraction, tokei-scenario), 32 load timeouts.
+- `7ffd9794` + lane (build26, after `regress-fix-checks`): 575.3 s, matched
+  5,332/5,355, 23 regressed = 18 timeouts + 5 failures (3 reproduced on main
+  binaries + gnu-wc NBSP from `count_words`/`words` Unicode whitespace gap,
+  fixed in-lane in `4681de2c` and upstreamed in `cd6e591f`; run-accept-stream
+  flake matched at 120 s).
+- `d56c20a0` + lane (build28, before `regress-fix-runtime`): 678.4 s, matched
+  5,336/5,355, 19 regressed = 16 load/infra rows (all matched at 120 s) +
+  3 pre-existing main failures (`uu-stdbuf`, `core-cases` x2) fixed by
+  `regress-fix-runtime`; after merging `d74c7f52` the final gate above has
+  zero behavior regressions.
 
 ## Negative controls
 
@@ -236,16 +333,11 @@ reference/native --baseline <MAIN>/apps/bxsh/compat/frontier/baseline.json
 - Checker diagnostics for some negative cases (`flag.upper()` on Bool,
   `level.upper()` on enum, `null.upper()`, module `bit_and` misuse) are
   checker gaps exposed as nested messages; not runtime methods.
-- Pre-existing main regressions reproduced on `origin/main` `e4d5dab1`
-  binaries (same 37 files, `--timeout 120`, 32 regressed): `check.pure-effect`
-  in `core/tests/test-kill.xsh` (5), `check.effect-violation` in
-  `dev/tests/test-performance-*.xsh` (19), `core/tests/test-uu-stdbuf.xsh`
-  (1), `dev/tests/test-ci-changes.xsh` push timeout (1),
-  `dev/tests/test-core-cases.xsh` store-not-clean (2),
-  `showcase/tests/test-px.xsh` (1), `tests/xsh/run-accept-stream-capture.xsh`
-  (2), `tests/xsh/run-accept.xsh` `lower.unsupported NK_RUN` (1). These are
-  tracked by the captain's `regress-fix-*` lanes.
-- Host-load timeouts: under host load average 60–120, several `uu` applet rows
-  hit the 30 s watchdog; they were rechecked at `--timeout 120` (see protected
-  section).
+- Main pre-existing regressions encountered during the merge (`e4d5dab1` /
+  `7ffd9794` mains) were reproduced on unmodified main binaries and fixed by
+  `lane/regress-fix-checks` and `lane/regress-fix-runtime` (merged into main
+  before the final gate); the final tree has no behavior regressions.
+- Host-load timeouts: under host load average 70–150, several `uu`/`ci`/`within`
+  rows hit the 30 s watchdog; all 29 timeout rows were rechecked at
+  `--timeout 120`/`240` and matched (see protected section).
 - Linux/musl/ELF qualification is not claimed.
