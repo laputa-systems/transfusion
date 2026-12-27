@@ -5628,20 +5628,110 @@ fn tree_has_assign(p: Program, node: u32) -> bool {
     false
 }
 
+fn hook_signal_canonical(p: Program, name_id: u32) -> str {
+    let raw = p.text(name_id)
+    let up = ""
+    let i: u64 = 0u64
+    while i < raw.len() {
+        let b = std.text.byte(raw, i)
+        if b >= 97u8 && b <= 122u8 { std.text.push_byte(mut up, b - 32u8) } else { std.text.push_byte(mut up, b) }
+        i = i + 1u64
+    }
+    if std.text.starts_with(up, "SIG") {
+        let rest: view str = up[3u64..up.len()]
+        return rest.to_owned()
+    }
+    up
+}
+
+fn hook_signal_invalid_message(p: Program, name_id: u32, canon: str) -> str {
+    let raw = p.text(name_id)
+    if canon == "KILL" || canon == "STOP" {
+        let out = "signal `"
+        out.push(raw)
+        out.push("` cannot be caught by a signal hook")
+        return out
+    }
+    if canon == "CHLD" || canon == "CONT" || canon == "TSTP" || canon == "TTIN" || canon == "TTOU" {
+        let out = "signal `"
+        out.push(raw)
+        out.push("` is outside the v1 shutdown hook surface")
+        return out
+    }
+    if canon == "PIPE" {
+        return "`PIPE` hooks are not supported in v1".clone()
+    }
+    let out = "unknown signal hook `"
+    out.push(raw)
+    out.push("`")
+    out
+}
+
+fn hook_signal_valid(canon: str) -> bool {
+    canon == "HUP" || canon == "INT" || canon == "QUIT" || canon == "TERM" || canon == "USR1" || canon == "USR2" || canon == "ALRM" || canon == "XCPU" || canon == "XFSZ"
+}
+
+fn hook_duplicate_before(p: Program, root: u32, decl_idx: u32, canon: str) -> bool {
+    let n = p.child_count(root)
+    let i: u32 = 0u32
+    while i < decl_idx && i < n {
+        let it = p.child(root, i)
+        if p.ast_kind[it.to_u64()] == NK_SIGNAL_HOOK {
+            let other = hook_signal_canonical(p, p.ast_a[it.to_u64()])
+            if other == canon { return true }
+        }
+        i = i + 1u32
+    }
+    false
+}
+
 fn Checker.stmt(mut c: Checker, mut p: Program, node: u32) {
     let k = p.ast_kind[node.to_u64()]
     if k == NK_SIGNAL_HOOK {
+        let span = p.ast_span[node.to_u64()]
         let cn = p.child_count(node)
-        if cn > 0u32 {
-            let body = p.child(node, cn - 1u32)
-            let span = p.ast_span[node.to_u64()]
-            if tree_has_assign(p, body) {
-                let msg = "signal hook mutates a binding"
-                p.diag("check.signal-hook", msg, span, msg)
+        let body = if cn > 0u32 { p.child(node, cn - 1u32) } else { NONE }
+        if !c.cur_is_script || c.depth != 0u32 {
+            let msg = "signal hooks are allowed only at the entry script top level"
+            p.diag("check.signal-hook", msg, span, msg)
+            c.errs = c.errs + 1u64
+            p.set_ty(node, p.ty_unit())
+            return
+        }
+        if c.cur_mod != 0u32 {
+            let msg = "signal hooks are allowed only in the entry script"
+            p.diag("check.signal-hook-module", msg, span, msg)
+            c.errs = c.errs + 1u64
+            p.set_ty(node, p.ty_unit())
+            return
+        }
+        let canon = hook_signal_canonical(p, p.ast_a[node.to_u64()])
+        if !hook_signal_valid(canon) {
+            let msg = hook_signal_invalid_message(p, p.ast_a[node.to_u64()], canon)
+            p.diag("check.signal-hook", msg, span, msg)
+            c.errs = c.errs + 1u64
+        } else {
+            let root = p.mod_root[c.cur_mod.to_u64()]
+            if hook_duplicate_before(p, root, c.cur_top_decl, canon) {
+                let msg = "duplicate signal hook"
+                p.diag("check.duplicate-signal-hook", msg, span, msg)
                 c.errs = c.errs + 1u64
             }
-            let uty = p.ty_unit()
-            let _ = c.block(mut p, body, uty)
+        }
+        let allowed = 0u32
+        let ci: u32 = 0u32
+        while ci < cn {
+            let ch = p.child(node, ci)
+            if p.ast_kind[ch.to_u64()] == NK_CAP {
+                allowed = allowed | effect_cap_bit(p, p.ast_a[ch.to_u64()])
+            }
+            ci = ci + 1u32
+        }
+        let used = scan_effect_node(p, body, c.cur_mod, 0u32)
+        if !effects_cover_mask(allowed, used) {
+            let msg = "declared effect bound does not cover used effects"
+            p.diag("check.effect-violation", msg, span, msg)
+            c.errs = c.errs + 1u64
         }
         p.set_ty(node, p.ty_unit())
         return
@@ -9159,6 +9249,7 @@ fn std_module_result(mut p: Program, modname: view str, member: view str) -> u32
         if member == "kill" || member == "set_group_id" || member == "kill_group" || member == "set_priority" || member == "set_rlimit" || member == "set_affinity" || member == "set_scheduler" || member == "set_io_priority" || member == "set_signal_action" {
             return p.ty_result(ut, er)
         }
+        if member == "signal_action" { return p.ty_result(p.ty_str(), er) }
         if member == "affinity" { return p.ty_result(p.ty_list(it), er) }
         if member == "argv_words" { return p.ty_result(p.ty_list(st), er) }
         if member == "signals" { return p.ty_list(record_ty(mut p, "Signal")) }
@@ -12356,6 +12447,17 @@ fn Checker.register_module(mut c: Checker, mut p: Program, mod_id: u32) {
             }
             p.fn_top_decl[f.to_u64()] = i
             p.ast_aux2[it.to_u64()] = f
+        } else if k == NK_SIGNAL_HOOK {
+            let cn = p.child_count(it)
+            let body = if cn > 0u32 { p.child(it, cn - 1u32) } else { NONE }
+            let nm = "__signal_hook_"
+            nm.push_u64(mod_id.to_u64())
+            nm.push("_")
+            nm.push_u64(i.to_u64())
+            let sid = p.add_str(nm)
+            let f = p.add_fn(sid, mod_id, 0u32, p.ty_unit(), body, FN_PROC, 0u8, 0u32)
+            p.fn_top_decl[f.to_u64()] = i
+            p.ast_aux2[it.to_u64()] = f + 1u32
         }
         i = i + 1u32
     }
