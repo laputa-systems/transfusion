@@ -1,0 +1,14 @@
+let ten = rx"(a)(b)(c)(d)(e)(f)(g)(h)(i)(j)"
+print ("d1a=" + rx"(a)(b)".replace("ab", with: r"[$1a]"))
+print ("d10=" + ten.replace("abcdefghij", with: r"[$10]"))
+print ("dx=" + rx"(a)".replace("a", with: r"[$x]"))
+print ("dunclosed=" + rx"(a)".replace("a", with: r"${1"))
+print ("dplain=" + rx"(a)".replace("a", with: r"$"))
+print ("dbrace=" + rx"(a)".replace("a", with: r"${}"))
+print ("dpos=" + rx"(a)".replace("a", with: r"$-"))
+let re = regex.compile("(?m)^b+")?
+let ms = re.find("a\nbb")
+print (f"ml={ms.len()}")
+let re2 = regex.compile("(?s).")?
+let dm = re2.matches("\n")
+print (f"dot={dm}")
