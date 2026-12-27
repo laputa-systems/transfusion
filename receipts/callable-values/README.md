@@ -11,13 +11,13 @@ or pin edits.
 | Input | Value |
 | --- | --- |
 | Base | `origin/main` `ed6d264e` |
-| Merged main | `origin/main` `d56c20a0` (includes `regress-fix-checks` `c8187cc1`, checker-strict `93832d68`, expect/tooling lanes), merged in `92d3b868`; `lane/regress-fix-runtime` `c3312fb1` merged in `b34920c0` |
+| Merged main | `origin/main` `d74c7f52` (includes `regress-fix-checks` `c8187cc1`, checker-strict `93832d68`, `lane/regress-fix-runtime` `d74c7f52`, expect/tooling lanes); `lane/regress-fix-runtime` merged directly in `b34920c0` and `514ed1dc`, `origin/main` itself is an ancestor of `514ed1dc` |
 | Branch | `lane/tier-a-callables` |
 | Dev-store entry | identity `5e9418e7aad93f581ccfa2e62e9f1ac3c62b936e1dc39af84679fa0d7eeedb1c` (HIT) |
 | stage4 sha256 | `c3ee21e946aedfb12469d5bb210bc942593ff98e915c6a04df65faba6e66e348` |
 | std-store manifest sha256 | `345972e6124c3c35dcfa9df5095890a7af920673349419a5362148a933efc83d` |
-| Candidate `xsh` | 3,684,384 B, SHA-256 `955307891a5af107bdabe1ebe99da684803896b031dd30a7d31d8f7a42bcee77` |
-| Candidate `xsht` | 4,329,617 B, SHA-256 `4aa7cc2216673b32db9783ff9d524486ccfa419c04c55367b82580893fc6e965` |
+| Candidate `xsh` | 3,684,384 B, SHA-256 `174138fe7e984239053f3cc4b291b82dd1b0dff2ea99d816bdff7a08eca2435b` |
+| Candidate `xsht` | 4,329,617 B, SHA-256 `a633bf2ef01cad39475730c6ed169507fab201edc346127556758d16d8d0cd61` |
 | Host | macOS arm64 (Darwin), dev build |
 
 ## Implementation
@@ -157,14 +157,17 @@ now also exits 0 on both (previously 7 and 1 diagnostics respectively), and on
 ## Gates
 
 - Build: `sh bootstrap/buildlib-tasks build.xsh run apps/build` on the merged tree
-  (`c4fd9f0e`: `origin/main` `d56c20a0` + `lane/regress-fix-runtime` `c3312fb1`):
-  `dev-apps-build: ok` (store HIT `5e9418e7…`, 215 s; final binary hashes above).
-- `stage4 --json check` (fresh DB `.work/chain/db-check-final8`, staged apps-ws,
+  (`514ed1dc`: `origin/main` `d74c7f52` + callable lane, merged tree at `514ed1dc`):
+  `dev-apps-build: ok` (store HIT `5e9418e7…`, 377 s; final binary hashes above).
+- `stage4 --json check` (fresh DB `.work/chain/db-check-final9`, staged apps-ws,
   `BLOOD_STD_STORE=<WT>/.work/chain/dev-std-store`, `BLOOD_OBJ_CACHE=0`):
-  `ok: true`, `diagnostics: []`, `head 64e56bc746b9125c1ed921d92a4a3a5c3265ac834dd29f4c6cd97b16eac4405e`.
-- `stage4 --json test bxsh` (fresh DB `.work/chain/db-test-final8`, uncached):
-  `picked 338, executed 338, cached 0, passed 338, failed 0, skipped 0, refused 0,
+  `ok: true`, `diagnostics: []`, `head 7a62d196c82f490ca5e67bef1545bd68549caa0a4be42c3841cf709666ee569b`.
+- `stage4 --json test bxsh` (fresh DB `.work/chain/db-test-final9b`, uncached):
+  `picked 339, executed 339, cached 0, passed 339, failed 0, skipped 0, refused 0,
   ok true` (main tree tests + 5 lane tests including `callable_values_*`).
+  The first fresh-DB attempt on the same tree timed out one runtime-lane test
+  (`regress_runtime_process_run_feeds_large_stdin_whole`, 30 s watchdog under
+  host load); the fresh-DB retry passed 339/339.
 - Oracle S1 (`scripts/oracle.py verify --sanitize-receipts`): `pass: true`,
   verdicts `{"match": 7}`, problems `[]`, warnings `[]` (`verify-s1.json`);
   attempts 1–2 hit transient shared-host `invalid-reference` flakes, attempt 3 clean.
@@ -179,40 +182,52 @@ now also exits 0 on both (previously 7 and 1 diagnostics respectively), and on
   <MAIN>/.work/xsh-ref --reference-dir <WT>/apps/bxsh/compat/reference/native
   --protected-baseline <MAIN>/apps/bxsh/compat/frontier/baseline.json
   --timeout 30 --jobs 8 --memory-mb 1024 --out-dir <WT>/.work/frontier/protected-gate`,
-  on `c4fd9f0e`: `problems: []`, elapsed `592.053` s; counts: reference 5355,
-  matched 5339 (4310 `passed` + 2 `failed` matched + 1027 `skipped`), differ 16,
-  refused 0, `timeouts_excluded` 14; protected: `count 5355, in_scope 5355,
-  matched 5339, out_of_scope 0, regressed 16` — the 16 regressed rows are all
-  infra: 14 `timeout/candidate` (watchdog expired) and 2 `error/memory-limit`
-  (1 GiB cap exceeded):
+  on the final `514ed1dc` tree (`174138fe…`/`a633bf2e…`): `problems: []`, elapsed
+  `925.211` s; counts: reference 5355, matched 5327 (4298 `passed` + 2 `failed`
+  matched + 1027 `skipped`), differ 28, refused 0, `timeouts_excluded` 27;
+  protected: `count 5355, in_scope 5355, matched 5327, out_of_scope 0, regressed
+  28` — the 28 regressed rows are all infra under host load: 27 `timeout/candidate`
+  (watchdog expired) and 1 `error/unknown` (killed without detail):
   `core/tests/test-gnu-expand.xsh::test_gnu_expand_expand_log`,
   `core/tests/test-gnu-ls.xsh::test_gnu_ls_stat_vs_dirent_log`,
+  `core/tests/test-gnu-nl.xsh::test_gnu_nl_nl_log`,
   `core/tests/test-gnu-od.xsh::test_gnu_od_od_endian_log`,
   `core/tests/test-gnu-readlink.xsh::test_gnu_readlink_readlink_root_log`,
   `core/tests/test-gnu-rm.xsh::test_gnu_rm_hash_log`,
   `core/tests/test-gnu-unexpand.xsh::test_gnu_unexpand_unexpand_log`,
   `core/tests/test-syslog-limit.xsh::test_counters_sum_to_the_offered_load_in_a_fixed_seed_flood`,
-  `core/tests/test-tee.xsh::test_tee_streams_multiple_chunks_without_reopening_outputs` (memory),
-  `core/tests/test-uu-sort-1.xsh::test_uu_sort_dictionary_and_nonprinting_conflicts`,
+  `core/tests/test-uu-test-1.xsh::test_uu_test_parenthesized_literal`,
+  `core/tests/test-uu-test-2.xsh::test_uu_test_some_literals`,
+  `core/tests/test-uu-touch.xsh::test_uu_touch_touch_set_date_relative_smoke`,
+  `dev/tests/test-ci-changes.xsh::test_a_code_change_behind_a_prose_commit_is_still_published`,
+  `dev/tests/test-ci-changes.xsh::test_a_failed_lookup_runs_everything_and_says_why`,
+  `dev/tests/test-ci-changes.xsh::test_a_file_moved_out_of_a_covered_path_is_published` (error/unknown),
+  `dev/tests/test-ci-changes.xsh::test_a_move_out_of_a_covered_path_counts`,
+  `dev/tests/test-ci-changes.xsh::test_a_pull_request_counts_only_its_own_change_when_the_base_moved_on`,
   `dev/tests/test-ci-changes.xsh::test_a_push_onto_a_passing_tip_is_diffed_and_everything_else_runs_in_full`,
+  `dev/tests/test-ci-changes.xsh::test_a_release_that_is_not_an_ancestor_is_published`,
+  `dev/tests/test-ci-changes.xsh::test_a_source_push_runs_everything_with_or_without_a_passing_tip`,
+  `dev/tests/test-ci-changes.xsh::test_prose_since_the_last_release_is_not_published_again`,
   `dev/tests/test-ci-changes.xsh::test_the_newest_publication_is_the_one_compared_with`,
-  `tests/xsh/binding-publication-readers.xsh::test_self_extension_preserves_every_element_and_snapshot` (memory),
+  `dev/tests/test-ci-reuse.xsh::test_tree_names_the_checked_out_tree`,
   `tests/xsh/stream-producers.xsh::test_process_stream_is_stopped_before_its_scope_defers`,
+  `tests/xsh/test-selection-cli.xsh::test_exact_ids_file_accepts_selection_larger_than_argument_limit`,
+  `tests/xsh/tooling-test.xsh::test_runner_lists_and_filters_native_tests`,
   `tests/xsh/within.xsh::test_within_closes_its_deadline_however_the_body_leaves`,
   `tests/xsh/within.xsh::test_within_reaches_parallel_stages_and_stream_pulls`,
   `tests/xsh/within.xsh::test_within_timeout_is_not_captured_by_try`.
-- Infra recheck of those 16 ids (`--protected-baseline <WT>/.work/tmp/recheck16-baseline.json
-  --timeout 180 --jobs 2 --memory-mb 2048`, `.work/frontier/protected-recheck16`):
-  `problems: []`, elapsed `203.036` s, counts reference 16, matched 16 (all
-  `passed`), differ 0, `timeouts_excluded` 0; protected `count 16, in_scope 16,
-  matched 16, regressed []`. Combined: every one of the 5355 protected ids
-  matched (5339 in the 30 s/1 GiB gate + 16 rechecked at 180 s/2 GiB).
-- An earlier gate on the intermediate `856663ce…` binaries (before main's
-  checker-strict merge and before the `io` effect-coverage fix, `.work/frontier`
-  run of 03:01–03:20, elapsed 981.287 s) had 26 timeouts, 2 memory-limit rows
-  and 1 timeout-misclassified row; its one non-infra failure was
-  `dev/tests/test-performance-core-bench.xsh::test_the_trace_entry_reports_an_unsupported_host_as_incomplete`
-  (`io` effect coverage), fixed by `c41cc4a3`.
+- Infra recheck of those 28 ids (`--protected-baseline <WT>/.work/tmp/recheck28-baseline.json
+  --timeout 180 --jobs 2 --memory-mb 2048`, `.work/frontier/protected-recheck28`):
+  `problems: []`, elapsed `470.923` s, counts reference 28, matched 28 (all
+  `passed`), differ 0, `timeouts_excluded` 0; protected `count 28, in_scope 28,
+  matched 28, regressed []`. Combined: every one of the 5355 protected ids
+  matched (5327 in the 30 s/1 GiB gate + 28 rechecked at 180 s/2 GiB).
+- Earlier gates on intermediate binaries: `c4fd9f0e`-era (`592.053` s) matched
+  5339/5355 with 16 infra rows (14 timeouts + 2 memory-limit) all rechecked clean
+  at 16/16 (`203.036` s); the pre-`io`-fix `856663ce…` gate's one non-infra
+  failure was
+  `dev/tests/test-performance-core-bench.xsh::test_the_trace_entry_reports_an_unsupported_host_as_incomplete`,
+  fixed by `c41cc4a3`.
 
 ## Targeted strict-v2 sweep (8 affected files)
 
@@ -221,13 +236,13 @@ Scope: the eight affected reference files (`tests/xsh/typed-callables.xsh`,
 `stdlib/archive.xsh`, `atomically.xsh`, `as-conversion.xsh`,
 `stdlib/fs_long_names.xsh`; 253 rows). Before = main baseline
 `apps/bxsh/compat/frontier/frontier.tsv.gz` (main runs 19–20);
-after = `<WT>/.work/frontier/cv-targeted-final6` (`frontier.tsv` sha256
+after = `<WT>/.work/frontier/cv-targeted-final7` (`frontier.tsv` sha256
 `caaff86b9aea10aa1019250e30821749a643aa0f9841a7bd07e133371bebdb1b`) from
 `scripts/frontier.py run --candidate <WT>/.work/chain/out/xsht --candidate-xsh
 <WT>/.work/chain/out/xsh --source <MAIN>/.work/xsh-ref --reference-dir
 apps/bxsh/compat/reference/native --jobs 4 --timeout 10 --memory-mb 512 --file
-<each of the 8 files> --out-dir <WT>/.work/frontier/cv-targeted-final6`
-(`problems: []`, 22.09 s, final binaries on merged tree `92d3b868`; earlier
+<each of the 8 files> --out-dir <WT>/.work/frontier/cv-targeted-final7`
+(`problems: []`, 116.92 s, final binaries on merged tree `514ed1dc`; earlier
 runs on intermediate binaries produced 75/178/0 matches/differ with digest
 `fb36b949…`, or 76/177/0 with digest `caaff86b…` after the regression fixes).
 
