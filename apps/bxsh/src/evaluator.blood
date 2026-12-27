@@ -7572,6 +7572,64 @@ fn xa_fs_temp_sibling_path(mut m: Machine, raw_path: view str) -> str {
 }
 
 
+struct XaStdioRead {
+    ok: bool,
+    code: i64,
+    data: Vec<u8>,
+}
+
+fn xa_stdin_open_check(m: Machine) -> i64 needs { std.os.Libc } {
+    if m.stdin_active { return 0i64 }
+    let fl = xa_libc_fcntl_raw(0i32, XA_F_GETFD, 0i32)
+    if fl < 0i64 { return 0i64 - fl }
+    0i64
+}
+
+fn xa_read_stdin_all(mut m: Machine) -> XaStdioRead needs { std.sys.Stdio } {
+    if m.stdin_active {
+        let taken = m.take_stdin_all()
+        return XaStdioRead { ok: true, code: 0i64, data: move taken }
+    }
+    let b = std.bytes.Bytes.new()
+    let errc: i64 = try {
+        let _ = std.sys.Stdio.read_in(mut b)?
+        0i64
+    } catch {
+        std.sys.IoError { kind, .. } => xa_io_errno(kind),
+    }
+    if errc != 0i64 { return XaStdioRead { ok: false, code: errc, data: Vec.new() } }
+    let rawb: [u8] = std.bytes.Bytes.view_of(b)
+    let out: Vec<u8> = Vec.new()
+    out.push_bytes(rawb)
+    XaStdioRead { ok: true, code: 0i64, data: move out }
+}
+
+fn xa_hash_result_ok(mut m: Machine, hex: str) -> u32 {
+    let dig = m.store.new_digest(hex)
+    let r = m.store.new_result_ok(dig)
+    let _ = m.store.destroy(dig)
+    r
+}
+
+fn xa_checksum_result_ok(mut m: Machine, co: XaChecksumOut) -> u32 {
+    let mp = m.store.new_map()
+    let mp1 = xa_put_int(mut m, mp, "checksum", co.checksum)
+    let mp2 = xa_put_int(mut m, mp1, "size", co.size)
+    let r = m.store.new_result_ok(mp2)
+    let _ = m.store.destroy(mp2)
+    r
+}
+
+fn xa_hash_stdin_label(code: i64, startup_kind: str) -> XaHashErrInfo {
+    if code == 9i64 { return XaHashErrInfo { kind: startup_kind.clone(), msg: xa_oserr_text(code) } }
+    XaHashErrInfo { kind: "hash-read".clone(), msg: xa_oserr_text(code) }
+}
+
+struct XaHashErrInfo {
+    kind: str,
+    msg: str,
+}
+
 fn Machine.call_module_core(mut m: Machine, p: Program, modname: view str, member: view str, names: Vec<u32>, vals: Vec<u32>) -> u32 needs { std.sys.Fs, std.sys.Stdio, std.os.Libc } {
     let mhit = m.xa_mock_intercept(p, modname, member, names, vals)
     if mhit.hit { return mhit.value }
@@ -7677,19 +7735,126 @@ fn Machine.call_module_core(mut m: Machine, p: Program, modname: view str, membe
         if member == "digest_file" {
             let h = xa_arg(p, names, vals, 0u64, "path")
             let ah = xa_arg(p, names, vals, 1u64, "algorithm")
+            let lh = xa_arg(p, names, vals, 2u64, "length")
             let algo = xa_text_of(m, ah)
-            if algo != "md5" && algo != "sha1" && algo != "sha256" && algo != "sha512" {
-                return m.store.x12a_make_err_kind(HOST_ERR_FAMILY, "unsupported digest algorithm", "hash-algorithm")
-            }
+            let length = xa_int_default(m, lh, 0i64)
             let path = m.abs_path(xa_text_of(m, h))
             let data: Vec<u8> = Vec.new()
-            let okr: bool = try { data = std.sys.Fs.read_os(std.path.OsPath.from_str(path))?; true } catch { std.sys.IoError { .. } => false }
-            if !okr { return m.store.x12a_make_err_kind(HOST_ERR_FAMILY, "No such file or directory (os error 2)", "hash-read") }
+            let rerr: i64 = try {
+                data = std.sys.Fs.read_os(std.path.OsPath.from_str(path))?
+                0i64
+            } catch {
+                std.sys.IoError { kind, .. } => xa_io_errno(kind),
+            }
+            if rerr != 0i64 { return m.host_result_err(xa_oserr_text(rerr), "hash-read", rerr) }
             let dref: [u8] = data.view_of()
-            let dig = xa_digest_hex_data(mut m, algo, dref)
-            let r = m.store.new_result_ok(dig)
-            let _ = m.store.destroy(dig)
-            return r
+            let ho = x12a_hash_named(algo, length, dref)
+            if !ho.ok { return m.store.x12a_make_err_kind(HOST_ERR_FAMILY, ho.msg, ho.kind) }
+            return xa_hash_result_ok(mut m, ho.hex)
+        }
+        if member == "digest_stdin" {
+            let ah = xa_arg(p, names, vals, 0u64, "algorithm")
+            let lh = xa_arg(p, names, vals, 1u64, "length")
+            let closed = xa_stdin_open_check(m)
+            if closed != 0i64 { return m.host_result_err(xa_oserr_text(closed), "hash-digest-stdin", closed) }
+            let algo = xa_text_of(m, ah)
+            let length = xa_int_default(m, lh, 0i64)
+            let valid = x12a_hash_validate(algo, length)
+            if !valid.ok { return m.store.x12a_make_err_kind(HOST_ERR_FAMILY, valid.msg, valid.kind) }
+            let sr = xa_read_stdin_all(mut m)
+            if !sr.ok {
+                let ei = xa_hash_stdin_label(sr.code, "hash-digest-stdin")
+                return m.host_result_err(ei.msg, ei.kind, sr.code)
+            }
+            let dref: [u8] = sr.data.view_of()
+            let ho = x12a_hash_named(algo, length, dref)
+            if !ho.ok { return m.store.x12a_make_err_kind(HOST_ERR_FAMILY, ho.msg, ho.kind) }
+            return xa_hash_result_ok(mut m, ho.hex)
+        }
+        if member == "digest_stream" {
+            let sh = xa_arg(p, names, vals, 0u64, "stream")
+            let ah = xa_arg(p, names, vals, 1u64, "algorithm")
+            let lh = xa_arg(p, names, vals, 2u64, "length")
+            let algo = xa_text_of(m, ah)
+            let length = xa_int_default(m, lh, 0i64)
+            let valid = x12a_hash_validate(algo, length)
+            if !valid.ok {
+                if sh != 0u32 && m.store.kind(sh) == VK_STREAM { m.stream_cancel_core(p, sh) }
+                return m.store.x12a_make_err_kind(HOST_ERR_FAMILY, valid.msg, valid.kind)
+            }
+            let acc: Vec<u8> = Vec.new()
+            let done = false
+            while !done {
+                let pr = m.stream_pull_core(p, sh)
+                if m.code != 0u8 { return 0u32 }
+                if pr.failed {
+                    let eh = pr.err
+                    let eh_kind = if eh == 0u32 { VK_UNIT } else { m.store.kind(eh) }
+                    let rfam = if eh_kind == VK_VARIANT { m.store.variant_family(eh) } else { HOST_ERR_FAMILY }
+                    let rvid = if eh_kind == VK_VARIANT { m.store.variant_id(eh) } else { 0u32 }
+                    let rr = m.store.new_result_err(rfam, rvid, eh)
+                    if eh != 0u32 { let _ = m.store.destroy(eh) }
+                    return rr
+                }
+                if !pr.ok { return 0u32 }
+                if pr.done {
+                    done = true
+                } else {
+                    let item = pr.value
+                    let ik = if item == 0u32 { VK_UNIT } else { m.store.kind(item) }
+                    if ik != VK_BYTES {
+                        let msg = "hash.digest_stream chunks must be Bytes, found ".clone()
+                        msg.push(xa_json_value_name(m, item))
+                        m.stream_cancel_core(p, sh)
+                        if item != 0u32 { let _ = m.store.destroy(item) }
+                        return m.store.x12a_make_err_kind(HOST_ERR_FAMILY, msg, "type-error")
+                    }
+                    let chunk = m.store.byte_owned(item)
+                    let cv: [u8] = chunk.view_of()
+                    acc.push_bytes(cv)
+                    if item != 0u32 { let _ = m.store.destroy(item) }
+                }
+            }
+            let dref: [u8] = acc.view_of()
+            let ho = x12a_hash_named(algo, length, dref)
+            if !ho.ok { return m.store.x12a_make_err_kind(HOST_ERR_FAMILY, ho.msg, ho.kind) }
+            return xa_hash_result_ok(mut m, ho.hex)
+        }
+        if member == "checksum" {
+            let h = xa_arg(p, names, vals, 0u64, "path")
+            let ah = xa_arg(p, names, vals, 1u64, "algorithm")
+            let algo = xa_text_of(m, ah)
+            let path = m.abs_path(xa_text_of(m, h))
+            let data: Vec<u8> = Vec.new()
+            let rerr: i64 = try {
+                data = std.sys.Fs.read_os(std.path.OsPath.from_str(path))?
+                0i64
+            } catch {
+                std.sys.IoError { kind, .. } => xa_io_errno(kind),
+            }
+            if rerr != 0i64 { return m.host_result_err(xa_oserr_text(rerr), "hash-read", rerr) }
+            let dref: [u8] = data.view_of()
+            let co = x12a_checksum_numeric(algo, dref)
+            if !co.ok { return m.store.x12a_make_err_kind(HOST_ERR_FAMILY, co.msg, co.kind) }
+            return xa_checksum_result_ok(mut m, co)
+        }
+        if member == "checksum_stdin" {
+            let ah = xa_arg(p, names, vals, 0u64, "algorithm")
+            let closed = xa_stdin_open_check(m)
+            if closed != 0i64 { return m.host_result_err(xa_oserr_text(closed), "hash-checksum-stdin", closed) }
+            let algo = xa_text_of(m, ah)
+            if algo != "crc" && algo != "crc32b" && algo != "bsd" && algo != "sysv" {
+                return m.store.x12a_make_err_kind(HOST_ERR_FAMILY, "unsupported numeric checksum algorithm", "hash-algorithm")
+            }
+            let sr = xa_read_stdin_all(mut m)
+            if !sr.ok {
+                let ei = xa_hash_stdin_label(sr.code, "hash-checksum-stdin")
+                return m.host_result_err(ei.msg, ei.kind, sr.code)
+            }
+            let dref: [u8] = sr.data.view_of()
+            let co = x12a_checksum_numeric(algo, dref)
+            if !co.ok { return m.store.x12a_make_err_kind(HOST_ERR_FAMILY, co.msg, co.kind) }
+            return xa_checksum_result_ok(mut m, co)
         }
         if member == "verify_file" {
             let h = xa_arg(p, names, vals, 0u64, "path")
@@ -7808,6 +7973,7 @@ fn Machine.call_module_core(mut m: Machine, p: Program, modname: view str, membe
         }
     }
     if modname == "unix" {
+        if member == "tty_table" { return xa_tty_table_value(mut m) }
         if m.unix_fake_active {
             if member == "wait_pid1_event" {
                 let kind = xa_fake_value(m, m.unix_fake_keys, m.unix_fake_vals, "event_kind", "timeout".clone())
@@ -11701,6 +11867,65 @@ fn Machine.call_module_host(mut m: Machine, p: Program, modname: view str, membe
         let rr = m.store.new_result_ok(rec)
         let _ = m.store.destroy(rec)
         return rr
+    }
+    if modname == "unix" && member == "fd_info" {
+        let fh = xa_arg(p, names, vals, 0u64, "fd")
+        let fd = xa_int_of(m, fh)
+        if fd < 0i64 || fd > 2147483647i64 {
+            return m.host_result_err("fd must be a non-negative descriptor number", "invalid-argument", -1i64)
+        }
+        let raw = fd.to_i32()
+        let getfl = xa_libc_fcntl_raw(raw, XA_F_GETFL, 0i32)
+        if getfl < 0i64 {
+            let code = 0i64 - getfl
+            return m.host_result_err(xa_oserr_text(code), "unix-fd-info", code)
+        }
+        let st: std.sys.CStat = std.sys.zero_stat()
+        let scode: i64 = 0i64
+        let sok: bool = try { let _r = std.os.Libc.fstat(raw, mut st)?; true } catch { std.os.Errno { code: c } => { scode = c.to_i64(); false } }
+        if !sok { return m.host_result_err(xa_oserr_text(scode), "unix-fd-info", scode) }
+        let access = ""
+        let acc = getfl & 3i64
+        if acc == 1i64 { access = "write".clone() } else if acc == 2i64 { access = "read_write".clone() } else { access = "read".clone() }
+        let fhs: Vec<u32> = Vec.new()
+        if std.os.linux() {
+            if (getfl & 16384i64) != 0i64 { fhs.push(m.store.new_str("direct")) }
+            if (getfl & 262144i64) != 0i64 { fhs.push(m.store.new_str("noatime")) }
+        }
+        if (getfl & std.os.o_nofollow().to_i64()) != 0i64 { fhs.push(m.store.new_str("nofollow")) }
+        if (getfl & std.os.o_directory().to_i64()) != 0i64 { fhs.push(m.store.new_str("directory")) }
+        if (getfl & XA_O_DSYNC.to_i64()) != 0i64 { fhs.push(m.store.new_str("dsync")) }
+        if (getfl & XA_O_SYNC.to_i64()) != 0i64 { fhs.push(m.store.new_str("sync")) }
+        if (getfl & std.os.O_APPEND.to_i64()) != 0i64 { fhs.push(m.store.new_str("append")) }
+        if (getfl & std.os.O_NONBLOCK.to_i64()) != 0i64 { fhs.push(m.store.new_str("nonblock")) }
+        if (getfl & XA_O_NOCTTY.to_i64()) != 0i64 { fhs.push(m.store.new_str("noctty")) }
+        let fl = m.store.new_list(fhs)
+        let fi: u64 = 0u64
+        while fi < fhs.len() { let _ = m.store.destroy(fhs[fi]); fi = fi + 1u64 }
+        let mid = std.sys.stat_mode(st).to_i64()
+        let m0 = m.store.new_map()
+        let m1 = xa_put_str(mut m, m0, "access", access)
+        let dev_u32: u32 = std.sys.stat_dev(st).to_u32()
+        let m2 = xa_put_int(mut m, m1, "dev", dev_u32.to_i32().to_i64())
+        let m3 = xa_map_put_keep(mut m, m2, "flags", fl)
+        let _ = m.store.destroy(fl)
+        let m4 = xa_put_int(mut m, m3, "ino", std.sys.stat_ino(st).to_i64())
+        let m5 = xa_put_str(mut m, m4, "kind", xa_stat_kind(mid))
+        let rr = m.store.new_result_ok(m5)
+        let _ = m.store.destroy(m5)
+        return rr
+    }
+    if modname == "applet" && member == "current_exe" {
+        let path = ""
+        let ecode: i64 = 0i64
+        let eok: bool = try {
+            path = std.sys.Process.self_path()?
+            true
+        } catch {
+            std.sys.IoError { kind, .. } => { ecode = xa_io_errno(kind); false },
+        }
+        if !eok { return m.host_result_err(xa_oserr_text(ecode), "applet.current_exe", ecode) }
+        return xa_ok_path(mut m, path)
     }
     if modname == "system" {
         if member == "uname" {
@@ -17946,11 +18171,16 @@ fn Machine.eval_fn(mut m: Machine, p: Program, fn_id: u32, argv: Vec<u32>) -> u3
                     let csu = cur_stream.to_u64()
                     m.stream_frames[csu].failed = true
                     m.stream_frames[csu].error = if eh == 0u32 { 0u32 } else { m.store.alias(eh) }
+                    m.stream_failed_sig = true
+                    let ct = p.fn_stream_off[fi]
+                    if ct != 4294967295u32 {
+                        inst = ct
+                        continue
+                    }
                     m.stream_frames[csu].locals = locals.clone()
                     m.stream_frames[csu].vals = vals.clone()
                     m.stream_frames[csu].seq = seq.clone()
                     m.stream_frames[csu].inst = inst
-                    m.stream_failed_sig = true
                     suspended = true
                     stopped = true
                     break
@@ -20664,11 +20894,16 @@ fn Machine.eval_fn_host(mut m: Machine, p: Program, fn_id: u32, argv: Vec<u32>) 
                     let csu = cur_stream.to_u64()
                     m.stream_frames[csu].failed = true
                     m.stream_frames[csu].error = if eh == 0u32 { 0u32 } else { m.store.alias(eh) }
+                    m.stream_failed_sig = true
+                    let ct = p.fn_stream_off[fi]
+                    if ct != 4294967295u32 {
+                        inst = ct
+                        continue
+                    }
                     m.stream_frames[csu].locals = locals.clone()
                     m.stream_frames[csu].vals = vals.clone()
                     m.stream_frames[csu].seq = seq.clone()
                     m.stream_frames[csu].inst = inst
-                    m.stream_failed_sig = true
                     suspended = true
                     stopped = true
                     break
@@ -25423,3 +25658,129 @@ fn Machine.unwind_message_of(m: Machine, h: u32) -> str {
     "error".clone()
 }
 
+
+const XA_TTY_SPEEDS: [i64; 23] = [0i64, 50i64, 75i64, 110i64, 134i64, 150i64, 200i64, 300i64, 600i64, 1200i64, 1800i64, 2400i64, 4800i64, 7200i64, 9600i64, 14400i64, 19200i64, 28800i64, 38400i64, 57600i64, 76800i64, 115200i64, 230400i64];
+
+fn xa_tty_flag_record(mut m: Machine, name: str, field: str, mask: i64, value: i64, sane: bool) -> u32 {
+    let rec = m.store.new_map()
+    let r1 = xa_put_str(mut m, rec, "field", field)
+    let r2 = xa_put_int(mut m, r1, "mask", mask)
+    let r3 = xa_put_str(mut m, r2, "name", name)
+    let r4 = xa_put_bool(mut m, r3, "sane", sane)
+    xa_put_int(mut m, r4, "value", value)
+}
+
+fn xa_tty_char_record(mut m: Machine, name: str, index: i64, sane: i64) -> u32 {
+    let rec = m.store.new_map()
+    let r1 = xa_put_int(mut m, rec, "index", index)
+    let r2 = xa_put_str(mut m, r1, "name", name)
+    xa_put_int(mut m, r2, "sane", sane)
+}
+
+fn xa_tty_table_value(mut m: Machine) -> u32 {
+    let fhs: Vec<u32> = Vec.new()
+    fhs.push(xa_tty_flag_record(mut m, "ignbrk", "iflag", 1i64, 1i64, false))
+    fhs.push(xa_tty_flag_record(mut m, "brkint", "iflag", 2i64, 2i64, true))
+    fhs.push(xa_tty_flag_record(mut m, "ignpar", "iflag", 4i64, 4i64, false))
+    fhs.push(xa_tty_flag_record(mut m, "parmrk", "iflag", 8i64, 8i64, false))
+    fhs.push(xa_tty_flag_record(mut m, "inpck", "iflag", 16i64, 16i64, false))
+    fhs.push(xa_tty_flag_record(mut m, "istrip", "iflag", 32i64, 32i64, false))
+    fhs.push(xa_tty_flag_record(mut m, "inlcr", "iflag", 64i64, 64i64, false))
+    fhs.push(xa_tty_flag_record(mut m, "igncr", "iflag", 128i64, 128i64, false))
+    fhs.push(xa_tty_flag_record(mut m, "icrnl", "iflag", 256i64, 256i64, true))
+    fhs.push(xa_tty_flag_record(mut m, "ixon", "iflag", 512i64, 512i64, false))
+    fhs.push(xa_tty_flag_record(mut m, "ixany", "iflag", 2048i64, 2048i64, false))
+    fhs.push(xa_tty_flag_record(mut m, "ixoff", "iflag", 1024i64, 1024i64, false))
+    fhs.push(xa_tty_flag_record(mut m, "imaxbel", "iflag", 8192i64, 8192i64, true))
+    fhs.push(xa_tty_flag_record(mut m, "iutf8", "iflag", 16384i64, 16384i64, false))
+    fhs.push(xa_tty_flag_record(mut m, "opost", "oflag", 1i64, 1i64, true))
+    fhs.push(xa_tty_flag_record(mut m, "ocrnl", "oflag", 16i64, 16i64, false))
+    fhs.push(xa_tty_flag_record(mut m, "onlcr", "oflag", 2i64, 2i64, true))
+    fhs.push(xa_tty_flag_record(mut m, "onocr", "oflag", 32i64, 32i64, false))
+    fhs.push(xa_tty_flag_record(mut m, "onlret", "oflag", 64i64, 64i64, false))
+    fhs.push(xa_tty_flag_record(mut m, "ofill", "oflag", 128i64, 128i64, false))
+    fhs.push(xa_tty_flag_record(mut m, "ofdel", "oflag", 131072i64, 131072i64, false))
+    fhs.push(xa_tty_flag_record(mut m, "nl0", "oflag", 768i64, 0i64, true))
+    fhs.push(xa_tty_flag_record(mut m, "nl1", "oflag", 768i64, 256i64, false))
+    fhs.push(xa_tty_flag_record(mut m, "cr0", "oflag", 12288i64, 0i64, true))
+    fhs.push(xa_tty_flag_record(mut m, "cr1", "oflag", 12288i64, 4096i64, false))
+    fhs.push(xa_tty_flag_record(mut m, "cr2", "oflag", 12288i64, 8192i64, false))
+    fhs.push(xa_tty_flag_record(mut m, "cr3", "oflag", 12288i64, 12288i64, false))
+    fhs.push(xa_tty_flag_record(mut m, "tab0", "oflag", 3076i64, 0i64, true))
+    fhs.push(xa_tty_flag_record(mut m, "tab1", "oflag", 3076i64, 1024i64, false))
+    fhs.push(xa_tty_flag_record(mut m, "tab2", "oflag", 3076i64, 2048i64, false))
+    fhs.push(xa_tty_flag_record(mut m, "tab3", "oflag", 3076i64, 4i64, false))
+    fhs.push(xa_tty_flag_record(mut m, "bs0", "oflag", 32768i64, 0i64, true))
+    fhs.push(xa_tty_flag_record(mut m, "bs1", "oflag", 32768i64, 32768i64, false))
+    fhs.push(xa_tty_flag_record(mut m, "vt0", "oflag", 65536i64, 0i64, true))
+    fhs.push(xa_tty_flag_record(mut m, "vt1", "oflag", 65536i64, 65536i64, false))
+    fhs.push(xa_tty_flag_record(mut m, "ff0", "oflag", 16384i64, 0i64, true))
+    fhs.push(xa_tty_flag_record(mut m, "ff1", "oflag", 16384i64, 16384i64, false))
+    fhs.push(xa_tty_flag_record(mut m, "parenb", "cflag", 4096i64, 4096i64, false))
+    fhs.push(xa_tty_flag_record(mut m, "parodd", "cflag", 8192i64, 8192i64, false))
+    fhs.push(xa_tty_flag_record(mut m, "cs5", "cflag", 768i64, 0i64, false))
+    fhs.push(xa_tty_flag_record(mut m, "cs6", "cflag", 768i64, 256i64, false))
+    fhs.push(xa_tty_flag_record(mut m, "cs7", "cflag", 768i64, 512i64, false))
+    fhs.push(xa_tty_flag_record(mut m, "cs8", "cflag", 768i64, 768i64, true))
+    fhs.push(xa_tty_flag_record(mut m, "hupcl", "cflag", 16384i64, 16384i64, false))
+    fhs.push(xa_tty_flag_record(mut m, "cstopb", "cflag", 1024i64, 1024i64, false))
+    fhs.push(xa_tty_flag_record(mut m, "cread", "cflag", 2048i64, 2048i64, true))
+    fhs.push(xa_tty_flag_record(mut m, "clocal", "cflag", 32768i64, 32768i64, false))
+    fhs.push(xa_tty_flag_record(mut m, "crtscts", "cflag", 196608i64, 196608i64, false))
+    fhs.push(xa_tty_flag_record(mut m, "isig", "lflag", 128i64, 128i64, true))
+    fhs.push(xa_tty_flag_record(mut m, "icanon", "lflag", 256i64, 256i64, true))
+    fhs.push(xa_tty_flag_record(mut m, "iexten", "lflag", 1024i64, 1024i64, true))
+    fhs.push(xa_tty_flag_record(mut m, "echo", "lflag", 8i64, 8i64, true))
+    fhs.push(xa_tty_flag_record(mut m, "echoe", "lflag", 2i64, 2i64, true))
+    fhs.push(xa_tty_flag_record(mut m, "echok", "lflag", 4i64, 4i64, true))
+    fhs.push(xa_tty_flag_record(mut m, "echonl", "lflag", 16i64, 16i64, false))
+    fhs.push(xa_tty_flag_record(mut m, "noflsh", "lflag", 2147483648i64, 2147483648i64, false))
+    fhs.push(xa_tty_flag_record(mut m, "tostop", "lflag", 4194304i64, 4194304i64, false))
+    fhs.push(xa_tty_flag_record(mut m, "echoprt", "lflag", 32i64, 32i64, false))
+    fhs.push(xa_tty_flag_record(mut m, "echoctl", "lflag", 64i64, 64i64, true))
+    fhs.push(xa_tty_flag_record(mut m, "echoke", "lflag", 1i64, 1i64, true))
+    fhs.push(xa_tty_flag_record(mut m, "flusho", "lflag", 8388608i64, 8388608i64, false))
+    fhs.push(xa_tty_flag_record(mut m, "extproc", "lflag", 2048i64, 2048i64, false))
+    let fl = m.store.new_list(fhs)
+    let fi: u64 = 0u64
+    while fi < fhs.len() { let _ = m.store.destroy(fhs[fi]); fi = fi + 1u64 }
+    let chs: Vec<u32> = Vec.new()
+    chs.push(xa_tty_char_record(mut m, "intr", 8i64, 3i64))
+    chs.push(xa_tty_char_record(mut m, "quit", 9i64, 28i64))
+    chs.push(xa_tty_char_record(mut m, "erase", 3i64, 127i64))
+    chs.push(xa_tty_char_record(mut m, "kill", 5i64, 21i64))
+    chs.push(xa_tty_char_record(mut m, "eof", 0i64, 4i64))
+    chs.push(xa_tty_char_record(mut m, "eol", 1i64, 255i64))
+    chs.push(xa_tty_char_record(mut m, "eol2", 2i64, 255i64))
+    chs.push(xa_tty_char_record(mut m, "start", 12i64, 17i64))
+    chs.push(xa_tty_char_record(mut m, "stop", 13i64, 19i64))
+    chs.push(xa_tty_char_record(mut m, "susp", 10i64, 26i64))
+    chs.push(xa_tty_char_record(mut m, "dsusp", 11i64, 25i64))
+    chs.push(xa_tty_char_record(mut m, "status", 18i64, 20i64))
+    chs.push(xa_tty_char_record(mut m, "rprnt", 6i64, 18i64))
+    chs.push(xa_tty_char_record(mut m, "werase", 4i64, 23i64))
+    chs.push(xa_tty_char_record(mut m, "lnext", 14i64, 22i64))
+    chs.push(xa_tty_char_record(mut m, "discard", 15i64, 15i64))
+    chs.push(xa_tty_char_record(mut m, "min", 16i64, 1i64))
+    chs.push(xa_tty_char_record(mut m, "time", 17i64, 0i64))
+    let chars = m.store.new_list(chs)
+    let ci: u64 = 0u64
+    while ci < chs.len() { let _ = m.store.destroy(chs[ci]); ci = ci + 1u64 }
+    let shs: Vec<u32> = Vec.new()
+    let si: u64 = 0u64
+    while si < 23u64 {
+        shs.push(m.store.new_int(XA_TTY_SPEEDS[si]))
+        si = si + 1u64
+    }
+    let speeds = m.store.new_list(shs)
+    let sj: u64 = 0u64
+    while sj < shs.len() { let _ = m.store.destroy(shs[sj]); sj = sj + 1u64 }
+    let rec = m.store.new_map()
+    let r1 = xa_map_put_keep(mut m, rec, "chars", chars)
+    let _ = m.store.destroy(chars)
+    let r2 = xa_map_put_keep(mut m, r1, "flags", fl)
+    let _ = m.store.destroy(fl)
+    let r3 = xa_map_put_keep(mut m, r2, "speeds", speeds)
+    let _ = m.store.destroy(speeds)
+    r3
+}
