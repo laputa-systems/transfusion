@@ -11842,6 +11842,122 @@ fn Machine.run_capture_cfg(mut m: Machine, argv: Vec<str>, cfg: XaRunCfg) -> Cap
     }
 }
 
+fn Machine.run_stream_cfg(mut m: Machine, argv: Vec<str>, cfg: XaRunCfg) -> CapturedProc needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.os.Libc } {
+    let none = CapturedProc { spawned: false, ok: false, code: -1, signal: -1, timed_out: false, stdout: Vec.new(), stderr: Vec.new() }
+    if argv.len() == 0u64 { return none }
+    let start_ms = xa_mono_ms()
+    let deadline_ms: i64 = if cfg.timeout_ms > 0i64 { start_ms + cfg.timeout_ms } else { 0i64 }
+    let temp_paths: Vec<str> = Vec.new()
+    let scfg = m.xa_seg_cfg_from(cfg, mut temp_paths)
+    let out_redirect = scfg.stdout_path.len() > 0u64
+    let err_redirect = scfg.stderr_path.len() > 0u64
+    let out_pair = if !out_redirect { xa_pipe_pair() } else { std.sys.PipePair { read: -1i32, write: -1i32 } }
+    let err_pair = if !err_redirect { xa_pipe_pair() } else { std.sys.PipePair { read: -1i32, write: -1i32 } }
+    let pipes_ok = (out_redirect || (out_pair.read >= 0i32 && out_pair.write >= 0i32)) && (err_redirect || (err_pair.read >= 0i32 && err_pair.write >= 0i32))
+    if !pipes_ok {
+        xa_close_raw_if(out_pair.read)
+        xa_close_raw_if(out_pair.write)
+        xa_close_raw_if(err_pair.read)
+        xa_close_raw_if(err_pair.write)
+        let t0: u64 = 0u64
+        while t0 < temp_paths.len() { xa_run_remove(temp_paths[t0]); t0 = t0 + 1u64 }
+        return none
+    }
+    let out_read = out_pair.read
+    let out_write = out_pair.write
+    let err_read = err_pair.read
+    let err_write = err_pair.write
+    let stdout_kind: i64 = if out_redirect { 1i64 } else { 3i64 }
+    let stderr_kind: i64 = if err_redirect { 1i64 } else { 3i64 }
+    let envp: Vec<str> = m.child_env_entries()
+    let cwd = m.current_cwd()
+    let sp = m.xa_pipe_spawn(argv[0u64].clone(), argv, envp, cwd, scfg.stdin_kind, scfg.stdin_path.clone(), scfg.stdin_fd,
+        stdout_kind, scfg.stdout_path.clone(), scfg.stdout_append, out_write.to_i64(),
+        stderr_kind, scfg.stderr_path.clone(), scfg.stderr_append, err_write.to_i64())
+    xa_close_raw_if(out_write)
+    xa_close_raw_if(err_write)
+    let t1: u64 = 0u64
+    while t1 < temp_paths.len() { xa_run_remove(temp_paths[t1]); t1 = t1 + 1u64 }
+    if !sp.ok {
+        xa_close_raw_if(out_read)
+        xa_close_raw_if(err_read)
+        return none
+    }
+    let pid = sp.pid.to_i32()
+    if out_read >= 0i32 {
+        let fl = xa_libc_fcntl_raw(out_read, XA_F_GETFL, 0i32)
+        if fl >= 0i64 { let _ = xa_libc_fcntl_raw(out_read, XA_F_SETFL, (fl.to_i32() | std.os.O_NONBLOCK)) }
+    }
+    if err_read >= 0i32 {
+        let fl = xa_libc_fcntl_raw(err_read, XA_F_GETFL, 0i32)
+        if fl >= 0i64 { let _ = xa_libc_fcntl_raw(err_read, XA_F_SETFL, (fl.to_i32() | std.os.O_NONBLOCK)) }
+    }
+    let out_bytes: Vec<u8> = Vec.new()
+    let err_bytes: Vec<u8> = Vec.new()
+    let rbuf = std.bytes.Bytes.zeroed(8192u64)
+    let mut_ofd = out_read
+    let mut_efd = err_read
+    let reaped = false
+    let code: i64 = -1i64
+    let signal: i64 = -1i64
+    let timed_out = false
+    let running = true
+    while running {
+        let moved = false
+        if mut_ofd >= 0i32 {
+            let r = xa_read_pipe_chunk(mut_ofd, mut rbuf, mut out_bytes)
+            if r > 0i64 {
+                moved = true
+            } else if r == 0i64 || r < -2i64 {
+                xa_close_raw_if(mut_ofd)
+                mut_ofd = -1i32
+                moved = true
+            }
+        }
+        if mut_efd >= 0i32 {
+            let r = xa_read_pipe_chunk(mut_efd, mut rbuf, mut err_bytes)
+            if r > 0i64 {
+                moved = true
+            } else if r == 0i64 || r < -2i64 {
+                xa_close_raw_if(mut_efd)
+                mut_efd = -1i32
+                moved = true
+            }
+        }
+        if !reaped {
+            let w = xa_proc_waitpid(pid, true)
+            if w.kind == 2u8 {
+                reaped = true
+                code = w.code
+                signal = w.signal
+            } else if w.kind == 0u8 {
+                reaped = true
+            }
+        }
+        if reaped && mut_ofd < 0i32 && mut_efd < 0i32 { break }
+        if deadline_ms > 0i64 && xa_mono_ms() >= deadline_ms {
+            timed_out = true
+            break
+        }
+        if !moved { xa_proc_pause_ms(1i64) }
+    }
+    if timed_out {
+        xa_proc_kill(pid, true, 9i32)
+        if !reaped {
+            let rr = xa_proc_waitpid(pid, false)
+            if rr.kind == 2u8 {
+                code = rr.code
+                signal = rr.signal
+            }
+            reaped = true
+        }
+    }
+    xa_close_raw_if(mut_ofd)
+    xa_close_raw_if(mut_efd)
+    let okc = xa_cfg_accepts(cfg, code, signal)
+    CapturedProc { spawned: true, ok: okc, code: code, signal: signal, timed_out: timed_out, stdout: out_bytes, stderr: err_bytes }
+}
+
 fn Machine.run_inherit_cfg(mut m: Machine, argv: Vec<str>, cfg: XaRunCfg) -> CapturedProc needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.os.Libc } {
     if argv.len() == 0u64 {
         return CapturedProc { spawned: false, ok: false, code: -1, signal: -1, timed_out: false, stdout: Vec.new(), stderr: Vec.new() }
@@ -18086,7 +18202,13 @@ fn Machine.eval_fn_host(mut m: Machine, p: Program, fn_id: u32, argv: Vec<u32>) 
                 inst = inst + 1u32
                 continue
             }
-            let cap: CapturedProc = if rcode == 6u32 || rcode == 9u32 { m.run_inherit_cfg(argv, cfg) } else { m.run_capture_cfg(argv, cfg) }
+            let cap: CapturedProc = if rcode == 6u32 || rcode == 9u32 {
+                m.run_inherit_cfg(argv, cfg)
+            } else if rcode == 7u32 || rcode == 8u32 {
+                m.run_stream_cfg(argv, cfg)
+            } else {
+                m.run_capture_cfg(argv, cfg)
+            }
             let h = 0u32
             if cap.timed_out {
                 let eh = m.store.x12a_make_err_value(HOST_ERR_FAMILY, "process timed out", "timeout")
