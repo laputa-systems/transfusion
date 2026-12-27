@@ -315,7 +315,11 @@ Earlier gate runs kept for history:
   measurement; the 28 regressed rows are 27 load timeouts (120 s recheck + direct runs
   pass) and the `/dev/ptmx` ctime flake (direct runs 3/3 pass).
 - Linux/musl/ELF qualification is not claimed; all evidence is macOS arm64 native.
-- Standards gate: `standards select --base a2b52ab7` selects `executable-contracts` and
-  `typed-values` for the lane diff; met by the six native tests, reference probes and
-  frontier rows, with closed sets kept to reference error kinds and messages asserted by
-  tests.
+- Standards gate: `standards select --base a2b52ab7` selects `executable-contracts`,
+  `os-boundaries` and `typed-values` for the lane diff. `executable-contracts` is met by the
+  six native tests, reference probes and frontier rows; `os-boundaries` is met by explicit
+  symlink policy per operation (`follow_symlinks`, `O_NOFOLLOW`, `ELOOP` refusal, non-regular
+  guards with `O_NONBLOCK`), handle-relative `DirFd.access_bytes` traversal checks, and
+  real-filesystem tests (symlinks, FIFOs, `/dev/null`, missing parents); `typed-values` is met
+  within the evaluator's established string module/member dispatch convention with closed
+  sets kept to reference error kinds and messages asserted by tests.
