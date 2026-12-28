@@ -118,6 +118,25 @@ The seed archives are release artifacts, never committed. Acquisition is explici
 (`bootstrap/acquire` or `scripts/acquire-seed.sh --fetch`); after acquisition there is no implicit
 network fetch in the bootstrap, check, closure or compiler steps.
 
+### Host SDK pin (`SDKROOT`)
+
+The pinned stage3/stage4 digests were built with the macOS 27.2 SDK (Xcode 27.2). On
+2026-12-27 the host CommandLineTools default moved to `MacOSX27.3.sdk`, and a fresh chain replay
+linked with the default SDK differs from the pins only in the `LC_BUILD_VERSION` `sdk` field
+(`0x03` vs `0x02` at offset `0x6b9`) and refuses to seal. Select the still-installed Xcode 27.2 SDK
+for chain replays and for deterministic app binaries:
+
+```sh
+export SDKROOT=/Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX.sdk
+```
+
+A warm `apps/build` keeps the binary digests recorded in `receipts/frontier/landing-gate/` only
+with this `SDKROOT`; `host_cc` in the dev identity records only the `clang --version` line, which
+is identical under both SDKs, so the identity hash does not distinguish them. Removal condition:
+drop `SDKROOT` once the default host SDK reproduces the pinned digests, or the T06 pins and
+expected constants are re-qualified for SDK 27.3. Evidence: `receipts/xz-staging/README.md`
+("SDK 27.2 vs 27.3 finding").
+
 ## Buildlib task path
 
 The single local and CI task path is the approved launcher plus [build.xsh](../build.xsh):

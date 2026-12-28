@@ -1414,3 +1414,37 @@ variant gate run `5/5`, `recorded_reference_all_match: true` (`.work/tmp/repomod
 - Not-ratcheted pair diagnostics: `receipts/frontier/diag-runs-25-26/` (exec-env defect),
   `receipts/frontier/diag-runs-27-28/` (tail-FIFO / syslog-timeout / memory-cap flippers),
   `receipts/frontier/diag-runs-29-30-2048/` (one protected row over the 2048 MB cap)
+
+### Landing gate evidence — main 1e078290 (xz-staging: stage upstream pkg/xz from the pristine snapshot)
+
+`receipts/frontier/landing-gate/main-1e078290.json`: main `1e078290` (binaries `xsh 8772cac4…`
+4,695,120 B / `xsht 0d39a573…` 5,307,185 B, identical to the lane-gated binaries; built with
+`SDKROOT` Xcode 27.2 SDK per `docs/toolchain.md` "Host SDK pin") passed check (0 diagnostics,
+packages `bxsh, bxsht, compress, formats, unicode, xz` — no `xz-ext`), bxsh tests 394/394,
+oracles s1 7/7 x12a 2/2 argv 12/12, Repomod 5/5 byte-exact, compress/xz tests 127/127 +
+152/152 (including the upstream `xz_tests.blood`), compression probes byte-identical to the
+recorded reference, scoped frontier probe on the 5 compression/xz files 76/76.
+
+Protected gate against the **10,893-id** baseline: the lane's gate on the same tree
+(`cecd83c6`, identical binaries) matched 10,891 at `--timeout 120 --memory-mb 4096 --jobs 8`
+(2 infra: dd FIFO watchdog, tail large-file memory cap) and 10,892 at `--timeout 180
+--memory-mb 8192` (dd timeout); solo rechecks matched both at 8192 MB (tail 7.7 s, peak RSS
+3,965,452,288 B) — union 10,893/10,893. The captain's main gate at `--timeout 120 --memory-mb
+4096 --jobs 6` under load ~26 matched 10,890 with 3 load/infra regressed rows (syslog-limit
+sender_table watchdog, tail FIFO-follow timing, tail large-file memory cap); a solo recheck of
+`core/tests/test-syslog-limit.xsh` + `core/tests/test-tail.xsh` at `--timeout 180 --memory-mb
+8192 --jobs 1` matched 47/47 with `regressed: []`. Every one of the 10,893 protected ids has
+matching evidence.
+
+Landed content: lane `xz-staging` (`cb9a3d3d` refactor): `libs/xz` duplicate deleted (1,745
+LOC / 69,744 B — six upstream package sources plus the copied README), narrow LZMA1 extension
+moved to `libs/xz-ext/` (non-package), `scripts/bootstrap-chain.sh` `apps_build_with` now
+copies `upstream/blood/pkg/xz` verbatim into `apps-ws/libs/xz` and applies
+`libs/xz-ext/lzma1.blood` as `xz/lzma1.blood`, failing closed on missing/symlinked inputs and
+logging staged digests (staged-xz-tree-sha256 `35f7e3ab…`). Because `scripts/bootstrap-chain.sh`
+is a dev-build identity input this sealed a new store entry
+`4213651914397fbafd55f0d02f652ca55d59029e227f71330567ecbed132b0cc` (only diff vs `4146322f…`
+is `bootstrap-chain.sh`); old entries `4146322f…` (v0.0.25), `6b2ddd24…` (v0.0.22),
+`c580e06d…` (v0.0.19) preserved. Host SDK drift finding (`MacOSX27.3.sdk` default shifts only
+`LC_BUILD_VERSION` `sdk` and refuses to seal; `SDKROOT` to the installed Xcode 27.2 SDK
+reproduces the pins) recorded in `docs/toolchain.md` and `receipts/xz-staging/README.md`.
