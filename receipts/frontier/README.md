@@ -1263,3 +1263,26 @@ pair 25–26 from ratcheting. Captain fix `9150c23a`: accept `argv0: Str?` (Opti
 unwrap env files are 78/78 protected and bxsh 393/393. New `apps/bxsh/tests/exec_env_tests.blood`
 (7 tests: nested argv0/env/redirection/bytes-stdin/validation/optional-argv0, real exec pid
 replacement + cancel reaps, cwd/redirection/ENOEXEC, cwd inheritance/scoped relative cwd).
+
+### Landing gate evidence — main 24b97f17 (tail-fifo-exit: unix.poll_fd closed-reader FIFO detection)
+
+`receipts/frontier/landing-gate/main-24b97f17.json`: main `24b97f17` (binaries `xsh fbf8590a…`,
+`xsht 1acc2a07…`) passed check (0 diagnostics), bxsh tests 394/394, oracles s1 7/7 x12a 2/2
+argv 12/12, Repomod 5/5 byte-exact, and the 8,636-id protected gate: 8,627 matched at the
+30 s/1024 MB job cap (jobs 4), 9 regressed rows all infrastructure (7 timeout, 2 memory-limit).
+180 s/2048 MB recheck of their 6 files matched 59/60 (both syslog-limit rows pass at 180 s);
+the one `dev/tests/test-stdlib-port.xsh` memory-cap row matched 10/10 at 300 s/4096 MB. Every
+one of the 8,636 protected ids has matching evidence.
+
+Landed content: lane `tail-fifo-exit` (`13d5699d` fix + regression test
+`frontier_unix_path_poll_fd_reports_closed_fifo_reader`, `b7a2276e` receipt) — `unix.poll_fd`
+now always calls `poll(2)` (it fast-pathed an empty `events` list without polling) and detects a
+closed-reader FIFO writer on macOS via a zero-length write probe with SIGPIPE temporarily
+ignored (restoring the prior sigaction) plus an `F_GETFD` probe, merging `POLLERR`/`POLLNVAL`
+into the canonical event ordering — matching the reference Rust XSH workaround. `core/tail.xsh`
+polls stdout with `unix.poll_fd(1, [])` to detect its FIFO reader closing; before the fix a
+`tail -f` writing to a closed FIFO never exited (FIFO reproducer 0/20 exited in 2 s vs reference
+20/20; now 20/20 in 1.3 s). This removes the last candidate-side flake that kept pair 27–28
+from ratcheting. Note for the next pair: the two protected `test-syslog-limit.xsh` rows are
+CPU-bound loops taking 41 s and 62 s solo (74 s under load) on bxsh, so the confirming pair
+uses `--timeout 120 --memory-mb 2048`.
