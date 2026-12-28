@@ -1448,3 +1448,24 @@ is `bootstrap-chain.sh`); old entries `4146322f…` (v0.0.25), `6b2ddd24…` (v0
 `c580e06d…` (v0.0.19) preserved. Host SDK drift finding (`MacOSX27.3.sdk` default shifts only
 `LC_BUILD_VERSION` `sdk` and refuses to seal; `SDKROOT` to the installed Xcode 27.2 SDK
 reproduces the pins) recorded in `docs/toolchain.md` and `receipts/xz-staging/README.md`.
+
+### Landing gate evidence — main 6b971c68 (runtime-fs-prims: fs copy_file/set_owner/mknod/mounts/fsync and XaFsSys)
+
+`receipts/frontier/landing-gate/main-6b971c68.json`: main `6b971c68` (binaries `xsh d090bc3d…`
+4,762,016 B / `xsht 1afcf936…` 5,374,081 B, identical to lane-gated binaries; built with
+`SDKROOT` Xcode 27.2 SDK) passed check (0 diagnostics), bxsh tests 398/398, oracles s1 7/7 x12a
+2/2 argv 12/12, Repomod 5/5 byte-exact, and the 10,893-id protected gate: 10,891 matched at
+`--jobs 4 --timeout 120 --memory-mb 4096`, 2 regressed rows infra (`test-dd` FIFO timeout,
+`test-tail` large-file memory cap). Solo recheck `--file core/tests/test-dd.xsh --file
+core/tests/test-tail.xsh --jobs 1 --timeout 180 --memory-mb 8192`: 71/71 protected matched,
+`regressed: []` → all 10,893 covered.
+
+Landed content: lane `runtime-fs-prims` re-applied on the current tree (3a5f12a0 merge of
+51579ec8; e0bd17fa receipt): `fs.copy_file` (APFS clone fclonefileat, sparse modes, hole
+punching, overwrite/exclusive/force rules, FIFO/device streaming), `fs.set_owner`, `fs.mknod`,
+`fs.mounts`/`mount_for`, `fs.fsync`, `statvfs`, `filesystem_stats`, `data_ranges`,
+`rename_noreplace`, `sync`, `sync_path`, `mkfifo`, `xattr_*`; `FsCopyFileResult` checker
+record; `x12a_kqueue_wait_signal`; **`XaFsSys`** capability service threaded like `XaExecSys`
+(ffi symbol union in `package.blood` incl. `chdir`; root `provide` in xsh/xsht mains; test
+needs/provide additions only). Targeted 622-id / 13-file sweep: 574 matched (was 536 WIP, 195
+before this lane), protected 201/201 `regressed: []`.
