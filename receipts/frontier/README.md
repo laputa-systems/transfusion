@@ -1211,3 +1211,16 @@ opt-out of the startup stdio reservation or changes the behavior back (upstream 
 **8,636** (7,442 passed, 1,181 skipped, 13 failed); `python3 scripts/frontier.py verify` → ok.
 The next confirming strict-v2 pair on the promoted main re-anchors the baseline honestly (removing
 the demotion entry when the id passes again or keeping it recorded as upstream-blocked).
+
+### Landing gate evidence — main c6ee2a63 (checker-display-field + compression)
+
+`receipts/frontier/landing-gate/main-c6ee2a63.json`: main `c6ee2a63` (binaries `xsh 427dbf85…`,
+`xsht a88e8cf3…`) passed check (0 diagnostics), bxsh tests 380/380, oracles s1 7/7 x12a 2/2
+argv 12/12, Repomod 5/5 byte-exact, and the 8,636-id protected gate: 8,600 matched at the
+30 s/1024 MB job cap, 36 regressed rows all infrastructure (25 timeout, 10 memory-limit, 1 infra
+passed-to-failed). 180 s/2048 MB recheck of their 22 files matched 406/408; the two
+`dev/tests/test-stdlib-port.xsh` memory-cap rows matched 10/10 at 300 s/4096 MB. Every one of the
+8,636 protected ids has matching evidence. Prior to merge, each lane was qualified individually on
+the same baseline (checker-display-field: 300 s/4096 MB recheck left only the syslog-limit
+busy-sender row, matching 15/15 on both cd and main binaries; compression: 27/27 matched at
+300 s/4096 MB).
