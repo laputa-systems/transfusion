@@ -1527,3 +1527,23 @@ follows `xcode-select` and would collide identities). New sealed identity
 gates with the new entry (store HIT `23bbda29…`): check 0 diagnostics, bxsh 403/403, oracles s1
 7/7 x12a 2/2 argv 12/12, Repomod 5/5 byte-exact. Buildlib ownership recommendation recorded in
 `docs/toolchain.md` and `receipts/sdk-identity/README.md` (buildlib untouched).
+
+### Landing gate evidence — main eaa0f067 (tier-a-status-kind: run env assignments and Status kinds)
+
+`receipts/frontier/landing-gate/main-eaa0f067.json`: main `eaa0f067` merges `lane/tier-a-status-kind`
+(`d676266e`, `92678155`) on top of `05505440`. It fixes the Tier A `status-kind: status was
+neither an exit nor a signal` defect (47 rows): the candidate run parser treated leading
+`NAME=value` words as argv instead of per-command environment assignments, so
+`run.capture --text XSH_INTERNAL_TEST_FORCE_FRAMES=1 ...` tried to spawn that name (ENOENT) and
+built a status with code=-1/signal=-1; `x12a_status_map` now labels neither-exit-nor-signal as
+`exec` and `exited_with` matches exit code or signal number (false for `exec`). Binaries
+`xsh a43484bc…` (4,811,584 B) / `xsht a13a07e2…` (5,456,817 B) at identity `23bbda29…`
+(SDKROOT 27.2; store HIT 69 s). Gates: check 0 diagnostics, bxsh 404/404, oracles s1 7/7 x12a
+2/2 argv 12/12 (one flaky invalid-reference case on a first argv run; immediate rerun 12/12),
+Repomod 5/5 byte-exact; 10,893-id protected gate 10,890 at `--jobs 4 --timeout 120 --memory-mb
+4096` (concurrent with the diagnostics lane's gate) with 3 infra regressions (`test-dd` FIFO
+timeout, `test-gnu-od` big-`w` watchdog, `test-tail` large-file memory cap); solo recheck
+`--file test-dd.xsh --file test-gnu-od.xsh --file test-tail.xsh --jobs 1 --timeout 400
+--memory-mb 8192` → 73/73 protected matched, `regressed: []` → all 10,893 covered. Lane's
+targeted 2-file sweep: status-kind rows 47 → 0 (18 newly matching; 29 still differ on other
+defects).
