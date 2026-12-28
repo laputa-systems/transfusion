@@ -42,6 +42,7 @@ reserve (observed in the 4096 MiB gates and in the 2048 MiB pair attempt, which 
 | `core/tests/test-syslog-limit.xsh::test_a_busy_sender_survives_churn_by_others` | ~41 | small (< 32 MiB) | CPU-bound churn loop |
 | `core/tests/test-syslog-limit.xsh::test_sender_table_stays_bounded_under_churn_and_evicts_the_least_recently_used` | ~62 (74+ under load) | small | CPU-bound churn loop; flips to timeout under load |
 | `core/tests/test-dd.xsh::test_dd_streams_output_records_to_a_fifo` | 0.2 | small | not intrinsically slow; observed to time out when the host is saturated (system-wide CPU starvation), passes immediately solo |
+| `dev/tests/test-gates.xsh::test_frontend_scenario_and_owner_are_explicit` | 353.9 | 63,504,384 B (60.6 MiB) | non-protected row; CPU-bound frontend planning/scenario work (331.1 s user); hit `timeout/candidate` at 300 s in pair 33 and matched in run 34; solo measured 2026-12-28 on `fs-tempdir-race` binaries (xsht 5,456,849 B), passes with rc 0 |
 
 ## C. Passed-to-failed rows blocked by candidate resource use (not protected, real debt)
 
