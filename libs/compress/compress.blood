@@ -1,0 +1,257 @@
+/// Format adapters for the XSH `compression` std module: RFC 1952 gzip (with header metadata),
+/// RFC 1950/1951 zlib and raw DEFLATE, RFC 8878 zstd, and the raw LZMA1 and XZ containers via
+/// `xz`. Every decoder bounds decoded bytes with the caller's `max_out`.
+namespace compress
+
+@derive(std.Eq, std.Show, std.Copy)
+pub enum Error {
+    BadInput,
+    Unsupported,
+    Malformed,
+    Truncated,
+    OutputTooLarge,
+    ChecksumMismatch,
+    Corrupt,
+}
+
+/// Decoded bytes the reference API accepts without a caller budget; the transform layer passes
+/// a fixed generous cap so a crafted stream cannot allocate without bound.
+pub const DEFAULT_MAX_OUT: u64 = 1_073_741_824u64
+
+pub fn gzip_recognizes(input: [u8]) -> bool {
+    if input.len < 2u64 { return false }
+    input[0] == 0x1fu8 && input[1] == 0x8bu8
+}
+
+pub fn bzip2_recognizes(input: [u8]) -> bool {
+    if input.len < 3u64 { return false }
+    input[0] == 0x42u8 && input[1] == 0x5au8 && input[2] == 0x68u8
+}
+
+pub fn xz_recognizes(input: [u8]) -> bool {
+    if input.len < 6u64 { return false }
+    input[0] == 0xfdu8 && input[1] == 0x37u8 && input[2] == 0x7au8 && input[3] == 0x58u8 && input[4] == 0x5au8 && input[5] == 0x00u8
+}
+
+pub fn zstd_recognizes(input: [u8]) -> bool {
+    if input.len >= 4u64 && input[0] == 0x28u8 && input[1] == 0xb5u8 && input[2] == 0x2fu8 && input[3] == 0xfdu8 { return true }
+    input.len >= 4u64 && input[0] >= 0x50u8 && input[0] <= 0x5fu8 && input[1] == 0x2au8 && input[2] == 0x4du8 && input[3] == 0x18u8
+}
+
+pub fn lzma_recognizes(input: [u8], detected: bool) -> bool {
+    if input.len < 13u64 || input[0] >= 225u8 { return false }
+    let dict: u32 = std.bytes.load_u32_le(input, 1u64)
+    let power2: bool = dict != 0u32 && (dict & (dict - 1u32)) == 0u32
+    let third: u32 = dict / 3u32
+    let third_ok: bool = dict % 3u32 == 0u32 && third != 0u32 && (third & (third - 1u32)) == 0u32
+    if detected && dict != 0xffff_ffffu32 && !power2 && !third_ok { return false }
+    let size: u64 = std.bytes.load_u64_le(input, 5u64)
+    size == std.u64.MAX || size < (1u64 << 38u64)
+}
+
+/// First gzip member header fields. `name` is the raw FNAME bytes without the terminating NUL.
+pub struct GzipHeader {
+    pub mtime: u32,
+    pub has_name: bool,
+    pub name: Vec<u8>,
+}
+
+/// Parse an RFC 1952 header, including FEXTRA, FNAME, FCOMMENT and FHCRC. Invalid or truncated
+/// headers fail; the DEFLATE body itself is not inspected.
+pub fn gzip_header(input: [u8]) -> GzipHeader fails { Error } {
+    if input.len < 10u64 { fail Error.Truncated }
+    if input[0] != 0x1fu8 || input[1] != 0x8bu8 { fail Error.BadInput }
+    if input[2] != 0x08u8 { fail Error.Unsupported }
+    let flags: u64 = input[3].to_u64()
+    let mtime: u32 = std.bytes.load_u32_le(input, 4u64)
+    let at: u64 = 10u64
+    if flags & 4u64 != 0u64 {
+        if at + 2u64 > input.len { fail Error.Truncated }
+        let xlen: u64 = input[at].to_u64() | (input[at + 1u64].to_u64() << 8u64)
+        at += 2u64
+        if at + xlen > input.len { fail Error.Truncated }
+        at += xlen
+    }
+    let name: Vec<u8> = Vec.new<u8>()
+    let has_name: bool = flags & 8u64 != 0u64
+    if has_name {
+        while true {
+            if at >= input.len { fail Error.Truncated }
+            let b: u8 = input[at]
+            at += 1u64
+            if b == 0u8 { break }
+            name.push(b)
+        }
+    }
+    if flags & 16u64 != 0u64 {
+        while true {
+            if at >= input.len { fail Error.Truncated }
+            let b2: u8 = input[at]
+            at += 1u64
+            if b2 == 0u8 { break }
+        }
+    }
+    if flags & 2u64 != 0u64 {
+        if at + 2u64 > input.len { fail Error.Truncated }
+        at += 2u64
+    }
+    GzipHeader { mtime: mtime, has_name: has_name, name: name }
+}
+
+/// The safe final component of a stored gzip filename: the last non-empty path component,
+/// ignoring trailing slashes and `.`; `..` and empty results are unusable.
+pub fn gzip_safe_name(name: [u8]) -> Vec<u8> {
+    let stop: u64 = name.len
+    while stop > 0u64 {
+        let slash: u64 = 0u64
+        let found_slash: bool = false
+        let i: u64 = stop
+        while i > 0u64 {
+            if name[i - 1u64] == 47u8 {
+                slash = i - 1u64
+                found_slash = true
+                break
+            }
+            i -= 1u64
+        }
+        let comp_start: u64 = if found_slash { slash + 1u64 } else { 0u64 }
+        if comp_start < stop {
+            let is_dot: bool = stop - comp_start == 1u64 && name[comp_start] == 46u8
+            if !is_dot {
+                let is_dotdot: bool = stop - comp_start == 2u64 && name[comp_start] == 46u8 && name[comp_start + 1u64] == 46u8
+                if !is_dotdot {
+                    let out: Vec<u8> = Vec.new<u8>()
+                    let k: u64 = comp_start
+                    while k < stop { out.push(name[k]); k += 1u64 }
+                    return out
+                }
+                let empty: Vec<u8> = Vec.new<u8>()
+                return empty
+            }
+        }
+        if !found_slash { break }
+        stop = slash
+    }
+    let empty: Vec<u8> = Vec.new<u8>()
+    empty
+}
+
+/// Encode one gzip member. `metadata` selects whether the FNAME field and `mtime` are written;
+/// it writes the FNAME flag even when `name` is empty, matching the reference encoder. The XFL
+/// byte records level 9 as maximum (2) and level 1 as fastest (4), and the OS byte is unknown
+/// (255), as in the reference.
+pub fn gzip_encode(input: [u8], level: i64, name: [u8], mtime: u32, metadata: bool) -> Vec<u8> {
+    let lvl: u8 = if level < 0i64 { 0u8 } else if level > 9i64 { 9u8 } else { level.to_u8() }
+    let out: Vec<u8> = Vec.with_capacity_u8(input.len / 2u64 + name.len + 64u64)
+    out.push(0x1fu8)
+    out.push(0x8bu8)
+    out.push(0x08u8)
+    out.push(if metadata { 0x08u8 } else { 0x00u8 })
+    let mt: u32 = if metadata { mtime } else { 0u32 }
+    out.push((mt & 0xffu32).to_u8())
+    out.push(((mt >> 8u32) & 0xffu32).to_u8())
+    out.push(((mt >> 16u32) & 0xffu32).to_u8())
+    out.push(((mt >> 24u32) & 0xffu32).to_u8())
+    out.push(if lvl >= 9u8 { 2u8 } else if lvl <= 1u8 { 4u8 } else { 0u8 })
+    out.push(255u8)
+    if metadata {
+        out.push_bytes(name)
+        out.push(0u8)
+    }
+    let body: Vec<u8> = std.compress.deflate.deflate_level(input, lvl)
+    out.push_bytes(body.view_of())
+    let crc: u32 = std.hash.crc32(input)
+    out.push((crc & 0xffu32).to_u8())
+    out.push(((crc >> 8u32) & 0xffu32).to_u8())
+    out.push(((crc >> 16u32) & 0xffu32).to_u8())
+    out.push(((crc >> 24u32) & 0xffu32).to_u8())
+    let isize: u32 = (input.len & 0xffff_ffffu64).to_u32()
+    out.push((isize & 0xffu32).to_u8())
+    out.push(((isize >> 8u32) & 0xffu32).to_u8())
+    out.push(((isize >> 16u32) & 0xffu32).to_u8())
+    out.push(((isize >> 24u32) & 0xffu32).to_u8())
+    out
+}
+
+/// Decode one or more concatenated gzip members, verifying every CRC-32 and ISIZE trailer.
+pub fn gzip_decode(input: [u8], max_out: u64) -> Vec<u8> fails { Error } {
+    try { std.compress.gzip.decompress(input, max_out)? } catch {
+        std.compress.gzip.Error.BadMagic => fail Error.BadInput,
+        std.compress.gzip.Error.Corrupt => fail Error.Corrupt,
+        std.compress.gzip.Error.Truncated => fail Error.Truncated,
+        std.compress.gzip.Error.ChecksumMismatch => fail Error.ChecksumMismatch,
+        std.compress.gzip.Error.OutputTooLarge => fail Error.OutputTooLarge,
+    }
+}
+
+/// Encode RFC 1950 zlib or RFC 1951 raw DEFLATE at `level` 0..9.
+pub fn deflate_encode(input: [u8], level: u8, zlib: bool) -> Vec<u8> {
+    if zlib { return std.compress.deflate.deflate_zlib_level(input, level) }
+    std.compress.deflate.deflate_level(input, level)
+}
+
+/// Decode exactly one RFC 1950 zlib or RFC 1951 raw DEFLATE stream; trailing bytes, truncation,
+/// wrong framing and checksum errors are rejected.
+pub fn deflate_decode(input: [u8], max_out: u64, zlib: bool) -> Vec<u8> fails { Error } {
+    if input.len == 0u64 { fail Error.Truncated }
+    let opts: std.compress.deflate.Options = std.compress.deflate.Options {
+        max_out: max_out,
+        max_blocks: std.u64.MAX,
+        size_hint: 0u64,
+    }
+    let out: Vec<u8> = Vec.new<u8>()
+    let res: std.compress.deflate.InflatedInto = if zlib {
+        try { std.compress.deflate.inflate_zlib_consumed_into(input, opts, mut out)? } catch {
+            std.compress.deflate.Error.Malformed => fail Error.Malformed,
+            std.compress.deflate.Error.Truncated => fail Error.Truncated,
+            std.compress.deflate.Error.OutputTooLarge => fail Error.OutputTooLarge,
+            std.compress.deflate.Error.ChecksumMismatch => fail Error.ChecksumMismatch,
+            std.compress.deflate.Error.BlockLimit => fail Error.Malformed,
+            std.compress.deflate.Error.UnsupportedDictionary => fail Error.Unsupported,
+        }
+    } else {
+        try { std.compress.deflate.inflate_consumed_into(input, opts, std.compress.deflate.WINDOW, mut out)? } catch {
+            std.compress.deflate.Error.Malformed => fail Error.Malformed,
+            std.compress.deflate.Error.Truncated => fail Error.Truncated,
+            std.compress.deflate.Error.OutputTooLarge => fail Error.OutputTooLarge,
+            std.compress.deflate.Error.ChecksumMismatch => fail Error.ChecksumMismatch,
+            std.compress.deflate.Error.BlockLimit => fail Error.Malformed,
+            std.compress.deflate.Error.UnsupportedDictionary => fail Error.Unsupported,
+        }
+    }
+    if res.consumed != input.len { fail Error.Malformed }
+    out
+}
+
+pub fn zstd_encode(input: [u8]) -> Vec<u8> {
+    std.compress.zstd.compress(input)
+}
+
+pub fn zstd_decode(input: [u8], max_out: u64) -> Vec<u8> fails { Error } {
+    try { std.compress.zstd.decompress(input, max_out)? } catch {
+        std.compress.zstd.Error.BadMagic => fail Error.BadInput,
+        std.compress.zstd.Error.Corrupt => fail Error.Corrupt,
+        std.compress.zstd.Error.Truncated => fail Error.Truncated,
+        std.compress.zstd.Error.OutputTooLarge => fail Error.OutputTooLarge,
+        std.compress.zstd.Error.ChecksumMismatch => fail Error.ChecksumMismatch,
+        std.compress.zstd.Error.UnsupportedDict => fail Error.Unsupported,
+        std.compress.zstd.Error.DictMismatch => fail Error.Unsupported,
+        std.compress.zstd.Error.WindowTooLarge => fail Error.Unsupported,
+    }
+}
+
+pub fn xz_encode(input: [u8]) -> Vec<u8> {
+    xz.compress(input)
+}
+
+pub fn xz_decode(input: [u8], max_out: u64) -> Vec<u8> fails { Error } {
+    try { xz.decompress(input, max_out)? } catch { _ => fail Error.Corrupt }
+}
+
+pub fn lzma_encode(input: [u8]) -> Vec<u8> {
+    xz.compress_lzma1(input)
+}
+
+pub fn lzma_decode(input: [u8], max_out: u64) -> Vec<u8> fails { Error } {
+    try { xz.decompress_lzma1(input, max_out)? } catch { _ => fail Error.Corrupt }
+}
