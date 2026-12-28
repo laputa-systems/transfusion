@@ -53,7 +53,7 @@ Every generated store stays under this worktree's ignored `.work/` directory:
 | `.work/blood-git/` | Fetched Blood Git object store used only to verify the pristine source tree |
 | `.work/tmp/` | Disposable scratch (`TMPDIR`) |
 | `.work/home/` | Isolated `HOME` for chain and relocation checks |
-| `.work/chain/` | Per-worktree B1 compiler stage stores, std-stores, app workspace (`apps-ws` with staged `bxsh`, `bxsht` and `libs/*`), app outputs (`out/xsh`, `out/xsht`) and per-step logs (`bootstrap/build`, `apps/build` fallback) |
+| `.work/chain/` | Per-worktree B1 compiler stage stores, std-stores, app workspace (`apps-ws` with staged `bxsh`, `bxsht` and `libs/*`, including the upstream `xz` package), app outputs (`out/xsh`, `out/xsht`) and per-step logs (`bootstrap/build`, `apps/build` fallback) |
 | `<common-checkout>/.work/cache/devbuild/` | Shared verified dev-build store keyed by input identity: immutable stage4 compiler, sealed stage3 std-store and identity record (see below); gitignored |
 
 Set `XDG_CACHE_HOME=$PWD/.work/cache` and `TMPDIR=$PWD/.work/tmp` for launcher runs; the task
@@ -149,13 +149,20 @@ building and exits nonzero when it is missing or fails verification
 
 `apps/build` stages `apps/bxsh`, `apps/bxsht` and every Transfusion-owned library package under
 `libs/<name>/` (a real directory containing a regular `package.blood`) into the per-worktree
-`.work/chain/apps-ws`, with `Workspace { members: ["libs/*", "bxsh", "bxsht"] }` when libraries are
-present (without libraries the members stay `["bxsh", "bxsht"]`). Loose files and symlinks under
-`libs/` never enter the workspace, and a real directory without `package.blood` fails the step.
+`.work/chain/apps-ws`, and always stages the upstream XZ package verbatim from
+`upstream/blood/pkg/xz` to `.work/chain/apps-ws/libs/xz` before copying
+`libs/xz-ext/lzma1.blood` over `libs/xz/xz/lzma1.blood`. A missing upstream `package.blood` or
+extension file fails the step, and the build log records the staged file digests and the staged
+`libs/xz` tree digest. The workspace is `Workspace { members: ["libs/*", "bxsh", "bxsht"] }`.
+Loose files and symlinks under `libs/` never enter the workspace, and a real directory without
+`package.blood` fails the step except `libs/xz-ext`, which holds only the LZMA1 extension applied
+over the staged `xz` package; no copy of the upstream `xz` sources is retained under `libs/`.
 Library packages are app-side sources: they are not inputs to the verified dev-build identity and
-never change the sealed compiler/std-store. `bootstrap/build` (`chain-reproduce` and the `chain-*`
-steps) does not stage `libs/` and remains the pinned full-chain qualification path. To check or
-test staged libraries with the verified compiler after `apps/build`:
+never change the sealed compiler/std-store, but `scripts/bootstrap-chain.sh` is an identity input,
+so a staging-step change alters the dev-build identity and seals a new store entry on the next
+`apps/build`. `bootstrap/build` (`chain-reproduce` and the `chain-*` steps) does not stage `libs/`
+and remains the pinned full-chain qualification path. To check or test staged libraries with the
+verified compiler after `apps/build`:
 
 ```sh
 export TRANSFUSION_CACHE=<common-checkout>/.work/cache   # linked worktrees only

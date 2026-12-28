@@ -525,14 +525,18 @@ apps_build_with() { # compiler std_store
         # Transfusion-owned library packages live directly under libs/<name>/ with a regular
         # package.blood and become workspace members beside bxsh/bxsht. Loose files and
         # symlinks under libs/ are never staged; a real directory without package.blood is
-        # an error rather than a silent skip. These are app-side sources, never part of the
-        # compiler/std-store identity.
+        # an error rather than a silent skip, except libs/xz-ext which holds only the LZMA1
+        # extension applied over the staged upstream xz package below. These are app-side
+        # sources, never part of the compiler/std-store identity.
         for apps_lib_dir in "$root"/libs/*; do
             [ -e "$apps_lib_dir" ] || [ -L "$apps_lib_dir" ] || continue
             if [ ! -d "$apps_lib_dir" ] || [ -L "$apps_lib_dir" ]; then
                 continue
             fi
             apps_lib_name=${apps_lib_dir##*/}
+            if [ "$apps_lib_name" = "xz-ext" ]; then
+                continue
+            fi
             apps_lib_manifest=$apps_lib_dir/package.blood
             [ -f "$apps_lib_manifest" ] && [ ! -L "$apps_lib_manifest" ] ||
                 die "libs/$apps_lib_name has no regular package.blood"
@@ -547,14 +551,36 @@ apps_build_with() { # compiler std_store
             apps_members='"libs/*", "bxsh", "bxsht"'
         fi
     fi
+    # Stage the pinned upstream XZ package verbatim from the pristine snapshot and apply
+    # Transfusion's narrow LZMA1 extension on top; no copy of the upstream sources lives
+    # under libs/. Missing inputs fail closed instead of falling back to another tree.
+    apps_xz_pkg=$root/upstream/blood/pkg/xz
+    apps_xz_ext=$root/libs/xz-ext/lzma1.blood
+    [ -d "$apps_xz_pkg" ] && [ ! -L "$apps_xz_pkg" ] ||
+        die "missing pristine upstream xz package at $apps_xz_pkg"
+    [ -f "$apps_xz_pkg/package.blood" ] && [ ! -L "$apps_xz_pkg/package.blood" ] ||
+        die "upstream xz package has no regular package.blood at $apps_xz_pkg"
+    apps_xz_link=$(find "$apps_xz_pkg" -type l -print 2>/dev/null | head -n 1)
+    [ -z "$apps_xz_link" ] || die "upstream xz package contains a symlink: $apps_xz_link"
+    [ -f "$apps_xz_ext" ] && [ ! -L "$apps_xz_ext" ] ||
+        die "missing LZMA1 extension at $apps_xz_ext"
+    mkdir -p -- "$chain/apps-ws/libs/xz"
+    cp -R "$apps_xz_pkg/." "$chain/apps-ws/libs/xz/"
+    cp "$apps_xz_ext" "$chain/apps-ws/libs/xz/xz/lzma1.blood"
+    apps_members='"libs/*", "bxsh", "bxsht"'
     printf 'Workspace { members: [%s] }\n' "$apps_members" > "$chain/apps-ws/workspace.blood"
     note "$log" cat "$chain/apps-ws/workspace.blood"
-    if [ -n "$apps_lib_manifests" ]; then
-        # shellcheck disable=SC2086
-        note "$log" shasum -a 256 "$root/apps/bxsh/package.blood" "$root/apps/bxsht/package.blood" $apps_lib_manifests
-    else
-        note "$log" shasum -a 256 "$root/apps/bxsh/package.blood" "$root/apps/bxsht/package.blood"
-    fi
+    # shellcheck disable=SC2086
+    note "$log" shasum -a 256 "$root/apps/bxsh/package.blood" "$root/apps/bxsht/package.blood" \
+        $apps_lib_manifests "$apps_xz_pkg/package.blood" "$apps_xz_ext" \
+        "$chain/apps-ws/libs/xz/package.blood" "$chain/apps-ws/libs/xz/xz/lzma1.blood"
+    apps_xz_files=$(cd "$chain/apps-ws/libs/xz" &&
+        find . -type f -exec shasum -a 256 {} + | LC_ALL=C sort -k 2) ||
+        die "cannot digest staged xz files under $chain/apps-ws/libs/xz"
+    {
+        printf '$ staged xz files (libs/xz, sorted by path)\n%s\n' "$apps_xz_files"
+        printf 'staged-xz-tree-sha256\t%s\n' "$(printf '%s\n' "$apps_xz_files" | sha256_stream)"
+    } >> "$log"
     run_logged "$log" "$chain/apps-ws" env BLOOD_STD_STORE="$apps_std_store" BLOOD_OBJ_CACHE=0 \
         "$apps_compiler" --db "$chain/db-apps" --json build bxsh.main -o "$chain/out/xsh"
     jq -e '.ok == true and .route == "query-v2"' "$log.out" >/dev/null ||
