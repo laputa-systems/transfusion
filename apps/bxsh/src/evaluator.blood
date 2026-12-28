@@ -113,6 +113,10 @@ pub shareable extern service XaFsSys {
     fn lchown(@ptr path: [u8], owner: u32, group: u32) -> i32 fails { std.os.Errno } = "lchown";
 }
 
+pub shareable extern service XaExecSys {
+    fn chdir(@ptr path: [u8]) -> i32 fails { std.os.Errno } = "chdir";
+}
+
 pub struct XaMockHit {
     hit: bool,
     value: u32,
@@ -342,6 +346,7 @@ pub struct Machine {
     cur_span: u32,
     exit_code: u8,
     exited: bool,
+    nested_eval: bool,
     cap_active: bool,
     cap_out: str,
     cap_err: str,
@@ -431,6 +436,7 @@ fn machine_new(limits: Limits) -> Machine {
         cur_span: 4294967295u32,
         exit_code: 0u8,
         exited: false,
+        nested_eval: false,
         cap_active: false,
         cap_out: "",
         cap_err: "",
@@ -718,7 +724,7 @@ fn Machine.stream_pull_core(mut m: Machine, p: Program, stream_h: u32) -> XaPull
     XaPull { ok: true, done: true, failed: false, value: 0u32, err: 0u32 }
 }
 
-fn Machine.stream_pull_host(mut m: Machine, p: Program, stream_h: u32) -> XaPull needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, std.os.Libc } {
+fn Machine.stream_pull_host(mut m: Machine, p: Program, stream_h: u32) -> XaPull needs { XaExecSys, std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, std.os.Libc } {
     if stream_h == 0u32 || m.store.kind(stream_h) != VK_STREAM {
         m.set_status(EVAL_TRAP, "stream iteration over non-Stream value")
         return XaPull { ok: false, done: false, failed: false, value: 0u32, err: 0u32 }
@@ -855,7 +861,7 @@ fn Machine.stream_cancel_core(mut m: Machine, p: Program, stream_h: u32) needs {
     m.stream_frames[fni].cancelled = true
 }
 
-fn Machine.stream_cancel_host(mut m: Machine, p: Program, stream_h: u32) needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, std.os.Libc } {
+fn Machine.stream_cancel_host(mut m: Machine, p: Program, stream_h: u32) needs { XaExecSys, std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, std.os.Libc } {
     if stream_h == 0u32 || m.store.kind(stream_h) != VK_STREAM { return }
     let fid = m.store.stream_frame(stream_h)
     if fid.to_u64() >= m.stream_frames.len() { return }
@@ -969,7 +975,7 @@ fn Machine.stream_yield_step_core(mut m: Machine, p: Program, csu: u64, mode: u3
     XaYieldStep { kind: 0u8, value: pr.value, err: 0u32, advance: false }
 }
 
-fn Machine.stream_yield_step_host(mut m: Machine, p: Program, csu: u64, mode: u32, vh: u32) -> XaYieldStep needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, std.os.Libc } {
+fn Machine.stream_yield_step_host(mut m: Machine, p: Program, csu: u64, mode: u32, vh: u32) -> XaYieldStep needs { XaExecSys, std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, std.os.Libc } {
     if mode == 0u32 && !m.stream_frames[csu].deleg_active {
         return XaYieldStep { kind: 0u8, value: if vh == 0u32 { 0u32 } else { m.store.alias(vh) }, err: 0u32, advance: true }
     }
@@ -11919,6 +11925,527 @@ fn xa_put_bool(mut m: Machine, cur: u32, key: view str, value: bool) -> u32 {
     nl
 }
 
+struct XaExecStr {
+    ok: bool,
+    code: i64,
+    text: str,
+}
+
+struct XaExecFound {
+    found: bool,
+    text: str,
+}
+
+struct XaExecCwd {
+    has: bool,
+    ok: bool,
+    code: i64,
+    abs: str,
+}
+
+struct XaExecResolve {
+    ok: bool,
+    kind: str,
+    msg: str,
+    path: str,
+}
+
+struct XaExecOpen {
+    ok: bool,
+    code: i64,
+    fd: i32,
+}
+
+fn xa_exec_join(base: str, rel: str) -> str {
+    let out = base.clone()
+    if out.len() > 0u64 && std.text.byte(out, out.len() - 1u64) != 47u8 { out.push("/") }
+    out.push(rel)
+    out
+}
+
+fn xa_exec_resolve_dot() -> XaExecStr needs { std.sys.Fs } {
+    let base = ""
+    let code: i64 = 0i64
+    let ok: bool = try { base = std.sys.Fs.resolve(".")?; true } catch {
+        std.sys.IoError { kind, .. } => { code = xa_io_errno(kind); false },
+    }
+    if !ok { return XaExecStr { ok: false, code: code, text: "" } }
+    XaExecStr { ok: true, code: 0i64, text: base }
+}
+
+fn xa_exec_abs_under(base_raw: str, raw: str) -> XaExecStr needs { std.sys.Fs } {
+    if raw.len() > 0u64 && std.text.byte(raw, 0u64) == 47u8 {
+        return XaExecStr { ok: true, code: 0i64, text: raw.clone() }
+    }
+    let base = xa_exec_resolve_dot()
+    if !base.ok { return base }
+    if base_raw.len() > 0u64 {
+        let abs: XaExecStr = if std.text.byte(base_raw, 0u64) == 47u8 {
+            XaExecStr { ok: true, code: 0i64, text: base_raw.clone() }
+        } else {
+            XaExecStr { ok: true, code: 0i64, text: xa_exec_join(base.text, base_raw) }
+        }
+        return XaExecStr { ok: true, code: 0i64, text: xa_exec_join(abs.text, raw) }
+    }
+    XaExecStr { ok: true, code: 0i64, text: xa_exec_join(base.text, raw) }
+}
+
+fn xa_exec_effective_cwd(m: Machine, explicit: str) -> XaExecCwd needs { std.sys.Fs } {
+    let cur = m.current_cwd()
+    if explicit.len() > 0u64 {
+        let ab = xa_exec_abs_under(cur, explicit)
+        if !ab.ok { return XaExecCwd { has: true, ok: false, code: ab.code, abs: "" } }
+        return XaExecCwd { has: true, ok: true, code: 0i64, abs: ab.text }
+    }
+    if cur.len() > 0u64 {
+        let ab = xa_exec_abs_under("", cur)
+        if !ab.ok { return XaExecCwd { has: true, ok: false, code: ab.code, abs: "" } }
+        return XaExecCwd { has: true, ok: true, code: 0i64, abs: ab.text }
+    }
+    XaExecCwd { has: false, ok: true, code: 0i64, abs: "" }
+}
+
+fn xa_exec_base_abs(ec: XaExecCwd) -> XaExecStr needs { std.sys.Fs } {
+    if ec.has { return XaExecStr { ok: ec.ok, code: ec.code, text: ec.abs.clone() } }
+    xa_exec_resolve_dot()
+}
+
+fn xa_exec_env_get(entries: Vec<str>, want: view str) -> XaExecFound {
+    let i: u64 = 0u64
+    while i < entries.len() {
+        let e = entries[i]
+        let n = e.len()
+        let eq = n
+        let j: u64 = 0u64
+        while j < n {
+            if std.text.byte(e, j) == 61u8 { eq = j; break }
+            j = j + 1u64
+        }
+        if eq < n {
+            let key: view str = e[0u64..eq]
+            if key == want {
+                let val: view str = e[eq + 1u64..n]
+                return XaExecFound { found: true, text: val.to_owned() }
+            }
+        }
+        i = i + 1u64
+    }
+    XaExecFound { found: false, text: "" }
+}
+
+fn xa_exec_argv_words(argv: Vec<str>, target: str, has_a0: bool, a0: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    if has_a0 { out.push(a0.clone()) }
+    else if argv.len() > 0u64 { out.push(argv[0u64].clone()) }
+    else { out.push(target.clone()) }
+    let i: u64 = 1u64
+    while i < argv.len() {
+        out.push(argv[i].clone())
+        i = i + 1u64
+    }
+    out
+}
+
+fn xa_exec_resolve(target: str, ec: XaExecCwd, entries: Vec<str>) -> XaExecResolve needs { std.sys.Fs } {
+    if xa_has_nul(target) {
+        return XaExecResolve { ok: false, kind: "unix-exec-env", msg: "command target contains NUL".clone(), path: "" }
+    }
+    if ec.has && !ec.ok {
+        return XaExecResolve { ok: false, kind: "spawn", msg: xa_oserr_text(ec.code), path: "" }
+    }
+    let has_slash = std.text.find_byte_in(target, 0u64, target.len(), 47u8) < target.len()
+    if has_slash {
+        let candidate = target.clone()
+        if target.len() > 0u64 && std.text.byte(target, 0u64) != 47u8 {
+            let base = xa_exec_base_abs(ec)
+            if !base.ok {
+                return XaExecResolve { ok: false, kind: "spawn", msg: xa_oserr_text(base.code), path: "" }
+            }
+            candidate = xa_exec_join(base.text, target)
+        }
+        let st = xa_proc_exec_status(candidate)
+        if st == "ok" { return XaExecResolve { ok: true, kind: "", msg: "", path: candidate } }
+        if st == "not-found" {
+            return XaExecResolve { ok: false, kind: "not-found", msg: xa_proc_missing_exec_msg(target), path: "" }
+        }
+        if st == "not-executable" {
+            return XaExecResolve { ok: false, kind: "not-executable", msg: "path is not an executable file".clone(), path: "" }
+        }
+        if st == "permission-denied" {
+            return XaExecResolve { ok: false, kind: "permission-denied", msg: "permission denied resolving executable".clone(), path: "" }
+        }
+        return XaExecResolve { ok: false, kind: "spawn", msg: "executable resolution failed".clone(), path: "" }
+    }
+    let pv = xa_exec_env_get(entries, "PATH")
+    if !pv.found {
+        return XaExecResolve { ok: false, kind: "not-found", msg: xa_proc_missing_exec_msg(target), path: "" }
+    }
+    let base = xa_exec_base_abs(ec)
+    if !base.ok {
+        return XaExecResolve { ok: false, kind: "spawn", msg: xa_oserr_text(base.code), path: "" }
+    }
+    let found_non_exec = false
+    let path_text = pv.text
+    let n = path_text.len()
+    let dir_start: u64 = 0u64
+    let i: u64 = 0u64
+    let going = true
+    while going {
+        let dir_end = i
+        while dir_end < n && std.text.byte(path_text, dir_end) != 58u8 { dir_end = dir_end + 1u64 }
+        let dir: view str = path_text[dir_start..dir_end]
+        let dir_s = dir.to_owned()
+        let dir_base = base.text.clone()
+        if dir_s.len() > 0u64 {
+            if std.text.byte(dir_s, 0u64) == 47u8 { dir_base = dir_s.clone() } else { dir_base = xa_exec_join(base.text, dir_s) }
+        }
+        let candidate = xa_exec_join(dir_base, target)
+        let st = xa_proc_exec_status(candidate)
+        if st == "ok" { return XaExecResolve { ok: true, kind: "", msg: "", path: candidate } }
+        if st == "not-executable" || st == "permission-denied" { found_non_exec = true }
+        if dir_end >= n {
+            going = false
+        } else {
+            i = dir_end + 1u64
+            dir_start = i
+        }
+    }
+    if found_non_exec {
+        return XaExecResolve { ok: false, kind: "not-executable", msg: "executable was found but is not executable".clone(), path: "" }
+    }
+    XaExecResolve { ok: false, kind: "not-found", msg: xa_proc_missing_exec_msg(target), path: "" }
+}
+
+fn xa_exec_open_input(path: str) -> XaExecOpen needs { std.os.Libc } {
+    let flags: i32 = std.os.O_RDONLY | std.os.O_CLOEXEC | XA_O_NOCTTY
+    let raw = xa_libc_open_raw(path, flags, 0u32)
+    if raw < 0i64 { return XaExecOpen { ok: false, code: 0i64 - raw, fd: -1i32 } }
+    XaExecOpen { ok: true, code: 0i64, fd: raw.to_i32() }
+}
+
+fn xa_exec_open_output(path: str, append: bool) -> XaExecOpen needs { std.os.Libc } {
+    let flags: i32 = std.os.O_WRONLY | std.os.O_CREAT | std.os.O_CLOEXEC | XA_O_NOCTTY
+    if append { flags = flags | std.os.O_APPEND } else { flags = flags | std.os.O_TRUNC }
+    let raw = xa_libc_open_raw(path, flags, 438u32)
+    if raw < 0i64 { return XaExecOpen { ok: false, code: 0i64 - raw, fd: -1i32 } }
+    XaExecOpen { ok: true, code: 0i64, fd: raw.to_i32() }
+}
+
+fn xa_exec_seek_start(fd: i32) -> i64 needs { std.os.Libc } {
+    let f = std.os.from_raw(fd)
+    let r: i64 = try {
+        f.lseek(0i64, std.os.SEEK_SET)?
+        0i64
+    } catch {
+        std.os.Errno { code } => 0i64 - code.to_i64(),
+    }
+    let _ = std.os.into_raw(move f)
+    r
+}
+
+fn xa_exec_chdir(path: str) -> i64 needs { std.os.Libc, XaExecSys } {
+    if xa_has_nul(path) { return 0i64 - std.os.EINVAL.to_i64() }
+    let pb = xa_cpath_bytes(path)
+    let out: i64 = 0i64
+    let done = false
+    while !done {
+        let step: i64 = try {
+            let _ = XaExecSys.chdir(pb.view_of())?
+            0i64
+        } catch {
+            std.os.Errno { code } => code.to_i64(),
+        }
+        out = step
+        done = true
+    }
+    out
+}
+
+fn xa_exec_write_temp_bytes(path: str, bytes: [u8]) -> XaExecOpen needs { std.os.Libc } {
+    let flags: i32 = std.os.O_RDWR | std.os.O_CREAT | std.os.O_TRUNC | std.os.O_CLOEXEC
+    let raw = xa_libc_open_raw(path, flags, 384u32)
+    if raw < 0i64 { return XaExecOpen { ok: false, code: 0i64 - raw, fd: -1i32 } }
+    let fd = raw.to_i32()
+    let w = xa_write_all_fd(fd, bytes)
+    if w != 0i64 {
+        let _ = xa_libc_close_raw(fd)
+        return XaExecOpen { ok: false, code: w, fd: -1i32 }
+    }
+    let sr = xa_exec_seek_start(fd)
+    if sr < 0i64 {
+        let _ = xa_libc_close_raw(fd)
+        return XaExecOpen { ok: false, code: 0i64 - sr, fd: -1i32 }
+    }
+    XaExecOpen { ok: true, code: 0i64, fd: fd }
+}
+
+fn xa_exec_unlink_quiet(path: str) needs { std.os.Libc } {
+    if path.len() == 0u64 { return }
+    let _ = try {
+        std.os.Libc.unlink(path)?
+        true
+    } catch {
+        std.os.Errno { .. } => false,
+    }
+}
+
+fn xa_exec_install_one(src: i32, dst: i32) -> i64 needs { std.os.Libc } {
+    let rc = xa_dup_to(src, dst)
+    if rc < 0i64 { return 0i64 - rc }
+    if src != dst { let _ = xa_libc_close_raw(src) }
+    0i64
+}
+
+fn xa_exec_sigset(mask: u64) -> std.sys.SigSet {
+    std.sys.SigSet { words: [mask, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64] }
+}
+
+fn Machine.xa_exec_nested(mut m: Machine, plan: XaProcPlan, exec_path: str, argv_words: Vec<str>, entries: Vec<str>, ec: XaExecCwd, block_mask: u64) -> u32 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.os.Libc } {
+    let in_fd: i32 = -1i32
+    let out_fd: i32 = -1i32
+    let err_fd: i32 = -1i32
+    let shared_out = false
+    let out_capture_path = ""
+    let out_path = plan.stdout_path.clone()
+    if out_path.len() == 0u64 && m.cap_active {
+        out_capture_path = xa_run_temp_path(mut m, "eout")
+        out_path = out_capture_path.clone()
+    }
+    let err_capture_path = ""
+    let err_path = plan.stderr_path.clone()
+    if err_path.len() == 0u64 && m.cap_active {
+        err_capture_path = xa_run_temp_path(mut m, "eerr")
+        err_path = err_capture_path.clone()
+    }
+    let failed = false
+    let fail_code: i64 = -1i64
+    if plan.stdin_kind == 1i64 {
+        let p = xa_run_temp_path(mut m, "exin")
+        let bytes = plan.stdin_bytes.clone()
+        let op = xa_exec_write_temp_bytes(p, bytes.view_of())
+        xa_exec_unlink_quiet(p)
+        if !op.ok { fail_code = op.code; failed = true } else { in_fd = op.fd }
+    } else if plan.stdin_kind == 2i64 {
+        let op = xa_exec_open_input(plan.stdin_path.clone())
+        if !op.ok { fail_code = op.code; failed = true } else { in_fd = op.fd }
+    } else if m.stdin_active {
+        let rem: Vec<u8> = Vec.new()
+        let pos = m.stdin_pos
+        let n = m.stdin_data.len()
+        while pos < n {
+            rem.push(m.stdin_data[pos])
+            pos = pos + 1u64
+        }
+        m.stdin_pos = pos
+        let p = xa_run_temp_path(mut m, "exin")
+        let op = xa_exec_write_temp_bytes(p, rem.view_of())
+        xa_exec_unlink_quiet(p)
+        if !op.ok { fail_code = op.code; failed = true } else { in_fd = op.fd }
+    }
+    if !failed && out_path.len() > 0u64 {
+        if err_path.len() > 0u64 && out_path == err_path && plan.stdout_append == plan.stderr_append {
+            let op = xa_exec_open_output(out_path.clone(), plan.stdout_append)
+            if !op.ok { fail_code = op.code; failed = true } else { out_fd = op.fd; err_fd = op.fd; shared_out = true }
+        } else {
+            let op = xa_exec_open_output(out_path.clone(), plan.stdout_append)
+            if !op.ok { fail_code = op.code; failed = true } else { out_fd = op.fd }
+        }
+    }
+    if !failed && !shared_out && err_path.len() > 0u64 {
+        let op = xa_exec_open_output(err_path.clone(), plan.stderr_append)
+        if !op.ok { fail_code = op.code; failed = true } else { err_fd = op.fd }
+    }
+    if failed {
+        xa_close_raw_if(in_fd)
+        xa_close_raw_if(out_fd)
+        if err_fd != out_fd { xa_close_raw_if(err_fd) }
+        xa_exec_unlink_quiet(out_capture_path)
+        xa_exec_unlink_quiet(err_capture_path)
+        return m.host_result_err(xa_oserr_text(fail_code), "redirection", fail_code)
+    }
+    let actions: std.sys.SpawnActions = std.sys.SpawnActions { words: [0u64; 12] }
+    let attrs: std.sys.SpawnAttrs = std.sys.SpawnAttrs { words: [0u64; 48] }
+    let actions_ready = false
+    let attrs_ready = false
+    let stage_failed = false
+    let stage_kind = "spawn".clone()
+    let stage_code: i64 = -1i64
+    let stage_msg = "".clone()
+    let ir: i32 = provide { std.sys.ProcSys } { std.sys.ProcSys.actions_init(mut actions) }
+    if ir != 0i32 {
+        stage_failed = true
+        stage_code = ir.to_i64()
+        stage_msg = xa_oserr_text(stage_code)
+    } else {
+        actions_ready = true
+    }
+    if !stage_failed && in_fd >= 0i32 {
+        let rc: i32 = provide { std.sys.ProcSys } { std.sys.ProcSys.actions_dup(mut actions, in_fd, 0i32) }
+        if rc != 0i32 { stage_failed = true; stage_code = rc.to_i64(); stage_msg = xa_oserr_text(stage_code) }
+    }
+    if !stage_failed && out_fd >= 0i32 {
+        let rc: i32 = provide { std.sys.ProcSys } { std.sys.ProcSys.actions_dup(mut actions, out_fd, 1i32) }
+        if rc != 0i32 { stage_failed = true; stage_code = rc.to_i64(); stage_msg = xa_oserr_text(stage_code) }
+    }
+    if !stage_failed && err_fd >= 0i32 {
+        let rc: i32 = provide { std.sys.ProcSys } { std.sys.ProcSys.actions_dup(mut actions, err_fd, 2i32) }
+        if rc != 0i32 { stage_failed = true; stage_code = rc.to_i64(); stage_msg = xa_oserr_text(stage_code) }
+    }
+    if !stage_failed && ec.has {
+        let crc: i32 = provide { std.sys.ProcSys } { std.sys.actions_dir(mut actions, ec.abs.clone()) }
+        if crc != 0i32 {
+            stage_failed = true
+            stage_kind = "unix-exec-env".clone()
+            stage_code = crc.to_i64()
+            stage_msg = xa_oserr_text(stage_code)
+        }
+    }
+    if !stage_failed {
+        let ar: i32 = provide { std.sys.ProcSys } { std.sys.ProcSys.attrs_init(mut attrs) }
+        if ar != 0i32 {
+            stage_failed = true
+            stage_code = ar.to_i64()
+            stage_msg = xa_oserr_text(stage_code)
+        } else {
+            attrs_ready = true
+            let af: i32 = provide { std.sys.ProcSys } { std.sys.ProcSys.attrs_flags(mut attrs, std.sys.SPAWN_SETSIGMASK) }
+            if af != 0i32 {
+                stage_failed = true
+                stage_code = af.to_i64()
+                stage_msg = xa_oserr_text(stage_code)
+            } else {
+                let sset = xa_exec_sigset(block_mask)
+                let am: i32 = provide { std.sys.ProcSys } { std.sys.ProcSys.attrs_sigmask(mut attrs, mut sset) }
+                if am != 0i32 {
+                    stage_failed = true
+                    stage_code = am.to_i64()
+                    stage_msg = xa_oserr_text(stage_code)
+                }
+            }
+        }
+    }
+    let pidv: std.sys.SpawnPid = std.sys.SpawnPid { value: 0i32 }
+    if !stage_failed {
+        let got: i32 = try {
+            provide { std.sys.ProcSys } {
+                std.sys.ProcSys.spawn_attrs(mut pidv, exec_path.clone(), std.Option.Some { value: actions }, std.Option.Some { value: attrs }, argv_words.clone(), entries.clone())?
+            }
+        } catch {
+            std.os.Errno { code } => code,
+        }
+        if got != 0i32 || pidv.value <= 0i32 {
+            stage_failed = true
+            stage_kind = "unix-exec-env".clone()
+            stage_code = if got != 0i32 { got.to_i64() } else { std.os.EINVAL.to_i64() }
+            stage_msg = xa_oserr_text(stage_code)
+        }
+    }
+    if actions_ready { let _ = provide { std.sys.ProcSys } { std.sys.ProcSys.actions_destroy(mut actions) } }
+    if attrs_ready { let _ = provide { std.sys.ProcSys } { std.sys.ProcSys.attrs_destroy(mut attrs) } }
+    xa_close_raw_if(in_fd)
+    xa_close_raw_if(out_fd)
+    if err_fd != out_fd { xa_close_raw_if(err_fd) }
+    if stage_failed {
+        xa_exec_unlink_quiet(out_capture_path)
+        xa_exec_unlink_quiet(err_capture_path)
+        return m.host_result_err(stage_msg, stage_kind, stage_code)
+    }
+    let w = xa_proc_wait_pid(pidv.value, 0i64, false)
+    if !w.ok {
+        xa_exec_unlink_quiet(out_capture_path)
+        xa_exec_unlink_quiet(err_capture_path)
+        return m.host_result_err("failed to wait for exec target".clone(), "unix-exec-env", -1i64)
+    }
+    if out_capture_path.len() > 0u64 {
+        let outb = xa_run_read_file(out_capture_path.clone())
+        if outb.len() > 0u64 { m.cap_out.push(std.sys.decode_utf8_lossy(outb)) }
+        xa_exec_unlink_quiet(out_capture_path)
+    }
+    if err_capture_path.len() > 0u64 {
+        let errb = xa_run_read_file(err_capture_path.clone())
+        if errb.len() > 0u64 { m.cap_err.push(std.sys.decode_utf8_lossy(errb)) }
+        xa_exec_unlink_quiet(err_capture_path)
+    }
+    if w.code >= 0i64 && w.code <= 255i64 { m.exit_code = w.code.to_u8() }
+    else if w.signal >= 0i64 && w.signal <= 127i64 { m.exit_code = (128i64 + w.signal).to_u8() }
+    m.exited = true
+    xa_ok_unit(mut m)
+}
+
+fn Machine.xa_exec_real(mut m: Machine, plan: XaProcPlan, exec_path: str, argv_words: Vec<str>, entries: Vec<str>, ec: XaExecCwd, block_mask: u64) -> u32 needs { XaExecSys, std.sys.Fs, std.sys.Env, std.sys.Process, std.os.Libc } {
+    let in_fd: i32 = -1i32
+    let out_fd: i32 = -1i32
+    let err_fd: i32 = -1i32
+    let shared_out = false
+    let failed = false
+    let fail_code: i64 = -1i64
+    if plan.stdin_kind == 1i64 {
+        let p = xa_run_temp_path(mut m, "exin")
+        let bytes = plan.stdin_bytes.clone()
+        let op = xa_exec_write_temp_bytes(p, bytes.view_of())
+        xa_exec_unlink_quiet(p)
+        if !op.ok { fail_code = op.code; failed = true } else { in_fd = op.fd }
+    } else if plan.stdin_kind == 2i64 {
+        let op = xa_exec_open_input(plan.stdin_path.clone())
+        if !op.ok { fail_code = op.code; failed = true } else { in_fd = op.fd }
+    }
+    if !failed && plan.stdout_path.len() > 0u64 {
+        if plan.stderr_path.len() > 0u64 && plan.stdout_path == plan.stderr_path && plan.stdout_append == plan.stderr_append {
+            let op = xa_exec_open_output(plan.stdout_path.clone(), plan.stdout_append)
+            if !op.ok { fail_code = op.code; failed = true } else { out_fd = op.fd; err_fd = op.fd; shared_out = true }
+        } else {
+            let op = xa_exec_open_output(plan.stdout_path.clone(), plan.stdout_append)
+            if !op.ok { fail_code = op.code; failed = true } else { out_fd = op.fd }
+        }
+    }
+    if !failed && !shared_out && plan.stderr_path.len() > 0u64 {
+        let op = xa_exec_open_output(plan.stderr_path.clone(), plan.stderr_append)
+        if !op.ok { fail_code = op.code; failed = true } else { err_fd = op.fd }
+    }
+    if failed {
+        xa_close_raw_if(in_fd)
+        xa_close_raw_if(out_fd)
+        if err_fd != out_fd { xa_close_raw_if(err_fd) }
+        return m.host_result_err(xa_oserr_text(fail_code), "redirection", fail_code)
+    }
+    let install_code: i64 = 0i64
+    if install_code == 0i64 && in_fd >= 0i32 { install_code = xa_exec_install_one(in_fd, 0i32) }
+    if install_code == 0i64 && shared_out {
+        let rc1 = xa_dup_to(out_fd, 1i32)
+        if rc1 < 0i64 { install_code = 0i64 - rc1 }
+        else {
+            let src2 = out_fd
+            let rc2 = xa_dup_to(src2, 2i32)
+            if rc2 < 0i64 { install_code = 0i64 - rc2 }
+            else if out_fd != 1i32 && out_fd != 2i32 { let _ = xa_libc_close_raw(out_fd) }
+        }
+    }
+    if install_code == 0i64 && !shared_out && out_fd >= 0i32 { install_code = xa_exec_install_one(out_fd, 1i32) }
+    if install_code == 0i64 && !shared_out && err_fd >= 0i32 { install_code = xa_exec_install_one(err_fd, 2i32) }
+    if install_code != 0i64 {
+        return m.host_result_err(xa_oserr_text(install_code), "unix-exec-env", install_code)
+    }
+    if ec.has {
+        let crc = xa_exec_chdir(ec.abs.clone())
+        if crc != 0i64 { return m.host_result_err(xa_oserr_text(crc), "unix-exec-env", crc) }
+    }
+    let sset = xa_exec_sigset(block_mask)
+    let sold = xa_exec_sigset(0u64)
+    let smrc: i32 = provide { std.sys.ProcSys } { std.sys.ProcSys.sigmask(std.sys.SIG_SETMASK, mut sset, mut sold) }
+    if smrc != 0i32 { return m.host_result_err("failed to set the signal mask".clone(), "unix-exec-env", -1i64) }
+    let err_code: i64 = 0i64
+    let returned = false
+    let ok: bool = try {
+        let _rc: i32 = provide { std.sys.ProcSys } { std.sys.ProcSys.execve(exec_path.clone(), argv_words.clone(), entries.clone())? }
+        returned = true
+        true
+    } catch {
+        std.os.Errno { code } => { err_code = code.to_i64(); false },
+    }
+    if ok && returned { return m.host_result_err("exec returned without replacing the process".clone(), "unix-exec-env", -1i64) }
+    m.host_result_err(xa_oserr_text(err_code), "unix-exec-env", err_code)
+}
+
 fn xa_proc_exec_status(path: str) -> str needs { std.sys.Fs } {
     if path.len() == 0u64 { return "not-found" }
     let is_file = false
@@ -12328,7 +12855,7 @@ fn xa_compression_transform(mut m: Machine, p: Program, names: Vec<u32>, vals: V
     xa_ok_unit(mut m)
 }
 
-fn Machine.call_module_host(mut m: Machine, p: Program, modname: view str, member: view str, names: Vec<u32>, vals: Vec<u32>) -> u32 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, std.os.Libc } {
+fn Machine.call_module_host(mut m: Machine, p: Program, modname: view str, member: view str, names: Vec<u32>, vals: Vec<u32>) -> u32 needs { XaExecSys, std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, std.os.Libc } {
     if modname == "compression" {
         if member == "gzip_name" { return xa_compression_gzip_name(mut m, p, names, vals) }
         if member == "transform" { return xa_compression_transform(mut m, p, names, vals) }
@@ -12940,7 +13467,16 @@ fn Machine.call_module_host(mut m: Machine, p: Program, modname: view str, membe
                 return m.host_result_err("unix.exec_env expected Str or Bytes values", "type-error", -1i64)
             }
             let key = m.store.text(kh).to_owned()
-            let val = xa_env_text(m, vh)
+            let val = ""
+            if vk == VK_BYTES {
+                let data = m.store.byte_owned(vh)
+                let decoded: bool = try { val = std.bytes.to_str(data.view_of())?; true } catch { std.Malformed { .. } => false }
+                if !decoded {
+                    return m.host_result_err("environment value contains non-UTF-8 bytes", "unix-exec-env", -1i64)
+                }
+            } else {
+                val = xa_env_text(m, vh)
+            }
             let bad_key = key.len() == 0u64 || xa_has_nul(key)
             let bad_k2 = false
             let ki: u64 = 0u64
@@ -12957,27 +13493,70 @@ fn Machine.call_module_host(mut m: Machine, p: Program, modname: view str, membe
             entries.push(line)
             ei = ei + 1u32
         }
-        let plan = xa_plan_from_map(m, plan_h)
-        plan.env = entries
-        plan.env_clear = true
-        plan.stdin_kind = 0i64
-        plan.stdout_path = ""
-        plan.stderr_path = ""
-        let chld_q = x12a_sigaction_query(20i64)
-        let chld_ignored = chld_q.ok && chld_q.handler == std.os.SIG_IGN
-        if chld_ignored { let _ = x12a_sigaction_install(20i64, std.os.SIG_DFL) }
-        let c = m.xa_spawn_child(plan)
-        if !c.ok {
-            if chld_ignored { let _ = x12a_sigaction_install(20i64, std.os.SIG_IGN) }
-            return m.host_result_err(c.msg, "unix-exec-env", -1i64)
+        let a0h = xa_arg(p, names, vals, 2u64, "argv0")
+        let has_a0 = false
+        let a0 = "".clone()
+        if a0h != 0u32 && m.store.kind(a0h) != VK_UNIT {
+            let ak = m.store.kind(a0h)
+            if ak != VK_STR && ak != VK_PATH {
+                return m.host_result_err("unix.exec_env expected Str argv0", "type-error", -1i64)
+            }
+            a0 = xa_text_of(m, a0h)
+            if xa_has_nul(a0) {
+                return m.host_result_err("argv0 contains NUL", "unix-exec-env", -1i64)
+            }
+            has_a0 = true
         }
-        let w = xa_proc_wait_pid(c.pid.to_i32(), 0i64, true)
-        if chld_ignored { let _ = x12a_sigaction_install(20i64, std.os.SIG_IGN) }
-        if !w.ok { return m.host_result_err("unix.exec_env wait failed", "unix-exec-env", -1i64) }
-        if w.code >= 0i64 && w.code <= 255i64 { m.exit_code = w.code.to_u8() }
-        else if w.signal >= 0i64 && w.signal <= 127i64 { m.exit_code = (128i64 + w.signal).to_u8() }
-        m.exited = true
-        return xa_ok_unit(mut m)
+        let bsh = xa_arg(p, names, vals, 3u64, "block_signals")
+        let block_mask: u64 = 0u64
+        if bsh != 0u32 && m.store.kind(bsh) != VK_UNIT {
+            if m.store.kind(bsh) != VK_LIST {
+                return m.host_result_err("unix.exec_env expected List[Str] block_signals", "type-error", -1i64)
+            }
+            let bnames = xa_str_list_of(m, bsh)
+            let bi: u64 = 0u64
+            while bi < bnames.len() {
+                let sinfo = x12a_signal_info(bnames[bi].clone())
+                if !sinfo.ok {
+                    return m.host_result_err(sinfo.message, "invalid-signal", -1i64)
+                }
+                if sinfo.number <= 0i64 {
+                    let bmsg = "cannot block signal ".clone()
+                    bmsg.push(bnames[bi].clone())
+                    return m.host_result_err(bmsg, "unix-exec-env", -1i64)
+                }
+                if sinfo.number <= 64i64 {
+                    block_mask = block_mask | (1u64 << (sinfo.number - 1i64).to_u64())
+                }
+                bi = bi + 1u64
+            }
+        }
+        let plan = xa_plan_from_map(m, plan_h)
+        if plan.raw_argv {
+            return m.host_result_err("raw byte argv is not supported for unix.exec_env", "spawn", -1i64)
+        }
+        plan.env = entries.clone()
+        plan.env_clear = true
+        let ec = xa_exec_effective_cwd(m, plan.cwd.clone())
+        if ec.has && !ec.ok {
+            return m.host_result_err(xa_oserr_text(ec.code), "spawn", ec.code)
+        }
+        let res = xa_exec_resolve(plan.target.clone(), ec, entries.clone())
+        if !res.ok {
+            return m.host_result_err(res.msg, res.kind, -1i64)
+        }
+        let argv_words = xa_exec_argv_words(plan.argv.clone(), plan.target.clone(), has_a0, a0)
+        let wi: u64 = 0u64
+        while wi < argv_words.len() {
+            if xa_has_nul(argv_words[wi]) {
+                return m.host_result_err("argv contains NUL", "unix-exec-env", -1i64)
+            }
+            wi = wi + 1u64
+        }
+        if m.nested_eval {
+            return m.xa_exec_nested(plan, res.path, argv_words, entries, ec, block_mask)
+        }
+        return m.xa_exec_real(plan, res.path, argv_words, entries, ec, block_mask)
     }
     if modname == "fs" && member == "temp_sibling" {
         let h = xa_arg(p, names, vals, 0u64, "path")
@@ -16147,7 +16726,7 @@ fn Machine.xa_forward_signal_to_children(mut m: Machine, num: i64) needs { std.o
     }
 }
 
-fn Machine.xa_service_signals(mut m: Machine, p: Program) -> bool needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, std.os.Libc } {
+fn Machine.xa_service_signals(mut m: Machine, p: Program) -> bool needs { XaExecSys, std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, std.os.Libc } {
     if m.hook_running || m.hook_armed_mask == 0u8 { return false }
     let num: i64 = 0i64
     if m.hook_pending != 0i64 {
@@ -20557,7 +21136,7 @@ fn Machine.eval_fn(mut m: Machine, p: Program, fn_id: u32, argv: Vec<u32>) -> u3
     ret
 }
 
-fn Machine.eval_fn_host(mut m: Machine, p: Program, fn_id: u32, argv: Vec<u32>) -> u32 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, std.os.Libc } {
+fn Machine.eval_fn_host(mut m: Machine, p: Program, fn_id: u32, argv: Vec<u32>) -> u32 needs { XaExecSys, std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, std.os.Libc } {
     if m.depth >= m.max_depth {
         m.record_depth_overflow(p)
         m.set_status(EVAL_TRAP, "call depth exceeded")
@@ -23701,11 +24280,11 @@ pub fn eval_program(mut p: Program, limits: Limits) -> Outcome needs { std.sys.F
     eval_program_run(mut p, limits)
 }
 
-pub fn eval_program_args(mut p: Program, limits: Limits, args: Vec<str>) -> Outcome needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, std.os.Libc } {
+pub fn eval_program_args(mut p: Program, limits: Limits, args: Vec<str>) -> Outcome needs { XaExecSys, std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, std.os.Libc } {
     eval_program_run_host(mut p, limits, args, 0i64, false)
 }
 
-pub fn eval_program_args_clock(mut p: Program, limits: Limits, args: Vec<str>, wall_offset_ns: i64, wall_set: bool) -> Outcome needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, std.os.Libc } {
+pub fn eval_program_args_clock(mut p: Program, limits: Limits, args: Vec<str>, wall_offset_ns: i64, wall_set: bool) -> Outcome needs { XaExecSys, std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, std.os.Libc } {
     eval_program_run_host(mut p, limits, args, wall_offset_ns, wall_set)
 }
 
@@ -23719,7 +24298,7 @@ pub fn program_main_accepts_bytes(p: Program) -> bool {
     ty_kind_is(p, p.ty_a[pty.to_u64()], TY_BYTES)
 }
 
-pub fn eval_program_args_bytes_clock(mut p: Program, limits: Limits, args: Vec<Vec<u8>>, wall_offset_ns: i64, wall_set: bool) -> Outcome needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, std.os.Libc } {
+pub fn eval_program_args_bytes_clock(mut p: Program, limits: Limits, args: Vec<Vec<u8>>, wall_offset_ns: i64, wall_set: bool) -> Outcome needs { XaExecSys, std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, std.os.Libc } {
     eval_program_run_host_bytes(mut p, limits, args, wall_offset_ns, wall_set)
 }
 
@@ -23750,7 +24329,7 @@ fn Machine.run_module_scripts_core(mut m: Machine, p: Program, include_zero: boo
     true
 }
 
-fn Machine.run_module_scripts_host(mut m: Machine, p: Program, include_zero: bool) -> bool needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, std.os.Libc } {
+fn Machine.run_module_scripts_host(mut m: Machine, p: Program, include_zero: bool) -> bool needs { XaExecSys, std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, std.os.Libc } {
     let mods = p.mod_name.len()
     let mi: u64 = mods
     while mi > 0u64 {
@@ -23908,7 +24487,7 @@ fn Machine.x12a_main_argv_bytes(mut m: Machine, p: Program, main_id: u32, args: 
     margv
 }
 
-fn eval_program_run_host_bytes(mut p: Program, limits: Limits, args: Vec<Vec<u8>>, wall_offset_ns: i64, wall_set: bool) -> Outcome needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, std.os.Libc } {
+fn eval_program_run_host_bytes(mut p: Program, limits: Limits, args: Vec<Vec<u8>>, wall_offset_ns: i64, wall_set: bool) -> Outcome needs { XaExecSys, std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, std.os.Libc } {
     if !verify_program(mut p) {
         return invalid_ir_outcome()
     }
@@ -23986,7 +24565,7 @@ fn eval_program_run_host_bytes(mut p: Program, limits: Limits, args: Vec<Vec<u8>
     outcome_from(mut m, EVAL_OK, 0u8, "")
 }
 
-fn eval_program_run_host(mut p: Program, limits: Limits, args: Vec<str>, wall_offset_ns: i64, wall_set: bool) -> Outcome needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, std.os.Libc } {
+fn eval_program_run_host(mut p: Program, limits: Limits, args: Vec<str>, wall_offset_ns: i64, wall_set: bool) -> Outcome needs { XaExecSys, std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, std.os.Libc } {
     if !verify_program(mut p) {
         return invalid_ir_outcome()
     }
@@ -24689,6 +25268,7 @@ fn x12a_run_nested_plain(source: str, args: Vec<str>, env_keys: Vec<str>, env_va
     let m = machine_new(default_limits())
     m.xacli_set_command_name(p)
     m.script_operand = script_path.clone()
+    m.nested_eval = true
     if wall_set {
         m.wall_offset_ns = wall_offset_ns
         m.wall_set = true
@@ -24766,7 +25346,7 @@ fn x12a_run_nested_plain(source: str, args: Vec<str>, env_keys: Vec<str>, env_va
     NestedRun { status: mut_status, stdout: m.cap_out.clone(), stderr: m.cap_err.clone() }
 }
 
-fn x12a_run_nested(source: str, args: Vec<str>, env_keys: Vec<str>, env_vals: Vec<str>, stdin: Vec<u8>, script_path: str, test_file: str, wall_offset_ns: i64, wall_set: bool) -> NestedRun needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, std.os.Libc } {
+fn x12a_run_nested(source: str, args: Vec<str>, env_keys: Vec<str>, env_vals: Vec<str>, stdin: Vec<u8>, script_path: str, test_file: str, wall_offset_ns: i64, wall_set: bool) -> NestedRun needs { XaExecSys, std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, std.os.Libc } {
     let p = program_new()
     let inherited = std.sys.Env.var("XSH_MODULE_PATH") ?? ""
     let roots = xa_nested_module_roots(env_keys.clone(), env_vals.clone(), test_file, script_path, inherited)
@@ -24793,6 +25373,7 @@ fn x12a_run_nested(source: str, args: Vec<str>, env_keys: Vec<str>, env_vals: Ve
     let m = machine_new(default_limits())
     m.xacli_set_command_name(p)
     m.script_operand = script_path.clone()
+    m.nested_eval = true
     if wall_set {
         m.wall_offset_ns = wall_offset_ns
         m.wall_set = true
@@ -24893,7 +25474,7 @@ fn x12a_write_err(text: str) -> bool needs { std.sys.Stdio } {
     wrote
 }
 
-pub fn run_file_args(path: str, args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, std.os.Libc } {
+pub fn run_file_args(path: str, args: Vec<str>) -> u8 needs { XaExecSys, std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, std.os.Libc } {
     let p = program_new()
     let loaded = load_program(mut p, path)
     if !loaded {
@@ -25107,15 +25688,15 @@ fn Machine.xa_test_error_info(m: Machine, p: Program, eh: u32) -> XaTestErrorInf
     XaTestErrorInfo { class: xa_test_error_class(kind), label: kind, message: msg }
 }
 
-pub fn eval_fn_entry(mut p: Program, fn_id: u32, limits: Limits) -> Outcome needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, std.os.Libc } {
+pub fn eval_fn_entry(mut p: Program, fn_id: u32, limits: Limits) -> Outcome needs { XaExecSys, std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, std.os.Libc } {
     eval_fn_entry_clock(mut p, fn_id, limits, 0i64, false)
 }
 
-pub fn eval_fn_entry_clock(mut p: Program, fn_id: u32, limits: Limits, wall_offset_ns: i64, wall_set: bool) -> Outcome needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, std.os.Libc } {
+pub fn eval_fn_entry_clock(mut p: Program, fn_id: u32, limits: Limits, wall_offset_ns: i64, wall_set: bool) -> Outcome needs { XaExecSys, std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, std.os.Libc } {
     eval_fn_entry_test(mut p, fn_id, limits, wall_offset_ns, wall_set, true, false)
 }
 
-pub fn eval_fn_entry_test(mut p: Program, fn_id: u32, limits: Limits, wall_offset_ns: i64, wall_set: bool, capture: bool, keep_temp: bool) -> Outcome needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, std.os.Libc } {
+pub fn eval_fn_entry_test(mut p: Program, fn_id: u32, limits: Limits, wall_offset_ns: i64, wall_set: bool, capture: bool, keep_temp: bool) -> Outcome needs { XaExecSys, std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, std.os.Libc } {
     if fn_id == NONE_U32 || fn_id.to_u64() >= p.fn_name.len() {
         return Outcome {
             status: EVAL_UNSUPPORTED,
@@ -26325,7 +26906,7 @@ fn Machine.x12a_cli_prevalidate(mut m: Machine, p: Program, args: Vec<str>) -> u
     0u8
 }
 
-fn Machine.x12a_cli_dispatch(mut m: Machine, p: Program, args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, std.os.Libc } {
+fn Machine.x12a_cli_dispatch(mut m: Machine, p: Program, args: Vec<str>) -> u8 needs { XaExecSys, std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, std.os.Libc } {
     let commands = cli_build_commands(p)
     let prog = cli_build_prog(p)
     let rs = m.x12a_cli_resolve(p, args.clone(), commands.clone(), prog.clone())
