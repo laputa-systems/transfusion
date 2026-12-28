@@ -116,7 +116,26 @@ Seven newly matching rows: `assertion-tail-context::test_bool_tails_of_unit_bodi
   1 passed-to-failed `tests/xsh/assertions.xsh::test_status_and_optional_statements_have_no_truthiness`
   — `Result[Unit]` tail with an Int value now emitted `check.ignored-result`
   instead of `check.type-mismatch`; fixed in `dc21afe0`).
-- gate4 (final binary): see below.
+- gate4 (final binary `xsh 6d231adb...`, `xsht e1e99d92...`, elapsed
+  1555s): `protected.count == protected.in_scope == 10893`, matched 10889,
+  `problems == []`, `regressed` 4 — 2 watchdog timeouts
+  (`core/tests/test-dd.xsh::test_dd_streams_output_records_to_a_fifo`,
+  `core/tests/test-gnu-od.xsh::test_gnu_od_big_w_log`), 1 memory cap
+  (`core/tests/test-tail.xsh::test_tail_last_lines_of_a_large_file_seek_backward_across_chunks`),
+  and 1 timing-sensitive pass-to-fail
+  (`core/tests/test-uu-env-1.xsh::test_uu_env_env_arg_ignore_signal_valid_signals`,
+  sleeps 500ms/100ms to assert the child is alive after ignoring a signal).
+- Solo by-file recheck of those four files (`--baseline <baseline> --file <f>
+  --jobs 1 --timeout 180 --memory-mb 8192`, 121 ids, `problems: []`):
+  matched 120, `regressed` only `test_gnu_od_big_w_log` (times out at 180s;
+  the test sets its own `test.timeout` to 3600s on Darwin and normalizes 12 GB
+  lines through `tr`, 25 MB/s). Direct `xsht test --exact-id` of it passes.
+- Solo recheck of `core/tests/test-gnu-od.xsh` at `--timeout 300
+  --memory-mb 8192 --jobs 1`: 2/2 matched, `regressed == []`,
+  `problems == []`.
+- Net: all four gate4 regressed rows are infrastructure contention on heavy
+  existing files/timing tests and pass on solo recheck; no checker-caused
+  regressions remain (`regressed == []` after solo rechecks per common.md).
 
 ## Gaps (not landed)
 
