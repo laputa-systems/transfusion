@@ -84,14 +84,40 @@ descriptor on `/dev/null`. `core/touch.xsh` (unchanged reference script) validat
 `unix.duplicate_fd(1)` and proceeds instead of failing. bxsh cannot compensate: the reserved
 `/dev/null` is indistinguishable from a legitimate `/dev/null` redirection.
 
-## Disposition
+## Disposition — PROMOTED with a documented 1-id demotion (owner f1f0c758, option (a))
 
-- **Not promoted.** `scripts/refresh.py --promotion-gates` requires the preserved protected set to
-  match; one protected outcome is lost, so `main` keeps the v0.0.22 pin and the old store entry.
-- Rollback: the candidate lives only on `candidate/blood-v0.0.25`; `main` (`b9b11a1f` at writing)
-  is untouched apart from a `git revert`-able nothing — no pin, lock, provenance or script change
-  exists on main. Store entries for v0.0.22/v0.0.19 remain sealed and verified.
-- Decision needed (principal / coordinator): accept a documented 1-id demotion (strict baseline
-  8,636 with the excluded id recorded as an explicit upstream-blocked row), request an upstream
-  opt-out/change in Blood (e.g. a build flag or env knob to skip stdio reservation), or keep the
-  v0.0.22 pin.
+Owner decision (2026-12-28T03:10Z, relayed by the Chief of Staff, request 295a5ebc): accept the
+documented 1-id demotion (8,636 preserved; the id recorded as upstream-blocked with its
+reproducer, re-instate when upstream allows) and promote the v0.0.25 candidate.
+
+- **Promoted** into `main` by merging `candidate/blood-v0.0.25` (`b7c70f9e`): `upstream/blood`
+  (v0.0.25 pristine tree), `locks/blood.json` (commit 427981f4, tree d2645f8f, seed v0.0.23),
+  `provenance/blood-source.*` (matched_pinned_tree true), `scripts/{acquire-seed,bootstrap-check,bootstrap-chain,bootstrap-provenance}.sh`,
+  `apps/bxsh/src/{evaluator,x10cli_args}.blood` migration, `docs/toolchain.md` pins, this receipt.
+  Store entry `4146322f…` sealed and preserved alongside `6b2ddd24…` (v0.0.22 rollback) and
+  `c580e06d…` (v0.0.19 rollback); rollback = revert the promotion merge and rebuild with the old
+  pin (old store entries untouched).
+- **Demotion recorded** in `apps/bxsh/compat/frontier/baseline.json` (`demotions[]`, `protected`
+  8,636, `protection.passed` 7,442) and `frontier.tsv.gz`/`summary.json` (row verdict `differ`,
+  first cause `demoted/upstream-blocked`):
+  `core/tests/test-gnu-touch.xsh::test_gnu_touch_no_dereference_log` — upstream-blocked by
+  Blood #5286; reproducer above; **re-instate** when upstream Blood allows an opt-out of the
+  startup stdio reservation or changes the behavior back.
+- **Upstream report**: draft below (filed/queued to anomalyco/blood#5286).
+
+```
+Title: Startup stdio reservation makes closed-stdout children observe /dev/null on fd 1 (breaks EBADF probes)
+
+Blood v0.0.24/25 (da2e07787, #5286) emits @__blood_rt_init -> @__blood_reserve_stdio_fds in every
+executable, reopening closed fds 0/1/2 onto /dev/null before main (no opt-out; skipped only for
+cdylib/library builds). A child started with stdout closed (`sh -c 'exec "$@" 1>&-;' ...`) now
+sees fd 1 as a valid /dev/null descriptor: fcntl(1, F_GETFD) succeeds instead of EBADF.
+
+Reproducer (XSH/shell, macOS arm64):
+  sh -c 'exec "$@" 1>&-;' probe xsh -c 'unix.duplicate_fd(1)'
+  # expected: Err(EBADF); observed on v0.0.25: Ok(fd)
+Impact in Transfusion: protected test core/tests/test-gnu-touch.xsh::test_gnu_touch_no_dereference_log
+fails (`touch -h -` with closed stdout exits 0 instead of 1 "setting times of '-': Bad file descriptor").
+Request: an opt-out (build flag or env knob consulted before the reservation) or documented
+behavior/guidance for programs that probe stdio liveness.
+```
