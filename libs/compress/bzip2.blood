@@ -1,0 +1,986 @@
+/// Bzip2 (`.bz2`) block codec: stream and block framing, bzip2 CRC-32, canonical Huffman
+/// tables, MTF + RLE2 symbol coding and inverse BWT + RLE1 for decode; a bounded RLE1/BWT/MTF
+/// encoder with adaptive canonical code lengths for encode. The algorithm follows the bzip2
+/// 1.0.8 format; no Blood donor for bzip2 exists in the pinned snapshot.
+namespace compress
+
+const BZ_BLOCK_MAGIC: u64 = 0x3141_5926_5359u64
+const BZ_END_MAGIC: u64 = 0x1772_4538_5090u64
+const BZ_MAX_ALPHA: u64 = 258u64
+const BZ_MAX_CODE_LEN: u64 = 20u64
+
+// ---------------------------------------------------------------------------
+// Bit streams (MSB first)
+// ---------------------------------------------------------------------------
+
+struct BitWriter {
+    bytes: Vec<u8>,
+    acc: u64,
+    nbits: u64,
+}
+
+fn bw_new() -> BitWriter {
+    BitWriter { bytes: Vec.new<u8>(), acc: 0u64, nbits: 0u64 }
+}
+
+@overflow(wrap)
+fn bw_bits(mut w: BitWriter, value: u64, n: u64) {
+    if n == 0u64 { return }
+    let mask: u64 = if n >= 64u64 { std.u64.MAX } else { (1u64 << n) - 1u64 }
+    w.acc = (w.acc << n) | (value & mask)
+    w.nbits += n
+    while w.nbits >= 8u64 {
+        w.nbits -= 8u64
+        let b: u8 = ((w.acc >> w.nbits) & 0xffu64).to_u8()
+        w.bytes.push(b)
+    }
+}
+
+fn bw_bit(mut w: BitWriter, bit: u64) {
+    bw_bits(mut w, if bit != 0u64 { 1u64 } else { 0u64 }, 1u64)
+}
+
+@overflow(wrap)
+fn bw_finish(mut w: BitWriter) {
+    if w.nbits > 0u64 {
+        let b: u8 = ((w.acc << (8u64 - w.nbits)) & 0xffu64).to_u8()
+        w.bytes.push(b)
+        w.nbits = 0u64
+    }
+}
+
+struct BitReader {
+    data: [u8],
+    at: u64,
+    total: u64,
+}
+
+fn br_new(data: [u8]) -> BitReader {
+    BitReader { data: data, at: 0u64, total: data.len * 8u64 }
+}
+
+fn br_bit(mut r: BitReader) -> u64 fails { Error } {
+    if r.at >= r.total { fail Error.Truncated }
+    let byte: u64 = r.data[r.at >> 3u64].to_u64()
+    let shift: u64 = 7u64 - (r.at & 7u64)
+    let b: u64 = (byte >> shift) & 1u64
+    r.at += 1u64
+    b
+}
+
+fn br_bits(mut r: BitReader, n: u64) -> u64 fails { Error } {
+    if n == 0u64 { return 0u64 }
+    if r.at + n > r.total { fail Error.Truncated }
+    let v: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        v = (v << 1u64) | br_bit(mut r)?
+        i += 1u64
+    }
+    v
+}
+
+fn br_align(mut r: BitReader) {
+    let rem: u64 = r.at & 7u64
+    if rem != 0u64 { r.at += 8u64 - rem }
+}
+
+// ---------------------------------------------------------------------------
+// Bzip2 CRC-32 (non-reflected polynomial 0x04C11DB7, init/final 0xFFFFFFFF)
+// ---------------------------------------------------------------------------
+
+@overflow(wrap)
+fn bz_crc_byte(crc: u32, byte: u8) -> u32 {
+    let c: u32 = crc ^ (byte.to_u32() << 24u32)
+    let k: u32 = 0u32
+    while k < 8u32 {
+        if (c & 0x8000_0000u32) != 0u32 {
+            c = (c << 1u32) ^ 0x04c1_1db7u32
+        } else {
+            c = c << 1u32
+        }
+        k += 1u32
+    }
+    c
+}
+
+fn bz_block_crc(bytes: [u8]) -> u32 {
+    let c: u32 = 0xffff_ffffu32
+    let i: u64 = 0u64
+    while i < bytes.len {
+        c = bz_crc_byte(c, bytes[i])
+        i += 1u64
+    }
+    c ^ 0xffff_ffffu32
+}
+
+// ---------------------------------------------------------------------------
+// Canonical Huffman lengths and decoding (21 entry rows cover lengths 1..20)
+// ---------------------------------------------------------------------------
+
+fn bz_upheap(mut heap: Vec<u64>, wt: Vec<u64>, z_in: u64) {
+    let z: u64 = z_in
+    let tmp: u64 = heap[z]
+    while z > 1u64 {
+        let p: u64 = z >> 1u64
+        if wt[tmp] >= wt[heap[p]] { break }
+        heap[z] = heap[p]
+        z = p
+    }
+    heap[z] = tmp
+}
+
+fn bz_downheap(mut heap: Vec<u64>, wt: Vec<u64>, n_heap: u64, z_in: u64) {
+    let z: u64 = z_in
+    let tmp: u64 = heap[z]
+    while true {
+        let yy: u64 = z << 1u64
+        if yy > n_heap { break }
+        if yy < n_heap && wt[heap[yy + 1u64]] < wt[heap[yy]] { yy += 1u64 }
+        if wt[tmp] < wt[heap[yy]] { break }
+        heap[z] = heap[yy]
+        z = yy
+    }
+    heap[z] = tmp
+}
+
+/// Build code lengths for every symbol 1..=max_len, weighting unseen symbols by one like
+/// bzip2's `makeCodeLengths`, halving frequencies and retrying when a code is too long.
+fn bz_code_lengths(freq: Vec<u64>, alpha_size: u64) -> Vec<u8> {
+    let max_len: u64 = 17u64
+    let cap: u64 = alpha_size * 2u64 + 8u64
+    let wt: Vec<u64> = Vec.filled<u64>(cap, 0u64)
+    let parent: Vec<i64> = Vec.filled<i64>(cap, -1i64)
+    let heap: Vec<u64> = Vec.filled<u64>(cap, 0u64)
+    let lens: Vec<u8> = Vec.filled<u8>(alpha_size, 0u8)
+    let i: u64 = 0u64
+    while i < alpha_size {
+        let f: u64 = freq[i]
+        wt[i + 1u64] = (if f == 0u64 { 1u64 } else { f }) << 8u64
+        i += 1u64
+    }
+    while true {
+        let n_nodes: u64 = alpha_size
+        let n_heap: u64 = 0u64
+        heap[0] = 0u64
+        wt[0] = 0u64
+        parent[0] = -2i64
+        let i2: u64 = 1u64
+        while i2 <= alpha_size {
+            parent[i2] = -1i64
+            n_heap += 1u64
+            heap[n_heap] = i2
+            bz_upheap(mut heap, wt, n_heap)
+            i2 += 1u64
+        }
+        while n_heap > 1u64 {
+            let n1: u64 = heap[1u64]
+            heap[1u64] = heap[n_heap]
+            n_heap -= 1u64
+            bz_downheap(mut heap, wt, n_heap, 1u64)
+            let n2: u64 = heap[1u64]
+            heap[1u64] = heap[n_heap]
+            n_heap -= 1u64
+            bz_downheap(mut heap, wt, n_heap, 1u64)
+            n_nodes += 1u64
+            parent[n1] = n_nodes.to_i64()
+            parent[n2] = n_nodes.to_i64()
+            let w1: u64 = wt[n1]
+            let w2: u64 = wt[n2]
+            let fsum: u64 = (w1 >> 8u64) + (w2 >> 8u64)
+            let d1: u64 = w1 & 0xffu64
+            let d2: u64 = w2 & 0xffu64
+            let dd: u64 = 1u64 + (if d1 > d2 { d1 } else { d2 })
+            wt[n_nodes] = (fsum << 8u64) | dd
+            parent[n_nodes] = -1i64
+            n_heap += 1u64
+            heap[n_heap] = n_nodes
+            bz_upheap(mut heap, wt, n_heap)
+        }
+        let too_long: bool = false
+        let i3: u64 = 1u64
+        while i3 <= alpha_size {
+            let j: u64 = 0u64
+            let kk: u64 = i3
+            while parent[kk] >= 0i64 {
+                kk = parent[kk].to_u64()
+                j += 1u64
+            }
+            lens[i3 - 1u64] = j.to_u8()
+            if j > max_len { too_long = true }
+            i3 += 1u64
+        }
+        if !too_long { break }
+        let i4: u64 = 1u64
+        while i4 <= alpha_size {
+            wt[i4] = (1u64 + ((wt[i4] >> 8u64) / 2u64)) << 8u64
+            i4 += 1u64
+        }
+    }
+    lens
+}
+
+struct HuffTables {
+    min_len: Vec<u64>,
+    max_len: Vec<u64>,
+    counts: Vec<u64>,
+    firsts: Vec<u64>,
+    offsets: Vec<u64>,
+    orders: Vec<u64>,
+    alpha_size: u64,
+}
+
+fn bz_make_decode_tables(lens: Vec<u8>, n_groups: u64, alpha_size: u64) -> HuffTables fails { Error } {
+    let min_len: Vec<u64> = Vec.filled<u64>(n_groups, 32u64)
+    let max_len: Vec<u64> = Vec.filled<u64>(n_groups, 0u64)
+    let counts: Vec<u64> = Vec.filled<u64>(n_groups * 21u64, 0u64)
+    let firsts: Vec<u64> = Vec.filled<u64>(n_groups * 21u64, 0u64)
+    let offsets: Vec<u64> = Vec.filled<u64>(n_groups * 21u64, 0u64)
+    let orders: Vec<u64> = Vec.filled<u64>(n_groups * alpha_size, 0u64)
+    let g: u64 = 0u64
+    while g < n_groups {
+        let minl: u64 = 32u64
+        let maxl: u64 = 0u64
+        let a: u64 = 0u64
+        while a < alpha_size {
+            let l: u64 = lens[g * alpha_size + a].to_u64()
+            if l < 1u64 || l > BZ_MAX_CODE_LEN { fail Error.Corrupt }
+            counts[g * 21u64 + l] += 1u64
+            if l < minl { minl = l }
+            if l > maxl { maxl = l }
+            a += 1u64
+        }
+        min_len[g] = minl
+        max_len[g] = maxl
+        let v: u64 = 0u64
+        let l2: u64 = minl
+        while l2 <= maxl {
+            firsts[g * 21u64 + l2] = v
+            v = (v + counts[g * 21u64 + l2]) << 1u64
+            l2 += 1u64
+        }
+        let off: u64 = 0u64
+        let l3: u64 = minl
+        while l3 <= maxl {
+            offsets[g * 21u64 + l3] = off
+            off += counts[g * 21u64 + l3]
+            l3 += 1u64
+        }
+        let pos: u64 = 0u64
+        let l4: u64 = minl
+        while l4 <= maxl {
+            let a2: u64 = 0u64
+            while a2 < alpha_size {
+                if lens[g * alpha_size + a2].to_u64() == l4 {
+                    orders[g * alpha_size + pos] = a2
+                    pos += 1u64
+                }
+                a2 += 1u64
+            }
+            l4 += 1u64
+        }
+        g += 1u64
+    }
+    HuffTables { min_len: min_len, max_len: max_len, counts: counts, firsts: firsts, offsets: offsets, orders: orders, alpha_size: alpha_size }
+}
+
+fn bz_decode_symbol(mut r: BitReader, tbl: HuffTables, group: u64) -> u64 fails { Error } {
+    let code: u64 = 0u64
+    let len: u64 = 0u64
+    let minl: u64 = tbl.min_len[group]
+    let maxl: u64 = tbl.max_len[group]
+    let base: u64 = group * 21u64
+    while len < maxl {
+        let bit: u64 = br_bit(mut r)?
+        code = (code << 1u64) | bit
+        len += 1u64
+        if len >= minl {
+            let cnt: u64 = tbl.counts[base + len]
+            if cnt > 0u64 {
+                let first: u64 = tbl.firsts[base + len]
+                if code >= first && code < first + cnt {
+                    let idx: u64 = tbl.offsets[base + len] + (code - first)
+                    return tbl.orders[group * tbl.alpha_size + idx]
+                }
+            }
+        }
+    }
+    fail Error.Corrupt
+}
+
+// ---------------------------------------------------------------------------
+// Burrows-Wheeler transform (prefix doubling over cyclic shifts)
+// ---------------------------------------------------------------------------
+
+struct BwtResult {
+    orig_ptr: u64,
+    last: Vec<u8>,
+}
+
+fn bz_bwt(data: [u8]) -> BwtResult {
+    let n: u64 = data.len
+    let sa: Vec<u64> = Vec.filled<u64>(n, 0u64)
+    let rank: Vec<u64> = Vec.filled<u64>(n, 0u64)
+    let nrank: Vec<u64> = Vec.filled<u64>(n, 0u64)
+    let tmp: Vec<u64> = Vec.filled<u64>(n, 0u64)
+    let max_classes: u64 = if n > 256u64 { n } else { 256u64 }
+    let cnt: Vec<u64> = Vec.filled<u64>(max_classes + 1u64, 0u64)
+
+    // Initial sort by the first byte.
+    let i: u64 = 0u64
+    while i < n {
+        cnt[data[i].to_u64()] += 1u64
+        i += 1u64
+    }
+    let sum: u64 = 0u64
+    let c: u64 = 0u64
+    while c < 256u64 {
+        let v: u64 = cnt[c]
+        cnt[c] = sum
+        sum += v
+        c += 1u64
+    }
+    i = 0u64
+    while i < n {
+        let key: u64 = data[i].to_u64()
+        sa[cnt[key]] = i
+        cnt[key] += 1u64
+        i += 1u64
+    }
+    let classes: u64 = 0u64
+    i = 0u64
+    while i < n {
+        if i == 0u64 || data[sa[i]] != data[sa[i - 1u64]] { classes += 1u64 }
+        rank[sa[i]] = classes - 1u64
+        i += 1u64
+    }
+
+    let k: u64 = 1u64
+    while k < n && classes < n {
+        let c2: u64 = 0u64
+        while c2 < classes {
+            cnt[c2] = 0u64
+            c2 += 1u64
+        }
+        i = 0u64
+        while i < n {
+            let j: u64 = if i + k >= n { i + k - n } else { i + k }
+            cnt[rank[j]] += 1u64
+            i += 1u64
+        }
+        let s2: u64 = 0u64
+        let c3: u64 = 0u64
+        while c3 < classes {
+            let v2: u64 = cnt[c3]
+            cnt[c3] = s2
+            s2 += v2
+            c3 += 1u64
+        }
+        i = 0u64
+        while i < n {
+            let j2: u64 = if i + k >= n { i + k - n } else { i + k }
+            let key2: u64 = rank[j2]
+            tmp[cnt[key2]] = i
+            cnt[key2] += 1u64
+            i += 1u64
+        }
+        let c4: u64 = 0u64
+        while c4 < classes {
+            cnt[c4] = 0u64
+            c4 += 1u64
+        }
+        i = 0u64
+        while i < n {
+            cnt[rank[tmp[i]]] += 1u64
+            i += 1u64
+        }
+        let s3: u64 = 0u64
+        let c5: u64 = 0u64
+        while c5 < classes {
+            let v3: u64 = cnt[c5]
+            cnt[c5] = s3
+            s3 += v3
+            c5 += 1u64
+        }
+        i = 0u64
+        while i < n {
+            let idx: u64 = tmp[i]
+            let key3: u64 = rank[idx]
+            sa[cnt[key3]] = idx
+            cnt[key3] += 1u64
+            i += 1u64
+        }
+        let new_classes: u64 = 1u64
+        nrank[sa[0]] = 0u64
+        i = 1u64
+        while i < n {
+            let a: u64 = sa[i - 1u64]
+            let b: u64 = sa[i]
+            let a2: u64 = if a + k >= n { a + k - n } else { a + k }
+            let b2: u64 = if b + k >= n { b + k - n } else { b + k }
+            if rank[a] != rank[b] || rank[a2] != rank[b2] { new_classes += 1u64 }
+            nrank[b] = new_classes - 1u64
+            i += 1u64
+        }
+        i = 0u64
+        while i < n {
+            rank[i] = nrank[i]
+            i += 1u64
+        }
+        classes = new_classes
+        k *= 2u64
+    }
+
+    let orig_ptr: u64 = 0u64
+    i = 0u64
+    while i < n {
+        if sa[i] == 0u64 { orig_ptr = i }
+        i += 1u64
+    }
+    let last: Vec<u8> = Vec.filled<u8>(n, 0u8)
+    i = 0u64
+    while i < n {
+        let s: u64 = sa[i]
+        let prev: u64 = if s == 0u64 { n - 1u64 } else { s - 1u64 }
+        last[i] = data[prev]
+        i += 1u64
+    }
+    BwtResult { orig_ptr: orig_ptr, last: last }
+}
+
+// ---------------------------------------------------------------------------
+// Decoder
+// ---------------------------------------------------------------------------
+
+struct BzStreamHead {
+    level: u64,
+}
+
+fn bz_read_stream_head(mut r: BitReader) -> u64 fails { Error } {
+    let b0: u64 = br_bits(mut r, 8u64)?
+    let b1: u64 = br_bits(mut r, 8u64)?
+    let b2: u64 = br_bits(mut r, 8u64)?
+    let lv: u64 = br_bits(mut r, 8u64)?
+    if b0 != 0x42u64 || b1 != 0x5au64 || b2 != 0x68u64 { fail Error.BadInput }
+    if lv < 0x31u64 || lv > 0x39u64 { fail Error.BadInput }
+    lv - 0x30u64
+}
+
+/// Expand the inverse-BWT RLE1 bytes and check the block CRC; returns the original block.
+fn bz_rle1_decode(text: Vec<u8>, block_crc: u32) -> Vec<u8> fails { Error } {
+    let out: Vec<u8> = Vec.with_capacity_u8(text.len() + text.len() / 4u64 + 8u64)
+    let run: u64 = 0u64
+    let last: u8 = 0u8
+    let i: u64 = 0u64
+    while i < text.len() {
+        let b: u8 = text[i]
+        i += 1u64
+        if run == 4u64 {
+            let add: u64 = b.to_u64()
+            let j: u64 = 0u64
+            while j < add {
+                out.push(last)
+                j += 1u64
+            }
+            run = 0u64
+        } else {
+            if run > 0u64 && b == last {
+                run += 1u64
+            } else {
+                last = b
+                run = 1u64
+            }
+            out.push(b)
+        }
+    }
+    if run == 4u64 { fail Error.Corrupt }
+    let raw: [u8] = out.view_of()
+    if bz_block_crc(raw) != block_crc { fail Error.ChecksumMismatch }
+    out
+}
+
+/// Invert the Burrows-Wheeler transform with the forward LF mapping.
+fn bz_inverse_bwt(last: Vec<u8>, orig_ptr: u64) -> Vec<u8> fails { Error } {
+    let n: u64 = last.len()
+    if orig_ptr >= n && !(n == 0u64 && orig_ptr == 0u64) { fail Error.Corrupt }
+    let counts: Vec<u64> = Vec.filled<u64>(256u64, 0u64)
+    let i: u64 = 0u64
+    while i < n {
+        counts[last[i].to_u64()] += 1u64
+        i += 1u64
+    }
+    let starts: Vec<u64> = Vec.filled<u64>(256u64, 0u64)
+    let sum: u64 = 0u64
+    let c: u64 = 0u64
+    while c < 256u64 {
+        starts[c] = sum
+        sum += counts[c]
+        c += 1u64
+    }
+    let occ: Vec<u64> = Vec.filled<u64>(256u64, 0u64)
+    let lf: Vec<u64> = Vec.filled<u64>(n, 0u64)
+    i = 0u64
+    while i < n {
+        let ch: u64 = last[i].to_u64()
+        lf[i] = starts[ch] + occ[ch]
+        occ[ch] += 1u64
+        i += 1u64
+    }
+    let out: Vec<u8> = Vec.filled<u8>(n, 0u8)
+    let row: u64 = orig_ptr
+    let k: u64 = n
+    while k > 0u64 {
+        k -= 1u64
+        out[k] = last[row]
+        row = lf[row]
+    }
+    out
+}
+
+fn bz_decode_block(mut r: BitReader, block_crc: u32, block_max: u64) -> Vec<u8> fails { Error } {
+    let randomised: u64 = br_bits(mut r, 1u64)?
+    if randomised != 0u64 { fail Error.Unsupported }
+    let orig_ptr: u64 = br_bits(mut r, 24u64)?
+    let in_use16: u64 = br_bits(mut r, 16u64)?
+    let in_use: Vec<u8> = Vec.filled<u8>(256u64, 0u8)
+    let g: u64 = 0u64
+    while g < 16u64 {
+        if ((in_use16 >> (15u64 - g)) & 1u64) != 0u64 {
+            let bits: u64 = br_bits(mut r, 16u64)?
+            let j: u64 = 0u64
+            while j < 16u64 {
+                if ((bits >> (15u64 - j)) & 1u64) != 0u64 { in_use[g * 16u64 + j] = 1u8 }
+                j += 1u64
+            }
+        }
+        g += 1u64
+    }
+    let seq: Vec<u8> = Vec.new<u8>()
+    let b: u64 = 0u64
+    while b < 256u64 {
+        if in_use[b] != 0u8 { seq.push(b.to_u8()) }
+        b += 1u64
+    }
+    let n_in_use: u64 = seq.len()
+    if n_in_use == 0u64 { fail Error.Corrupt }
+    let alpha_size: u64 = n_in_use + 2u64
+
+    let n_groups: u64 = br_bits(mut r, 3u64)?
+    if n_groups < 2u64 || n_groups > 6u64 { fail Error.Corrupt }
+    let n_selectors: u64 = br_bits(mut r, 15u64)?
+    if n_selectors == 0u64 || n_selectors > 18002u64 { fail Error.Corrupt }
+    let sel_mtf: Vec<u64> = Vec.filled<u64>(n_selectors, 0u64)
+    let si: u64 = 0u64
+    while si < n_selectors {
+        let j2: u64 = 0u64
+        while br_bit(mut r)? != 0u64 {
+            j2 += 1u64
+            if j2 >= n_groups { fail Error.Corrupt }
+        }
+        sel_mtf[si] = j2
+        si += 1u64
+    }
+    let pos: Vec<u64> = Vec.filled<u64>(n_groups, 0u64)
+    let p: u64 = 0u64
+    while p < n_groups {
+        pos[p] = p
+        p += 1u64
+    }
+    let selectors: Vec<u64> = Vec.filled<u64>(n_selectors, 0u64)
+    si = 0u64
+    while si < n_selectors {
+        let mtf: u64 = sel_mtf[si]
+        if mtf >= n_groups { fail Error.Corrupt }
+        let val: u64 = pos[mtf]
+        let q: u64 = mtf
+        while q > 0u64 {
+            pos[q] = pos[q - 1u64]
+            q -= 1u64
+        }
+        pos[0] = val
+        selectors[si] = val
+        si += 1u64
+    }
+
+    let lens: Vec<u8> = Vec.filled<u8>(n_groups * alpha_size, 0u8)
+    let tg: u64 = 0u64
+    while tg < n_groups {
+        let curr: u64 = br_bits(mut r, 5u64)?
+        let sym_i: u64 = 0u64
+        while sym_i < alpha_size {
+            while true {
+                if curr < 1u64 || curr > BZ_MAX_CODE_LEN { fail Error.Corrupt }
+                if br_bit(mut r)? == 0u64 { break }
+                if br_bit(mut r)? == 0u64 {
+                    curr += 1u64
+                } else {
+                    curr -= 1u64
+                }
+            }
+            lens[tg * alpha_size + sym_i] = curr.to_u8()
+            sym_i += 1u64
+        }
+        tg += 1u64
+    }
+    let tables: HuffTables = bz_make_decode_tables(lens, n_groups, alpha_size)?
+
+    // Decode the Huffman-coded MTF/RLE2 symbol stream up to EOB.
+    let symbols: Vec<u64> = Vec.new<u64>()
+    let group_pos: u64 = 0u64
+    let group_no: i64 = -1i64
+    let eob: u64 = n_in_use + 1u64
+    while true {
+        if group_pos == 0u64 {
+            group_no += 1i64
+            if group_no < 0i64 || group_no.to_u64() >= n_selectors { fail Error.Corrupt }
+            group_pos = 50u64
+        }
+        group_pos -= 1u64
+        let gsel: u64 = selectors[group_no.to_u64()]
+        let sym: u64 = bz_decode_symbol(mut r, tables, gsel)?
+        if sym > eob { fail Error.Corrupt }
+        symbols.push(sym)
+        if sym == eob { break }
+        if symbols.len() > block_max * 2u64 + 64u64 { fail Error.Corrupt }
+    }
+
+    // Expand RLE2 zero runs and MTF over the used-byte alphabet.
+    let mtf: Vec<u64> = Vec.filled<u64>(n_in_use, 0u64)
+    let q2: u64 = 0u64
+    while q2 < n_in_use {
+        mtf[q2] = q2
+        q2 += 1u64
+    }
+    let bwt: Vec<u8> = Vec.with_capacity_u8(block_max)
+    let si2: u64 = 0u64
+    while si2 < symbols.len() {
+        let sym2: u64 = symbols[si2]
+        if sym2 == eob { break }
+        if sym2 == 0u64 || sym2 == 1u64 {
+            let es: u64 = 0u64
+            let logn: u64 = 0u64
+            while si2 < symbols.len() && (symbols[si2] == 0u64 || symbols[si2] == 1u64) {
+                if logn >= 21u64 { fail Error.Corrupt }
+                if symbols[si2] == 0u64 {
+                    es += 1u64 << logn
+                } else {
+                    es += 2u64 << logn
+                }
+                logn += 1u64
+                si2 += 1u64
+            }
+            if es > block_max || bwt.len() + es > block_max { fail Error.Corrupt }
+            let byte: u8 = seq[mtf[0]]
+            let c2: u64 = 0u64
+            while c2 < es {
+                bwt.push(byte)
+                c2 += 1u64
+            }
+        } else {
+            if sym2 > n_in_use { fail Error.Corrupt }
+            let idx: u64 = sym2 - 1u64
+            let val: u64 = mtf[idx]
+            let q3: u64 = idx
+            while q3 > 0u64 {
+                mtf[q3] = mtf[q3 - 1u64]
+                q3 -= 1u64
+            }
+            mtf[0] = val
+            if bwt.len() >= block_max { fail Error.Corrupt }
+            bwt.push(seq[val])
+            si2 += 1u64
+        }
+    }
+    if bwt.len() == 0u64 && orig_ptr != 0u64 { fail Error.Corrupt }
+    let text: Vec<u8> = bz_inverse_bwt(bwt, orig_ptr)?
+    bz_rle1_decode(text, block_crc)?
+}
+
+/// Decode one or more concatenated bzip2 streams with a hard output cap.
+@overflow(wrap)
+pub fn bzip2_decode(input: [u8], max_out: u64) -> Vec<u8> fails { Error } {
+    if input.len < 4u64 { fail Error.Truncated }
+    let out: Vec<u8> = Vec.with_capacity_u8(input.len * 4u64 + 64u64)
+    let r: BitReader = br_new(input)
+    let streams: u64 = 0u64
+    while r.at < r.total {
+        br_align(mut r)
+        if r.at >= r.total { break }
+        let level: u64 = bz_read_stream_head(mut r)?
+        let block_max: u64 = level * 100000u64
+        let combined: u32 = 0x0000_0000u32
+        while true {
+            let magic: u64 = br_bits(mut r, 48u64)?
+            if magic == BZ_BLOCK_MAGIC {
+                let block_crc: u32 = br_bits(mut r, 32u64)?.to_u32()
+                let block: Vec<u8> = bz_decode_block(mut r, block_crc, block_max)?
+                let room: u64 = if max_out > out.len() { max_out - out.len() } else { 0u64 }
+                if block.len() > room { fail Error.OutputTooLarge }
+                out.push_bytes(block.view_of())
+                combined = ((combined << 1u32) | (combined >> 31u32)) ^ block_crc
+            } else if magic == BZ_END_MAGIC {
+                let got: u32 = br_bits(mut r, 32u64)?.to_u32()
+                if got != combined { fail Error.ChecksumMismatch }
+                break
+            } else {
+                fail Error.Corrupt
+            }
+        }
+        streams += 1u64
+        br_align(mut r)
+        if r.at >= r.total { break }
+        // A concatenated stream must begin immediately at the next byte.
+        if r.total - r.at < 32u64 { fail Error.Truncated }
+    }
+    if streams == 0u64 { fail Error.Truncated }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Encoder
+// ---------------------------------------------------------------------------
+
+fn bz_rle1_encode(raw: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity_u8(raw.len + raw.len / 4u64 + 8u64)
+    let i: u64 = 0u64
+    while i < raw.len {
+        let b: u8 = raw[i]
+        let run: u64 = 1u64
+        while i + run < raw.len && run < 255u64 && raw[i + run] == b {
+            run += 1u64
+        }
+        if run >= 4u64 {
+            out.push(b)
+            out.push(b)
+            out.push(b)
+            out.push(b)
+            out.push((run - 4u64).to_u8())
+        } else {
+            let k: u64 = 0u64
+            while k < run {
+                out.push(b)
+                k += 1u64
+            }
+        }
+        i += run
+    }
+    out
+}
+
+fn bz_emit_run(mut symbols: Vec<u64>, n_in: u64) {
+    let n: u64 = n_in
+    while n > 0u64 {
+        if (n & 1u64) != 0u64 {
+            symbols.push(0u64)
+            n = (n - 1u64) / 2u64
+        } else {
+            symbols.push(1u64)
+            n = (n - 2u64) / 2u64
+        }
+    }
+}
+
+struct BzEncodedBlock {
+    level: u64,
+    crc: u32,
+    orig_ptr: u64,
+    seq: Vec<u8>,
+    symbols: Vec<u64>,
+    lengths: Vec<u8>,
+    codes: Vec<u32>,
+    in_use: Vec<u8>,
+    n_in_use: u64,
+    alpha_size: u64,
+    n_selectors: u64,
+}
+
+fn bz_encode_block(raw: [u8], level: u64) -> BzEncodedBlock {
+    let crc: u32 = bz_block_crc(raw)
+    let rle: Vec<u8> = bz_rle1_encode(raw)
+    let raw_rle: [u8] = rle.view_of()
+    let bwt: BwtResult = bz_bwt(raw_rle)
+    let in_use: Vec<u8> = Vec.filled<u8>(256u64, 0u8)
+    let i: u64 = 0u64
+    while i < raw_rle.len {
+        in_use[raw_rle[i].to_u64()] = 1u8
+        i += 1u64
+    }
+    let seq: Vec<u8> = Vec.new<u8>()
+    let b: u64 = 0u64
+    while b < 256u64 {
+        if in_use[b] != 0u8 { seq.push(b.to_u8()) }
+        b += 1u64
+    }
+    let n_in_use: u64 = seq.len()
+    let alpha_size: u64 = n_in_use + 2u64
+    let mtf: Vec<u64> = Vec.filled<u64>(n_in_use, 0u64)
+    let q: u64 = 0u64
+    while q < n_in_use {
+        mtf[q] = q
+        q += 1u64
+    }
+    let last: [u8] = bwt.last.view_of()
+    let symbols: Vec<u64> = Vec.new<u64>()
+    let zero_run: u64 = 0u64
+    i = 0u64
+    while i < last.len {
+        let ch: u8 = last[i]
+        // Locate the byte in the sorted used alphabet.
+        let j: u64 = 0u64
+        while seq[j] != ch { j += 1u64 }
+        // Locate that alphabet index in the MTF list.
+        let m: u64 = 0u64
+        while mtf[m] != j { m += 1u64 }
+        if m == 0u64 {
+            zero_run += 1u64
+        } else {
+            bz_emit_run(mut symbols, zero_run)
+            zero_run = 0u64
+            let val: u64 = mtf[m]
+            let q2: u64 = m
+            while q2 > 0u64 {
+                mtf[q2] = mtf[q2 - 1u64]
+                q2 -= 1u64
+            }
+            mtf[0] = val
+            symbols.push(m + 1u64)
+        }
+        i += 1u64
+    }
+    bz_emit_run(mut symbols, zero_run)
+    symbols.push(n_in_use + 1u64)
+
+    let freq: Vec<u64> = Vec.filled<u64>(alpha_size, 0u64)
+    i = 0u64
+    while i < symbols.len() {
+        freq[symbols[i]] += 1u64
+        i += 1u64
+    }
+    let lengths: Vec<u8> = bz_code_lengths(freq, alpha_size)
+    let codes: Vec<u32> = Vec.filled<u32>(alpha_size, 0u32)
+    let min_len: u64 = 32u64
+    let max_len: u64 = 0u64
+    i = 0u64
+    while i < alpha_size {
+        let l: u64 = lengths[i].to_u64()
+        if l < min_len { min_len = l }
+        if l > max_len { max_len = l }
+        i += 1u64
+    }
+    let vec: u64 = 0u64
+    let l2: u64 = min_len
+    while l2 <= max_len {
+        i = 0u64
+        while i < alpha_size {
+            if lengths[i].to_u64() == l2 {
+                codes[i] = vec.to_u32()
+                vec += 1u64
+            }
+            i += 1u64
+        }
+        vec = vec << 1u64
+        l2 += 1u64
+    }
+    let n_selectors: u64 = (symbols.len() + 49u64) / 50u64
+    BzEncodedBlock {
+        level: level, crc: crc, orig_ptr: bwt.orig_ptr, seq: seq, symbols: symbols,
+        lengths: lengths, codes: codes, in_use: in_use, n_in_use: n_in_use,
+        alpha_size: alpha_size, n_selectors: n_selectors,
+    }
+}
+
+/// Encode `input` as a standard bzip2 stream at block level `level` 1..9. Blocks are split
+/// conservatively so the RLE1 expansion never overruns the level's block size; the first
+/// block carries the stream header. Deterministic.
+@overflow(wrap)
+pub fn bzip2_encode(input: [u8], level_in: u8) -> Vec<u8> {
+    let level: u64 = if level_in < 1u8 { 1u64 } else if level_in > 9u8 { 9u64 } else { level_in.to_u64() }
+    let block_max: u64 = level * 100000u64
+    let raw_chunk: u64 = block_max * 4u64 / 5u64
+    let w: BitWriter = bw_new()
+    bw_bits(mut w, 0x42u64, 8u64)
+    bw_bits(mut w, 0x5au64, 8u64)
+    bw_bits(mut w, 0x68u64, 8u64)
+    bw_bits(mut w, 0x30u64 + level, 8u64)
+    let combined: u32 = 0u32
+    let at: u64 = 0u64
+    while at < input.len {
+        let end: u64 = if input.len - at > raw_chunk { at + raw_chunk } else { input.len }
+        let raw: [u8] = input[at..end]
+        let blk: BzEncodedBlock = bz_encode_block(raw, level)
+        combined = ((combined << 1u32) | (combined >> 31u32)) ^ blk.crc
+        bw_bits(mut w, BZ_BLOCK_MAGIC, 48u64)
+        bw_bits(mut w, blk.crc.to_u64(), 32u64)
+        bw_bit(mut w, 0u64)
+        bw_bits(mut w, blk.orig_ptr, 24u64)
+        // Mapping table: inUse16 groups then each set group's 16 bits.
+        let g: u64 = 0u64
+        while g < 16u64 {
+            let any: bool = false
+            let j: u64 = 0u64
+            while j < 16u64 {
+                if blk.in_use[g * 16u64 + j] != 0u8 { any = true }
+                j += 1u64
+            }
+            bw_bit(mut w, if any { 1u64 } else { 0u64 })
+            g += 1u64
+        }
+        g = 0u64
+        while g < 16u64 {
+            let any2: bool = false
+            let j2: u64 = 0u64
+            while j2 < 16u64 {
+                if blk.in_use[g * 16u64 + j2] != 0u8 { any2 = true }
+                j2 += 1u64
+            }
+            if any2 {
+                let j3: u64 = 0u64
+                while j3 < 16u64 {
+                    bw_bit(mut w, if blk.in_use[g * 16u64 + j3] != 0u8 { 1u64 } else { 0u64 })
+                    j3 += 1u64
+                }
+            }
+            g += 1u64
+        }
+        // Two identical Huffman groups; every selector names group 0.
+        bw_bits(mut w, 2u64, 3u64)
+        bw_bits(mut w, blk.n_selectors, 15u64)
+        let sel: u64 = 0u64
+        while sel < blk.n_selectors {
+            bw_bit(mut w, 0u64)
+            sel += 1u64
+        }
+        let tg: u64 = 0u64
+        while tg < 2u64 {
+            let curr: u64 = blk.lengths[0].to_u64()
+            bw_bits(mut w, curr, 5u64)
+            let s: u64 = 0u64
+            while s < blk.alpha_size {
+                let target: u64 = blk.lengths[s].to_u64()
+                while curr < target {
+                    bw_bits(mut w, 2u64, 2u64)
+                    curr += 1u64
+                }
+                while curr > target {
+                    bw_bits(mut w, 3u64, 2u64)
+                    curr -= 1u64
+                }
+                bw_bit(mut w, 0u64)
+                s += 1u64
+            }
+            tg += 1u64
+        }
+        let si: u64 = 0u64
+        while si < blk.symbols.len() {
+            let sym: u64 = blk.symbols[si]
+            let bits: u64 = blk.lengths[sym].to_u64()
+            bw_bits(mut w, blk.codes[sym].to_u64(), bits)
+            si += 1u64
+        }
+        at = end
+    }
+    bw_bits(mut w, BZ_END_MAGIC, 48u64)
+    bw_bits(mut w, combined.to_u64(), 32u64)
+    bw_finish(mut w)
+    w.bytes
+}

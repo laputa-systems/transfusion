@@ -29,6 +29,45 @@ const DEFAULT_MAX_STEPS: u64 = 16000000u64;
 const DEFAULT_MAX_DEPTH: u32 = 128u32;
 const DEFAULT_MAX_LIVE: u64 = 65536u64;
 
+fn eval_value_type_match(p: Program, ty: u32, vk: u8) -> bool {
+    let tk: u8 = if ty.to_u64() < p.ty_kind.len() { p.ty_kind[ty.to_u64()] } else { TY_ANY }
+    if tk == TY_ANY || tk == TY_ERROR { return true }
+    if tk == TY_UNIT { return vk == VK_UNIT }
+    if tk == TY_INT { return vk == VK_INT }
+    if tk == TY_STR { return vk == VK_STR }
+    if tk == TY_BOOL { return vk == VK_BOOL }
+    if tk == TY_PATH { return vk == VK_PATH }
+    if tk == TY_BYTES { return vk == VK_BYTES }
+    if tk == TY_REGEX { return vk == VK_REGEX }
+    if tk == TY_LIST { return vk == VK_LIST }
+    if tk == TY_MAP { return vk == VK_MAP }
+    if tk == TY_RECORD || tk == TY_STATUS || tk == TY_RUNRESP {
+        if tk == TY_RECORD && ty.to_u64() < p.ty_a.len() {
+            let rec = p.ty_a[ty.to_u64()]
+            if rec.to_u64() < p.rec_name.len() && p.rec_module[rec.to_u64()] == 4294967295u32 && p.str_is(p.rec_name[rec.to_u64()], "Stream") {
+                return vk == VK_STREAM
+            }
+        }
+        return vk == VK_MAP || vk == VK_DIGEST
+    }
+    if tk == TY_RESULT { return vk == VK_RESULT }
+    if tk == TY_OPTION { return vk == VK_OPTION }
+    if tk == TY_FAMILY { return vk == VK_VARIANT }
+    if tk == TY_FN { return vk == VK_CLOSURE }
+    if tk == TY_UNION {
+        let start = p.ty_a[ty.to_u64()]
+        let n = p.ty_b[ty.to_u64()]
+        let i: u32 = 0u32
+        while i < n {
+            let member = p.union_members[(start + i).to_u64()]
+            if eval_value_type_match(p, member, vk) { return true }
+            i = i + 1u32
+        }
+        return false
+    }
+    false
+}
+
 @derive(Copy)
 @repr(C)
 priv struct XaStatvfs {
@@ -1022,6 +1061,18 @@ fn Machine.take_stdin_all(mut m: Machine) -> Vec<u8> {
     out
 }
 
+fn Machine.take_stdin_upto(mut m: Machine, count: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.new()
+    let n = m.stdin_data.len()
+    if m.stdin_pos >= n { return out }
+    let s = m.stdin_pos
+    let take: u64 = if count < n - s { count } else { n - s }
+    let e = s + take
+    m.stdin_pos = e
+    out.push_bytes(m.stdin_data[s..e])
+    out
+}
+
 fn Machine.take_stdin_line_bytes(mut m: Machine) -> Vec<u8> {
     let out: Vec<u8> = Vec.new()
     let n = m.stdin_data.len()
@@ -1035,7 +1086,9 @@ fn Machine.take_stdin_line_bytes(mut m: Machine) -> Vec<u8> {
         if b == 10u8 { done = true }
     }
     m.stdin_pos = e
-    out.push_bytes(m.stdin_data[s..e])
+    let end: u64 = if done && e > s { e - 1u64 } else { e }
+    let end2: u64 = if end > s && m.stdin_data[end - 1u64] == 13u8 { end - 1u64 } else { end }
+    out.push_bytes(m.stdin_data[s..end2])
     out
 }
 
@@ -7009,7 +7062,6 @@ fn Machine.fsroot_call(mut m: Machine, p: Program, member: view str, recv: u32, 
     if member == "write" || member == "write_atomic" || member == "write_new" {
         if !xa_root_confined(root, path) { return m.host_result_err("path escapes root", "fs-root-write", -1i64) }
         let dh = xa_arg(p, names, vals, 1u64, "data")
-        let txt = xa_text_of(m, dh)
         let mh = xa_arg(p, names, vals, 2u64, "mode")
         let modev: i64 = if xa_opt_int(m, mh).has { xa_opt_int(m, mh).value } else { 420i64 }
         if member == "write_new" {
@@ -7017,7 +7069,14 @@ fn Machine.fsroot_call(mut m: Machine, p: Program, member: view str, recv: u32, 
             let okex: bool = try { exists = std.sys.Fs.exists(path)?; true } catch { std.sys.IoError { .. } => false }
             if okex && exists { return m.host_result_err("file exists", "fs-root-write", std.os.EEXIST.to_i64()) }
         }
-        let okw = host_fs_write(path, txt, modev.to_u32())
+        let okw: i64 = 0i64
+        if dh != 0u32 && m.store.kind(dh) == VK_BYTES {
+            let data = m.store.byte_owned(dh)
+            okw = host_fs_write_bytes(path, data.view_of(), modev.to_u32())
+        } else {
+            let txt = xa_text_of(m, dh)
+            okw = host_fs_write(path, txt, modev.to_u32())
+        }
         if okw == 0i64 { return xa_ok_unit(mut m) }
         return m.host_result_err(xa_oserr_text(0i64 - okw), "fs-root-write", 0i64 - okw)
     }
@@ -7633,11 +7692,17 @@ fn xa_read_stdin_all(mut m: Machine) -> XaStdioRead needs { std.sys.Stdio } {
         return XaStdioRead { ok: true, code: 0i64, data: move taken }
     }
     let b = std.bytes.Bytes.new()
-    let errc: i64 = try {
-        let _ = std.sys.Stdio.read_in(mut b)?
-        0i64
-    } catch {
-        std.sys.IoError { kind, .. } => xa_io_errno(kind),
+    let errc: i64 = 0i64
+    let done: bool = false
+    while !done {
+        let got: bool = try {
+            let n = std.sys.Stdio.read_in(mut b)?
+            if n == 0u64 { done = true }
+            true
+        } catch {
+            std.sys.IoError { kind, .. } => { errc = xa_io_errno(kind); false },
+        }
+        if !got { done = true }
     }
     if errc != 0i64 { return XaStdioRead { ok: false, code: errc, data: Vec.new() } }
     let rawb: [u8] = std.bytes.Bytes.view_of(b)
@@ -7672,9 +7737,152 @@ struct XaHashErrInfo {
     msg: str,
 }
 
+
+// ---------------------------------------------------------------------------
+// Recursive `fs.walk` / `fs.files` / `fs.dirs` entries.
+// ---------------------------------------------------------------------------
+
+struct XaWalkRun {
+    ok: bool,
+    code: i64,
+}
+
+fn xa_walk_kind_str(kind: std.sys.FileKind) -> str {
+    match kind {
+        std.sys.FileKind.File => "file".clone(),
+        std.sys.FileKind.Dir => "dir".clone(),
+        std.sys.FileKind.Symlink => "symlink".clone(),
+        std.sys.FileKind.Other => "other".clone(),
+    }
+}
+
+fn xa_walk_ext_ok(m: Machine, ename: str, exts_h: u32) -> bool {
+    if exts_h == 0u32 || m.store.kind(exts_h) != VK_LIST || m.store.list_len(exts_h) == 0u32 { return true }
+    let dot = x12a_str_find(ename, ".", 0i64)
+    if dot < 0i64 { return false }
+    let l = ename.len()
+    let pos: u64 = dot.to_u64()
+    let suffix: view str = ename[pos..l]
+    let sx: str = suffix.to_owned()
+    let exn = m.store.list_len(exts_h)
+    let xi: u32 = 0u32
+    while xi < exn {
+        let eh = m.store.list_at(exts_h, xi)
+        let ext = m.store.text(eh).to_owned()
+        let dotted = "."
+        let dd = dotted
+        dd.push(ext)
+        if sx == dd { return true }
+        xi = xi + 1u32
+    }
+    false
+}
+
+fn xa_walk_add(mut m: Machine, mut out: Vec<u32>, name: str, kind_s: str, path: str) {
+    let k1 = m.store.new_str("name")
+    let v1 = m.store.new_str(name)
+    let k2 = m.store.new_str("kind")
+    let v2 = m.store.new_str(kind_s)
+    let k3 = m.store.new_str("path")
+    let v3 = m.store.new_path(path)
+    let mm0 = m.store.new_map()
+    let mm1 = m.store.new_map_with(mm0, -1i64, k1, v1)
+    let _ = m.store.destroy(mm0)
+    let mm2 = m.store.new_map_with(mm1, -1i64, k2, v2)
+    let _ = m.store.destroy(mm1)
+    let mm3 = m.store.new_map_with(mm2, -1i64, k3, v3)
+    let _ = m.store.destroy(mm2)
+    let _ = m.store.destroy(k1)
+    let _ = m.store.destroy(v1)
+    let _ = m.store.destroy(k2)
+    let _ = m.store.destroy(v2)
+    let _ = m.store.destroy(k3)
+    let _ = m.store.destroy(v3)
+    out.push(mm3)
+}
+
+fn xa_walk_rec(mut m: Machine, base: str, want_hidden: bool, emit_mode: i64, exts_h: u32, mut out: Vec<u32>) -> XaWalkRun needs { std.sys.Fs } {
+    let entries: std.Vec<std.sys.DirEntry> = try { std.sys.Fs.list(base)? } catch { std.sys.IoError { kind, .. } => { return XaWalkRun { ok: false, code: xa_io_errno(kind) } } }
+    let n = entries.len()
+    let i: u64 = 0u64
+    while i < n {
+        let e = entries[i]
+        let ename = e.name.clone()
+        i = i + 1u64
+        if !want_hidden && e.hidden { continue }
+        let kind_s = xa_walk_kind_str(e.kind)
+        let child = base.clone()
+        if child.len() == 0u64 || std.text.byte(child, child.len() - 1u64) != 47u8 { child.push("/") }
+        child.push(ename)
+        let emit = emit_mode == 0i64 || (emit_mode == 1i64 && kind_s == "file") || (emit_mode == 2i64 && kind_s == "dir")
+        let ok_ext = !(emit_mode == 1i64) || xa_walk_ext_ok(m, ename, exts_h)
+        if emit && ok_ext { xa_walk_add(mut m, mut out, ename, kind_s, child) }
+        if e.kind is std.sys.FileKind.Dir {
+            let rr = xa_walk_rec(mut m, child, want_hidden, emit_mode, exts_h, mut out)
+            if !rr.ok { return rr }
+        }
+    }
+    XaWalkRun { ok: true, code: 0i64 }
+}
+
+fn xa_format_spec(text: str, spec: str) -> str {
+    let n = spec.len
+    if n == 0u64 { return text.clone() }
+    let pos: u64 = 0u64
+    let fill: u8 = 32u8
+    let align: u8 = 0u8
+    if n >= 1u64 {
+        let b0 = std.text.byte(spec, 0u64)
+        if b0 == 60u8 || b0 == 62u8 || b0 == 94u8 { align = b0; pos = 1u64 }
+    }
+    if align == 0u8 && n >= 2u64 {
+        let b1 = std.text.byte(spec, 1u64)
+        if b1 == 60u8 || b1 == 62u8 || b1 == 94u8 { fill = std.text.byte(spec, 0u64); align = b1; pos = 2u64 }
+    }
+    if pos < n && std.text.byte(spec, pos) == 48u8 {
+        if align == 0u8 { fill = 48u8; align = 62u8 }
+        pos += 1u64
+    }
+    let width: u64 = 0u64
+    while pos < n {
+        let b = std.text.byte(spec, pos)
+        if b >= 48u8 && b <= 57u8 {
+            width = width * 10u64 + (b - 48u8).to_u64()
+            pos += 1u64
+        } else {
+            break
+        }
+    }
+    if align == 0u8 { align = 60u8 }
+    let slen: u64 = text.len()
+    if width <= slen { return text.clone() }
+    let pad: u64 = width - slen
+    let out = ""
+    if align == 62u8 {
+        out.push(xa_repeat_byte(fill, pad))
+        out.push(text)
+    } else if align == 94u8 {
+        let left_pad: u64 = pad / 2u64
+        let right_pad: u64 = pad - left_pad
+        out.push(xa_repeat_byte(fill, left_pad))
+        out.push(text)
+        out.push(xa_repeat_byte(fill, right_pad))
+    } else {
+        out.push(text)
+        out.push(xa_repeat_byte(fill, pad))
+    }
+    out
+}
+
 fn Machine.call_module_core(mut m: Machine, p: Program, modname: view str, member: view str, names: Vec<u32>, vals: Vec<u32>) -> u32 needs { std.sys.Fs, std.sys.Stdio, std.os.Libc } {
     let mhit = m.xa_mock_intercept(p, modname, member, names, vals)
     if mhit.hit { return mhit.value }
+    if modname == "system" && member == "__xsh_fstring_format" {
+        let vh = xa_arg(p, names, vals, 0u64, "value")
+        let sh = xa_arg(p, names, vals, 1u64, "spec")
+        let out = xa_format_spec(xa_text_of(m, vh), xa_text_of(m, sh))
+        return m.store.new_str(out)
+    }
     if modname == "resource" {
         if member == "release" { return m.xa_resource_release(vals) }
     }
@@ -9177,76 +9385,36 @@ fn Machine.call_module_core(mut m: Machine, p: Program, modname: view str, membe
             let raw = m.store.x12a_fs_children(path)
             return m.wrap_result_list_stream(raw)
         }
-        if member == "files" || member == "walk" {
+        if member == "files" || member == "walk" || member == "dirs" {
             let h = xa_arg(p, names, vals, 0u64, "path")
-            let root = m.abs_path(xa_text_of(m, h))
-            let entries: std.Vec<std.sys.DirEntry> = try { std.sys.Fs.list(root)? } catch { std.sys.IoError { .. } => { return xa_err(mut m, "fs.list failed") } }
+            let raw_in = xa_text_of(m, h)
+            let cut: u64 = raw_in.len()
+            while cut > 1u64 && std.text.byte(raw_in, cut - 1u64) == 47u8 { cut = cut - 1u64 }
+            let trimmed_view: view str = raw_in[0u64..cut]
+            let root_abs = m.abs_path(trimmed_view.to_owned())
+            let sr = xa_read_stat(root_abs, false)
+            if !sr.ok { return xa_path_oserr(mut m, root_abs, "fs-walk", sr.code) }
+            let root_kind = xa_stat_kind(std.sys.stat_mode(sr.st).to_i64())
             let exts_h = xa_arg(p, names, vals, 5u64, "exts")
             let want_hidden = false
             let hh = xa_arg(p, names, vals, 4u64, "hidden")
             if hh != 0u32 && m.store.kind(hh) == VK_BOOL { want_hidden = m.store.flag_bool(hh) }
+            let emit_mode: i64 = if member == "files" { 1i64 } else if member == "dirs" { 2i64 } else { 0i64 }
             let item_handles: Vec<u32> = Vec.new()
-            let n = entries.len()
-            let i: u64 = 0u64
-            while i < n {
-                let e = entries[i]
-                let ename = e.name.clone()
-                let mut_skip = false
-                if !want_hidden && e.hidden { mut_skip = true }
-                if member == "files" && exts_h != 0u32 && m.store.kind(exts_h) == VK_LIST && m.store.list_len(exts_h) > 0u32 {
-                    let ok_ext = false
-                    let dot = x12a_str_find(ename, ".", 0i64)
-                    if dot >= 0i64 {
-                        let l = ename.len()
-                        let pos: u64 = dot.to_u64()
-                        let suffix: view str = ename[pos..l]
-                        let sx: str = suffix.to_owned()
-                        let exn = m.store.list_len(exts_h)
-                        let xi: u32 = 0u32
-                        while xi < exn {
-                            let eh = m.store.list_at(exts_h, xi)
-                            let ext = m.store.text(eh).to_owned()
-                            let dotted = "."
-                            let dd = dotted
-                            dd.push(ext)
-                            if sx == dd { ok_ext = true }
-                            xi = xi + 1u32
-                        }
+            let root_name = xa_path_name(root_abs)
+            let emit_root = emit_mode == 0i64 || (emit_mode == 1i64 && root_kind == "file") || (emit_mode == 2i64 && root_kind == "dir")
+            let root_ext_ok = !(emit_mode == 1i64) || xa_walk_ext_ok(m, root_name, exts_h)
+            if emit_root && root_ext_ok { xa_walk_add(mut m, mut item_handles, root_name, root_kind, root_abs) }
+            if root_kind == "dir" {
+                let rr = xa_walk_rec(mut m, root_abs, want_hidden, emit_mode, exts_h, mut item_handles)
+                if !rr.ok {
+                    let li0: u64 = 0u64
+                    while li0 < item_handles.len() {
+                        let _ = m.store.destroy(item_handles[li0])
+                        li0 = li0 + 1u64
                     }
-                    if !ok_ext { mut_skip = true }
+                    return m.host_result_err(xa_oserr_text(rr.code), "fs-walk", rr.code)
                 }
-                if !mut_skip {
-                    let k1 = m.store.new_str("name")
-                    let v1 = m.store.new_str(ename)
-                    let k2 = m.store.new_str("kind")
-                    let kind_s = match e.kind {
-                        std.sys.FileKind.File => "file",
-                        std.sys.FileKind.Dir => "dir",
-                        std.sys.FileKind.Symlink => "symlink",
-                        std.sys.FileKind.Other => "other",
-                    }
-                    let v2 = m.store.new_str(kind_s)
-                    let k3 = m.store.new_str("path")
-                    let pout = root.clone()
-                    if std.text.byte(pout, pout.len() - 1u64) != 47u8 { pout.push("/") }
-                    pout.push(ename)
-                    let v3 = m.store.new_path(pout)
-                    let mm0 = m.store.new_map()
-                    let mm1 = m.store.new_map_with(mm0, -1i64, k1, v1)
-                    let _ = m.store.destroy(mm0)
-                    let mm2 = m.store.new_map_with(mm1, -1i64, k2, v2)
-                    let _ = m.store.destroy(mm1)
-                    let mm3 = m.store.new_map_with(mm2, -1i64, k3, v3)
-                    let _ = m.store.destroy(mm2)
-                    let _ = m.store.destroy(k1)
-                    let _ = m.store.destroy(v1)
-                    let _ = m.store.destroy(k2)
-                    let _ = m.store.destroy(v2)
-                    let _ = m.store.destroy(k3)
-                    let _ = m.store.destroy(v3)
-                    item_handles.push(mm3)
-                }
-                i = i + 1u64
             }
             let lh = m.store.new_list(item_handles)
             let li: u64 = 0u64
@@ -9439,6 +9607,35 @@ fn Machine.call_module_core(mut m: Machine, p: Program, modname: view str, membe
             return xa_ok_unit(mut m)
         }
         if member == "stdin_line" || member == "stdin_text" || member == "stdin_read" || member == "stdin_bytes" {
+            if member == "stdin_read" {
+                let ch = xa_arg(p, names, vals, 0u64, "max_bytes")
+                let count: i64 = if ch != 0u32 && m.store.kind(ch) == VK_INT { m.store.int(ch) } else { 0i64 }
+                if count <= 0i64 || count > 1073741824i64 {
+                    return xa_err(mut m, "max_bytes must be positive")
+                }
+                let want = count.to_u64()
+                if m.stdin_active {
+                    let gotb = m.take_stdin_upto(want)
+                    let gb: [u8] = gotb.view_of()
+                    return xa_ok_bytes_slice(mut m, gb)
+                }
+                let b = std.bytes.Bytes.new()
+                let okr: bool = try { let _ = std.sys.Stdio.read_in_max(mut b, want)?; true } catch { std.sys.IoError { .. } => false }
+                if !okr { return xa_err(mut m, "io stdin failed") }
+                let rb: [u8] = std.bytes.Bytes.view_of(b)
+                return xa_ok_bytes_slice(mut m, rb)
+            }
+            if member == "stdin_bytes" {
+                if m.stdin_active {
+                    let all = m.take_stdin_all()
+                    let ab: [u8] = all.view_of()
+                    return xa_ok_bytes_slice(mut m, ab)
+                }
+                let sr = xa_read_stdin_all(mut m)
+                if !sr.ok { return xa_err(mut m, "io stdin failed") }
+                let rb: [u8] = sr.data.view_of()
+                return xa_ok_bytes_slice(mut m, rb)
+            }
             if m.stdin_active {
                 if member == "stdin_line" {
                     let line = m.take_stdin_line_bytes()
@@ -9476,10 +9673,31 @@ fn Machine.call_module_core(mut m: Machine, p: Program, modname: view str, membe
                 }
             }
             let b = std.bytes.Bytes.new()
+            if member == "stdin_line" {
+                let out: Vec<u8> = Vec.new()
+                let done: bool = false
+                while !done {
+                    let tmp = std.bytes.Bytes.new()
+                    let got: bool = try { let _ = std.sys.Stdio.read_in_max(mut tmp, 1u64)?; true } catch { std.sys.IoError { .. } => false }
+                    if !got { return xa_err(mut m, "io stdin failed") }
+                    let tb: [u8] = std.bytes.Bytes.view_of(tmp)
+                    if tb.len() == 0u64 { done = true } else if tb[0] == 10u8 { done = true } else { out.push(tb[0]) }
+                }
+                let last = out.len()
+                if last > 0u64 && out[last - 1u64] == 13u8 { out.truncate(last - 1u64) }
+                let lb: [u8] = out.view_of()
+                let txt = ""
+                let okv: bool = try { txt = std.bytes.to_str(lb)?; true } catch { std.Malformed { .. } => false }
+                if !okv {
+                    let msg = "byte data is not valid UTF-8 at byte "
+                    msg.push_u64(x12a_utf8_bad_index(lb))
+                    return xa_err(mut m, msg)
+                }
+                return xa_ok_str(mut m, txt)
+            }
             let okr: bool = try { let _ = std.sys.Stdio.read_in(mut b)?; true } catch { std.sys.IoError { .. } => false }
             if !okr { return xa_err(mut m, "io stdin failed") }
             let rawb: [u8] = std.bytes.Bytes.view_of(b)
-            if member == "stdin_read" || member == "stdin_bytes" { return xa_ok_bytes_slice(mut m, rawb) }
             let txt = ""
             let okv2: bool = try { txt = std.bytes.to_str(rawb)?; true } catch { std.Malformed { .. } => false }
             if !okv2 { return m.store.x12a_err_str(x12a_utf8_error_message(rawb)) }
@@ -11204,6 +11422,22 @@ fn Machine.call_method_core(mut m: Machine, p: Program, member: view str, recv: 
         return nm
     }
     if member == "repeat" {
+        if rk == VK_BYTES {
+            let raw = m.store.byte_owned(recv)
+            let sv: [u8] = raw.view_of()
+            let count = xa_int_of(m, xa_arg(p, names, vals, 0u64, "count"))
+            if count < 0i64 || count > 1000000i64 { return xa_err(mut m, "repeat count out of range") }
+            let n = count.to_u64()
+            if sv.len > 0u64 && n > 268435456u64 / sv.len { return xa_err(mut m, "repeat result too large") }
+            let total: u64 = sv.len * n
+            let out: Vec<u8> = Vec.with_capacity_u8(total)
+            let i: u64 = 0u64
+            while i < n {
+                out.push_bytes(sv)
+                i = i + 1u64
+            }
+            return xa_ok_bytes_vec(mut m, move out)
+        }
         if rk != VK_STR { m.set_status(EVAL_TRAP, "repeat on non-Str value"); return 0u32 }
         let text = m.store.text(recv).to_owned()
         let count = xa_int_of(m, xa_arg(p, names, vals, 0u64, "count"))
@@ -11933,7 +12167,385 @@ fn xa_put_handle(mut m: Machine, cur: u32, key: view str, val_h: u32) -> u32 {
     nl
 }
 
+// ---------------------------------------------------------------------------
+// Standard `compression` module: compression.transform and compression.gzip_name.
+// ---------------------------------------------------------------------------
+
+struct XaCompOptPath {
+    present: bool,
+    text: str,
+}
+
+struct XaCompPlan {
+    ok: bool,
+    msg: str,
+    kind: i64,
+    codecs: Vec<i64>,
+    decode: bool,
+    pass_through: bool,
+    level: i64,
+    metadata: bool,
+    overwrite: bool,
+    is_test: bool,
+}
+
+fn xa_comp_opt_path(m: Machine, h: u32) -> XaCompOptPath {
+    if h == 0u32 { return XaCompOptPath { present: false, text: "" } }
+    let k = m.store.kind(h)
+    if k == VK_OPTION {
+        if m.store.option_tag(h) == 0u32 { return XaCompOptPath { present: false, text: "" } }
+        let ph = m.store.result_payload(h)
+        return XaCompOptPath { present: true, text: xa_text_of(m, ph) }
+    }
+    if k == VK_PATH || k == VK_STR {
+        return XaCompOptPath { present: true, text: xa_text_of(m, h) }
+    }
+    XaCompOptPath { present: false, text: "" }
+}
+
+fn xa_comp_codec_named(name: view str) -> i64 {
+    let nm = name.to_owned()
+    if nm == "gz" || nm == "gzip" { return 1i64 }
+    if nm == "bz2" || nm == "bzip2" { return 2i64 }
+    if nm == "xz" { return 3i64 }
+    if nm == "lzma" { return 4i64 }
+    if nm == "zstd" || nm == "zst" { return 5i64 }
+    0i64
+}
+
+fn xa_comp_plan_fail(msg: str) -> XaCompPlan {
+    XaCompPlan { ok: false, msg: msg.clone(), kind: 0i64, codecs: Vec.new<i64>(), decode: false, pass_through: false, level: 6i64, metadata: true, overwrite: false, is_test: false }
+}
+
+fn xa_comp_plan(format: str, decode: bool, level: i64, is_test: bool, metadata: bool, overwrite: bool, pass_through: bool, dest_present: bool) -> XaCompPlan {
+    if is_test && (dest_present || !decode) {
+        return xa_comp_plan_fail("integrity testing requires decode and no destination")
+    }
+    if pass_through && (!decode || is_test || dest_present) {
+        return xa_comp_plan_fail("pass-through requires decoding to stdout without integrity testing")
+    }
+    if format == "zlib" || format == "deflate-raw" {
+        if pass_through { return xa_comp_plan_fail("explicit DEFLATE framing does not support pass-through") }
+        if level < 0i64 || level > 9i64 { return xa_comp_plan_fail("DEFLATE level must be between 0 and 9") }
+        let zl: i64 = if format == "zlib" { 0i64 } else { 1i64 }
+        return XaCompPlan { ok: true, msg: "", kind: zl, codecs: Vec.new<i64>(), decode: decode, pass_through: false, level: level, metadata: metadata, overwrite: overwrite, is_test: is_test }
+    }
+    let codecs: Vec<i64> = Vec.new<i64>()
+    if format == "auto" {
+        codecs.push(1i64)
+        codecs.push(2i64)
+        codecs.push(3i64)
+        codecs.push(4i64)
+        codecs.push(5i64)
+    } else {
+        let n = format.len
+        let start: u64 = 0u64
+        let i: u64 = 0u64
+        while true {
+            if i == n || std.text.byte(format, i) == 44u8 {
+                let part: view str = format[start..i]
+                let pn = part.to_owned()
+                if pn == "auto" || pn.len() == 0u64 {
+                    return xa_comp_plan_fail("explicit compression format required")
+                }
+                let cid = xa_comp_codec_named(part)
+                if cid == 0i64 { return xa_comp_plan_fail("unsupported compression") }
+                codecs.push(cid)
+                if i == n { break }
+                start = i + 1u64
+            }
+            i = i + 1u64
+        }
+    }
+    if codecs.len() > 1u64 {
+        if !decode { return xa_comp_plan_fail("explicit compression format required") }
+        return XaCompPlan { ok: true, msg: "", kind: 2i64, codecs: codecs, decode: true, pass_through: pass_through, level: level, metadata: metadata, overwrite: overwrite, is_test: is_test }
+    }
+    let c = codecs[0]
+    let low: i64 = if c == 2i64 { 1i64 } else if c == 5i64 { -131072i64 } else { 0i64 }
+    let high: i64 = if c == 2i64 { 9i64 } else if c == 5i64 { 22i64 } else { 9i64 }
+    if level < low || level > high { return xa_comp_plan_fail("compression level out of range") }
+    let kind: i64 = if decode { 2i64 } else { 3i64 }
+    XaCompPlan { ok: true, msg: "", kind: kind, codecs: codecs, decode: decode, pass_through: pass_through, level: level, metadata: metadata, overwrite: overwrite, is_test: is_test }
+}
+
+fn xa_comp_recognizes(codec: i64, input: [u8], detected: bool) -> bool {
+    if codec == 1i64 { return compress.gzip_recognizes(input) }
+    if codec == 2i64 { return compress.bzip2_recognizes(input) }
+    if codec == 3i64 { return compress.xz_recognizes(input) }
+    if codec == 4i64 { return compress.lzma_recognizes(input, detected) }
+    if codec == 5i64 { return compress.zstd_recognizes(input) }
+    false
+}
+
+fn xa_comp_ns_timespec(ns: i64) -> std.os.Timespec {
+    let sec = ns / 1000000000i64
+    let nsec = ns % 1000000000i64
+    if nsec < 0i64 { return std.os.Timespec { sec: sec - 1i64, nsec: nsec + 1000000000i64 } }
+    std.os.Timespec { sec: sec, nsec: nsec }
+}
+
+fn xa_compression_gzip_name(mut m: Machine, p: Program, names: Vec<u32>, vals: Vec<u32>) -> u32 needs { std.sys.Fs } {
+    let sh = xa_arg(p, names, vals, 0u64, "source")
+    let opt = xa_comp_opt_path(m, sh)
+    if !opt.present { return m.host_result_err("source path is required", "compression-header", -1i64) }
+    let path = m.abs_path(opt.text)
+    let data: Vec<u8> = try { std.sys.Fs.read_os(std.path.OsPath.from_str(path))? } catch {
+        std.sys.IoError { kind, .. } => { let code = xa_io_errno(kind); return m.host_result_err(xa_oserr_text(code), "compression-header", code) },
+    }
+    let raw: [u8] = data.view_of()
+    let hdr: compress.GzipHeader = try { compress.gzip_header(raw)? } catch {
+        _ => { return m.host_result_err("invalid gzip header", "compression-header", -1i64) },
+    }
+    if !hdr.has_name {
+        let oh = m.store.new_option_none()
+        let rr = m.store.new_result_ok(oh)
+        let _ = m.store.destroy(oh)
+        return rr
+    }
+    let safe: Vec<u8> = compress.gzip_safe_name(hdr.name.view_of())
+    if safe.len() == 0u64 {
+        let oh = m.store.new_option_none()
+        let rr = m.store.new_result_ok(oh)
+        let _ = m.store.destroy(oh)
+        return rr
+    }
+    let ph = m.store.new_path_bytes(move safe)
+    let oh2 = m.store.new_option_some(ph)
+    let rr2 = m.store.new_result_ok(oh2)
+    let _ = m.store.destroy(ph)
+    let _ = m.store.destroy(oh2)
+    rr2
+}
+
+fn xa_compression_transform(mut m: Machine, p: Program, names: Vec<u32>, vals: Vec<u32>) -> u32 needs { std.sys.Fs, std.sys.Stdio, std.os.Libc } {
+    let src = xa_comp_opt_path(m, xa_arg(p, names, vals, 0u64, "source"))
+    let dst = xa_comp_opt_path(m, xa_arg(p, names, vals, 1u64, "destination"))
+    let fh = xa_arg(p, names, vals, 2u64, "format")
+    let format: str = if fh != 0u32 && (m.store.kind(fh) == VK_STR || m.store.kind(fh) == VK_PATH) { xa_text_of(m, fh) } else { "gzip".clone() }
+    let decode: bool = xa_bool_default(m, xa_arg(p, names, vals, 3u64, "decode"), false)
+    let level: i64 = xa_int_default(m, xa_arg(p, names, vals, 4u64, "level"), 6i64)
+    let is_test: bool = xa_bool_default(m, xa_arg(p, names, vals, 5u64, "test"), false)
+    let metadata: bool = xa_bool_default(m, xa_arg(p, names, vals, 6u64, "metadata"), true)
+    let overwrite: bool = xa_bool_default(m, xa_arg(p, names, vals, 7u64, "overwrite"), false)
+    let pass_through: bool = xa_bool_default(m, xa_arg(p, names, vals, 8u64, "pass_through"), false)
+
+    let plan = xa_comp_plan(format, decode, level, is_test, metadata, overwrite, pass_through, dst.present)
+    if !plan.ok { return m.host_result_err(plan.msg, "compression-transform", -1i64) }
+
+    let src_path: str = if src.present { m.abs_path(src.text) } else { "".clone() }
+    let dst_path: str = if dst.present { m.abs_path(dst.text) } else { "".clone() }
+    let src_stat: std.sys.CStat = std.sys.zero_stat()
+    let src_mode: u32 = 0u32
+    let src_mtime_sec: i64 = 0i64
+    let src_mtime_ns: i64 = 0i64
+    let src_atime: std.os.Timespec = std.os.Timespec { sec: 0i64, nsec: 0i64 }
+    if src.present {
+        let sr = xa_read_stat(src_path, true)
+        if !sr.ok { return m.host_result_err(xa_oserr_text(sr.code), "compression-transform", sr.code) }
+        src_stat = sr.st
+        src_mode = std.sys.stat_mode(sr.st).to_u32() & 4095u32
+        let mt = std.sys.stat_mtime(sr.st)
+        src_mtime_sec = mt.sec
+        src_mtime_ns = mt.sec * 1000000000i64 + mt.nsec
+        src_atime = std.sys.stat_atime(sr.st)
+    }
+    if src.present && dst.present {
+        if src_path == dst_path {
+            return m.host_result_err("source and destination are the same file", "compression-transform", -1i64)
+        }
+        let dr = xa_read_stat(dst_path, true)
+        if dr.ok {
+            if std.sys.stat_dev(dr.st) == std.sys.stat_dev(src_stat) && std.sys.stat_ino(dr.st) == std.sys.stat_ino(src_stat) {
+                return m.host_result_err("source and destination are the same file", "compression-transform", -1i64)
+            }
+        } else if dr.code != 2i64 {
+            return m.host_result_err(xa_oserr_text(dr.code), "compression-transform", dr.code)
+        }
+    }
+
+    let input: Vec<u8> = Vec.new<u8>()
+    if src.present {
+        let okr: bool = try { input = std.sys.Fs.read_os(std.path.OsPath.from_str(src_path))?; true } catch {
+            std.sys.IoError { kind, .. } => { let code = xa_io_errno(kind); return m.host_result_err(xa_oserr_text(code), "compression-transform", code) },
+        }
+        if !okr { return m.host_result_err("compression-transform: read failed", "compression-transform", -1i64) }
+    } else {
+        let sr2 = xa_read_stdin_all(mut m)
+        if !sr2.ok { return m.host_result_err(xa_oserr_text(sr2.code), "compression-transform", sr2.code) }
+        input = sr2.data
+    }
+    let in_raw: [u8] = input.view_of()
+
+    let output: Vec<u8> = Vec.new<u8>()
+    let orig_has_mtime: bool = false
+    let orig_mtime_sec: i64 = 0i64
+    if plan.kind == 0i64 || plan.kind == 1i64 {
+        let zl: bool = plan.kind == 0i64
+        if decode {
+            let okd: bool = try { output = compress.deflate_decode(in_raw, compress.DEFAULT_MAX_OUT, zl)?; true } catch { _ => false }
+            if !okd { return m.host_result_err("compression-transform: corrupt compressed data", "compression-transform", -1i64) }
+        } else {
+            output = compress.deflate_encode(in_raw, plan.level.to_u8(), zl)
+        }
+    } else if plan.kind == 2i64 {
+        let detected: bool = plan.codecs.len() > 1u64
+        let chosen: i64 = 0i64
+        if detected || plan.pass_through {
+            let found: i64 = 0i64
+            let ci: u64 = 0u64
+            while ci < plan.codecs.len() && found == 0i64 {
+                let cid = plan.codecs[ci]
+                if xa_comp_recognizes(cid, in_raw, detected) { found = cid }
+                ci += 1u64
+            }
+            if found == 0i64 {
+                if plan.pass_through {
+                    chosen = 0i64
+                } else if in_raw.len >= 4u64 && in_raw[0] == 0x4cu8 && in_raw[1] == 0x5au8 && in_raw[2] == 0x49u8 && in_raw[3] == 0x50u8 {
+                    return m.host_result_err("lzip streams are not supported", "compression-transform", -1i64)
+                } else if detected {
+                    return m.host_result_err("File format not recognized", "compression-transform", -1i64)
+                } else {
+                    chosen = plan.codecs[0]
+                }
+            } else {
+                chosen = found
+            }
+        } else {
+            chosen = plan.codecs[0]
+        }
+        if chosen == 0i64 {
+            output.push_bytes(in_raw)
+        } else {
+            let okd: bool = true
+            if chosen == 1i64 {
+                let hdr: compress.GzipHeader = compress.GzipHeader { mtime: 0u32, has_name: false, name: Vec.new<u8>() }
+                let hok: bool = try { hdr = compress.gzip_header(in_raw)?; true } catch { _ => false }
+                if hok && hdr.mtime != 0u32 {
+                    orig_has_mtime = true
+                    orig_mtime_sec = hdr.mtime.to_i64()
+                }
+                okd = try { output = compress.gzip_decode(in_raw, compress.DEFAULT_MAX_OUT)?; true } catch { _ => false }
+            } else if chosen == 2i64 {
+                okd = try { output = compress.bzip2_decode(in_raw, compress.DEFAULT_MAX_OUT)?; true } catch { _ => false }
+            } else if chosen == 3i64 {
+                okd = try { output = compress.xz_decode(in_raw, compress.DEFAULT_MAX_OUT)?; true } catch { _ => false }
+            } else if chosen == 4i64 {
+                okd = try { output = compress.lzma_decode(in_raw, compress.DEFAULT_MAX_OUT)?; true } catch { _ => false }
+            } else if chosen == 5i64 {
+                okd = try { output = compress.zstd_decode(in_raw, compress.DEFAULT_MAX_OUT)?; true } catch { _ => false }
+            } else {
+                okd = false
+            }
+            if !okd { return m.host_result_err("compression-transform: corrupt compressed data", "compression-transform", -1i64) }
+        }
+    } else {
+        let cid = plan.codecs[0]
+        if cid == 1i64 {
+            let name_b: Vec<u8> = Vec.new<u8>()
+            let mut_mtime: u32 = 0u32
+            if plan.metadata && src.present {
+                let n = src_path.len
+                let slash: u64 = 0u64
+                let i: u64 = 0u64
+                while i < n {
+                    if std.text.byte(src_path, i) == 47u8 { slash = i + 1u64 }
+                    i += 1u64
+                }
+                let k: u64 = slash
+                while k < n {
+                    name_b.push(std.text.byte(src_path, k))
+                    k += 1u64
+                }
+                if src_mtime_sec > 0i64 {
+                    if src_mtime_sec > 4294967295i64 { mut_mtime = 4294967295u32 } else { mut_mtime = src_mtime_sec.to_u32() }
+                }
+            }
+            output = compress.gzip_encode(in_raw, plan.level, name_b.view_of(), mut_mtime, plan.metadata)
+        } else if cid == 2i64 {
+            output = compress.bzip2_encode(in_raw, plan.level.to_u8())
+        } else if cid == 3i64 {
+            output = compress.xz_encode(in_raw)
+        } else if cid == 4i64 {
+            output = compress.lzma_encode(in_raw)
+        } else if cid == 5i64 {
+            output = compress.zstd_encode(in_raw)
+        } else {
+            return m.host_result_err("unsupported compression", "compression-transform", -1i64)
+        }
+    }
+
+    if plan.is_test { return xa_ok_unit(mut m) }
+    if !dst.present {
+        let out_raw: [u8] = output.view_of()
+        let okw: bool = try { std.sys.Stdio.write_out(out_raw)?; true } catch {
+            std.sys.IoError { kind, .. } => { let code = xa_io_errno(kind); return m.host_result_err(xa_oserr_text(code), "compression-transform", code) },
+        }
+        if !okw { return m.host_result_err("compression-transform: write failed", "compression-transform", -1i64) }
+        return xa_ok_unit(mut m)
+    }
+
+    let af: std.sys.AtomicFile = try { std.sys.AtomicFile.create(dst_path, 438u32)? } catch {
+        std.sys.IoError { kind, .. } => { let code = xa_io_errno(kind); return m.host_result_err(xa_oserr_text(code), "compression-transform", code) },
+    }
+    let write_code: i64 = 0i64
+    let wok: bool = try { std.sys.AtomicFile.write_all(af, output.view_of())?; true } catch {
+        std.sys.IoError { kind, .. } => { write_code = xa_io_errno(kind); false },
+    }
+    if !wok {
+        std.sys.AtomicFile.abort(move af)
+        return m.host_result_err(xa_oserr_text(write_code), "compression-transform", write_code)
+    }
+    let rawfd: i32 = std.sys.AtomicFile.borrow_fd(af).raw_fd()
+    let meta_code: i64 = 0i64
+    if src.present {
+        let mok: bool = try { std.os.fchmod(rawfd, src_mode)?; true } catch {
+            std.os.Errno { code } => { meta_code = code.to_i64(); false },
+        }
+        if meta_code == 0i64 {
+            let dest_mtime_ns: i64 = if plan.metadata && decode && orig_has_mtime { orig_mtime_sec * 1000000000i64 } else { src_mtime_ns }
+            let ft: std.os.FileTimes = std.os.FileTimes { access: src_atime, modified: xa_comp_ns_timespec(dest_mtime_ns) }
+            let tok: bool = try { std.os.futimens(rawfd, ft)?; true } catch {
+                std.os.Errno { code } => { meta_code = code.to_i64(); false },
+            }
+        }
+    }
+    if meta_code == 0i64 {
+        let sok: bool = try { std.os.Libc.fsync(rawfd)?; true } catch {
+            std.os.Errno { code } => { meta_code = code.to_i64(); false },
+        }
+    }
+    if meta_code != 0i64 {
+        std.sys.AtomicFile.abort(move af)
+        return m.host_result_err(xa_oserr_text(meta_code), "compression-transform", meta_code)
+    }
+    if plan.overwrite {
+        let pcode: i64 = 0i64
+        let cok: bool = try { std.sys.AtomicFile.commit(move af)?; true } catch {
+            std.sys.IoError { kind, .. } => { pcode = xa_io_errno(kind); false },
+        }
+        if !cok { return m.host_result_err(xa_oserr_text(pcode), "compression-transform", pcode) }
+        return xa_ok_unit(mut m)
+    }
+    let (tmp_os, fd) = std.sys.AtomicFile.into_parts(move af)
+    std.sys.close_quiet(move fd)
+    let tmppath: [u8] = tmp_os.view_of()
+    let dstbytes: [u8] = dst_path
+    let pcode2: i64 = 0i64
+    let lok: bool = try { std.os.link_bytes(tmppath, dstbytes)?; true } catch {
+        std.os.Errno { code } => { pcode2 = code.to_i64(); false },
+    }
+    std.os.unlink_bytes_quiet(tmppath)
+    if !lok { return m.host_result_err(xa_oserr_text(pcode2), "compression-transform", pcode2) }
+    xa_ok_unit(mut m)
+}
+
 fn Machine.call_module_host(mut m: Machine, p: Program, modname: view str, member: view str, names: Vec<u32>, vals: Vec<u32>) -> u32 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, std.os.Libc } {
+    if modname == "compression" {
+        if member == "gzip_name" { return xa_compression_gzip_name(mut m, p, names, vals) }
+        if member == "transform" { return xa_compression_transform(mut m, p, names, vals) }
+    }
     if modname == "unix" && member == "id" { return xa_unix_id_value(mut m) }
     if modname == "unix" && member == "fd_stat" {
         let fh = xa_arg(p, names, vals, 0u64, "fd")
@@ -18906,6 +19518,18 @@ fn Machine.eval_fn(mut m: Machine, p: Program, fn_id: u32, argv: Vec<u32>) -> u3
             } else {
                 inst = inst + 1u32
             }
+        } else if op == OP_OPTION_PAYLOAD_SOFT {
+            let arg = p.ir_arg_at(inst, 0u32)
+            let vh = vals[(arg - start).to_u64()]
+            let h: u32 = if m.store.kind(vh) == VK_OPTION && m.store.option_tag(vh) == 1u32 {
+                let ph = m.store.result_payload(vh)
+                if ph == 0u32 { 0u32 } else { m.store.alias(ph) }
+            } else {
+                m.store.alias(vh)
+            }
+            vals[ri] = h
+            seq[ri] = m.steps
+            inst = inst + 1u32
         } else if op == OP_OPTION_PAYLOAD {
             let arg = p.ir_arg_at(inst, 0u32)
             let vh = vals[(arg - start).to_u64()]
@@ -19379,45 +20003,7 @@ fn Machine.eval_fn(mut m: Machine, p: Program, fn_id: u32, argv: Vec<u32>) -> u3
             let arg = p.ir_arg_at(inst, 0u32)
             let vh = vals[(arg - start).to_u64()]
             let vk = if vh == 0u32 { VK_UNIT } else { m.store.kind(vh) }
-            let tk: u8 = if ia.to_u64() < p.ty_kind.len() { p.ty_kind[ia.to_u64()] } else { TY_ANY }
-            let isok = if tk == TY_ANY || tk == TY_ERROR {
-                true
-            } else if tk == TY_UNIT {
-                vk == VK_UNIT
-            } else if tk == TY_INT {
-                vk == VK_INT
-            } else if tk == TY_STR {
-                vk == VK_STR
-            } else if tk == TY_BOOL {
-                vk == VK_BOOL
-            } else if tk == TY_PATH {
-                vk == VK_PATH
-            } else if tk == TY_BYTES {
-                vk == VK_BYTES
-            } else if tk == TY_REGEX {
-                vk == VK_REGEX
-            } else if tk == TY_LIST {
-                vk == VK_LIST
-            } else if tk == TY_MAP {
-                vk == VK_MAP
-            } else if tk == TY_RECORD || tk == TY_STATUS || tk == TY_RUNRESP {
-                if tk == TY_RECORD && ia.to_u64() < p.ty_a.len() {
-                    let rec = p.ty_a[ia.to_u64()]
-                    if rec.to_u64() < p.rec_name.len() && p.rec_module[rec.to_u64()] == 4294967295u32 && p.str_is(p.rec_name[rec.to_u64()], "Stream") {
-                        vk == VK_STREAM
-                    } else { vk == VK_MAP || vk == VK_DIGEST }
-                } else { vk == VK_MAP || vk == VK_DIGEST }
-            } else if tk == TY_RESULT {
-                vk == VK_RESULT
-            } else if tk == TY_OPTION {
-                vk == VK_OPTION
-            } else if tk == TY_FAMILY {
-                vk == VK_VARIANT
-            } else if tk == TY_FN {
-                vk == VK_CLOSURE
-            } else {
-                false
-            }
+            let isok = eval_value_type_match(p, ia, vk)
             let ish = m.store.new_bool(isok)
             vals[ri] = ish
             seq[ri] = m.steps
@@ -21626,6 +22212,18 @@ fn Machine.eval_fn_host(mut m: Machine, p: Program, fn_id: u32, argv: Vec<u32>) 
             } else {
                 inst = inst + 1u32
             }
+        } else if op == OP_OPTION_PAYLOAD_SOFT {
+            let arg = p.ir_arg_at(inst, 0u32)
+            let vh = vals[(arg - start).to_u64()]
+            let h: u32 = if m.store.kind(vh) == VK_OPTION && m.store.option_tag(vh) == 1u32 {
+                let ph = m.store.result_payload(vh)
+                if ph == 0u32 { 0u32 } else { m.store.alias(ph) }
+            } else {
+                m.store.alias(vh)
+            }
+            vals[ri] = h
+            seq[ri] = m.steps
+            inst = inst + 1u32
         } else if op == OP_OPTION_PAYLOAD {
             let arg = p.ir_arg_at(inst, 0u32)
             let vh = vals[(arg - start).to_u64()]
@@ -22393,45 +22991,7 @@ fn Machine.eval_fn_host(mut m: Machine, p: Program, fn_id: u32, argv: Vec<u32>) 
             let arg = p.ir_arg_at(inst, 0u32)
             let vh = vals[(arg - start).to_u64()]
             let vk = if vh == 0u32 { VK_UNIT } else { m.store.kind(vh) }
-            let tk: u8 = if ia.to_u64() < p.ty_kind.len() { p.ty_kind[ia.to_u64()] } else { TY_ANY }
-            let isok = if tk == TY_ANY || tk == TY_ERROR {
-                true
-            } else if tk == TY_UNIT {
-                vk == VK_UNIT
-            } else if tk == TY_INT {
-                vk == VK_INT
-            } else if tk == TY_STR {
-                vk == VK_STR
-            } else if tk == TY_BOOL {
-                vk == VK_BOOL
-            } else if tk == TY_PATH {
-                vk == VK_PATH
-            } else if tk == TY_BYTES {
-                vk == VK_BYTES
-            } else if tk == TY_REGEX {
-                vk == VK_REGEX
-            } else if tk == TY_LIST {
-                vk == VK_LIST
-            } else if tk == TY_MAP {
-                vk == VK_MAP
-            } else if tk == TY_RECORD || tk == TY_STATUS || tk == TY_RUNRESP {
-                if tk == TY_RECORD && ia.to_u64() < p.ty_a.len() {
-                    let rec = p.ty_a[ia.to_u64()]
-                    if rec.to_u64() < p.rec_name.len() && p.rec_module[rec.to_u64()] == 4294967295u32 && p.str_is(p.rec_name[rec.to_u64()], "Stream") {
-                        vk == VK_STREAM
-                    } else { vk == VK_MAP || vk == VK_DIGEST }
-                } else { vk == VK_MAP || vk == VK_DIGEST }
-            } else if tk == TY_RESULT {
-                vk == VK_RESULT
-            } else if tk == TY_OPTION {
-                vk == VK_OPTION
-            } else if tk == TY_FAMILY {
-                vk == VK_VARIANT
-            } else if tk == TY_FN {
-                vk == VK_CLOSURE
-            } else {
-                false
-            }
+            let isok = eval_value_type_match(p, ia, vk)
             let ish = m.store.new_bool(isok)
             vals[ri] = ish
             seq[ri] = m.steps
