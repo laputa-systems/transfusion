@@ -1,6 +1,8 @@
 # Transfusion roadmap
 
-Status: proposed, second-pass revision, 2026-12-22, with the macOS arm64 scope decision below. This is an implementation campaign, not evidence that any Blood product is qualified. Rust XSH remains production. Transfusion is the maintained offline Blood ecosystem; `apps/bxsh` is its principal consumer, an independent XSH implementation (development binaries bxsh and bxsht). Do not fork the XSH language.
+Status: proposed, second-pass revision, 2026-12-22, with the macOS arm64 scope decision below. This is an implementation campaign, not evidence that any Blood product is qualified. Rust XSH remains production.
+
+**Status 2026-12-28.** Blood pin **v0.0.25** (`427981f4…`, seed v0.0.23, dev-store entry `4146322f…`; rollback entries `6b2ddd24…` v0.0.22, `c580e06d…` v0.0.19 preserved). Strict-v2 native compatibility ratchet: **10,893 / 17,829 (61.10%)** protected outcomes (9,685 genuine passing tests, 1,195 correctly matched skips, 13 exact failure matches) from two agreeing complete sweeps (runs 29–30 on main `a90d4a13`, `matched_sha256` `6d64284e…`), with one upstream-blocked demotion (`core/tests/test-gnu-touch.xsh::test_gnu_touch_no_dereference_log`, Blood #5286 startup stdio reservation, upstream issue anomalyco/blood#10480). Evidence: `receipts/frontier/README.md`, `receipts/frontier/baseline.json`, `receipts/blood-v0.0.25-candidate/README.md`. Linux/musl remains deferred and unqualified. Transfusion is the maintained offline Blood ecosystem; `apps/bxsh` is its principal consumer, an independent XSH implementation (development binaries bxsh and bxsht). Do not fork the XSH language.
 
 ## macOS arm64 scope decision (2026-12-22)
 
@@ -18,14 +20,14 @@ Owner directive (2026-12-22, via the Chief of Staff): complete the Transfusion c
 
 ## Pinned inputs
 
-The campaign started on Blood v0.0.19 (`06a10fe07f89afd88bc2e7619cfab16b74f80ce7`, seed SHA-256 `7cbb55da…`) and promoted the pin to v0.0.22 on 2026-12-25 after the R10 gates passed on the re-anchored native frontier; the old pin, seed and dev-store entry remain the rollback path. Evidence: `receipts/TRF-33/promotion/`.
+The campaign started on Blood v0.0.19 (`06a10fe07f89afd88bc2e7619cfab16b74f80ce7`, seed SHA-256 `7cbb55da…`), promoted the pin to v0.0.22 on 2026-12-25 after the R10 gates passed on the re-anchored native frontier (`receipts/TRF-33/promotion/`), and promoted it to **v0.0.25** on 2026-12-28 (`427981f4d5a53da52eaa1f70b75170bd23c2de46`, upstream-declared bootstrap seed v0.0.23; evidence `receipts/blood-v0.0.25-candidate/README.md`, `receipts/TRF-41/README.md`). The old pins, seeds and dev-store entries remain the rollback path.
 
 | Input | Revision |
 | --- | --- |
-| Blood source | anomalyco/blood@8b39d92952b9cbf980d6fa9e0684d8e3df0d76fe |
-| Blood seed | v0.0.22, as pinned in Blood .github/release/seed.json |
-| Seed Linux x86_64 SHA-256 | f2189452575967f00d754e8a9c67dc6a915f9d8e8110b65514dcf52547e20b7b |
-| Seed macOS arm64 SHA-256 | c25990eff1787df0a1be04a66173f5f46c32d0c9c90766ec3b28a70d6f17d5c4 |
+| Blood source | anomalyco/blood@427981f4d5a53da52eaa1f70b75170bd23c2de46 (v0.0.25) |
+| Blood seed | v0.0.23, as pinned in Blood .github/release/seed.json (bootstrap seed; differs from the release tag v0.0.25) |
+| Seed Linux x86_64 SHA-256 | 22bc7b4896607dfc0d69dab91db54416b94367b81646e77d12054f682866ec9a (v0.0.23, deferred, unacquired) |
+| Seed macOS arm64 SHA-256 | f211878a859e2c230a952092a10b07979783afc18d68ab321f4ea927c3e34355 (blood-0.0.23-macos-arm64.tar.gz, 130238671 bytes) |
 | BPOZ strategy and ZXSH donor/reference harness | joshuarli/big-pile-of-zig@3e795e6a627c17e33281a61492c70d92f6bedb00 |
 | XSH foundation (historical BPOZ inventory) | laputa-systems/xsh@88c37ad65c5261e6b0ca11ace62347496119a425 |
 | XSH first compatibility target (same as ZXSH) | laputa-systems/xsh@6aa5a740ab1fb218bad6ec161c96edbfda9d99c8 |
