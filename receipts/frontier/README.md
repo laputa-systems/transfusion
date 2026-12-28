@@ -1190,3 +1190,24 @@ All five unchanged Repomod workloads were re-run byte-identically on the
   verification runs (check 0 diagnostics, bxsh 353/353, oracles s1 7/7, x12a
   2/2, argv 12/12, protected 5,992-id gate non-infra regressed 0, refused 0,
   180 s infra recheck, 4096 MB cap recheck 2/2)
+
+## Compiler promotion — Blood v0.0.25 with a documented 1-id demotion (baseline 8,636)
+
+Main promoted the Blood compiler from v0.0.22 to **v0.0.25** (`427981f4d5a53da52eaa1f70b75170bd23c2de46`,
+tree `d2645f8f6e8825259deb1effe81929de3c09bb8d`, bootstrap seed v0.0.23
+`f211878a…`, store entry `4146322f…`) per owner decision f1f0c758 (option (a)). The v0.0.25
+candidate passed check (0 diags), bxsh tests 375/375, oracles 7/2/12, and matched **8,636 of the
+8,637 protected ids** (gate 8,606 + infra reruns: 30 infra rows at 180 s/2048 MB → 28 matched, the
+2 large `dev/tests/test-stdlib-port.xsh` rows matched 2/2 at 4096 MB).
+
+**Demoted (1 id, upstream-blocked):** `core/tests/test-gnu-touch.xsh::test_gnu_touch_no_dereference_log`.
+Upstream Blood #5286 (`da2e07787 fix(llvm): reserve closed stdio descriptors on POSIX startup`)
+reopens closed fds 0/1/2 onto `/dev/null` before `main` (no opt-out; skipped only for cdylib/library
+builds), so `touch -h -` with stdout closed exits 0 instead of 1 (`setting times of '-': Bad file
+descriptor`). Reproducer: `sh -c 'exec "$@" 1>&-;' touch-descriptor <xsh> <ascii> <touch.xsh> -- -h -`.
+Recorded in `apps/bxsh/compat/frontier/baseline.json` `demotions[]`, and its `frontier.tsv.gz` row
+is `differ` with first cause `demoted/upstream-blocked`. Re-instate the id when upstream allows an
+opt-out of the startup stdio reservation or changes the behavior back (upstream report filed: anomalyco/blood#10480). Protected set is now
+**8,636** (7,442 passed, 1,181 skipped, 13 failed); `python3 scripts/frontier.py verify` → ok.
+The next confirming strict-v2 pair on the promoted main re-anchors the baseline honestly (removing
+the demotion entry when the id passes again or keeping it recorded as upstream-blocked).
