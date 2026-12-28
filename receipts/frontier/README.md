@@ -1224,3 +1224,18 @@ passed-to-failed). 180 s/2048 MB recheck of their 22 files matched 406/408; the 
 the same baseline (checker-display-field: 300 s/4096 MB recheck left only the syslog-limit
 busy-sender row, matching 15/15 on both cd and main binaries; compression: 27/27 matched at
 300 s/4096 MB).
+
+### Landing gate evidence — main acaf5fad (evaluator-std-sub + delete-dead-libs + applet-awk-fix)
+
+`receipts/frontier/landing-gate/main-acaf5fad.json`: main `acaf5fad` (binaries `xsh e0807fbc…`,
+`xsht 07208c72…`) passed check (0 diagnostics), bxsh tests 386/386, oracles s1 7/7 x12a 2/2
+argv 12/12, Repomod 5/5 byte-exact, targeted `core/tests/test-awk.xsh` 306/318, and the 8,636-id
+protected gate: 8,627 matched at the 30 s/1024 MB job cap, 9 regressed rows all infrastructure
+(7 timeout, 2 memory-limit). 180 s/2048 MB recheck of their 6 files matched 59/60; the one
+`dev/tests/test-stdlib-port.xsh` memory-cap row matched 10/10 at 300 s/4096 MB. Every one of the
+8,636 protected ids has matching evidence. Landed content: evaluator-std-sub (−877 LOC /
+−25,983 B), delete-dead-libs (17 files, −7,246 LOC / −267,436 B; `libs/` now keeps only
+`formats/ini.blood` + `unicode/`), applet-awk-fix (13 strictness regressions of `lane/applet-awk`
+restored: 8 by the main merge, 3 by scoping leftmost-longest matching to POSIX ERE
+(`RProg.posix`) and 2 by `type_mismatch` tolerating `TY_INFER` only outside untyped parameters,
+plus unbound generic params back to `ty_any()`).
