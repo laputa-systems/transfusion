@@ -73,15 +73,18 @@ They compute a content-addressed identity digest from: the actual working-tree d
 toolchain lock file, and `bootstrap/buildlib-tasks.lock` is hashed too), `provenance/blood-source.*`,
 `bootstrap/buildlib-tasks`, `bootstrap/buildlib-tasks.lock`, `build.xsh`,
 `scripts/bootstrap-chain.sh`, `scripts/acquire-seed.sh`, `scripts/macho-content.py`,
-`scripts/bootstrap-macho.sh`, the host CLI identity (`Darwin/arm64`, `/usr/bin/clang --version`)
-and the pinned expected stage3/stage4/std-store digests from `receipts/T06/README.md`.
+`scripts/bootstrap-macho.sh`, the host CLI identity (`Darwin/arm64`, `/usr/bin/clang --version`),
+the selected host SDK identity (`host_sdk`: SDK version/build, `SDKSettings.plist` SHA-256,
+`usr/lib/*.tbd` manifest SHA-256 and canonical SDK path) and the pinned expected
+stage3/stage4/std-store digests from `receipts/T06/README.md`.
 
 Before every use the stored `stage4` (44267267 bytes, SHA-256 `ab9059cb…`), the sealed
 `std-store` tree manifest (SHA-256 `f7e86653…`, `sysroot.k2` 9529 bytes, SHA-256 `42d41703…`),
 the entry manifest and the read-only mode bits are re-verified against those pinned constants; a
 manifest alone is never trusted. The shared store holds the v0.0.25 promotion entry
-`4146322f…`, the v0.0.22 rollback entry `6b2ddd24…`, the v0.0.19 rollback entry `c580e06d…` and the
-entry for the current wired `build.xsh` identity recorded in [receipts/TRF-41/README.md](../receipts/TRF-41/README.md). A missing entry, digest mismatch, writable/extra entry, changed
+`4146322f…`, the v0.0.22 rollback entry `6b2ddd24…`, the v0.0.19 rollback entry `c580e06d…`, the
+entry for the current wired `build.xsh` identity recorded in [receipts/TRF-41/README.md](../receipts/TRF-41/README.md)
+and the SDK-qualified identity `23bbda29…` recorded in [receipts/sdk-identity/README.md](../receipts/sdk-identity/README.md). A missing entry, digest mismatch, writable/extra entry, changed
 identity input or symlink falls back to the full chain in the per-worktree `.work/chain`, verifies
 the newly built artifacts against the same pinned digests, and seals the verified stage4 and
 std-store into the store with read-only permissions and an identity record.
@@ -98,6 +101,7 @@ never the sealed entry's `std-store` path.
 | --- | --- |
 | `TRANSFUSION_DEV_STORE` | Absolute store path override; default is `<common-checkout>/.work/cache/devbuild`, resolved with `git rev-parse --git-common-dir` so linked worktrees of one clone share a verified compiler |
 | `TRANSFUSION_DEV_IDENTITY_PROBE` | Test-only identity probe; when non-empty its SHA-256 is appended to the identity inputs so an identity change can be demonstrated without mutating pinned files (unset for normal builds) |
+| `SDKROOT` | Selected host SDK recorded in the `host_sdk` identity line; when unset, the SDK `/usr/bin/clang` links with by default is recorded (see "Host SDK pin") |
 
 `bootstrap/build` (`chain-reproduce` and the `chain-*` steps) is the explicit full-chain
 qualification path. It replays every chain step in the per-worktree `.work/chain` (set
@@ -130,12 +134,23 @@ for chain replays and for deterministic app binaries:
 export SDKROOT=/Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX.sdk
 ```
 
-A warm `apps/build` keeps the binary digests recorded in `receipts/frontier/landing-gate/` only
-with this `SDKROOT`; `host_cc` in the dev identity records only the `clang --version` line, which
-is identical under both SDKs, so the identity hash does not distinguish them. Removal condition:
-drop `SDKROOT` once the default host SDK reproduces the pinned digests, or the T06 pins and
-expected constants are re-qualified for SDK 27.3. Evidence: `receipts/xz-staging/README.md`
-("SDK 27.2 vs 27.3 finding").
+The dev-build identity records the selected host SDK as a `host_sdk` line (schema 1), right after
+`host_cc`:
+`version=<SDK Version>;build=<ProductBuildVersion, or Version when absent>;plist=<SDKSettings.plist sha256>;tbd=<count>:<usr/lib *.tbd manifest sha256>;path=<realpath>`.
+The selected SDK is `SDKROOT` when set (it must be a directory), otherwise the SDK `/usr/bin/clang`
+itself links with (its `-###` `-isysroot`), canonicalized with `pwd -P`; `xcrun --show-sdk-path`
+follows `xcode-select` and can name a different installed Xcode SDK than the one clang links
+with. The identity computation fails closed if the SDK, `SDKSettings.plist`, or `usr/lib/*.tbd`
+files cannot be read. `scripts/refresh.py` `compute_dev_identity` mirrors the line exactly, so SDK
+27.2 and 27.3 produce different identities and store entries and never collide.
+
+This should live in Buildlib's toolchain identity fleet-wide: Buildlib owns toolchain selection and
+the cache key, so Transfusion records `host_sdk` locally as a recommendation until Buildlib
+provides it (do not fork Buildlib). A warm `apps/build` keeps the binary digests recorded in
+`receipts/frontier/landing-gate/` only with this `SDKROOT`. Removal condition: drop `SDKROOT`
+once the default host SDK reproduces the pinned digests, or the T06 pins and expected constants
+are re-qualified for SDK 27.3. Evidence: `receipts/xz-staging/README.md` ("SDK 27.2 vs 27.3
+finding") and `receipts/sdk-identity/README.md`.
 
 ## Buildlib task path
 
