@@ -1496,3 +1496,16 @@ wire-enum require/display/JSON, `module.keys()`, module alias constructors. Targ
 160/269 match (old WIP `162/269` is not reproducible from `e8ae3f4b` with its pinned identity —
 identical 160/269, 0 row diffs). Dynamic `module.load` and module caching/reload remain
 `bxsh.unsupported`.
+
+## Performance debt (protected tests needing large caps / long watchdogs)
+
+Owner steering 9fdbf31c (2026-12-28) asked that resource-heavy protected tests be tracked as
+performance debt instead of being dismissed as incidental infrastructure noise. The recorded
+list — solo measured peak RSS and wall time for the protected ids that need caps above the
+4096 MiB landing-gate budget (largest: `test-tail` large-file 3.69 GiB, `test-stdlib-port`
+unicode rows 3.34 GiB each, `uu-expr-2` 1.58 GiB, `uu-fold-2` 1.51 GiB), the CPU-bound rows
+(`gnu-od` big-`w` log 202.8 s solo with 17 MiB RSS; two `test-syslog-limit` churn rows 41 s /
+62 s; `test-dd` FIFO 0.2 s but flips under saturation), and the passed-to-failed rows blocked
+by candidate resource use (notably `test-split` round-robin allocation-failure at **21.4 GiB**
+peak RSS and `uu-seq-1` precision at 6.62 GiB) — is in [`performance-debt.md`](performance-debt.md).
+No optimization campaign; tracked only.
