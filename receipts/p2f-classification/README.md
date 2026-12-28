@@ -160,3 +160,45 @@ cross-checked against lanes already in flight (2026-12-27 00:37Z):
 All counts derive from the recorded run-19 candidate details; a row whose
 detail mentions several problems is counted once in the first matching
 category, so sub-family counts sum to category totals.
+
+## Re-run on the 8,637 ratchet (runs 23–24, main ca525e8e)
+
+Inputs: complete strict-v2 sweep run-23 rows
+(`.work/frontier/main-ca52-run-a/frontier.tsv`, identical match set to
+receipts/frontier/run-23) joined with the same fleet-audit Tier map. Outputs:
+[`run-23-data/classification.tsv.gz`](run-23-data/classification.tsv.gz) and
+[`run-23-data/summary.json`](run-23-data/summary.json). Reproduce:
+
+```sh
+python3 receipts/p2f-classification/classify.py \
+  --frontier .work/frontier/main-ca52-run-a/frontier.tsv \
+  --tier-map apps/bxsh/compat/fleet-audit/results-rust/test-tier-map.tsv.gz \
+  --out-dir receipts/p2f-classification/run-23-data
+```
+
+Entire frontier: **8,313 passed-to-failed** (was 10,383 at 5,355 protected):
+
+| category | rows | share |
+|---|---:|---:|
+| `evaluator_semantic_defect` | 3,844 | 46.2% |
+| `missing_api` | 1,461 | 17.6% |
+| `diagnostic_mismatch` | 1,378 | 16.6% |
+| `nested_invocation_failure` | 1,005 | 12.1% |
+| `value_representation` | 625 | 7.5% |
+
+Tier A: **2,717 passed-to-failed** — `evaluator_semantic_defect` 1,093,
+`nested_invocation_failure` 722 (`test.expect` wrapper 705), `missing_api` 565,
+`diagnostic_mismatch` 267, `value_representation` 70.
+
+Top shared primitives (entire frontier): `evaluator_semantic_defect` —
+CLI/process exit-status mismatch 1,968, generic assertion 691, stdout/stderr
+text 566, GNU case table 296, other 245; `missing_api` — `fs.copy_file` 243,
+`module.load` 186, xsht CLI/option 172, method `compare` 79, xsht lint 72,
+`compression.transform` 62, `fs.set_owner` 47, xsht grep 42, `fs.mknod` 39,
+`fs.mounts` 31, `unix.tty_attrs` 30, `fs.fsync` 27, `net.listen` 24;
+`diagnostic_mismatch` — `check.display-conversion` 375, `check.type-mismatch`
+348, `check.named-arg` 155, `check.slice-type` 134, `parse.expected-terminator`
+92, `check.unknown-method` 81; `nested_invocation_failure` — `test.expect`
+wrapper 767, redirection/raw argv stdin 84/58, spawn failed 40;
+`value_representation` — standard method failed 108, integer arithmetic on
+non-integer 81, value budget exceeded 78.
