@@ -172,6 +172,73 @@ dev_source_tree_digest() {
       } | sha256_stream )
 }
 
+# Selected host SDK directory: SDKROOT when set, otherwise the SDK /usr/bin/clang
+# itself selects by default. xcrun follows xcode-select, which can name a
+# different installed Xcode SDK than the one clang links with.
+dev_host_sdk_path() {
+    if [ -n "${SDKROOT:-}" ]; then
+        [ -d "$SDKROOT" ] || die "host_sdk: SDKROOT is not a directory: $SDKROOT"
+        printf '%s\n' "$SDKROOT"
+    else
+        dev_sdk_default=$(/usr/bin/clang -### -c -x c /dev/null 2>&1 |
+            sed -n 's/.*"-isysroot" "\([^"]*\)".*/\1/p' | head -n 1 || true)
+        [ -n "$dev_sdk_default" ] ||
+            die 'host_sdk: cannot resolve the default SDK from /usr/bin/clang'
+        printf '%s\n' "$dev_sdk_default"
+    fi
+}
+
+# Compute dev_sdk_value for the selected host SDK identity line.
+dev_host_sdk_compute() {
+    dev_sdk_root=$(dev_host_sdk_path) || exit 1
+    [ -d "$dev_sdk_root" ] || die "host_sdk: SDK path is not a directory: $dev_sdk_root"
+    dev_sdk_path=$(cd "$dev_sdk_root" && pwd -P) ||
+        die "host_sdk: cannot resolve SDK path: $dev_sdk_root"
+    dev_sdk_plist=$dev_sdk_path/SDKSettings.plist
+    [ -f "$dev_sdk_plist" ] || die "host_sdk: missing SDKSettings.plist under $dev_sdk_path"
+    [ -d "$dev_sdk_path/usr/lib" ] || die "host_sdk: missing usr/lib under $dev_sdk_path"
+    dev_sdk_settings=$(python3 -c '
+import json, plistlib, sys
+try:
+    with open(sys.argv[1], "rb") as handle:
+        settings = plistlib.load(handle)
+except Exception as error:
+    sys.stderr.write("host_sdk: cannot read %s: %s\n" % (sys.argv[1], error))
+    sys.exit(1)
+version = settings.get("Version")
+build = settings.get("ProductBuildVersion")
+if not isinstance(version, str) or not version:
+    sys.stderr.write("host_sdk: SDKSettings.plist lacks Version\n")
+    sys.exit(1)
+if build is None:
+    build = version
+elif not isinstance(build, str) or not build:
+    sys.stderr.write("host_sdk: SDKSettings.plist has invalid ProductBuildVersion\n")
+    sys.exit(1)
+print(json.dumps({"version": version, "build": build}))
+' "$dev_sdk_plist") || die "host_sdk: cannot read $dev_sdk_plist"
+    dev_sdk_version=$(printf '%s' "$dev_sdk_settings" |
+        python3 -c 'import json, sys; print(json.load(sys.stdin)["version"])') ||
+        die "host_sdk: cannot parse SDK settings JSON: $dev_sdk_plist"
+    dev_sdk_build=$(printf '%s' "$dev_sdk_settings" |
+        python3 -c 'import json, sys; print(json.load(sys.stdin)["build"])') ||
+        die "host_sdk: cannot parse SDK settings JSON: $dev_sdk_plist"
+    dev_sdk_tbd_manifest=$( ( cd "$dev_sdk_path" || exit 1
+        find usr/lib -name '*.tbd' -type f -exec shasum -a 256 -- {} + | LC_ALL=C sort -k 2 ) ) ||
+        die "host_sdk: cannot hash *.tbd files under $dev_sdk_path/usr/lib"
+    [ -n "$dev_sdk_tbd_manifest" ] || die "host_sdk: no *.tbd files under $dev_sdk_path/usr/lib"
+    dev_sdk_tbd_count=$(printf '%s\n' "$dev_sdk_tbd_manifest" | wc -l | tr -d ' ')
+    dev_sdk_tbd_sha=$(printf '%s\n' "$dev_sdk_tbd_manifest" | sha256_stream)
+    dev_sdk_plist_sha=$(sha256_file "$dev_sdk_plist")
+    dev_sdk_value="version=$dev_sdk_version;build=$dev_sdk_build;plist=$dev_sdk_plist_sha;tbd=$dev_sdk_tbd_count:$dev_sdk_tbd_sha;path=$dev_sdk_path"
+    case "$dev_sdk_value" in
+        *"$(printf '\t')"*)
+            die 'host_sdk: unexpected tab in SDK identity' ;;
+    esac
+    [ "$(printf '%s\n' "$dev_sdk_value" | wc -l | tr -d ' ')" = 1 ] ||
+        die 'host_sdk: unexpected newline in SDK identity'
+}
+
 # Compute the identity breakdown into $log_dir/dev-identity.tsv and its SHA-256.
 dev_identity_compute() {
     dev_identity_file=$log_dir/dev-identity.tsv
@@ -186,10 +253,12 @@ dev_identity_compute() {
     fi
     dev_host_value=$(uname -s)/$(uname -m)
     dev_cc_value=$(/usr/bin/clang --version 2>/dev/null | head -n 1 || true)
+    dev_host_sdk_compute
     {
         printf 'devbuild-identity-schema\t%s\n' "$dev_schema"
         printf 'host\t%s\n' "$dev_host_value"
         printf 'host_cc\t%s\n' "$dev_cc_value"
+        printf 'host_sdk\t%s\n' "$dev_sdk_value"
         printf 'input\tupstream/blood-tree\t%s\n' "$dev_source_digest"
         for dev_rel in \
             provenance/blood-source.sha256 \

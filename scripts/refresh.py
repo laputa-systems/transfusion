@@ -35,6 +35,7 @@ import hashlib
 import json
 import os
 import platform
+import plistlib
 import re
 import shutil
 import signal
@@ -377,7 +378,8 @@ def collect_inputs(root):
 
 
 def parse_identity_record(text):
-    record = {"schema": None, "host": None, "host_cc": None, "inputs": {}, "expected": {}, "probe": None}
+    record = {"schema": None, "host": None, "host_cc": None, "host_sdk": None, "inputs": {},
+              "expected": {}, "probe": None}
     for line in text.splitlines():
         if not line:
             continue
@@ -388,6 +390,8 @@ def parse_identity_record(text):
             record["host"] = parts[1]
         elif parts[0] == "host_cc" and len(parts) == 2:
             record["host_cc"] = parts[1]
+        elif parts[0] == "host_sdk" and len(parts) == 2:
+            record["host_sdk"] = parts[1]
         elif parts[0] == "input" and len(parts) == 3:
             record["inputs"][parts[1]] = parts[2]
         elif parts[0] == "expected" and len(parts) == 3:
@@ -464,6 +468,67 @@ def host_clang_line():
     return lines[0] if lines else ""
 
 
+def host_sdk_line():
+    sdkroot = os.environ.get("SDKROOT", "")
+    if sdkroot:
+        if not os.path.isdir(sdkroot):
+            raise RefreshError("host_sdk: SDKROOT is not a directory: %s" % sdkroot)
+        sdk = sdkroot
+    else:
+        try:
+            proc = subprocess.run(["/usr/bin/clang", "-###", "-c", "-x", "c", "/dev/null"],
+                                  stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+        except OSError as error:
+            raise RefreshError("host_sdk: cannot run /usr/bin/clang: %s" % error)
+        match = re.search(r'"-isysroot" "([^"]+)"', proc.stderr.decode("utf-8", "replace"))
+        if proc.returncode != 0 or match is None:
+            raise RefreshError("host_sdk: cannot resolve the default SDK from /usr/bin/clang")
+        sdk = match.group(1)
+    if not os.path.isdir(sdk):
+        raise RefreshError("host_sdk: SDK path is not a directory: %s" % sdk)
+    sdk = os.path.realpath(sdk)
+    plist_path = Path(sdk) / "SDKSettings.plist"
+    if not plist_path.is_file():
+        raise RefreshError("host_sdk: missing SDKSettings.plist under %s" % sdk)
+    try:
+        with open(plist_path, "rb") as handle:
+            settings = plistlib.load(handle)
+    except Exception as error:
+        raise RefreshError("host_sdk: cannot read %s: %s" % (plist_path, error))
+    version = settings.get("Version")
+    build = settings.get("ProductBuildVersion")
+    if not isinstance(version, str) or not version:
+        raise RefreshError("host_sdk: SDKSettings.plist lacks Version")
+    if build is None:
+        build = version
+    elif not isinstance(build, str) or not build:
+        raise RefreshError("host_sdk: SDKSettings.plist has invalid ProductBuildVersion")
+    lib_dir = Path(sdk) / "usr/lib"
+    if not lib_dir.is_dir():
+        raise RefreshError("host_sdk: missing usr/lib under %s" % sdk)
+    entries = []
+    for current, dirs, files in os.walk(lib_dir):
+        dirs.sort()
+        files.sort()
+        for name in files:
+            if not name.endswith(".tbd"):
+                continue
+            path = Path(current) / name
+            if path.is_symlink() or not path.is_file():
+                continue
+            entries.append((path.relative_to(sdk).as_posix(), sha256_file(path)))
+    if not entries:
+        raise RefreshError("host_sdk: no *.tbd files under %s" % lib_dir)
+    entries.sort(key=lambda item: item[0])
+    manifest = "".join("%s  %s\n" % (digest, rel) for rel, digest in entries)
+    tbd_digest = sha256_bytes(manifest.encode("utf-8"))
+    value = "version=%s;build=%s;plist=%s;tbd=%d:%s;path=%s" % (
+        version, build, sha256_file(plist_path), len(entries), tbd_digest, sdk)
+    if "\t" in value or "\n" in value:
+        raise RefreshError("host_sdk: unexpected control character in SDK identity")
+    return value
+
+
 def compute_dev_identity(root, expected):
     """Replicate scripts/bootstrap-chain.sh dev_identity_compute offline."""
     if sys.platform != "darwin" or platform.machine() != "arm64":
@@ -472,6 +537,7 @@ def compute_dev_identity(root, expected):
         "devbuild-identity-schema\t1",
         "host\t%s/%s" % (os.uname().sysname, os.uname().machine),
         "host_cc\t%s" % host_clang_line(),
+        "host_sdk\t%s" % host_sdk_line(),
     ]
     tree_digest = identity_source_tree_digest(root)
     lines.append("input\tupstream/blood-tree\t%s" % tree_digest)
@@ -3008,6 +3074,7 @@ def _fake_identity_record(expected, extra_tag):
         "devbuild-identity-schema\t1",
         "host\tDarwin/arm64",
         "host_cc\tfixture clang",
+        "host_sdk\tfixture sdk",
         "input\tupstream/blood-tree\t%s" % sha256_bytes(extra_tag.encode()),
     ]
     for key in IDENTITY_INPUT_ORDER[1:]:
