@@ -1286,3 +1286,131 @@ polls stdout with `unix.poll_fd(1, [])` to detect its FIFO reader closing; befor
 from ratcheting. Note for the next pair: the two protected `test-syslog-limit.xsh` rows are
 CPU-bound loops taking 41 s and 62 s solo (74 s under load) on bxsh, so the confirming pair
 uses `--timeout 120 --memory-mb 2048`.
+
+## Strict re-anchor — `main` `a90d4a13` (runs 29–30, strict-v2 judge): baseline 10,893
+
+After the landed wave since the v0.0.25 promotion — checker-display-field (`470de24b`),
+compression (`bb1f570b`), applet-awk-fix (`5057305a` + `85414960`), exec-env-fix
+(`2b8c3667` + captain `argv0: Str?` fix `9150c23a`), tail-fifo-exit (`13d5699d`) and the
+deletion-first consolidation slice (delete-dead-libs, evaluator-std-sub; no behaviour change) —
+the strict-v2 protected baseline was **ratcheted from the preserved 8,636** (all retained,
+0 outcome changed; the upstream-blocked `gnu-touch` demotion carried forward) to two agreeing
+complete strict-v2 runs on the `a90d4a13` binaries:
+
+- `xsh`  `fbf8590a5bb19c931502426d6129a5132e06d29bd4d518d686b2ca3a1a245044` (4,695,120 B)
+- `xsht` `1acc2a07df665d2e796ffd27376196d87f9a19aafcf2be30f660077e006e0255` (5,307,185 B)
+
+| run | elapsed s | scope | matched | refused | differ | problems | run.json |
+|---|---|---|---|---|---|---|---|
+| 29 | 2,974.1 | 1,235 files / 17,829 tests (complete, full scope) | 10,893 | 243 | 6,693 | none | [`run-29/run.json`](run-29/run.json) |
+| 30 | 2,972.2 | 1,235 files / 17,829 tests (complete, full scope) | 10,893 | 243 | 6,693 | none | [`run-30/run.json`](run-30/run.json) |
+
+Both runs agree exactly on `matched_sha256`
+(`6d64284ef442f107d2e80a4d0cf72c7c80aa23baef20c10ec3a553326dbd44a3`), `by_root` totals and
+`classification_only` (341: 286 host-blocked + 55 failure-class-only). `counts` agree except
+the load-dependent `timeouts_excluded` (47 vs 45); `first_cause` differs only in load-dependent
+buckets (`timeout/candidate` 36 vs 34, `error/memory-limit` 7 vs 9, `error/unknown` 3 vs 2,
+`signaled/signal-9` 3 vs 4). Both ran in parallel at `--jobs 4 --timeout 120 --memory-mb 4096`.
+
+Why 120 s / 4096 MB: the two protected `test-syslog-limit.xsh` rows are CPU-bound loops taking
+41 s and 62 s solo on bxsh (74 s under load), and the protected
+`dev/tests/test-stdlib-port.xsh::test_the_unicode_workload_is_restored_when_its_bytes_change`
+has a solo peak RSS of 3.41 GiB (3,579,330,560 B). A first attempt at `--timeout 120
+--memory-mb 2048` agreed exactly at **10,892** but the ratchet refused on that one memory-capped
+protected row (its diagnostic receipt is `receipts/frontier/diag-runs-29-30-2048/README.md`);
+at 4096 MB it passes and is the 10,892 → 10,893 difference. Rows are per-run: run-29 rows are
+committed as `apps/bxsh/compat/frontier/frontier.tsv.gz`; run-30 rows differ only in
+load-dependent `detail` strings and are committed as `receipts/frontier/run-30/frontier.tsv.gz`.
+
+`python3 scripts/frontier.py ratchet --run receipts/frontier/run-29/run.json --run
+receipts/frontier/run-30/run.json --out-dir apps/bxsh/compat/frontier`, followed by re-attaching
+the documented demotion (`demotions[]`, dropped by the ratchet rewrite) and refreshing
+`summary.json`'s baseline digest, wrote:
+
+- **matched 10,893 / 17,829 (61.10%), protected outcomes: 10,893** — judge `strict-v2`,
+  `strict: true`
+- protection: **9,685 passed** (genuine passing), **1,195 skipped** (correctly matched skips),
+  **13 failed** (exact failure-detail matches)
+- previous 8,636 all retained; **2,257 added** (2,243 passed, 14 skipped); 0 removed
+- refused 243, differ 6,693; `python3 scripts/frontier.py verify` → `verify: ok`, protected 10,893
+- baseline sha256 `0a5f821baa4098814a84fbd9908826ef3e4f893ce115d6e176c0daa26a32dbec`
+  (`frontier.tsv.gz` `a4041d17f4367f38…`, 366,602 B; rows `3a25df042a6c5851…`, 3,570,769 B;
+  `passing.txt` `fdbf1814996201fd…`, 846,831 B)
+- demotion carried forward: `core/tests/test-gnu-touch.xsh::test_gnu_touch_no_dereference_log`
+  stays demoted (upstream-blocked by Blood #5286 startup stdio reservation; upstream report
+  `anomalyco/blood#10480` open, [receipts/blood-v0.0.25-candidate/README.md](../blood-v0.0.25-candidate/README.md))
+
+### Five-part breakdown (strict-v2, runs 29–30)
+
+1. **Genuine passing tests: 9,685** (+2,243 beyond the preserved 8,636 passes: 1,998 in
+   `core/tests`, 129 in `dev/tests`, 108 in `tests/xsh`, 5 in `bench/codemode/harness_xsh/tests`,
+   3 in `formal/tests/scripts` — awk (`test-awk.xsh` 306 rows, `test-bb-awk.xsh` 48),
+   `test-compress.xsh` 46 and xz/lzma, `uu-*` coreutils (`uu-tail-1` 45, `uu-cksum-*` 105,
+   `uu-split-*` 95, `uu-mv-*` 106, `uu-head` 51, `uu-ptx` 48, `uu-shuf` 34, `uu-ln` 33,
+   `uu-printf-1` 32), display-field/checker, `env` applet via real `execve`, tail-FIFO exit).
+2. **Correctly matched skips: 1,195** (+14 newly matched skips: 10 in `dev/tests/test-cargo-steps.xsh`
+   + `test-targets`, 4 in `core/tests`). Counted separately: outcome parity, not newly executable
+   functionality.
+3. **Exact failure matches: 13** (+0; same 13 failure-detail matches as runs 23–24).
+4. **Remaining unsupported functionality and runtime divergences: 6,936 rows** = refused 243 +
+   differ 6,693:
+   - `outcome/passed-to-failed` 6,207 (runtime semantic divergences)
+   - refused: `refused/check.type-mismatch` 131, `refused/check.for-source` 44,
+     `refused/parse.unexpected-token` 26, `refused/check.unknown-module-api` 18,
+     `refused/check.named-arg` 14, `refused/check.unknown-method` 10
+   - other differ: `host-blocked/failed` 286, `failure-class-only` 55, `timeout/candidate` 36,
+     `outcome/skipped-to-passed` 22, `outcome/skipped-to-failed` 21, `timeout/reference` 11,
+     `error/trap-integer_overflow` 9, `outcome/failed-to-passed` 8, `outcome/passed-to-skipped` 8,
+     `error/memory-limit` 7, `signaled/signal-15` 6, `error/exit-1` 4,
+     `error/trap-requires_violation` 4, `error/runner-problem` 3, `error/unknown` 3,
+     `signaled/signal-9` 3
+5. **Infrastructure failures excluded from qualification: 47 timeouts** (`timeouts_excluded` in
+   run 29, 45 in run 30; either side timed out; never matched or protected), plus among the
+   non-matching rows: `host-blocked/failed` 286, `timeout/candidate` 36, `timeout/reference` 11,
+   `error/memory-limit` 7, `error/runner-problem` 3, `signaled/signal-15` 6, `signaled/signal-9` 3,
+   `error/unknown` 3. Timeout rows were never counted as matches.
+
+First-cause distribution (run 29; all rows):
+
+| first cause | tests | share |
+|---|---:|---:|
+| `match` | 10,893 | 61.1% |
+| `outcome/passed-to-failed` | 6,207 | 34.8% |
+| `host-blocked/failed` | 286 | 1.6% |
+| `refused/check.type-mismatch` | 131 | 0.7% |
+| `failure-class-only` | 55 | 0.3% |
+| `refused/check.for-source` | 44 | 0.2% |
+| `timeout/candidate` | 36 | 0.2% |
+| `refused/parse.unexpected-token` | 26 | 0.1% |
+| `outcome/skipped-to-passed` | 22 | 0.1% |
+| `outcome/skipped-to-failed` | 21 | 0.1% |
+| other | 108 | 0.6% |
+
+By root (matched / tests): `core/tests` 7,446/10,374, `tests/xsh` 2,738/6,032, `dev/tests`
+615/1,216, `bench/codemode/harness_xsh/tests` 43/74, `showcase/tests` 33/88,
+`formal/tests/scripts` 18/45.
+
+`scripts/refresh.py` `DEFAULT_RATCHET_RUNS` now points at `run-29`/`run-30`.
+
+### Permanent regression gates (unchanged Repomod workloads)
+
+All five unchanged Repomod workloads were re-run byte-identically on the `24b97f17`/`a90d4a13`
+binaries (`xsh fbf8590a…`, `xsht 1acc2a07…`) against the recorded D10 reference digests (exit,
+stdout/stderr bytes and sha256 identical: `workflows` 314 B `b1176c72f0fb…`, `languages` 237 B
+`47dd1e87aa97…`, `substitute` 77 B `869d4100abcc…`, `missing` exit 1 / 3 B `37517e5f3dc6…` /
+54 B `48232cd8db89…`, `titles` 11,339 B `82f2214000f9…`); `receipts/D10/repomod-rerun/run_repomod.py`
+variant gate run `5/5`, `recorded_reference_all_match: true` (`.work/tmp/repomod-gate-24b9.json`).
+
+### Lane evidence (this re-anchor wave)
+
+- `receipts/checker-display-field/README.md`
+- `receipts/compression/README.md`
+- `receipts/applet-awk-fix/README.md`
+- `receipts/exec-env-fix/README.md`
+- `receipts/tail-fifo-exit/README.md`
+- `receipts/consolidation-slice1/README.md`, `receipts/evaluator-std-sub/README.md` (no behaviour change)
+- `receipts/frontier/landing-gate/main-c6ee2a63.json`, `main-acaf5fad.json`, `main-9150c23a.json`,
+  `main-24b97f17.json`
+- Not-ratcheted pair diagnostics: `receipts/frontier/diag-runs-25-26/` (exec-env defect),
+  `receipts/frontier/diag-runs-27-28/` (tail-FIFO / syslog-timeout / memory-cap flippers),
+  `receipts/frontier/diag-runs-29-30-2048/` (one protected row over the 2048 MB cap)
