@@ -1,0 +1,137 @@
+namespace bxsh
+
+fn mlt_prepare(entry: str) -> Program needs { std.sys.Fs } {
+    let p = program_new()
+    let loaded = load_program(mut p, entry)
+    if !loaded || p.has_errors() { return p }
+    check_program(mut p)
+    if p.has_errors() { return p }
+    let _ = lower_program(mut p)
+    if p.has_errors() { return p }
+    let _ = verify_program(mut p)
+    p
+}
+
+fn mlt_run(entry: str) -> Outcome needs { XaExecSys, std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, std.os.Libc } {
+    let p = mlt_prepare(entry)
+    assert !p.has_errors()
+    let argv: Vec<str> = Vec.new()
+    eval_program_args(mut p, default_limits(), argv)
+}
+
+fn mlt_stdout() -> str needs { std.sys.Stdio.CaptureControl } {
+    try { std.sys.Stdio.Capture.stdout_text()? } catch { std.Malformed { .. } => "" }
+}
+
+fn mlt_clear() needs { std.sys.Stdio.CaptureControl } {
+    std.sys.Stdio.Capture.clear_stdout()
+    std.sys.Stdio.Capture.clear_stderr()
+}
+
+fn mlt_write(path: str, text: str) -> bool needs { std.sys.Fs } {
+    let ok: bool = try { std.sys.write_text(path, text)?; true } catch { std.sys.IoError { .. } => false }
+    ok
+}
+
+test "runtime_module_load_literal_contract_exports" {
+    provide { XaExecSys, std.sys.Stdio.Capture, std.sys.MemFs, std.sys.Env.Test, std.sys.SystemProcess, std.os.Libc } {
+        let dirs_ok: bool = try { std.sys.Fs.make_dir_all("ml_ok")?; true } catch { std.sys.IoError { .. } => false }
+        assert dirs_ok
+        assert mlt_write("ml_ok/lib.xsh", "export pure double(x: Int) -> Int { x * 2 }\nexport let value: Str = \"hi\"\n")
+        let main_src = "type Api = module {\n  export pure double(x: Int) -> Int\n  export let value: Str\n}\nlet api = module.load(\"lib.xsh\")?.require(Api)?\nassert api.double(21) == 42\nassert api.value == \"hi\"\nprint \"ok\"\n"
+        assert mlt_write("ml_ok/main.xsh", main_src)
+        mlt_clear()
+        let out = mlt_run("ml_ok/main.xsh")
+        assert out.status == EVAL_OK
+        assert out.clean && out.double_frees == 0u64
+        assert mlt_stdout() == "ok\n"
+    }
+}
+
+test "runtime_module_load_contract_rejections" {
+    provide { XaExecSys, std.sys.Stdio.Capture, std.sys.MemFs, std.sys.Env.Test, std.sys.SystemProcess, std.os.Libc } {
+        let dirs_ok: bool = try { std.sys.Fs.make_dir_all("ml_bad")?; true } catch { std.sys.IoError { .. } => false }
+        assert dirs_ok
+        assert mlt_write("ml_bad/lib.xsh", "export pure double(x: Int) -> Int { x * 2 }\nexport let value: Str = \"hi\"\n")
+        let missing_src = "type Api = module {\n  export pure absent() -> Int\n}\nlet r = module.load(\"lib.xsh\")?.require(Api)\nmatch r {\n  Ok(_) => print \"accepted\"\n  Err(e) => print e.message\n}\n"
+        assert mlt_write("ml_bad/missing.xsh", missing_src)
+        mlt_clear()
+        let missing = mlt_run("ml_bad/missing.xsh")
+        assert missing.status == EVAL_OK
+        assert missing.clean && missing.double_frees == 0u64
+        assert std.text.contains(mlt_stdout(), "missing export `absent`: expected `export pure absent() -> Int`")
+        let mismatch_src = "type Api = module {\n  export let value: Int\n}\nlet r = module.load(\"lib.xsh\")?.require(Api)\nmatch r {\n  Ok(_) => print \"accepted\"\n  Err(e) => print e.message\n}\n"
+        assert mlt_write("ml_bad/mismatch.xsh", mismatch_src)
+        mlt_clear()
+        let mismatch = mlt_run("ml_bad/mismatch.xsh")
+        assert mismatch.status == EVAL_OK
+        assert mismatch.clean && mismatch.double_frees == 0u64
+        assert std.text.contains(mlt_stdout(), "mismatched export `value`: expected `export let value: Int`, found `export let value: Str`")
+        let exact_src = "type Api = exact module {\n  export pure double(x: Int) -> Int\n}\nlet r = module.load(\"lib.xsh\")?.require(Api)\nmatch r {\n  Ok(_) => print \"accepted\"\n  Err(e) => print e.message\n}\n"
+        assert mlt_write("ml_bad/exact.xsh", exact_src)
+        mlt_clear()
+        let exact = mlt_run("ml_bad/exact.xsh")
+        assert exact.status == EVAL_OK
+        assert exact.clean && exact.double_frees == 0u64
+        assert std.text.contains(mlt_stdout(), "unexpected export `value`: `export let value: Str` is not in the exact contract")
+    }
+}
+
+test "runtime_module_load_dynamic_path_stays_unsupported" {
+    provide { XaExecSys, std.sys.Stdio.Capture, std.sys.MemFs, std.sys.Env.Test, std.sys.SystemProcess, std.os.Libc } {
+        assert mlt_write("ml_dyn_lib.xsh", "export pure double(x: Int) -> Int { x * 2 }\n")
+        let dyn_src = "let path = \"ml_dyn_lib.xsh\"\nlet api = module.load(path)?\nprint api\n"
+        let p = program_new()
+        let _ = load_source(mut p, "ml_dyn.xsh", dyn_src)
+        assert !p.has_errors()
+        check_program(mut p)
+        assert !p.has_errors()
+        let _ = lower_program(mut p)
+        assert !p.has_errors()
+        let _ = verify_program(mut p)
+        let argv: Vec<str> = Vec.new()
+        let out = eval_program_args(mut p, default_limits(), argv)
+        assert out.status == EVAL_UNSUPPORTED
+        assert std.text.contains(out.message, "unsupported module call module.load")
+    }
+}
+
+test "runtime_bytes_chunks_and_fsroot_result_shapes" {
+    provide { XaExecSys, std.sys.Stdio.Capture, std.sys.SystemFs, std.sys.Env.Test, std.sys.SystemProcess, std.os.Libc } {
+        let src = "assert b\"abcdef\".chunks(2) == [b\"ab\", b\"cd\", b\"ef\"]\nassert b\"abcde\".chunks(2) == [b\"ab\", b\"cd\", b\"e\"]\nassert b\"\".chunks(2) == []\nassert json.decode(json.encode(\"café\")?)? == \"café\"\nlet root = fs.tempdir()?\ndefer root.close()?\nlet missing = root.read_result(p\"absent.bin\")?\nassert missing.state == \"absent\"\nassert missing.data == null\nassert missing.error_kind == \"not_found\"\nassert missing.errno != null\nlet link_missing = root.readlink_result(p\"absent-link\")?\nassert link_missing.state == \"absent\"\nassert link_missing.target == null\nassert link_missing.error_kind == \"not_found\"\nlet kids = root.children()?\nassert kids.state == \"complete\"\nassert kids.enumeration_succeeded\nlet escaped = root.read_result(p\"../outside.txt\")\nassert escaped is Err(_)\nprint \"ok\"\n"
+        let p = program_new()
+        let loaded = load_source(mut p, "ml_misc.xsh", src)
+        assert loaded && !p.has_errors()
+        check_program(mut p)
+        assert !p.has_errors()
+        let _ = lower_program(mut p)
+        assert !p.has_errors()
+        let _ = verify_program(mut p)
+        mlt_clear()
+        let argv: Vec<str> = Vec.new()
+        let out = eval_program_args(mut p, default_limits(), argv)
+        assert out.status == EVAL_OK
+        assert out.clean && out.double_frees == 0u64
+        assert mlt_stdout() == "ok\n"
+    }
+}
+
+test "runtime_option_transparency_equality_is_and_payload" {
+    provide { XaExecSys, std.sys.Stdio.Capture, std.sys.MemFs, std.sys.Env.Test, std.sys.SystemProcess, std.os.Libc } {
+        let src = "type Box = {v: Int?}\npure make() -> Box { {v: 5} }\nlet b = make()\nassert b.v == 5\nassert b.v is Int\nassert b.v != 6\nlet x: Int? = 5\nassert x is Int\nassert x == 5\nassert (x ?? 0) == 5\nlet missing: Int? = null\nassert missing is null\nassert !(missing is Int)\nprint \"ok\"\n"
+        let p = program_new()
+        let loaded = load_source(mut p, "ml_opt.xsh", src)
+        assert loaded && !p.has_errors()
+        check_program(mut p)
+        assert !p.has_errors()
+        let _ = lower_program(mut p)
+        assert !p.has_errors()
+        let _ = verify_program(mut p)
+        mlt_clear()
+        let argv: Vec<str> = Vec.new()
+        let out = eval_program_args(mut p, default_limits(), argv)
+        assert out.status == EVAL_OK
+        assert out.clean && out.double_frees == 0u64
+        assert mlt_stdout() == "ok\n"
+    }
+}

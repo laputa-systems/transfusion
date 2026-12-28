@@ -370,6 +370,24 @@ pub fn Store.x12a_make_err_kind(mut s: Store, err_family: u32, msg: str, kind: s
     rh
 }
 
+pub fn Store.x12a_make_err_facets(mut s: Store, err_family: u32, msg: str, kind: str, facets: i64) -> u32 {
+    let f1 = s.new_str(msg)
+    let f2 = s.new_str(kind)
+    let f3 = s.new_option_none()
+    let f4 = s.new_int(facets)
+    let fields: Vec<u32> = Vec.new()
+    fields.push(f1)
+    fields.push(f2)
+    fields.push(f3)
+    fields.push(f4)
+    let vh = s.new_variant(err_family, 0u32, fields)
+    let _ = s.destroy(f1)
+    let _ = s.destroy(f2)
+    let _ = s.destroy(f3)
+    let _ = s.destroy(f4)
+    vh
+}
+
 
 struct JParse {
     text: str,
@@ -859,6 +877,31 @@ fn Store.req_value(mut s: Store, p: Program, ty: u32, val_in: u32) -> ReqOut {
         }
         return req_ok(mh)
     }
+    if k == TY_FAMILY {
+        let fam = p.ty_a[ty.to_u64()]
+        if s.kind(val) == VK_VARIANT {
+            if s.variant_family(val) == fam { return req_ok(s.alias(val)) }
+            return req_fail("schema check failed: expected enum")
+        }
+        if variant_wire_enum(p, fam) {
+            if s.kind(val) != VK_STR { return req_fail("schema check failed: expected enum spelling") }
+            let text = s.text(val).to_owned()
+            let i: u64 = 0u64
+            while i < p.var_owner.len() {
+                if p.var_owner[i] == fam && p.var_wire[i] != NONE && p.text(p.var_wire[i]) == text {
+                    let fields: Vec<u32> = Vec.new()
+                    let vh = s.new_variant_ctx(fam, i.to_u32(), fields, text.clone())
+                    return req_ok(vh)
+                }
+                i = i + 1u64
+            }
+            let msg = "schema check failed: unknown variant spelling '"
+            msg.push(text)
+            msg.push("'")
+            return req_fail(msg)
+        }
+        return req_fail("schema check failed: expected enum")
+    }
     if k == TY_RECORD {
         if s.kind(val) != VK_MAP { return req_fail("schema check failed: expected record") }
         let rec = p.ty_a[ty.to_u64()]
@@ -942,7 +985,463 @@ fn Store.req_value(mut s: Store, p: Program, ty: u32, val_in: u32) -> ReqOut {
     req_fail("schema check failed: unsupported target type")
 }
 
+fn xa_effect_bit(p: Program, name_id: u32) -> u32 {
+    let n = p.text(name_id)
+    if n == "fs" { return 1u32 }
+    if n == "process" { return 2u32 }
+    if n == "env" { return 4u32 }
+    if n == "io" { return 8u32 }
+    if n == "error" { return 16u32 }
+    if n == "time" { return 32u32 }
+    if n == "net" { return 64u32 }
+    if n == "ssh" { return 128u32 }
+    if n == "sqlite" { return 256u32 }
+    0u32
+}
+
+fn xa_effect_mask_text(mask: u32) -> str {
+    let out = "["
+    let first = true
+    if (mask & 1u32) != 0u32 { out.push("fs"); first = false }
+    if (mask & 2u32) != 0u32 { if !first { out.push(", ") }; out.push("process"); first = false }
+    if (mask & 4u32) != 0u32 { if !first { out.push(", ") }; out.push("env"); first = false }
+    if (mask & 8u32) != 0u32 { if !first { out.push(", ") }; out.push("io"); first = false }
+    if (mask & 16u32) != 0u32 { if !first { out.push(", ") }; out.push("error"); first = false }
+    if (mask & 32u32) != 0u32 { if !first { out.push(", ") }; out.push("time"); first = false }
+    if (mask & 64u32) != 0u32 { if !first { out.push(", ") }; out.push("net"); first = false }
+    if (mask & 128u32) != 0u32 { if !first { out.push(", ") }; out.push("ssh"); first = false }
+    if (mask & 256u32) != 0u32 { if !first { out.push(", ") }; out.push("sqlite"); first = false }
+    out.push("]")
+    out
+}
+
+fn xa_fn_effect_mask(p: Program, fid: u32) -> u32 {
+    let pure = (p.fn_flags[fid.to_u64()] & FN_PURE) != 0u8
+    let mod = p.fn_module[fid.to_u64()]
+    let decl = p.fn_top_decl[fid.to_u64()]
+    if mod.to_u64() < p.mod_root.len() {
+        let root = p.mod_root[mod.to_u64()]
+        if root != NONE && decl != NONE && decl < p.child_count(root) {
+            let fn_node = p.child(root, decl)
+            if fn_node != NONE && p.ast_kind[fn_node.to_u64()] == NK_FN {
+                let n = p.child_count(fn_node)
+                let i: u32 = 0u32
+                let has = false
+                let mask = 0u32
+                while i < n {
+                    let ch = p.child(fn_node, i)
+                    if p.ast_kind[ch.to_u64()] == NK_CAP {
+                        has = true
+                        mask = mask | xa_effect_bit(p, p.ast_a[ch.to_u64()])
+                    }
+                    i = i + 1u32
+                }
+                if has { return mask }
+            }
+        }
+    }
+    if pure { return 0u32 }
+    4294967295u32
+}
+
+fn xa_contract_ty_fits(p: Program, found: u32, want: u32, depth: u32) -> bool {
+    if depth > 24u32 { return false }
+    if found == NONE || want == NONE { return false }
+    if found == want { return true }
+    if found.to_u64() >= p.ty_kind.len() || want.to_u64() >= p.ty_kind.len() { return false }
+    let fk = p.ty_kind[found.to_u64()]
+    let wk = p.ty_kind[want.to_u64()]
+    if fk == TY_ANY || wk == TY_ANY || fk == TY_INFER || wk == TY_INFER { return true }
+    if fk == TY_ERROR || wk == TY_ERROR {
+        if wk == TY_ERROR { return fk == TY_ERROR || fk == TY_FAMILY }
+        return true
+    }
+    if fk != wk { return false }
+    if fk == TY_RESULT {
+        return xa_contract_ty_fits(p, p.ty_a[found.to_u64()], p.ty_a[want.to_u64()], depth + 1u32) && xa_contract_ty_fits(p, p.ty_b[found.to_u64()], p.ty_b[want.to_u64()], depth + 1u32)
+    }
+    if fk == TY_OPTION || fk == TY_LIST {
+        return xa_contract_ty_fits(p, p.ty_a[found.to_u64()], p.ty_a[want.to_u64()], depth + 1u32)
+    }
+    if fk == TY_MAP {
+        return xa_contract_ty_fits(p, p.ty_a[found.to_u64()], p.ty_a[want.to_u64()], depth + 1u32) && xa_contract_ty_fits(p, p.ty_b[found.to_u64()], p.ty_b[want.to_u64()], depth + 1u32)
+    }
+    if fk == TY_RECORD {
+        let fr = p.ty_a[found.to_u64()]
+        let wr = p.ty_a[want.to_u64()]
+        if fr == wr { return true }
+        if fr.to_u64() >= p.rec_field_len.len() || wr.to_u64() >= p.rec_field_len.len() { return false }
+        let wlen = p.rec_field_len[wr.to_u64()]
+        if wlen == 0u32 { return true }
+        let wstart = p.rec_field_start[wr.to_u64()]
+        let flen = p.rec_field_len[fr.to_u64()]
+        let fstart = p.rec_field_start[fr.to_u64()]
+        let i: u32 = 0u32
+        while i < wlen {
+            let wname = p.text(p.rec_field_name[(wstart + i).to_u64()])
+            let wty = p.rec_field_type[(wstart + i).to_u64()]
+            let matched = false
+            let j: u32 = 0u32
+            while j < flen {
+                if p.text(p.rec_field_name[(fstart + j).to_u64()]) == wname {
+                    matched = true
+                    if !xa_contract_ty_fits(p, p.rec_field_type[(fstart + j).to_u64()], wty, depth + 1u32) { return false }
+                }
+                j = j + 1u32
+            }
+            if !matched {
+                let wopt = p.rec_field_optional[(wstart + i).to_u64()] != 0u8
+                if !wopt { return false }
+            }
+            i = i + 1u32
+        }
+        return true
+    }
+    if fk == TY_FAMILY {
+        let ff = p.ty_a[found.to_u64()]
+        let wf = p.ty_a[want.to_u64()]
+        if ff == wf { return true }
+        if ff.to_u64() >= p.err_name.len() || wf.to_u64() >= p.err_name.len() { return false }
+        let fname = p.text(p.err_name[ff.to_u64()])
+        let wname = p.text(p.err_name[wf.to_u64()])
+        if wname == "Error" { return p.err_is_error[ff.to_u64()] != 0u8 }
+        return fname == wname
+    }
+    if fk == TY_CALLABLE {
+        let fs = p.ty_a[found.to_u64()]
+        let ws = p.ty_a[want.to_u64()]
+        if p.sig_pure[fs.to_u64()] != p.sig_pure[ws.to_u64()] { return false }
+        let fl = p.sig_param_len[fs.to_u64()]
+        let wl = p.sig_param_len[ws.to_u64()]
+        if fl != wl { return false }
+        let fb = p.sig_param_start[fs.to_u64()]
+        let wb = p.sig_param_start[ws.to_u64()]
+        let i: u32 = 0u32
+        while i < fl {
+            if !xa_contract_ty_fits(p, p.sig_param_type[(fb + i).to_u64()], p.sig_param_type[(wb + i).to_u64()], depth + 1u32) { return false }
+            i = i + 1u32
+        }
+        return xa_contract_ty_fits(p, p.sig_ret[fs.to_u64()], p.sig_ret[ws.to_u64()], depth + 1u32)
+    }
+    true
+}
+
+fn xa_render_sig_callable(p: Program, sig: u32, name: view str) -> str {
+    let out = "export "
+    let pure = p.sig_pure[sig.to_u64()] != 0u8
+    if pure { out.push("pure ") } else { out.push("proc ") }
+    out.push(name)
+    out.push("(")
+    let n = p.sig_param_len[sig.to_u64()]
+    let base = p.sig_param_start[sig.to_u64()]
+    let i: u32 = 0u32
+    while i < n {
+        if i > 0u32 { out.push(", ") }
+        out.push(p.text(p.sig_param_name[(base + i).to_u64()]))
+        out.push(": ")
+        out.push(p.ty_name(p.sig_param_type[(base + i).to_u64()]))
+        if p.sig_param_default[(base + i).to_u64()] != NONE { out.push(" = ...") }
+        i = i + 1u32
+    }
+    out.push(")")
+    if !pure {
+        let mask = p.sig_effects[sig.to_u64()]
+        if mask != 4294967295u32 {
+            out.push(" ")
+            out.push(xa_effect_mask_text(mask))
+        }
+    }
+    out.push(" -> ")
+    out.push(p.ty_name(p.sig_ret[sig.to_u64()]))
+    out
+}
+
+fn xa_render_fn_callable(p: Program, fid: u32, name: view str) -> str {
+    let out = "export "
+    let pure = (p.fn_flags[fid.to_u64()] & FN_PURE) != 0u8
+    if pure { out.push("pure ") } else { out.push("proc ") }
+    out.push(name)
+    out.push("(")
+    let n = p.fn_param_len[fid.to_u64()]
+    let base = p.fn_param_start[fid.to_u64()]
+    let i: u32 = 0u32
+    while i < n {
+        if i > 0u32 { out.push(", ") }
+        out.push(p.text(p.fn_param_name[(base + i).to_u64()]))
+        out.push(": ")
+        out.push(p.ty_name(p.fn_param_type[(base + i).to_u64()]))
+        if p.fn_param_default[(base + i).to_u64()] != NONE { out.push(" = ...") }
+        i = i + 1u32
+    }
+    out.push(")")
+    if !pure {
+        let mask = xa_fn_effect_mask(p, fid)
+        if mask != 4294967295u32 {
+            out.push(" ")
+            out.push(xa_effect_mask_text(mask))
+        }
+    }
+    out.push(" -> ")
+    out.push(p.ty_name(p.fn_ret[fid.to_u64()]))
+    out
+}
+
+fn xa_render_contract_entry(p: Program, fname: view str, fty: u32) -> str {
+    if fty.to_u64() < p.ty_kind.len() && p.ty_kind[fty.to_u64()] == TY_CALLABLE {
+        return xa_render_sig_callable(p, p.ty_a[fty.to_u64()], fname)
+    }
+    let out = "export let "
+    out.push(fname)
+    out.push(": ")
+    out.push(p.ty_name(fty))
+    out
+}
+
+fn xa_contract_value_type_name(s: Store, vh: u32) -> str {
+    let k = s.kind(vh)
+    if k == VK_INT { return "Int" }
+    if k == VK_STR { return "Str" }
+    if k == VK_BOOL { return "Bool" }
+    if k == VK_PATH { return "Path" }
+    if k == VK_BYTES { return "Bytes" }
+    if k == VK_LIST { return "List" }
+    if k == VK_MAP { return "Record" }
+    if k == VK_RESULT { return "Result" }
+    if k == VK_OPTION { return "Option" }
+    if k == VK_CLOSURE { return "Callable" }
+    if k == VK_REGEX { return "Regex" }
+    if k == VK_FLOAT { return "Float" }
+    if k == VK_UNIT { return "Unit" }
+    "Value"
+}
+
+fn xa_fn_contract_mismatch(p: Program, sig: u32, fid: u32) -> str {
+    let sig_pure = p.sig_pure[sig.to_u64()] != 0u8
+    let fn_pure = (p.fn_flags[fid.to_u64()] & FN_PURE) != 0u8
+    if sig_pure != fn_pure {
+        if sig_pure { return "the contract declares a pure function, the module exports a proc" }
+        return "the contract declares a proc, the module exports a pure function"
+    }
+    let sl = p.sig_param_len[sig.to_u64()]
+    let fl = p.fn_param_len[fid.to_u64()]
+    if sl != fl {
+        let out = "the contract declares "
+        out.push_u64(sl.to_u64())
+        if sl == 1u32 { out.push(" parameter") } else { out.push(" parameters") }
+        out.push(", the export takes ")
+        out.push_u64(fl.to_u64())
+        if fl == 1u32 { out.push(" parameter") } else { out.push(" parameters") }
+        return out
+    }
+    let sb = p.sig_param_start[sig.to_u64()]
+    let fb = p.fn_param_start[fid.to_u64()]
+    let i: u32 = 0u32
+    while i < sl {
+        let sn = p.text(p.sig_param_name[(sb + i).to_u64()])
+        let fnm = p.text(p.fn_param_name[(fb + i).to_u64()])
+        if sn != fnm {
+            let out = "parameter "
+            out.push_u64((i + 1u32).to_u64())
+            out.push(" is named `")
+            out.push(fnm)
+            out.push("`, expected `")
+            out.push(sn)
+            out.push("`")
+            return out
+        }
+        let fty = p.fn_param_type[(fb + i).to_u64()]
+        let sty = p.sig_param_type[(sb + i).to_u64()]
+        if !xa_contract_ty_fits(p, fty, sty, 0u32) {
+            let out = "parameter "
+            out.push_u64((i + 1u32).to_u64())
+            out.push(" has type ")
+            out.push(p.ty_name(fty))
+            out.push(", the contract declares ")
+            out.push(p.ty_name(sty))
+            return out
+        }
+        let sdef = p.sig_param_default[(sb + i).to_u64()] != NONE
+        let fdef = p.fn_param_default[(fb + i).to_u64()] != NONE
+        if fdef != sdef {
+            let out = "parameter "
+            out.push_u64((i + 1u32).to_u64())
+            if sdef { out.push(" has a default in the contract, the export has none") }
+            else { out.push(" has a default in the export, the contract declares none") }
+            return out
+        }
+        i = i + 1u32
+    }
+    let want_mask = p.sig_effects[sig.to_u64()]
+    if want_mask != 4294967295u32 {
+        let got_mask = xa_fn_effect_mask(p, fid)
+        if got_mask != want_mask {
+            let out = "the effects are "
+            if got_mask == 4294967295u32 { out.push("undeclared") } else { out.push(xa_effect_mask_text(got_mask)) }
+            out.push(", the contract declares ")
+            out.push(xa_effect_mask_text(want_mask))
+            return out
+        }
+    }
+    if !xa_contract_ty_fits(p, p.fn_ret[fid.to_u64()], p.sig_ret[sig.to_u64()], 0u32) {
+        let out = "the return type is "
+        out.push(p.ty_name(p.fn_ret[fid.to_u64()]))
+        out.push(", the contract declares ")
+        out.push(p.ty_name(p.sig_ret[sig.to_u64()]))
+        return out
+    }
+    ""
+}
+
+fn xa_contract_field_idx(p: Program, rec: u32, name: view str) -> u32 {
+    let start = p.rec_field_start[rec.to_u64()]
+    let len = p.rec_field_len[rec.to_u64()]
+    let i: u32 = 0u32
+    while i < len {
+        if p.text(p.rec_field_name[(start + i).to_u64()]) == name { return i }
+        i = i + 1u32
+    }
+    NONE
+}
+
+pub fn Store.x12a_require_module_contract(mut s: Store, p: Program, target: u32, val: u32, err_family: u32) -> u32 {
+    if s.kind(val) != VK_MAP {
+        let eh = s.x12a_make_err_value(err_family, "schema check failed at $: module contract requires a Module", "schema")
+        let res = s.new_result_err(err_family, 0u32, eh)
+        let _ = s.destroy(eh)
+        return res
+    }
+    let rec = p.ty_a[target.to_u64()]
+    let start = p.rec_field_start[rec.to_u64()]
+    let len = p.rec_field_len[rec.to_u64()]
+    let details = ""
+    let missing = false
+    let mismatched = false
+    let unexpected = false
+    let i: u32 = 0u32
+    while i < len {
+        let fname = p.text(p.rec_field_name[(start + i).to_u64()]).to_owned()
+        let fty = p.rec_field_type[(start + i).to_u64()]
+        let optional = p.rec_field_optional[(start + i).to_u64()] != 0u8
+        let slot = map_find_text(s, val, fname)
+        if slot < 0 {
+            if !optional {
+                missing = true
+                if details.len() > 0u64 { details.push("; ") }
+                details.push("missing export `")
+                details.push(fname)
+                details.push("`: expected `")
+                details.push(xa_render_contract_entry(p, fname, fty))
+                details.push("`")
+            }
+        } else {
+            let vh = s.map_val(val, slot.to_u32())
+            let reason = ""
+            let found = ""
+            if fty.to_u64() < p.ty_kind.len() && p.ty_kind[fty.to_u64()] == TY_CALLABLE {
+                if s.kind(vh) == VK_CLOSURE {
+                    let fid = s.closure_fn(vh)
+                    reason = xa_fn_contract_mismatch(p, p.ty_a[fty.to_u64()], fid)
+                    found = xa_render_fn_callable(p, fid, fname)
+                } else {
+                    reason = "the contract declares a callable, the module exports a value".clone()
+                    found = "export let "
+                    found.push(fname)
+                    found.push(": ")
+                    found.push(xa_contract_value_type_name(s, vh))
+                }
+            } else if s.kind(vh) == VK_CLOSURE {
+                reason = "the contract declares a value, the module exports a callable".clone()
+                found = xa_render_fn_callable(p, s.closure_fn(vh), fname)
+            } else {
+                let r = s.req_value(p, fty, vh)
+                if !r.ok {
+                    reason = "the value type differs".clone()
+                    found = "export let "
+                    found.push(fname)
+                    found.push(": ")
+                    found.push(xa_contract_value_type_name(s, vh))
+                } else {
+                    if r.h != 0u32 { let _ = s.destroy(r.h) }
+                }
+            }
+            if reason.len() > 0u64 {
+                mismatched = true
+                if details.len() > 0u64 { details.push("; ") }
+                details.push("mismatched export `")
+                details.push(fname)
+                details.push("`: expected `")
+                details.push(xa_render_contract_entry(p, fname, fty))
+                details.push("`, found `")
+                details.push(found)
+                details.push("` (")
+                details.push(reason)
+                details.push(")")
+            }
+        }
+        i = i + 1u32
+    }
+    if p.rec_exact_module[rec.to_u64()] != 0u8 {
+        let n = s.map_len(val)
+        let j: u32 = 0u32
+        while j < n {
+            let kh = s.map_key(val, j)
+            if s.kind(kh) == VK_STR {
+                let kname = s.text(kh).to_owned()
+                if xa_contract_field_idx(p, rec, kname) == NONE {
+                    unexpected = true
+                    let vh = s.map_val(val, j)
+                    let found = ""
+                    if s.kind(vh) == VK_CLOSURE {
+                        found = xa_render_fn_callable(p, s.closure_fn(vh), kname)
+                    } else {
+                        found = "export let "
+                        found.push(kname)
+                        found.push(": ")
+                        found.push(xa_contract_value_type_name(s, vh))
+                    }
+                    if details.len() > 0u64 { details.push("; ") }
+                    details.push("unexpected export `")
+                    details.push(kname)
+                    details.push("`: `")
+                    details.push(found)
+                    details.push("` is not in the exact contract")
+                }
+            }
+            j = j + 1u32
+        }
+    }
+    if !missing && !mismatched && !unexpected {
+        return s.new_result_ok(val)
+    }
+    let msg = "schema check failed at $: module does not satisfy its contract: "
+    msg.push(details)
+    let mask: i64 = 0i64
+    if missing { mask = mask | (1i64 << 10i64) }
+    if mismatched { mask = mask | (1i64 << 11i64) }
+    if unexpected { mask = mask | (1i64 << 12i64) }
+    let eh = s.x12a_make_err_facets(err_family, msg, "schema", mask)
+    let res = s.new_result_err(err_family, 0u32, eh)
+    let _ = s.destroy(eh)
+    res
+}
+
 pub fn Store.x12a_require(mut s: Store, p: Program, target: u32, val: u32, err_family: u32) -> u32 {
+    if s.kind(val) == VK_OPTION && target.to_u64() < p.ty_kind.len() && p.ty_kind[target.to_u64()] != TY_OPTION {
+        if s.option_tag(val) == 0u32 {
+            let eh = s.x12a_make_err_value(err_family, "schema check failed: expected a value, found null", "schema")
+            let res = s.new_result_err(err_family, 0u32, eh)
+            let _ = s.destroy(eh)
+            return res
+        }
+        let ph = s.result_payload(val)
+        return s.x12a_require(p, target, ph, err_family)
+    }
+    if target.to_u64() < p.ty_kind.len() && p.ty_kind[target.to_u64()] == TY_RECORD {
+        let rec = p.ty_a[target.to_u64()]
+        if rec.to_u64() < p.rec_is_module_contract.len() && p.rec_is_module_contract[rec.to_u64()] != 0u8 {
+            return s.x12a_require_module_contract(p, target, val, err_family)
+        }
+    }
     let r = s.req_value(p, target, val)
     if r.ok {
         let res = s.new_result_ok(r.h)
@@ -2417,6 +2916,15 @@ fn Store.x12a_json_encode_into(mut s: Store, h: u32, mut out: str) {
     if k == VK_STR || k == VK_PATH {
         let t = s.text(h).to_owned()
         x12a_json_escape(mut out, t)
+        return
+    }
+    if k == VK_VARIANT {
+        let wt = s.text(h).to_owned()
+        if wt.len() > 0u64 {
+            x12a_json_escape(mut out, wt)
+        } else {
+            out.push("null")
+        }
         return
     }
     if k == VK_BYTES {
