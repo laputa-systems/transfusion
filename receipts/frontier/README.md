@@ -1207,7 +1207,7 @@ builds), so `touch -h -` with stdout closed exits 0 instead of 1 (`setting times
 descriptor`). Reproducer: `sh -c 'exec "$@" 1>&-;' touch-descriptor <xsh> <ascii> <touch.xsh> -- -h -`.
 Recorded in `apps/bxsh/compat/frontier/baseline.json` `demotions[]`, and its `frontier.tsv.gz` row
 is `differ` with first cause `demoted/upstream-blocked`. Re-instate the id when upstream allows an
-opt-out of the startup stdio reservation or changes the behavior back. Protected set is now
+opt-out of the startup stdio reservation or changes the behavior back (upstream report filed: anomalyco/blood#10480). Protected set is now
 **8,636** (7,442 passed, 1,181 skipped, 13 failed); `python3 scripts/frontier.py verify` → ok.
 The next confirming strict-v2 pair on the promoted main re-anchors the baseline honestly (removing
 the demotion entry when the id passes again or keeping it recorded as upstream-blocked).
