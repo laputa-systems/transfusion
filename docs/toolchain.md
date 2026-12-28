@@ -53,7 +53,7 @@ Every generated store stays under this worktree's ignored `.work/` directory:
 | `.work/blood-git/` | Fetched Blood Git object store used only to verify the pristine source tree |
 | `.work/tmp/` | Disposable scratch (`TMPDIR`) |
 | `.work/home/` | Isolated `HOME` for chain and relocation checks |
-| `.work/chain/` | Per-worktree B1 compiler stage stores, std-stores, app workspace (`apps-ws` with staged `bxsh`, `bxsht` and `libs/*`), app outputs (`out/xsh`, `out/xsht`) and per-step logs (`bootstrap/build`, `apps/build` fallback) |
+| `.work/chain/` | Per-worktree B1 compiler stage stores, std-stores, app workspace (`apps-ws` with staged `bxsh`, `bxsht` and `libs/*`, including the upstream `xz` package), app outputs (`out/xsh`, `out/xsht`) and per-step logs (`bootstrap/build`, `apps/build` fallback) |
 | `<common-checkout>/.work/cache/devbuild/` | Shared verified dev-build store keyed by input identity: immutable stage4 compiler, sealed stage3 std-store and identity record (see below); gitignored |
 
 Set `XDG_CACHE_HOME=$PWD/.work/cache` and `TMPDIR=$PWD/.work/tmp` for launcher runs; the task
@@ -76,12 +76,12 @@ toolchain lock file, and `bootstrap/buildlib-tasks.lock` is hashed too), `proven
 `scripts/bootstrap-macho.sh`, the host CLI identity (`Darwin/arm64`, `/usr/bin/clang --version`)
 and the pinned expected stage3/stage4/std-store digests from `receipts/T06/README.md`.
 
-Before every use the stored `stage4` (45679059 bytes, SHA-256 `c3ee21e9…`), the sealed
-`std-store` tree manifest (SHA-256 `345972e6…`, `sysroot.k2` 9295 bytes, SHA-256 `76653b87…`),
+Before every use the stored `stage4` (44267267 bytes, SHA-256 `ab9059cb…`), the sealed
+`std-store` tree manifest (SHA-256 `f7e86653…`, `sysroot.k2` 9529 bytes, SHA-256 `42d41703…`),
 the entry manifest and the read-only mode bits are re-verified against those pinned constants; a
-manifest alone is never trusted. The shared store holds the v0.0.22 promotion entry
-`6b2ddd24…`, the pre-promotion rollback entry `c580e06d…` and the entry for the current wired
-`build.xsh` identity recorded in [receipts/TRF-41/README.md](../receipts/TRF-41/README.md). A missing entry, digest mismatch, writable/extra entry, changed
+manifest alone is never trusted. The shared store holds the v0.0.25 promotion entry
+`4146322f…`, the v0.0.22 rollback entry `6b2ddd24…`, the v0.0.19 rollback entry `c580e06d…` and the
+entry for the current wired `build.xsh` identity recorded in [receipts/TRF-41/README.md](../receipts/TRF-41/README.md). A missing entry, digest mismatch, writable/extra entry, changed
 identity input or symlink falls back to the full chain in the per-worktree `.work/chain`, verifies
 the newly built artifacts against the same pinned digests, and seals the verified stage4 and
 std-store into the store with read-only permissions and an identity record.
@@ -109,14 +109,33 @@ stage and std-store digests remain those recorded in `receipts/T06/README.md`.
 
 | Input | Identity |
 | --- | --- |
-| Blood source | `anomalyco/blood@8b39d92952b9cbf980d6fa9e0684d8e3df0d76fe`, Git tree `e433279a5724ed89b2e9dec4590b3aa63919412c` |
-| Blood seed | tag `v0.0.22`, pinned in upstream `.github/release/seed.json` |
-| macOS arm64 seed archive | `blood-0.0.22-macos-arm64.tar.gz`, 128252662 bytes, SHA-256 `c25990eff1787df0a1be04a66173f5f46c32d0c9c90766ec3b28a70d6f17d5c4` |
-| Deferred Linux x86-64 seed | `blood-0.0.22-linux-x86_64.tar.gz`, SHA-256 `f2189452575967f00d754e8a9c67dc6a915f9d8e8110b65514dcf52547e20b7b` — deferred, unacquired, unqualified |
+| Blood source | `anomalyco/blood@427981f4d5a53da52eaa1f70b75170bd23c2de46` (v0.0.25), Git tree `d2645f8f6e8825259deb1effe81929de3c09bb8d` |
+| Blood seed | tag `v0.0.23`, pinned in upstream `.github/release/seed.json` (upstream-declared bootstrap seed; it differs from the release tag v0.0.25) |
+| macOS arm64 seed archive | `blood-0.0.23-macos-arm64.tar.gz`, 130238671 bytes, SHA-256 `f211878a859e2c230a952092a10b07979783afc18d68ab321f4ea927c3e34355` |
+| Deferred Linux x86-64 seed | `blood-0.0.23-linux-x86_64.tar.gz`, SHA-256 `22bc7b4896607dfc0d69dab91db54416b94367b81646e77d12054f682866ec9a` — deferred, unacquired, unqualified |
 
 The seed archives are release artifacts, never committed. Acquisition is explicit
 (`bootstrap/acquire` or `scripts/acquire-seed.sh --fetch`); after acquisition there is no implicit
 network fetch in the bootstrap, check, closure or compiler steps.
+
+### Host SDK pin (`SDKROOT`)
+
+The pinned stage3/stage4 digests were built with the macOS 27.2 SDK (Xcode 27.2). On
+2026-12-27 the host CommandLineTools default moved to `MacOSX27.3.sdk`, and a fresh chain replay
+linked with the default SDK differs from the pins only in the `LC_BUILD_VERSION` `sdk` field
+(`0x03` vs `0x02` at offset `0x6b9`) and refuses to seal. Select the still-installed Xcode 27.2 SDK
+for chain replays and for deterministic app binaries:
+
+```sh
+export SDKROOT=/Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX.sdk
+```
+
+A warm `apps/build` keeps the binary digests recorded in `receipts/frontier/landing-gate/` only
+with this `SDKROOT`; `host_cc` in the dev identity records only the `clang --version` line, which
+is identical under both SDKs, so the identity hash does not distinguish them. Removal condition:
+drop `SDKROOT` once the default host SDK reproduces the pinned digests, or the T06 pins and
+expected constants are re-qualified for SDK 27.3. Evidence: `receipts/xz-staging/README.md`
+("SDK 27.2 vs 27.3 finding").
 
 ## Buildlib task path
 
@@ -149,13 +168,20 @@ building and exits nonzero when it is missing or fails verification
 
 `apps/build` stages `apps/bxsh`, `apps/bxsht` and every Transfusion-owned library package under
 `libs/<name>/` (a real directory containing a regular `package.blood`) into the per-worktree
-`.work/chain/apps-ws`, with `Workspace { members: ["libs/*", "bxsh", "bxsht"] }` when libraries are
-present (without libraries the members stay `["bxsh", "bxsht"]`). Loose files and symlinks under
-`libs/` never enter the workspace, and a real directory without `package.blood` fails the step.
+`.work/chain/apps-ws`, and always stages the upstream XZ package verbatim from
+`upstream/blood/pkg/xz` to `.work/chain/apps-ws/libs/xz` before copying
+`libs/xz-ext/lzma1.blood` over `libs/xz/xz/lzma1.blood`. A missing upstream `package.blood` or
+extension file fails the step, and the build log records the staged file digests and the staged
+`libs/xz` tree digest. The workspace is `Workspace { members: ["libs/*", "bxsh", "bxsht"] }`.
+Loose files and symlinks under `libs/` never enter the workspace, and a real directory without
+`package.blood` fails the step except `libs/xz-ext`, which holds only the LZMA1 extension applied
+over the staged `xz` package; no copy of the upstream `xz` sources is retained under `libs/`.
 Library packages are app-side sources: they are not inputs to the verified dev-build identity and
-never change the sealed compiler/std-store. `bootstrap/build` (`chain-reproduce` and the `chain-*`
-steps) does not stage `libs/` and remains the pinned full-chain qualification path. To check or
-test staged libraries with the verified compiler after `apps/build`:
+never change the sealed compiler/std-store, but `scripts/bootstrap-chain.sh` is an identity input,
+so a staging-step change alters the dev-build identity and seals a new store entry on the next
+`apps/build`. `bootstrap/build` (`chain-reproduce` and the `chain-*` steps) does not stage `libs/`
+and remains the pinned full-chain qualification path. To check or test staged libraries with the
+verified compiler after `apps/build`:
 
 ```sh
 export TRANSFUSION_CACHE=<common-checkout>/.work/cache   # linked worktrees only
