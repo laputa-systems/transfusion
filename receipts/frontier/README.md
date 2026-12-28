@@ -1509,3 +1509,21 @@ unicode rows 3.34 GiB each, `uu-expr-2` 1.58 GiB, `uu-fold-2` 1.51 GiB), the CPU
 by candidate resource use (notably `test-split` round-robin allocation-failure at **21.4 GiB**
 peak RSS and `uu-seq-1` precision at 6.62 GiB) — is in [`performance-debt.md`](performance-debt.md).
 No optimization campaign; tracked only.
+
+### Landing gate evidence — main d5c79047 (sdk-identity: host SDK in the dev-build identity)
+
+`receipts/frontier/landing-gate/main-d5c79047.json`: main `d5c79047` merges `lane/sdk-identity`
+(`1882f1eb`, `effd11ba`, `8d077092`) on top of `2f142287` (performance-debt docs). The dev-build
+identity now includes a `host_sdk` line (selected SDK version, `SDKSettings.plist` sha256,
+`usr/lib/*.tbd` manifest count:sha256 and realpath) emitted by `scripts/bootstrap-chain.sh`
+`dev_identity_compute` and mirrored in `scripts/refresh.py` `compute_dev_identity`; the fallback
+when `SDKROOT` is unset asks `/usr/bin/clang -###` for its `-isysroot` (not `xcrun`, which
+follows `xcode-select` and would collide identities). New sealed identity
+`23bbda29cabbb774133e1eae8dc5eb7200ef6efbce6c4a430de88f5794247ca0` (SDK 27.2); the default SDK
+27.3 identity `dd5c0ab1…` differs and is not sealed; old entries (`42136519`, `4146322f`,
+`6b2ddd24`, `c580e06d`) intact. No app source change: rebuilt binaries are byte-identical to the
+`25795f1e` binaries (`xsh 45b12b6c…` 4,811,568 B / `xsht 3e2f0760…` 5,440,289 B), so the
+10,893-id protected gate evidence on those exact digests stands (`main-25795f1e.json`). Fresh
+gates with the new entry (store HIT `23bbda29…`): check 0 diagnostics, bxsh 403/403, oracles s1
+7/7 x12a 2/2 argv 12/12, Repomod 5/5 byte-exact. Buildlib ownership recommendation recorded in
+`docs/toolchain.md` and `receipts/sdk-identity/README.md` (buildlib untouched).
