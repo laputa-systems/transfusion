@@ -76,12 +76,12 @@ toolchain lock file, and `bootstrap/buildlib-tasks.lock` is hashed too), `proven
 `scripts/bootstrap-macho.sh`, the host CLI identity (`Darwin/arm64`, `/usr/bin/clang --version`)
 and the pinned expected stage3/stage4/std-store digests from `receipts/T06/README.md`.
 
-Before every use the stored `stage4` (45679059 bytes, SHA-256 `c3ee21e9…`), the sealed
-`std-store` tree manifest (SHA-256 `345972e6…`, `sysroot.k2` 9295 bytes, SHA-256 `76653b87…`),
+Before every use the stored `stage4` (44267267 bytes, SHA-256 `ab9059cb…`), the sealed
+`std-store` tree manifest (SHA-256 `f7e86653…`, `sysroot.k2` 9529 bytes, SHA-256 `42d41703…`),
 the entry manifest and the read-only mode bits are re-verified against those pinned constants; a
-manifest alone is never trusted. The shared store holds the v0.0.22 promotion entry
-`6b2ddd24…`, the pre-promotion rollback entry `c580e06d…` and the entry for the current wired
-`build.xsh` identity recorded in [receipts/TRF-41/README.md](../receipts/TRF-41/README.md). A missing entry, digest mismatch, writable/extra entry, changed
+manifest alone is never trusted. The shared store holds the v0.0.25 promotion entry
+`4146322f…`, the v0.0.22 rollback entry `6b2ddd24…`, the v0.0.19 rollback entry `c580e06d…` and the
+entry for the current wired `build.xsh` identity recorded in [receipts/TRF-41/README.md](../receipts/TRF-41/README.md). A missing entry, digest mismatch, writable/extra entry, changed
 identity input or symlink falls back to the full chain in the per-worktree `.work/chain`, verifies
 the newly built artifacts against the same pinned digests, and seals the verified stage4 and
 std-store into the store with read-only permissions and an identity record.
@@ -109,10 +109,10 @@ stage and std-store digests remain those recorded in `receipts/T06/README.md`.
 
 | Input | Identity |
 | --- | --- |
-| Blood source | `anomalyco/blood@8b39d92952b9cbf980d6fa9e0684d8e3df0d76fe`, Git tree `e433279a5724ed89b2e9dec4590b3aa63919412c` |
-| Blood seed | tag `v0.0.22`, pinned in upstream `.github/release/seed.json` |
-| macOS arm64 seed archive | `blood-0.0.22-macos-arm64.tar.gz`, 128252662 bytes, SHA-256 `c25990eff1787df0a1be04a66173f5f46c32d0c9c90766ec3b28a70d6f17d5c4` |
-| Deferred Linux x86-64 seed | `blood-0.0.22-linux-x86_64.tar.gz`, SHA-256 `f2189452575967f00d754e8a9c67dc6a915f9d8e8110b65514dcf52547e20b7b` — deferred, unacquired, unqualified |
+| Blood source | `anomalyco/blood@427981f4d5a53da52eaa1f70b75170bd23c2de46` (v0.0.25), Git tree `d2645f8f6e8825259deb1effe81929de3c09bb8d` |
+| Blood seed | tag `v0.0.23`, pinned in upstream `.github/release/seed.json` (upstream-declared bootstrap seed; it differs from the release tag v0.0.25) |
+| macOS arm64 seed archive | `blood-0.0.23-macos-arm64.tar.gz`, 130238671 bytes, SHA-256 `f211878a859e2c230a952092a10b07979783afc18d68ab321f4ea927c3e34355` |
+| Deferred Linux x86-64 seed | `blood-0.0.23-linux-x86_64.tar.gz`, SHA-256 `22bc7b4896607dfc0d69dab91db54416b94367b81646e77d12054f682866ec9a` — deferred, unacquired, unqualified |
 
 The seed archives are release artifacts, never committed. Acquisition is explicit
 (`bootstrap/acquire` or `scripts/acquire-seed.sh --fetch`); after acquisition there is no implicit

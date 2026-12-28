@@ -379,3 +379,23 @@ working-tree input digest
 selftest 31/31 re-run (faithful re-run sha256
 `2185daf0cfe7f89251339e3f9c76a10e864a55810db7a67662172808079d64f3`; only
 the volatile fixture digest differs, committed `selftest.json` unchanged).
+
+## Blood v0.0.25 promotion (2026-12-28T03:13Z, owner f1f0c758)
+
+Promoted `candidate/blood-v0.0.25` (`b7c70f9e`) into main: source `anomalyco/blood@427981f4d5a53da52eaa1f70b75170bd23c2de46`
+(tree `d2645f8f…`, 7,620 files), upstream-declared bootstrap seed v0.0.23 `blood-0.0.23-macos-arm64.tar.gz`
+(130,238,671 B, sha256 `f211878a…`), provenance regenerated (`matched_pinned_tree: true`),
+`scripts/{acquire-seed,bootstrap-check,bootstrap-chain,bootstrap-provenance}.sh` updated
+(incl. dropping the in-checkout `BLOOD_OBJ_CACHE` for v0.0.23+ cache validation), candidate chain
+digests pinned (stage3/stage4 44,267,267 B `1cce6b1b…`/`ab9059cb…`, std-store manifest
+`f7e86653…`, `sysroot.k2` 9,529 B `42d41703…`). New store entry `4146322f…` sealed during the
+candidate chain replay (1,024 s; old entries `6b2ddd24…` v0.0.22 and `c580e06d…` v0.0.19 preserved).
+Owned-code migration: `IoKind.NotPermitted => EPERM` (evaluator.blood `xa_io_errno`,
+x10cli_args.blood `x10cli_io_error_text`), `seg.key.clone()` borrow fixes in `xa_json_set_apply`/
+`xa_json_remove_apply`. Candidate binaries `xsh 73741fe7…` (4,048,896 B) / `xsht 88fbb22b…`
+(4,661,057 B). Qualification: check 0 diags, bxsh 375/375, oracles 7/2/12, protected 8,636/8,637
+with one documented demotion (`core/tests/test-gnu-touch.xsh::test_gnu_touch_no_dereference_log`,
+upstream-blocked by Blood #5286 startup stdio reservation; see `receipts/blood-v0.0.25-candidate/README.md`
+and `receipts/frontier/README.md`). Rollback: revert the promotion merge and rebuild on v0.0.22
+(store entry `6b2ddd24…`). The prior strict-v2 ratchet runs 23–24 (8,637) remain the historical
+evidence; the baseline now records 8,636 protected + 1 demotion until the next confirming pair.
