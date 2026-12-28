@@ -356,3 +356,26 @@ working-tree input digest
 `52abad7f34ea234e2009ba07c82bcde99a57f9545c13df77ef7c2f5ac5bd35c7`,
 selftest 31/31 re-run sha256
 `54840d66b2a076ea870177d0678dd7d5cf2ae776a8e9a827dc81dae2992380e0`.
+
+## Strict-v2 re-anchor refresh (2026-12-28T00:32Z)
+
+Main `ca525e8e` (runtime-std-3, runtime-methods, checker-scope, checker-strict,
+lower-errors, runtime-fsroot, runtime-hash-unix, runtime-regex, runtime-signals)
+ratcheted the strict-v2 protected baseline from 5,992 to **8,637** (runs 23–24
+in `receipts/frontier/run-23`/`run-24`, agreeing on `matched_sha256`
+`f535cf08939995fae7e36edcff7687e915ef2cdc6234dcd669b8ee9d756fadf5` and `by_root`
+totals; `counts` differ only in load-dependent `timeouts_excluded` 46 vs 45;
+7,443 passed + 1,181 matched skips + 13 exact failure matches; judge
+`strict-v2`; baseline sha256
+`da5fe72dadeef50a17f65e8c96cbbb383addf1ddd52a61c41324303454a6e0db`; old 5,992
+preserved, 2,645 added). `scripts/refresh.py` `DEFAULT_RATCHET_RUNS` now points
+at `run-23`/`run-24`. Sample receipts were regenerated with `--recorded-utc
+2026-12-28T00:32:13Z`: plan sha256
+`e4b9ae74208c6928052f17e3359b4d8320bd0ff062573c9db3c5685ee9ed0263` (noop;
+working-tree input digest
+`9eb695e480146b6e2a33922a4765570f59870d62cf128ae1d8ee9d1f23c47c6c`), verify
+17/17 PASS sha256
+`e6527b3eff55782d78ef3f12b345d1b34a151b9dc51c9b77413a34133da597ef`,
+selftest 31/31 re-run (faithful re-run sha256
+`2185daf0cfe7f89251339e3f9c76a10e864a55810db7a67662172808079d64f3`; only
+the volatile fixture digest differs, committed `selftest.json` unchanged).
