@@ -1547,3 +1547,22 @@ timeout, `test-gnu-od` big-`w` watchdog, `test-tail` large-file memory cap); sol
 --memory-mb 8192` → 73/73 protected matched, `regressed: []` → all 10,893 covered. Lane's
 targeted 2-file sweep: status-kind rows 47 → 0 (18 newly matching; 29 still differ on other
 defects).
+
+### Landing gate evidence — main be84632c (tier-a-diagnostics: specific checker diagnostics)
+
+`receipts/frontier/landing-gate/main-be84632c.json`: main `be84632c` merges
+`lane/tier-a-diagnostics` (`ce768ff0`..`dc21afe0`, receipts `cfcf2855`/`f00729a7`) on top of
+`b1ed9246` (tier-a-status-kind landing receipt). Checker diagnostic precision: `check.list-splice-type`
+(whole splice span, reference wording), `check.operator-type` (`+ - * %`, path-join, comparisons,
+compound-assign wording), `check.bool-statement` (loop/`each`/`tee`/`defer`/`if`/`match` arm Bool
+statement tails), `if`/`if let` branch expected-type checks with coercion (Result auto-propagation
+and `Result[Unit]` tails preserved), named stage callback `check.arity` (min-arity for defaults,
+`[]`/pure callbacks), `Program.ty_name` prints `T?`/`Map[T]`. Binaries `xsh 5b49c962…` (4,828,128
+B) / `xsht ea8a7236…` (5,456,849 B) at identity `23bbda29…` (SDKROOT 27.2; store HIT). Gates:
+check 0 diagnostics, bxsh 409/409, oracles s1 7/7 x12a 2/2 argv 12/12, Repomod 5/5 byte-exact;
+10,893-id protected gate 10,891 at `--jobs 4 --timeout 120 --memory-mb 4096` with 2 infra
+regressions (`test-gnu-od` big-`w` watchdog, `test-tail` large-file memory cap); solo recheck
+`--file test-gnu-od.xsh --file test-tail.xsh --jobs 1 --timeout 400 --memory-mb 8192` → 34/34
+protected matched, `regressed: []` → all 10,893 covered. Lane targeted 8 affected files: 101/137
+matched, 7 Tier A type-mismatch rows newly pass (0→7 of 101; remaining gaps in the lane
+receipt).
