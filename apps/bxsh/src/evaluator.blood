@@ -25,7 +25,7 @@ pub const UNSUPPORTED_LABEL: str = "bxsh.unsupported";
 
 const NONE_U32: u32 = 4294967295u32;
 const HOST_ERR_FAMILY: u32 = 4294967295u32;
-const DEFAULT_MAX_STEPS: u64 = 16000000u64;
+const DEFAULT_MAX_STEPS: u64 = 64000000u64;
 const DEFAULT_MAX_DEPTH: u32 = 128u32;
 const DEFAULT_MAX_LIVE: u64 = 65536u64;
 
@@ -1036,6 +1036,18 @@ fn Machine.take_stdin_line_bytes(mut m: Machine) -> Vec<u8> {
     }
     m.stdin_pos = e
     out.push_bytes(m.stdin_data[s..e])
+    out
+}
+
+fn Machine.take_stdin_count(mut m: Machine, max: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.new()
+    let n = m.stdin_data.len()
+    if m.stdin_pos >= n || max == 0u64 { return out }
+    let s = m.stdin_pos
+    let e = s + max
+    let end = if e > n { n } else { e }
+    m.stdin_pos = end
+    out.push_bytes(m.stdin_data[s..end])
     out
 }
 
@@ -8112,6 +8124,11 @@ fn Machine.call_module_core(mut m: Machine, p: Program, modname: view str, membe
             if maxv > 1073741824i64 { return m.host_result_err("max_bytes is too large", "unix-read-fd", -1i64) }
             let raw = fdv.to_i32()
             let count = maxv.to_u64()
+            if m.cap_active && raw == 0i32 {
+                let chunk: Vec<u8> = if m.stdin_active { m.take_stdin_count(count) } else { Vec.new() }
+                let piece0: [u8] = chunk.view_of()
+                return xa_ok_bytes_slice(mut m, piece0)
+            }
             let buf = std.bytes.Bytes.zeroed(count)
             let got: i64 = 0i64
             let done = false
@@ -8138,6 +8155,11 @@ fn Machine.call_module_core(mut m: Machine, p: Program, modname: view str, membe
             let data = xa_byte_data(m, dh)
             let arr: [u8] = data.view_of()
             let raw = fdv.to_i32()
+            if m.cap_active && (raw == 1i32 || raw == 2i32) {
+                let txt = std.sys.decode_utf8_lossy(data.clone())
+                if raw == 1i32 { m.cap_out.push(txt) } else { m.cap_err.push(txt) }
+                return xa_ok_int(mut m, data.len().to_i64())
+            }
             let got = xa_libc_write_raw(raw, arr)
             if got < 0i64 { return m.host_result_err(xa_errno_message(0i64 - got), "unix-write-fd", 0i64 - got) }
             return xa_ok_int(mut m, got)
@@ -17929,13 +17951,32 @@ fn Machine.eval_fn(mut m: Machine, p: Program, fn_id: u32, argv: Vec<u32>) -> u3
             let fam = p.var_owner[vidx]
             let argc = p.ir_arg_count(inst).to_u64()
             let fields: Vec<u32> = Vec.new()
+            let temps: Vec<u32> = Vec.new()
+            let fstart = p.var_field_start[vidx]
+            let fcount = p.var_field_len[vidx].to_u64()
             let k: u64 = 0u64
             while k < argc {
                 let r = p.ir_arg_at(inst, k.to_u32())
-                fields.push(vals[(r - start).to_u64()])
+                let raw = vals[(r - start).to_u64()]
+                let want: u32 = if k < fcount { p.field_type[fstart.to_u64() + k] } else { NONE }
+                let ch = m.coerce_to(p, want, raw)
+                fields.push(ch)
+                temps.push(ch)
                 k = k + 1u64
             }
             let h = m.store.new_variant(fam, vid, fields)
+            let ti: u64 = 0u64
+            while ti < temps.len() {
+                if temps[ti] != 0u32 { let _ = m.store.destroy(temps[ti]) }
+                ti = ti + 1u64
+            }
+            vals[ri] = h
+            seq[ri] = m.steps
+            inst = inst + 1u32
+        } else if op == OP_COERCE {
+            let arg = p.ir_arg_at(inst, 0u32)
+            let vh = vals[(arg - start).to_u64()]
+            let h = m.coerce_to(p, ia, vh)
             vals[ri] = h
             seq[ri] = m.steps
             inst = inst + 1u32
@@ -19307,11 +19348,11 @@ fn Machine.eval_fn(mut m: Machine, p: Program, fn_id: u32, argv: Vec<u32>) -> u3
                     h = m.store.new_str(text)
                 } else { bad = true }
             } else if sel == SM_ITER_LEN {
-                if k0 != VK_LIST && k0 != VK_MAP && k0 != VK_STR { bad = true } else {
+                if k0 != VK_LIST && k0 != VK_MAP && k0 != VK_STR && k0 != VK_BYTES { bad = true } else {
                     h = m.store.new_int(x12a_iter_len(m.store, r0))
                 }
             } else if sel == SM_ITER_AT {
-                if (k0 != VK_LIST && k0 != VK_MAP && k0 != VK_STR) || m.store.kind(r1) != VK_INT { bad = true } else {
+                if (k0 != VK_LIST && k0 != VK_MAP && k0 != VK_STR && k0 != VK_BYTES) || m.store.kind(r1) != VK_INT { bad = true } else {
                     let idx = m.store.int(r1)
                     if idx < 0 { bad = true } else {
                         h = m.store.x12a_iter_at(r0, idx.to_u32())
@@ -19567,7 +19608,25 @@ fn Machine.eval_fn(mut m: Machine, p: Program, fn_id: u32, argv: Vec<u32>) -> u3
                     cast_ok = false
                 }
             } else if tk == TY_INT {
-                if vk == VK_INT {
+                if ib == 1u32 {
+                    if vk == VK_FLOAT {
+                        ch = if vh == 0u32 { 0u32 } else { m.store.alias(vh) }
+                    } else if vk == VK_STR {
+                        let ftxt = m.store.text(vh).to_owned()
+                        let pr = x12a_parse_float_exact(ftxt.clone())
+                        if pr.ok {
+                            ch = m.store.new_float(pr.value)
+                        } else {
+                            let bad = "parse-float: invalid float `"
+                            bad.push(ftxt)
+                            bad.push("`")
+                            m.set_status(EVAL_TRAP, bad)
+                            break
+                        }
+                    } else {
+                        cast_ok = false
+                    }
+                } else if vk == VK_INT {
                     ch = if vh == 0u32 { 0u32 } else { m.store.alias(vh) }
                 } else if vk == VK_STR {
                     let pr = xa_parse_i64(m.store.text(vh).to_owned())
@@ -20645,13 +20704,32 @@ fn Machine.eval_fn_host(mut m: Machine, p: Program, fn_id: u32, argv: Vec<u32>) 
             let fam = p.var_owner[vidx]
             let argc = p.ir_arg_count(inst).to_u64()
             let fields: Vec<u32> = Vec.new()
+            let temps: Vec<u32> = Vec.new()
+            let fstart = p.var_field_start[vidx]
+            let fcount = p.var_field_len[vidx].to_u64()
             let k: u64 = 0u64
             while k < argc {
                 let r = p.ir_arg_at(inst, k.to_u32())
-                fields.push(vals[(r - start).to_u64()])
+                let raw = vals[(r - start).to_u64()]
+                let want: u32 = if k < fcount { p.field_type[fstart.to_u64() + k] } else { NONE }
+                let ch = m.coerce_to(p, want, raw)
+                fields.push(ch)
+                temps.push(ch)
                 k = k + 1u64
             }
             let h = m.store.new_variant(fam, vid, fields)
+            let ti: u64 = 0u64
+            while ti < temps.len() {
+                if temps[ti] != 0u32 { let _ = m.store.destroy(temps[ti]) }
+                ti = ti + 1u64
+            }
+            vals[ri] = h
+            seq[ri] = m.steps
+            inst = inst + 1u32
+        } else if op == OP_COERCE {
+            let arg = p.ir_arg_at(inst, 0u32)
+            let vh = vals[(arg - start).to_u64()]
+            let h = m.coerce_to(p, ia, vh)
             vals[ri] = h
             seq[ri] = m.steps
             inst = inst + 1u32
@@ -22305,11 +22383,11 @@ fn Machine.eval_fn_host(mut m: Machine, p: Program, fn_id: u32, argv: Vec<u32>) 
                     h = m.store.new_str(text)
                 } else { bad = true }
             } else if sel == SM_ITER_LEN {
-                if k0 != VK_LIST && k0 != VK_MAP && k0 != VK_STR { bad = true } else {
+                if k0 != VK_LIST && k0 != VK_MAP && k0 != VK_STR && k0 != VK_BYTES { bad = true } else {
                     h = m.store.new_int(x12a_iter_len(m.store, r0))
                 }
             } else if sel == SM_ITER_AT {
-                if (k0 != VK_LIST && k0 != VK_MAP && k0 != VK_STR) || m.store.kind(r1) != VK_INT { bad = true } else {
+                if (k0 != VK_LIST && k0 != VK_MAP && k0 != VK_STR && k0 != VK_BYTES) || m.store.kind(r1) != VK_INT { bad = true } else {
                     let idx = m.store.int(r1)
                     if idx < 0 { bad = true } else {
                         h = m.store.x12a_iter_at(r0, idx.to_u32())
@@ -22585,7 +22663,25 @@ fn Machine.eval_fn_host(mut m: Machine, p: Program, fn_id: u32, argv: Vec<u32>) 
                     cast_ok = false
                 }
             } else if tk == TY_INT {
-                if vk == VK_INT {
+                if ib == 1u32 {
+                    if vk == VK_FLOAT {
+                        ch = if vh == 0u32 { 0u32 } else { m.store.alias(vh) }
+                    } else if vk == VK_STR {
+                        let ftxt = m.store.text(vh).to_owned()
+                        let pr = x12a_parse_float_exact(ftxt.clone())
+                        if pr.ok {
+                            ch = m.store.new_float(pr.value)
+                        } else {
+                            let bad = "parse-float: invalid float `"
+                            bad.push(ftxt)
+                            bad.push("`")
+                            m.set_status(EVAL_TRAP, bad)
+                            break
+                        }
+                    } else {
+                        cast_ok = false
+                    }
+                } else if vk == VK_INT {
                     ch = if vh == 0u32 { 0u32 } else { m.store.alias(vh) }
                 } else if vk == VK_STR {
                     let pr = xa_parse_i64(m.store.text(vh).to_owned())
