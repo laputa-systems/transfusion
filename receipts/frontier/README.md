@@ -1469,3 +1469,30 @@ record; `x12a_kqueue_wait_signal`; **`XaFsSys`** capability service threaded lik
 (ffi symbol union in `package.blood` incl. `chdir`; root `provide` in xsh/xsht mains; test
 needs/provide additions only). Targeted 622-id / 13-file sweep: 574 matched (was 536 WIP, 195
 before this lane), protected 201/201 `regressed: []`.
+
+### Landing gate evidence — main 25795f1e (runtime-module-load: module.load, ModuleContract, FsRoot/Bytes/option transparency)
+
+`receipts/frontier/landing-gate/main-25795f1e.json`: main `25795f1e` (binaries `xsh 45b12b6c…`
+4,811,568 B / `xsht 3e2f0760…` 5,440,289 B, built with `SDKROOT` Xcode 27.2 SDK) passed check
+(0 diagnostics), bxsh tests 403/403 (398 + 5 new `runtime_module_load_tests`), oracles s1 7/7
+x12a 2/2 argv 12/12, Repomod 5/5 byte-exact, and the 10,893-id protected gate: 10,890 matched at
+`--jobs 4 --timeout 120 --memory-mb 4096`, 3 regressed rows all infra (`test-dd` FIFO timeout,
+`test-gnu-od` big-`-w` log memory cap, `test-tail` large-file memory cap). Solo rechecks: `test-gnu-od.xsh`
+at t300/m8192 (2/2 protected matched), `test-tail.xsh` at t180/m8192 (32/32), `test-dd.xsh` at
+t60/m8192 jobs 1 (39/39 protected matched, 0 timeouts). Union across gate + rechecks covers
+10,893/10,893 protected ids (`missing 0`).
+
+Landed content: lane `runtime-module-load` re-applied over the current tree (`c1608cee` merge of
+51579ec8, `1d131920`, `bee34581`, `ac0fb831` receipt), merged into main at `f59aee3d` with two
+`evaluator.blood` conflicts resolved (lane's `xa_fsroot_children_state/kind` + `build_module_map_*`
+kept; `XaFsSys` needs carried on `fsroot_call`, `build_module_map_core/host`,
+`run_module_scripts_core` as after `runtime-fs-prims`), plus captain fix `25795f1e` (provide
+`XaFsSys` in the new module-load tests — 4 `service_wiring` diagnostics on the merged tree).
+Features: literal `module.load` preload + export maps (`OP_LOAD_MODULE` = 163), `ModuleContract`
+runtime `.require` checks, `FsRoot` read/readlink error mapping + ancestor confinement +
+`children` absent/truncated shape, `Bytes.chunks`, `error.fail`/`failure` resolution, option
+transparency (equality/`is`/payload/branches/fields), non-ASCII-safe JSON/debug/UTF-8 pushes,
+wire-enum require/display/JSON, `module.keys()`, module alias constructors. Targeted 6-file sweep:
+160/269 match (old WIP `162/269` is not reproducible from `e8ae3f4b` with its pinned identity —
+identical 160/269, 0 row diffs). Dynamic `module.load` and module caching/reload remain
+`bxsh.unsupported`.
