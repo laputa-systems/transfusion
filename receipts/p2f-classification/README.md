@@ -202,3 +202,54 @@ text 566, GNU case table 296, other 245; `missing_api` — `fs.copy_file` 243,
 wrapper 767, redirection/raw argv stdin 84/58, spawn failed 40;
 `value_representation` — standard method failed 108, integer arithmetic on
 non-integer 81, value budget exceeded 78.
+
+## Re-run on the 10,893 ratchet (runs 29–30, main a90d4a13)
+
+Inputs: complete strict-v2 sweep run-29 rows
+(`.work/frontier/main-24b9b-run-a/frontier.tsv`, identical match set to
+receipts/frontier/run-29) joined with the same fleet-audit Tier map. Outputs:
+[`run-29-data/classification.tsv.gz`](run-29-data/classification.tsv.gz) and
+[`run-29-data/summary.json`](run-29-data/summary.json). Reproduce:
+
+```sh
+python3 receipts/p2f-classification/classify.py \
+  --frontier .work/frontier/main-24b9b-run-a/frontier.tsv \
+  --tier-map apps/bxsh/compat/fleet-audit/results-rust/test-tier-map.tsv.gz \
+  --out-dir receipts/p2f-classification/run-29-data
+```
+
+Entire frontier: **6,207 passed-to-failed** (was 8,313 at 8,637 protected;
+10,383 at 5,355):
+
+| category | rows | share |
+|---|---:|---:|
+| `evaluator_semantic_defect` | 2,407 | 38.8% |
+| `missing_api` | 1,548 | 24.9% |
+| `nested_invocation_failure` | 981 | 15.8% |
+| `diagnostic_mismatch` | 891 | 14.4% |
+| `value_representation` | 380 | 6.1% |
+
+Tier A: **2,671 passed-to-failed** — `evaluator_semantic_defect` 1,087,
+`nested_invocation_failure` 698 (`test.expect` wrapper 681), `missing_api` 565,
+`diagnostic_mismatch` 263, `value_representation` 58. (The Tier map is anchored
+to the frozen XSH corpus; rows whose tests are not in it are not Tier A.)
+
+Top shared primitives (entire frontier): `evaluator_semantic_defect` —
+CLI/process exit-status mismatch 1,023, generic assertion 610, stdout/stderr
+text 389, other 291; `missing_api` — `fs.copy_file` 248, `module.load` 186,
+xsht CLI/option 182, method `compare` 79, method `chunks` 77, xsht lint 72,
+`fs.set_owner` 56, xsht grep 42; `diagnostic_mismatch` — `check.type-mismatch`
+351, `check.named-arg` 155, `parse.expected-terminator` 92,
+`check.unknown-method` 81, `check.display-conversion` 20, `parse.unexpected-token`
+15; `nested_invocation_failure` — `test.expect` wrapper 743, redirection stdin
+not-regular 85, raw byte argv stdin redirection 58, spawn failed 38;
+`value_representation` — value budget exceeded 85, missing field 55, on
+non-Str value 47, fail message not a Str 41, floating point not supported 33.
+
+Tier A top primitives: `evaluator_semantic_defect` — exit-status 373, generic
+assertion 358, stdout/stderr text 210; `missing_api` — xsht CLI/option 151,
+xsht lint 72, `module.load` 54, xsht grep 42, `net.listen` 21, `fs.copy_file`
+18, `xsht check --compare-with` 15; `nested_invocation_failure` — `test.expect`
+wrapper 681; `diagnostic_mismatch` — `check.type-mismatch` 83,
+`check.display-conversion` 16, `check.unresolved-name` 14; `value_representation`
+— field access on non-record 12, list length on non-List 11, value budget 7.
