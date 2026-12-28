@@ -47,6 +47,7 @@ pub const DOT_RESULT_FIELD: u32 = 8u32;
 pub const DOT_TOP_LET: u32 = 9u32;
 pub const IDENT_CONST_FN: u32 = 2u32;
 pub const IDENT_TOP_LET: u32 = 7u32;
+pub const IDENT_STD_MODULE: u32 = 8u32;
 pub const SCHEMA_PLACEHOLDER: u32 = 20903u32;
 
 pub const CK_METHOD_STR_TRIM: u32 = 1u32;
@@ -5852,21 +5853,6 @@ fn Checker.stmt(mut c: Checker, mut p: Program, node: u32) {
                 c.errs = c.errs + 1u64
             }
         }
-        let allowed = 0u32
-        let ci: u32 = 0u32
-        while ci < cn {
-            let ch = p.child(node, ci)
-            if p.ast_kind[ch.to_u64()] == NK_CAP {
-                allowed = allowed | effect_cap_bit(p, p.ast_a[ch.to_u64()])
-            }
-            ci = ci + 1u32
-        }
-        let used = scan_effect_node(p, body, c.cur_mod, 0u32)
-        if !effects_cover_mask(allowed, used) {
-            let msg = "declared effect bound does not cover used effects"
-            p.diag("check.effect-violation", msg, span, msg)
-            c.errs = c.errs + 1u64
-        }
         p.set_ty(node, p.ty_unit())
         return
     }
@@ -8254,7 +8240,7 @@ fn Checker.expr(mut c: Checker, mut p: Program, node: u32, expected: u32) -> u32
         }
         let modname = p.text(name_id).to_owned()
         if p.has_std_module(modname) {
-            p.ast_aux2[node.to_u64()] = 5u32
+            p.ast_aux2[node.to_u64()] = IDENT_STD_MODULE
             let ty = p.ty_any()
             p.set_ty(node, ty)
             return ty
@@ -13203,20 +13189,47 @@ fn effect_module_bit(modname: view str, member: view str) -> u32 {
     0u32
 }
 
+// Whether the checker resolved the receiver of a `recv.member` node to a
+// standard module. A local, parameter, top-level let or `use` module that
+// happens to be named `time` is a value, so its fields carry no `time` effect.
+fn effect_receiver_is_module(p: Program, recv: u32, dot: u32, call: u32) -> bool {
+    // ast_aux2 records the checker's resolution of the identifier:
+    // IDENT_STD_MODULE names a standard module, 0 is an identifier never
+    // evaluated as a value (a standard module call leaves its receiver
+    // unmarked); locals, parameters, top-level lets and `use` modules are values.
+    let rk = p.ast_aux2[recv.to_u64()]
+    if rk != 0u32 && rk != IDENT_STD_MODULE { return false }
+    if call != NONE {
+        let ck = p.ast_aux[call.to_u64()]
+        if ck != 0u32 && ck != CK_CALL_MODULE { return false }
+        return true
+    }
+    let dk = p.ast_aux2[dot.to_u64()]
+    if dk == DOT_FN_REF || dk == DOT_CONST_FN || dk == DOT_TOP_LET { return false }
+    true
+}
+
+fn effect_dot_module_bit(p: Program, dot: u32, call: u32) -> u32 {
+    let recv = p.child(dot, 0u32)
+    if recv == NONE || p.ast_kind[recv.to_u64()] != NK_IDENT { return 0u32 }
+    if !effect_receiver_is_module(p, recv, dot, call) { return 0u32 }
+    let m = p.text(p.ast_a[recv.to_u64()])
+    let member = p.text(p.ast_a[dot.to_u64()])
+    effect_module_bit(m, member)
+}
+
 fn scan_effect_node(p: Program, node: u32, mod_id: u32, depth: u32) -> u32 {
     if node == NONE || depth > 12u32 { return 0u32 }
     let k = p.ast_kind[node.to_u64()]
     let total = 0u32
     if k == NK_DOT {
-        let recv = p.child(node, 0u32)
-        if recv != NONE && p.ast_kind[recv.to_u64()] == NK_IDENT {
-            let m = p.text(p.ast_a[recv.to_u64()])
-            let member = p.text(p.ast_a[node.to_u64()])
-            total = total | effect_module_bit(m, member)
-        }
+        total = total | effect_dot_module_bit(p, node, NONE)
     }
     if k == NK_CALL {
         let callee = p.child(node, 0u32)
+        if callee != NONE && p.ast_kind[callee.to_u64()] == NK_DOT {
+            total = total | effect_dot_module_bit(p, callee, node)
+        }
         if callee != NONE && p.ast_kind[callee.to_u64()] == NK_IDENT {
             let nid = p.ast_a[callee.to_u64()]
             let f = find_fn_in(p, mod_id, nid)
@@ -13230,7 +13243,14 @@ fn scan_effect_node(p: Program, node: u32, mod_id: u32, depth: u32) -> u32 {
     let n = p.child_count(node)
     let i: u32 = 0u32
     while i < n {
-        total = total | scan_effect_node(p, p.child(node, i), mod_id, depth + 1u32)
+        let ch = p.child(node, i)
+        if k == NK_CALL && i == 0u32 && p.ast_kind[ch.to_u64()] == NK_DOT {
+            // The callee was classified above; scan only its receiver so a
+            // resolved call is not re-read as a bare member expression.
+            total = total | scan_effect_node(p, p.child(ch, 0u32), mod_id, depth + 1u32)
+        } else {
+            total = total | scan_effect_node(p, ch, mod_id, depth + 1u32)
+        }
         i = i + 1u32
     }
     total
@@ -13249,9 +13269,14 @@ fn Checker.check_effect_bounds(mut c: Checker, mut p: Program) {
                 let fn_node = p.child(root, decl)
                 let fname = p.text(p.fn_name[fi.to_u64()])
                 let body = p.fn_body[fi.to_u64()]
-                let is_fn_decl = p.ast_kind[fn_node.to_u64()] == NK_FN && fname == p.text(p.ast_a[fn_node.to_u64()])
+                let decl_kind = p.ast_kind[fn_node.to_u64()]
+                let is_fn_decl = decl_kind == NK_FN && fname == p.text(p.ast_a[fn_node.to_u64()])
+                // Signal hooks become synthetic functions; their effect bound is
+                // checked here, after the hook body has been checked, so the
+                // scan sees the resolved names of local bindings.
+                let is_signal_hook = decl_kind == NK_SIGNAL_HOOK
                 let block_body = body != NONE && p.ast_kind[body.to_u64()] == NK_BLOCK
-                if is_fn_decl && block_body {
+                if (is_fn_decl || is_signal_hook) && block_body {
                     let allowed = 0u32
                     let has_cap = false
                     let cn = p.child_count(fn_node)
@@ -13264,7 +13289,7 @@ fn Checker.check_effect_bounds(mut c: Checker, mut p: Program) {
                         }
                         ci = ci + 1u32
                     }
-                    let explicit = has_cap || fn_header_has_empty_caps(p, fn_node, body)
+                    let explicit = is_signal_hook || has_cap || fn_header_has_empty_caps(p, fn_node, body)
                     if explicit {
                         let used = scan_effect_node(p, body, mod_id, 0u32)
                         if !effects_cover_mask(allowed, used) {
