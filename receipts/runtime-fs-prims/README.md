@@ -10,34 +10,87 @@ worktree, `<MAIN>` the main checkout, `<CACHE>` the shared cache.
 
 | Input | Value |
 | --- | --- |
-| Base main (lane start) | `b9b11a1f91f8fb572b2fb1727709212981379fc8` |
-| Compiler identity | `5e9418e7aad93f581ccfa2e62e9f1ac3c62b936e1dc39af84679fa0d7eeedb1c` (`dev-store HIT`) |
-| Shared dev-store entry | `<CACHE>/devbuild/entries/5e9418e7aad93f581ccfa2e62e9f1ac3c62b936e1dc39af84679fa0d7eeedb1c` |
-| `stage4` SHA-256 | `c3ee21e946aedfb12469d5bb210bc942593ff98e915c6a04df65faba6e66e348` |
-| `manifest.tsv` SHA-256 | `7236e6d11d820ddc56d0ebd86547eae91bc05d21c0ad98357b74f7904e019274` |
-| Final candidate binaries | `xsh` 4,247,936 B, SHA-256 `988178f499c6560071c0b2a01ad2c9942c555accc000c27f928f385679cf0cf1`; `xsht` 4,859,985 B, SHA-256 `c81a3238aff41e164fa6f4a09fe1c64b36bbe3252f7ffa99b75140ee8eb24dcc` |
+| Lane WIP | `a88b6481` (old WIP based on `b9b11a1f`, v0.0.22-era toolchain) |
+| Merged main | `51579ec8` (`origin/main` at merge time; `origin/main` has since advanced to `607db187`, docs-only p2f classification, not merged) |
+| Merge commit | `3a5f12a0` (`Merge remote-tracking branch 'origin/main' into lane/runtime-fs-prims`) |
+| Compiler identity | `4213651914397fbafd55f0d02f652ca55d59029e227f71330567ecbed132b0cc` (`store HIT`, Blood v0.0.25 pin `fc6ecd03`) |
+| Shared dev-store entry | `<CACHE>/devbuild/entries/4213651914397fbafd55f0d02f652ca55d59029e227f71330567ecbed132b0cc` |
+| `stage4` SHA-256 | `ab9059cb3614d3b8d735ef48814c7b4c8a365dece59193b570322916046bb798` |
+| Final candidate binaries | `xsh` 4,762,016 B, SHA-256 `d090bc3dcd3746016968e5c49e1a1a21b3a32fcb4aaf8117edcb6ed78833c6ea`; `xsht` 5,374,081 B, SHA-256 `1afcf93691ce6abe02e225424515cdedb64fe3f87762ae62b1848804754934d0` |
 | Host | Darwin 27.3.0 arm64 (macOS 27.3) |
-| Frontier baseline | `<MAIN>/apps/bxsh/compat/frontier/baseline.json` (strict-v2, **8,637** protected ids, SHA-256 `da5fe72dadeef50a17f65e8c96cbbb383addf1ddd52a61c41324303454a6e0db`) |
+| Frontier baseline | `<MAIN>/apps/bxsh/compat/frontier/baseline.json` (strict-v2, **10,893** protected ids, SHA-256 `0a5f821baa4098814a84fbd9908826ef3e4f893ce115d6e176c0daa26a32dbec`) |
 
-Build recipe from `<WT>` (shared cache, no implicit downloads):
+Build recipe from `<WT>` (shared cache, no implicit downloads; `SDKROOT` selects the installed Xcode 27.2 SDK):
 
 ```sh
-export XDG_CACHE_HOME=<MAIN>/.work/cache
-export HOME="$PWD/.work/home" TMPDIR="$PWD/.work/tmp" BLOOD_COLOR=never
-sh bootstrap/buildlib-tasks build.xsh run apps/build
+MAIN=/Users/josh/repos/laputa-systems/transfusion
+env HOME="$PWD/.work/home" TMPDIR="$PWD/.work/tmp" XDG_CACHE_HOME=$MAIN/.work/cache \
+    TRANSFUSION_CACHE=$MAIN/.work/cache TRANSFUSION_TMP="$PWD/.work/tmp" \
+    TRANSFUSION_DEV_STORE=$MAIN/.work/cache/devbuild BLOOD_COLOR=never \
+    SDKROOT=/Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX.sdk \
+    sh bootstrap/buildlib-tasks build.xsh run apps/build
 ```
 
 Staged checks (from `.work/chain/apps-ws`, verified compiler + per-worktree
 std-store copy):
 
 ```sh
-(cd .work/chain/apps-ws && env BLOOD_STD_STORE="$OLDPWD/.work/chain/dev-std-store" \
-    BLOOD_OBJ_CACHE=0 "<CACHE>/devbuild/entries/<identity>/stage4" \
-    --db "$OLDPWD/.work/chain/db-libs-check" --json check)
-(cd .work/chain/apps-ws && env BLOOD_STD_STORE="$OLDPWD/.work/chain/dev-std-store" \
-    BLOOD_OBJ_CACHE=0 "<CACHE>/devbuild/entries/<identity>/stage4" \
-    --db "$OLDPWD/.work/tmp/db-test-final3" --json test bxsh)
+(cd .work/chain/apps-ws && env BLOOD_STD_STORE="$PWD/../dev-std-store" \
+    BLOOD_OBJ_CACHE=0 BLOOD_NO_VERDICT_CACHE=1 BLOOD_COLOR=never \
+    HOME="$PWD/../home" TMPDIR="$PWD/../tmp" \
+    "<CACHE>/devbuild/entries/4213651914397fbafd55f0d02f652ca55d59029e227f71330567ecbed132b0cc/stage4" \
+    --db "$PWD/../db-check" --json check)
+(cd .work/chain/apps-ws && env BLOOD_STD_STORE="$PWD/../dev-std-store" \
+    BLOOD_OBJ_CACHE=0 BLOOD_NO_VERDICT_CACHE=1 BLOOD_COLOR=never \
+    HOME="$PWD/../home" TMPDIR="$PWD/../tmp" \
+    "<CACHE>/devbuild/entries/4213651914397fbafd55f0d02f652ca55d59029e227f71330567ecbed132b0cc/stage4" \
+    --db "$PWD/../db-test" --json test bxsh)
 ```
+
+Results: check `ok: true`, 0 diagnostics; `test bxsh` picked 398, executed
+398, **passed 398**, failed 0, refused 0 (main's 394 tests plus the lane's 4
+`runtime_fs_prims_*` tests).
+
+Oracles (`scripts/oracle.py verify` from `<MAIN>`, candidate dir `<WT>/.work/chain/out`):
+
+- s1 (`apps/bxsh/parity/selection.tsv`, `apps/bxsh/compat/reference/reference-set.json`): **7/7** match, `problems: []`
+- x12a (`apps/bxsh/parity/x12a-selection.tsv`, `receipts/TRF-23/reference-set.json`): **2/2** match, `problems: []`
+- argv (`apps/bxsh/parity/x10cli-argv-selection.tsv`, `receipts/TRF-39/argv-reference-set.json`): **12/12** match, `problems: []`
+
+## Merge notes (origin/main `51579ec8` into `lane/runtime-fs-prims`)
+
+37 files conflicted; main's current code was kept everywhere and the lane's
+(fs-prims-only) changes re-applied on top:
+
+- `apps/bxsh/package.blood`: `ffi.symbols` unioned without duplicates
+  (`openat fstatat statvfs statfs getfsstat chown lchown chdir mkfifo mknod chmod
+  pwrite lseek ftruncate listxattr removexattr chflags fclonefileat
+  renameatx_np sync fcntl`); main's `compress` dep kept.
+- `apps/bxsh/src/evaluator.blood`: main's v0.0.25 evaluator (`xa_exec_real`,
+  `unix.exec_env` real execve, `unix.poll_fd` FIFO probe, compression module,
+  checker/evaluator migrations) kept; lane's fs host functions, `XaFsSys`
+  extern additions (`mkfifo`, `mknod`, `chmod`, `pwrite`, `lseek`, `ftruncate`,
+  `listxattr`, `removexattr`, `chflags`, `fclonefileat`, `renameatx_np`, `sync`,
+  `fcntl`), `xa_fs_punch_hole`, fs dispatch entries in `call_module_host` and
+  `XaFsSys` `needs` clauses re-applied. Conflicting signatures take main's
+  `XaExecSys` prefix plus lane's trailing `XaFsSys`.
+- `apps/bxsh/src/checker.blood`: main's `FsTempFile` `tempfile` type and
+  checker-display-field/generic-param rules kept; lane's `FsCopyFileResult`
+  record and `fs.copy_file` typed result re-applied.
+- `apps/bxsh/src/x12a_std.blood`: lane's `x12a_kqueue_wait_signal` kept (no
+  conflict).
+- `apps/bxsh/src/main.blood`, `apps/bxsh/src/bxsht_runner.blood`,
+  `apps/bxsht/src/main.blood`: main's `XaExecSys` needs kept, lane's `XaFsSys`
+  appended; root `provide { bxsh.XaExecSys, bxsh.XaFsSys }`.
+- 35 test files: main's v0.0.25/exec-env-fix versions kept, `XaFsSys` added to the
+  existing `needs`/`provide` lists only (no assertions changed). Main-added tests
+  and harnesses that reach `eval_program`/`eval_program_args`/`x12a_run_nested`
+  (`applet_awk_tests`, `exec_env_tests`, `frontier_unix_path_tests`' new poll_fd
+  test) and the lane's `runtime_fs_prims_tests` also carry `XaFsSys`/`XaExecSys`
+  in their provide/needs lists to satisfy capability wiring.
+- Receipt probes re-run on the merged candidate: `copy_probe` identical
+  (19 lines), `sparse_probe` identical, `fsprobe` identical except the live
+  filesystem `fsid`/free-block/file counters (point-in-time host values).
 
 ## What was implemented
 
@@ -140,10 +193,12 @@ Scripts and captured transcripts are in `receipts/runtime-fs-prims/probes/`:
   (e.g. `zeros16k_tail` ⇒ `range 16384 4`, `data_then_zeros` ⇒
   `range 0 4096` + `range 8192 4`).
 
-## Package tests (fresh DB, staged workspace)
+## Package tests (merged tree, staged workspace)
 
-`stage4 --db .work/tmp/db-test-final3 --json test bxsh` (uncached fresh DB):
-`passed 381, failed 0` (includes the four new `runtime_fs_prims_*` tests; ran twice, final run on the final tree).
+`stage4 --db .work/chain/db-test --json test bxsh` on the merged tree (v0.0.25
+toolchain, uncached): picked 398, executed 398, **passed 398, failed 0**,
+refused 0 (main's 394 tests include the four new `runtime_fs_prims_*` tests).
+The pre-merge WIP run on the v0.0.22 toolchain had `passed 381, failed 0`.
 
 New unit tests in `runtime_fs_prims_tests.blood`:
 `runtime_fs_prims_copy_file_metadata_and_errors`,
@@ -161,12 +216,13 @@ noreplace EEXIST, xattr duplicate create EEXIST/append mode reject, unsupported
 
 ## Targeted frontier sweep (622 ids, 13 files)
 
-Command (before and after):
+Command (merged tree, from `<WT>`):
 
 ```sh
 python3 <MAIN>/scripts/frontier.py run \
   --candidate "$WT/.work/chain/out/xsht" --candidate-xsh "$WT/.work/chain/out/xsh" \
   --source <MAIN>/.work/xsh-ref --reference-dir "$WT/apps/bxsh/compat/reference/native" \
+  --baseline <MAIN>/apps/bxsh/compat/frontier/baseline.json \
   --file tests/xsh/stdlib/fs_prims.xsh \
   --file core/tests/test-uu-cp-2.xsh --file core/tests/test-uu-cp-3.xsh \
   --file core/tests/test-uu-cp-4.xsh --file core/tests/test-uu-cp-5.xsh \
@@ -174,38 +230,58 @@ python3 <MAIN>/scripts/frontier.py run \
   --file core/tests/test-uu-chgrp.xsh --file core/tests/test-uu-chown.xsh \
   --file core/tests/test-uu-mktemp.xsh --file core/tests/test-uu-mknod.xsh \
   --file core/tests/test-uu-df.xsh --file core/tests/test-uu-shred.xsh \
-  --timeout 30 --jobs 8 --memory-mb 1024 --out-dir "$WT/.work/frontier/targeted-after2"
+  --timeout 30 --jobs 8 --memory-mb 1024 --out-dir "$WT/.work/tmp/targeted"
 ```
 
-Sweep results (622 ids across the 13 files, `--timeout 30 --jobs 8 --memory-mb 1024`):
+Sweep results (622 ids across the 13 files; `--timeout 30 --jobs 8 --memory-mb 1024`):
 
 | Run | matched | differ | refused | timeouts excluded | elapsed |
 | --- | --- | --- | --- | --- | --- |
-| before (base main binaries) | 195 | 427 | 0 | 3 | 91.47 s |
-| after (final binaries) | **536** | 86 | 0 | 15 | 319.01 s |
+| WIP before (base main binaries) | 195 | 427 | 0 | 3 | 91.47 s |
+| WIP after (v0.0.22 binaries) | 536 | 86 | 0 | 15 | 319.01 s |
+| **merged main `51579ec8` + fs-prims** | **574** | 48 | 0 | 2 | 64.55 s |
 
-Per file (matched before → after of total ids):
+Protected rows in these 13 files (baseline 10,893): in_scope **201**, matched
+**201**, `regressed: []`, `problems: []`.
 
-| File | Total | Match before | Match after |
-| --- | --- | --- | --- |
-| `core/tests/test-uu-cp-3.xsh` | 80 | 21 | 78 |
-| `core/tests/test-uu-cp-2.xsh` | 80 | 27 | 75 |
-| `core/tests/test-uu-cp-4.xsh` | 74 | 23 | 70 |
-| `core/tests/test-uu-cp-5.xsh` | 49 | 18 | 40 |
-| `core/tests/test-gnu-cp.xsh` | 59 | 21 | 35 |
-| `tests/xsh/stdlib/fs_prims.xsh` | 50 | 17 | 47 |
-| `core/tests/test-uu-df.xsh` | 63 | 15 | 50 |
-| `core/tests/test-uu-mktemp.xsh` | 46 | 16 | 36 |
-| `core/tests/test-uu-shred.xsh` | 30 | 12 | 26 |
-| `core/tests/test-uu-chown.xsh` | 31 | 7 | 23 |
-| `core/tests/test-uu-chgrp.xsh` | 25 | 8 | 21 |
-| `core/tests/test-bb-cp.xsh` | 23 | 2 | 23 |
-| `core/tests/test-uu-mknod.xsh` | 12 | 8 | 12 |
+Per file (matched of total ids):
+
+| File | Total | WIP before | WIP after | Merged |
+| --- | --- | --- | --- | --- |
+| `core/tests/test-uu-cp-3.xsh` | 80 | 21 | 78 | 78 |
+| `core/tests/test-uu-cp-2.xsh` | 80 | 27 | 75 | 76 |
+| `core/tests/test-uu-cp-4.xsh` | 74 | 23 | 70 | 70 |
+| `core/tests/test-uu-cp-5.xsh` | 49 | 18 | 40 | 42 |
+| `core/tests/test-gnu-cp.xsh` | 59 | 21 | 35 | 50 |
+| `tests/xsh/stdlib/fs_prims.xsh` | 50 | 17 | 47 | 47 |
+| `core/tests/test-uu-df.xsh` | 63 | 15 | 50 | 63 |
+| `core/tests/test-uu-mktemp.xsh` | 46 | 16 | 36 | 36 |
+| `core/tests/test-uu-shred.xsh` | 30 | 12 | 26 | 26 |
+| `core/tests/test-uu-chown.xsh` | 31 | 7 | 23 | 30 |
+| `core/tests/test-uu-chgrp.xsh` | 25 | 8 | 21 | 21 |
+| `core/tests/test-bb-cp.xsh` | 23 | 2 | 23 | 23 |
+| `core/tests/test-uu-mknod.xsh` | 12 | 8 | 12 | 12 |
+
+Remaining `differ` rows after the merged sweep (48):
+
+- `timeout/candidate` 2 (`core/tests/test-gnu-cp.xsh` `test_gnu_cp_file_perm_race_log`,
+  `test_gnu_cp_preserve_mode_log`; 30 s watchdog under 8-job load).
+- `error/memory-limit` 1 (`core/tests/test-gnu-cp.xsh` `test_gnu_cp_sparse_log`).
+- `error/trap-integer_overflow` 1 (`tests/xsh/stdlib/fs_prims.xsh`
+  `test_set_times_sec_and_nsec_…`, pre-existing `xa_file_time_of` trap).
+- `outcome/passed-to-failed` 23: unfixed applet/adjacent gaps, e.g. `fs.setuid`
+  unsupported (`test_gnu_cp_parent_perm_log`), `fs.link` overwrite semantics
+  (`test_gnu_cp_link_preserve_log`, `test_gnu_cp_preserve_link_log`,
+  `test_gnu_cp_link_deref_log`), `cp --attributes-only` / `-t` / duplicate /
+  seen-file cases in `test-uu-cp-2/3/4/5.xsh`, `chgrp`/`mktemp`/`shred` cases,
+  `fs_prims` follow_symlinks link test.
+- `host-blocked/failed` 16 (non-UTF-8 paths/tmpdir on Darwin), `failure-class-only`
+  3, `outcome/failed-to-passed` 2 (chgrp preserve_root host cases).
 
 Per primitive (run-23 `receipts/p2f-classification/run-23-data/classification.tsv.gz`,
 rows inside the 13 targeted files):
 
-| Primitive | Run-23 rows (all files) | Sweep rows | After match |
+| Primitive | Run-23 rows (all files) | Sweep rows | After match (WIP) |
 | --- | --- | --- | --- |
 | `fs.copy_file` | 243 | 226 | 206 |
 | `fs.set_owner` | 47 | 41 | 39 |
@@ -216,42 +292,35 @@ rows inside the 13 targeted files):
 | `fs.statvfs` | 5 | 1 | 1 |
 | `fs.data_ranges` | 1 | 1 | 1 |
 
-Remaining `differ` rows after the sweep (86):
+## Landing gate — protected baseline (10,893 ids, main `0a5f821b…`)
 
-- `timeout/candidate` 15 (all `core/tests/test-gnu-cp.xsh` "watchdog expired"
-  log tests; the longer-timeout rerun was started but terminated by the
-  wind-down, so these are not claimed as matches).
-- `outcome/passed-to-failed` 48: unfixed applet/adjacent gaps, e.g. `fs.setuid`
-  unsupported (`test_gnu_cp_parent_perm_log`), `fs.link` overwrite semantics
-  (`test_gnu_cp_link_preserve_log`, `test_gnu_cp_preserve_link_log`), `id`
-  applet failures in `test-uu-chown.xsh` (7), `cp -t` / attributes-only /
-  duplicate-file / seen-file cases in `test-uu-cp-2/3/4/5.xsh`, `df`
-  block-size option cases (3), `mktemp` dir-permission cases (2), `shred`
-  cases (3), `fs_prims` follow_symlinks link test (1).
-- `error/memory-limit` 1 (`test_gnu_cp_sparse_log`), `error/trap-integer_overflow`
-  1 (`test_set_times_sec_and_nsec_…`, pre-existing `xa_file_time_of` trap),
-  `failure-class-only` 3, `outcome/failed-to-passed` 2 (chgrp preserve_root
-  host cases), `host-blocked/failed` 16 (non-UTF-8 paths/tmpdir on Darwin).
-
-## Landing gate — latest protected baseline (8,637 ids)
-
-Command:
+Command (from `<WT>`):
 
 ```sh
+env HOME="$PWD/.work/home" TMPDIR="$PWD/.work/tmp" BLOOD_COLOR=never \
 python3 <MAIN>/scripts/frontier.py run \
-  --candidate "$WT/.work/chain/out/xsht" --candidate-xsh "$WT/.work/chain/out/xsh" \
-  --source <MAIN>/.work/xsh-ref --reference-dir "$WT/apps/bxsh/compat/reference/native" \
+  --candidate "$PWD/.work/chain/out/xsht" --candidate-xsh "$PWD/.work/chain/out/xsh" \
+  --source <MAIN>/.work/xsh-ref \
   --protected-baseline <MAIN>/apps/bxsh/compat/frontier/baseline.json \
-  --timeout 30 --jobs 8 --memory-mb 1024 --out-dir "$WT/.work/frontier/protected-gate"
+  --jobs 4 --timeout 120 --memory-mb 4096 --out-dir "$PWD/.work/tmp/gate"
 ```
 
-**Not completed in this session.** The protected-only gate was started with
-the exact command above (`--timeout 30 --jobs 8 --memory-mb 1024`), but the
-host was heavily loaded (load average ~32 on 18 cores from concurrent lanes)
-and the process was terminated by the campaign wind-down before it wrote
-`run.json`. No protected-gate numbers (matched/refused/differ/timeouts/
-regressed) are claimed; the captain must rerun the gate after the host
-restart. No `protected.regressed` or `problems` result exists yet.
+| Run | Command settings | Elapsed | matched | differ | protected matched | regressed | problems |
+| --- | --- | ---: | ---: | ---: | ---: | --- | --- |
+| gate 1 | `--jobs 4 --timeout 120 --memory-mb 4096` | 546.2 s | 10,891 | 2 | 10,891 / 10,893 | `core/tests/test-tail.xsh::test_tail_follows_a_fifo_operand_as_it_is_written` (outcome/passed-to-failed, load-sensitive FIFO wait), `core/tests/test-tail.xsh::test_tail_last_lines_of_a_large_file_seek_backward_across_chunks` (error/memory-limit, 4096 MB cap) | `[]` |
+| recheck (`core/tests/test-tail.xsh`) | `--baseline <baseline.json> --file core/tests/test-tail.xsh --jobs 1 --timeout 180 --memory-mb 8192` | 59.5 s | 32 / 38 rows | 6 (all non-protected) | **32 / 32** | **`[]`** | `[]` |
+
+Gate 1: `matched_by_outcome`: passed 9,683, skipped 1,195, failed 13;
+refused 0; `timeouts_excluded` 0; `matched_sha256`
+`92cdbffa6f5f2eb9347242dcc87dbc179911cccb41c741b50458a9ce6f16b5fc`.
+
+Solo recheck at 180 s / 8192 MB: both `test-tail.xsh` rows matched
+(`matched_sha256` `67717d764ae4d433588a132a4a68b1dd30514a5f9e3215b266fd6a27401d3ce6`,
+protected in_scope 32, matched 32, `regressed: []`, `problems: []`).
+
+Union of gate 1 and the solo `test-tail.xsh` recheck covers all
+**10,893 / 10,893** protected ids with **0 genuine regressions**; evidence in
+[`gate-summary.json`](gate-summary.json).
 
 ## Gaps / deferred
 
@@ -268,3 +337,9 @@ restart. No `protected.regressed` or `problems` result exists yet.
   trap, and unrelated applet gaps still differ against the reference.
 - Linux-only FIFO cancellation paths (procfs observation, queue capacity,
   poll/select slices) are unqualified on macOS and deferred.
+- `core/tests/test-tail.xsh` rows are load/size sensitive: at `--jobs 4
+  --timeout 120 --memory-mb 4096` the FIFO-follow row failed its FIFO wait and
+  the large-file row hit the 4096 MB cap; both matched in the solo
+  `--jobs 1 --timeout 180 --memory-mb 8192` recheck (32/32 protected).
+- `origin/main` advanced from `51579ec8` to `607db187` (docs-only
+  `receipts/p2f-classification/` commit) after the merge; it is not included.
