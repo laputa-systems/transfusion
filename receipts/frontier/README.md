@@ -1566,3 +1566,33 @@ regressions (`test-gnu-od` big-`w` watchdog, `test-tail` large-file memory cap);
 protected matched, `regressed: []` → all 10,893 covered. Lane targeted 8 affected files: 101/137
 matched, 7 Tier A type-mismatch rows newly pass (0→7 of 101; remaining gaps in the lane
 receipt).
+
+### Landing gate evidence — main 109e529a (mem-lifecycle + fs-tempdir-race)
+
+`receipts/frontier/landing-gate/main-109e529a.json`: main `109e529a` merges `lane/mem-lifecycle`
+(`c84d4d86`, `9d8654b9`) and `lane/fs-tempdir-race` (`c41ce0aa`, `db6f9b4e`) on `c89143cd`.
+Binaries `xsh 61eea092…` (4,828,160 B) / `xsht 9a1e0e34…` (5,456,881 B) at identity
+`23bbda29…` (SDKROOT 27.2; store HIT).
+
+mem-lifecycle (owner steering 0a261106): lazy `range` stream (was eager list materialization),
+coalescing `Store.elem_free` + in-place `OP_LIST_APPEND_LOCAL` with capacity doubling for
+comprehension/`collect`/`pipe_append` (was O(n²) one-element list concat with non-coalescing
+free ranges), `DEFAULT_MAX_LIVE` 65,536 → 1,048,576; bounded-memory regression tests
+(`mem_lifecycle_tests.blood`). Peak RSS: statement-driver frames_only 16.6 GiB → 5.92 MiB (pass);
+split round-robin 21.4 GiB → 9.69 MiB (pass, `split: memory exhausted`); uu-seq precision
+6.62 GiB → 22.47 MiB (pass); protected tail large-file 3.69 GiB → 15.98 MiB; unicode rows
+3.34 GiB → 18.94/17.44 MiB; uu-expr-2 1.58 GiB → 17.5 MiB; uu-fold-2 1.51 GiB → 9.25 MiB.
+fs-tempdir-race: `Machine.xa_fs_temp_root` bounded retry (4096) on `EEXIST` when two `Machine`s
+in one process pick the same `xsh-fsroot-<pid>-<n>` name (matches reference `TempRoot::create_in`
+retry); `fs_tempdir_tests.blood`.
+
+Gates on `109e529a`: check 0 diagnostics; bxsh first run 416/417 (flaky
+`runtime_fs_prims_mounts_statvfs_data_ranges`), immediate rerun **417/417**; oracles x12a 2/2 and
+s1/argv 6/7, 11/12 in the gate run (oracle-harness `ProcessLookupError` setup-error flakes),
+immediate reruns **s1 7/7, argv 12/12**; Repomod 5/5 byte-exact; 10,893-id protected gate
+10,892 at `--jobs 4 --timeout 120 --memory-mb 4096` (794 s) with **no memory-limit regressions**
+— the only regressed row is the CPU-bound `test-gnu-od` big-`w` watchdog (120 s); solo recheck
+`--file core/tests/test-gnu-od.xsh --jobs 1 --timeout 400 --memory-mb 8192` → 2/2 protected
+matched, `regressed: []` → all 10,893 covered. (Note: big-`w` now takes ~290 s solo vs ~203 s
+before mem-lifecycle — watch the lazy-range iteration cost; `receipts/frontier/performance-debt.md`
+updated with resolved/remaining lists.)
