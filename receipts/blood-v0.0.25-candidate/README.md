@@ -103,7 +103,7 @@ reproducer, re-instate when upstream allows) and promote the v0.0.25 candidate.
   `core/tests/test-gnu-touch.xsh::test_gnu_touch_no_dereference_log` — upstream-blocked by
   Blood #5286; reproducer above; **re-instate** when upstream Blood allows an opt-out of the
   startup stdio reservation or changes the behavior back.
-- **Upstream report**: draft below (filed/queued to anomalyco/blood#5286).
+- **Upstream report**: filed as https://github.com/anomalyco/blood/issues/10480 (2026-12-28T04:10Z, "feat(llvm): add an opt-out or detection API for the startup stdio descriptor reservation"; verified with the pinned v0.0.25 release binary `d480f13c…` vs v0.0.22 `c25990ef…`: `fcntl(1, F_GETFL)` = 1 vs EBADF 9, exit 0 vs 1). Draft below:
 
 ```
 Title: Startup stdio reservation makes closed-stdout children observe /dev/null on fd 1 (breaks EBADF probes)
