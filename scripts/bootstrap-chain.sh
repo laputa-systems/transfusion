@@ -35,8 +35,8 @@ root=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)
 chain=${TRANSFUSION_CHAIN:-$root/.work/chain}
 cache=${TRANSFUSION_CACHE:-$root/.work/cache}
 tmp=${TRANSFUSION_TMP:-$root/.work/tmp}
-seed_archive_expected_size=128252662
-seed_archive_expected_sha256=c25990eff1787df0a1be04a66173f5f46c32d0c9c90766ec3b28a70d6f17d5c4
+seed_archive_expected_size=130238671
+seed_archive_expected_sha256=f211878a859e2c230a952092a10b07979783afc18d68ab321f4ea927c3e34355
 
 step=${1:-}
 [ -n "$step" ] || die 'usage: scripts/bootstrap-chain.sh STEP'
@@ -56,8 +56,8 @@ HOME=$chain/home
 TMPDIR=$tmp
 XDG_CACHE_HOME=$cache
 BLOOD_COLOR=never
-BLOOD_OBJ_CACHE=$chain/obj-cache
-export HOME TMPDIR XDG_CACHE_HOME BLOOD_COLOR BLOOD_OBJ_CACHE
+unset BLOOD_OBJ_CACHE BLOOD_CACHE_DIR BLOOD_PKG_CACHE 2>/dev/null || true
+export HOME TMPDIR XDG_CACHE_HOME BLOOD_COLOR
 unset BLOOD_QUERY_V2 B2_QUERY_V2 BLOOD_STD_STORE BLOOD_DB BLOOD_CC BLOOD_COMPTIME_NATIVE \
       BLOOD_COMPTIME_DIFF BLOOD_QUERY_PROFILE BLOOD_LIBLLVM_TRACE BLOOD_NO_VERDICT_CACHE \
       BLOOD_MAX_STAGE2_RSS_GIB BLOOD_VERIFY 2>/dev/null || true
@@ -126,13 +126,13 @@ artifacts() {
 # every stored entry are verified against these constants; a store entry is never
 # trusted on its own manifest alone.
 dev_schema=1
-dev_expected_stage3_bytes=45679059
-dev_expected_stage3_sha256=0436d9625a4d1892e2b7555a3d0708945e3a73ae3e566bdea2596e8be79ac5a9
-dev_expected_stage4_bytes=45679059
-dev_expected_stage4_sha256=c3ee21e946aedfb12469d5bb210bc942593ff98e915c6a04df65faba6e66e348
-dev_expected_std_manifest_sha256=345972e6124c3c35dcfa9df5095890a7af920673349419a5362148a933efc83d
-dev_expected_std_sysroot_bytes=9295
-dev_expected_std_sysroot_sha256=76653b87d6afc0ea716b385377d17257d6b012ccf1c10673d25b5f5ae229786a
+dev_expected_stage3_bytes=44267267
+dev_expected_stage3_sha256=1cce6b1bc2161f3242bdd49728b234fef257e862625613d1cf0371dd4feb0268
+dev_expected_stage4_bytes=44267267
+dev_expected_stage4_sha256=ab9059cb3614d3b8d735ef48814c7b4c8a365dece59193b570322916046bb798
+dev_expected_std_manifest_sha256=f7e8665322af887795611871740c4ccf1cddefeb911716f1dfc785dc3b44c608
+dev_expected_std_sysroot_bytes=9529
+dev_expected_std_sysroot_sha256=42d417035706183e1026d1d7ef8bc84f5b9d7bd1fd1eb79620c55730c739e7f9
 dev_lock_dir=
 dev_stage_dir=
 dev_identity_file=
@@ -525,14 +525,18 @@ apps_build_with() { # compiler std_store
         # Transfusion-owned library packages live directly under libs/<name>/ with a regular
         # package.blood and become workspace members beside bxsh/bxsht. Loose files and
         # symlinks under libs/ are never staged; a real directory without package.blood is
-        # an error rather than a silent skip. These are app-side sources, never part of the
-        # compiler/std-store identity.
+        # an error rather than a silent skip, except libs/xz-ext which holds only the LZMA1
+        # extension applied over the staged upstream xz package below. These are app-side
+        # sources, never part of the compiler/std-store identity.
         for apps_lib_dir in "$root"/libs/*; do
             [ -e "$apps_lib_dir" ] || [ -L "$apps_lib_dir" ] || continue
             if [ ! -d "$apps_lib_dir" ] || [ -L "$apps_lib_dir" ]; then
                 continue
             fi
             apps_lib_name=${apps_lib_dir##*/}
+            if [ "$apps_lib_name" = "xz-ext" ]; then
+                continue
+            fi
             apps_lib_manifest=$apps_lib_dir/package.blood
             [ -f "$apps_lib_manifest" ] && [ ! -L "$apps_lib_manifest" ] ||
                 die "libs/$apps_lib_name has no regular package.blood"
@@ -547,14 +551,36 @@ apps_build_with() { # compiler std_store
             apps_members='"libs/*", "bxsh", "bxsht"'
         fi
     fi
+    # Stage the pinned upstream XZ package verbatim from the pristine snapshot and apply
+    # Transfusion's narrow LZMA1 extension on top; no copy of the upstream sources lives
+    # under libs/. Missing inputs fail closed instead of falling back to another tree.
+    apps_xz_pkg=$root/upstream/blood/pkg/xz
+    apps_xz_ext=$root/libs/xz-ext/lzma1.blood
+    [ -d "$apps_xz_pkg" ] && [ ! -L "$apps_xz_pkg" ] ||
+        die "missing pristine upstream xz package at $apps_xz_pkg"
+    [ -f "$apps_xz_pkg/package.blood" ] && [ ! -L "$apps_xz_pkg/package.blood" ] ||
+        die "upstream xz package has no regular package.blood at $apps_xz_pkg"
+    apps_xz_link=$(find "$apps_xz_pkg" -type l -print 2>/dev/null | head -n 1)
+    [ -z "$apps_xz_link" ] || die "upstream xz package contains a symlink: $apps_xz_link"
+    [ -f "$apps_xz_ext" ] && [ ! -L "$apps_xz_ext" ] ||
+        die "missing LZMA1 extension at $apps_xz_ext"
+    mkdir -p -- "$chain/apps-ws/libs/xz"
+    cp -R "$apps_xz_pkg/." "$chain/apps-ws/libs/xz/"
+    cp "$apps_xz_ext" "$chain/apps-ws/libs/xz/xz/lzma1.blood"
+    apps_members='"libs/*", "bxsh", "bxsht"'
     printf 'Workspace { members: [%s] }\n' "$apps_members" > "$chain/apps-ws/workspace.blood"
     note "$log" cat "$chain/apps-ws/workspace.blood"
-    if [ -n "$apps_lib_manifests" ]; then
-        # shellcheck disable=SC2086
-        note "$log" shasum -a 256 "$root/apps/bxsh/package.blood" "$root/apps/bxsht/package.blood" $apps_lib_manifests
-    else
-        note "$log" shasum -a 256 "$root/apps/bxsh/package.blood" "$root/apps/bxsht/package.blood"
-    fi
+    # shellcheck disable=SC2086
+    note "$log" shasum -a 256 "$root/apps/bxsh/package.blood" "$root/apps/bxsht/package.blood" \
+        $apps_lib_manifests "$apps_xz_pkg/package.blood" "$apps_xz_ext" \
+        "$chain/apps-ws/libs/xz/package.blood" "$chain/apps-ws/libs/xz/xz/lzma1.blood"
+    apps_xz_files=$(cd "$chain/apps-ws/libs/xz" &&
+        find . -type f -exec shasum -a 256 {} + | LC_ALL=C sort -k 2) ||
+        die "cannot digest staged xz files under $chain/apps-ws/libs/xz"
+    {
+        printf '$ staged xz files (libs/xz, sorted by path)\n%s\n' "$apps_xz_files"
+        printf 'staged-xz-tree-sha256\t%s\n' "$(printf '%s\n' "$apps_xz_files" | sha256_stream)"
+    } >> "$log"
     run_logged "$log" "$chain/apps-ws" env BLOOD_STD_STORE="$apps_std_store" BLOOD_OBJ_CACHE=0 \
         "$apps_compiler" --db "$chain/db-apps" --json build bxsh.main -o "$chain/out/xsh"
     jq -e '.ok == true and .route == "query-v2"' "$log.out" >/dev/null ||

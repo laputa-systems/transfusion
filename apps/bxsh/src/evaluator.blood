@@ -25,9 +25,48 @@ pub const UNSUPPORTED_LABEL: str = "bxsh.unsupported";
 
 const NONE_U32: u32 = 4294967295u32;
 const HOST_ERR_FAMILY: u32 = 4294967295u32;
-const DEFAULT_MAX_STEPS: u64 = 16000000u64;
+const DEFAULT_MAX_STEPS: u64 = 64000000u64;
 const DEFAULT_MAX_DEPTH: u32 = 128u32;
 const DEFAULT_MAX_LIVE: u64 = 65536u64;
+
+fn eval_value_type_match(p: Program, ty: u32, vk: u8) -> bool {
+    let tk: u8 = if ty.to_u64() < p.ty_kind.len() { p.ty_kind[ty.to_u64()] } else { TY_ANY }
+    if tk == TY_ANY || tk == TY_ERROR { return true }
+    if tk == TY_UNIT { return vk == VK_UNIT }
+    if tk == TY_INT { return vk == VK_INT }
+    if tk == TY_STR { return vk == VK_STR }
+    if tk == TY_BOOL { return vk == VK_BOOL }
+    if tk == TY_PATH { return vk == VK_PATH }
+    if tk == TY_BYTES { return vk == VK_BYTES }
+    if tk == TY_REGEX { return vk == VK_REGEX }
+    if tk == TY_LIST { return vk == VK_LIST }
+    if tk == TY_MAP { return vk == VK_MAP }
+    if tk == TY_RECORD || tk == TY_STATUS || tk == TY_RUNRESP {
+        if tk == TY_RECORD && ty.to_u64() < p.ty_a.len() {
+            let rec = p.ty_a[ty.to_u64()]
+            if rec.to_u64() < p.rec_name.len() && p.rec_module[rec.to_u64()] == 4294967295u32 && p.str_is(p.rec_name[rec.to_u64()], "Stream") {
+                return vk == VK_STREAM
+            }
+        }
+        return vk == VK_MAP || vk == VK_DIGEST
+    }
+    if tk == TY_RESULT { return vk == VK_RESULT }
+    if tk == TY_OPTION { return vk == VK_OPTION }
+    if tk == TY_FAMILY { return vk == VK_VARIANT }
+    if tk == TY_FN { return vk == VK_CLOSURE }
+    if tk == TY_UNION {
+        let start = p.ty_a[ty.to_u64()]
+        let n = p.ty_b[ty.to_u64()]
+        let i: u32 = 0u32
+        while i < n {
+            let member = p.union_members[(start + i).to_u64()]
+            if eval_value_type_match(p, member, vk) { return true }
+            i = i + 1u32
+        }
+        return false
+    }
+    false
+}
 
 @derive(Copy)
 @repr(C)
@@ -72,6 +111,10 @@ pub shareable extern service XaFsSys {
     fn getfsstat(@ptr mut buf: [u8], bufsize: i32, flags: i32) -> i32 fails { std.os.Errno } = "getfsstat";
     fn chown(@ptr path: [u8], owner: u32, group: u32) -> i32 fails { std.os.Errno } = "chown";
     fn lchown(@ptr path: [u8], owner: u32, group: u32) -> i32 fails { std.os.Errno } = "lchown";
+}
+
+pub shareable extern service XaExecSys {
+    fn chdir(@ptr path: [u8]) -> i32 fails { std.os.Errno } = "chdir";
 }
 
 pub struct XaMockHit {
@@ -303,6 +346,7 @@ pub struct Machine {
     cur_span: u32,
     exit_code: u8,
     exited: bool,
+    nested_eval: bool,
     cap_active: bool,
     cap_out: str,
     cap_err: str,
@@ -392,6 +436,7 @@ fn machine_new(limits: Limits) -> Machine {
         cur_span: 4294967295u32,
         exit_code: 0u8,
         exited: false,
+        nested_eval: false,
         cap_active: false,
         cap_out: "",
         cap_err: "",
@@ -679,7 +724,7 @@ fn Machine.stream_pull_core(mut m: Machine, p: Program, stream_h: u32) -> XaPull
     XaPull { ok: true, done: true, failed: false, value: 0u32, err: 0u32 }
 }
 
-fn Machine.stream_pull_host(mut m: Machine, p: Program, stream_h: u32) -> XaPull needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, std.os.Libc } {
+fn Machine.stream_pull_host(mut m: Machine, p: Program, stream_h: u32) -> XaPull needs { XaExecSys, std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, std.os.Libc } {
     if stream_h == 0u32 || m.store.kind(stream_h) != VK_STREAM {
         m.set_status(EVAL_TRAP, "stream iteration over non-Stream value")
         return XaPull { ok: false, done: false, failed: false, value: 0u32, err: 0u32 }
@@ -816,7 +861,7 @@ fn Machine.stream_cancel_core(mut m: Machine, p: Program, stream_h: u32) needs {
     m.stream_frames[fni].cancelled = true
 }
 
-fn Machine.stream_cancel_host(mut m: Machine, p: Program, stream_h: u32) needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, std.os.Libc } {
+fn Machine.stream_cancel_host(mut m: Machine, p: Program, stream_h: u32) needs { XaExecSys, std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, std.os.Libc } {
     if stream_h == 0u32 || m.store.kind(stream_h) != VK_STREAM { return }
     let fid = m.store.stream_frame(stream_h)
     if fid.to_u64() >= m.stream_frames.len() { return }
@@ -930,7 +975,7 @@ fn Machine.stream_yield_step_core(mut m: Machine, p: Program, csu: u64, mode: u3
     XaYieldStep { kind: 0u8, value: pr.value, err: 0u32, advance: false }
 }
 
-fn Machine.stream_yield_step_host(mut m: Machine, p: Program, csu: u64, mode: u32, vh: u32) -> XaYieldStep needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, std.os.Libc } {
+fn Machine.stream_yield_step_host(mut m: Machine, p: Program, csu: u64, mode: u32, vh: u32) -> XaYieldStep needs { XaExecSys, std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, std.os.Libc } {
     if mode == 0u32 && !m.stream_frames[csu].deleg_active {
         return XaYieldStep { kind: 0u8, value: if vh == 0u32 { 0u32 } else { m.store.alias(vh) }, err: 0u32, advance: true }
     }
@@ -1022,6 +1067,18 @@ fn Machine.take_stdin_all(mut m: Machine) -> Vec<u8> {
     out
 }
 
+fn Machine.take_stdin_upto(mut m: Machine, count: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.new()
+    let n = m.stdin_data.len()
+    if m.stdin_pos >= n { return out }
+    let s = m.stdin_pos
+    let take: u64 = if count < n - s { count } else { n - s }
+    let e = s + take
+    m.stdin_pos = e
+    out.push_bytes(m.stdin_data[s..e])
+    out
+}
+
 fn Machine.take_stdin_line_bytes(mut m: Machine) -> Vec<u8> {
     let out: Vec<u8> = Vec.new()
     let n = m.stdin_data.len()
@@ -1035,7 +1092,21 @@ fn Machine.take_stdin_line_bytes(mut m: Machine) -> Vec<u8> {
         if b == 10u8 { done = true }
     }
     m.stdin_pos = e
-    out.push_bytes(m.stdin_data[s..e])
+    let end: u64 = if done && e > s { e - 1u64 } else { e }
+    let end2: u64 = if end > s && m.stdin_data[end - 1u64] == 13u8 { end - 1u64 } else { end }
+    out.push_bytes(m.stdin_data[s..end2])
+    out
+}
+
+fn Machine.take_stdin_count(mut m: Machine, max: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.new()
+    let n = m.stdin_data.len()
+    if m.stdin_pos >= n || max == 0u64 { return out }
+    let s = m.stdin_pos
+    let e = s + max
+    let end = if e > n { n } else { e }
+    m.stdin_pos = end
+    out.push_bytes(m.stdin_data[s..end])
     out
 }
 
@@ -1058,6 +1129,7 @@ fn Machine.cancel_after(mut m: Machine, steps: u64) {
 fn xa_io_errno(kind: std.sys.IoKind) -> i64 {
     let code: i32 = match kind {
         std.sys.IoKind.NotFound => std.os.ENOENT,
+        std.sys.IoKind.NotPermitted => std.os.EPERM,
         std.sys.IoKind.Denied => std.os.EACCES,
         std.sys.IoKind.Exists => std.os.EEXIST,
         std.sys.IoKind.NotDir => std.os.ENOTDIR,
@@ -1309,7 +1381,6 @@ fn xa_f64_display(x: f64) -> str {
 
 fn xa_bytes_debug(data: [u8]) -> str {
     let out = "b\""
-    let hex = "0123456789abcdef"
     let i: u64 = 0u64
     while i < data.len {
         let b = data[i]
@@ -1321,8 +1392,7 @@ fn xa_bytes_debug(data: [u8]) -> str {
         else if b >= 32u8 && b < 127u8 { std.text.push_byte(mut out, b) }
         else {
             out.push("\\x")
-            std.text.push_byte(mut out, std.text.byte(hex, (b / 16u8).to_u64()))
-            std.text.push_byte(mut out, std.text.byte(hex, (b % 16u8).to_u64()))
+            std.text.push_hex_u64(mut out, b.to_u64(), 2u64)
         }
         i = i + 1u64
     }
@@ -1441,33 +1511,15 @@ struct XaIntParse {
 }
 
 fn xa_parse_i64(text: str) -> XaIntParse {
-    let n = text.len()
+    if text.len() > 0u64 && std.text.byte(text, 0u64) == 43u8 {
+        return XaIntParse { ok: false, value: 0 }
+    }
     let v: i64 = 0
-    let okp = n > 0u64
-    let neg = n > 0u64 && std.text.byte(text, 0u64) == 45u8
-    let di: u64 = if neg { 1u64 } else { 0u64 }
-    if di >= n { okp = false }
-    let i: u64 = di
-    while i < n && okp {
-        let b = std.text.byte(text, i)
-        if b < 48u8 || b > 57u8 {
-            okp = false
-        } else {
-            let d = (b - 48u8).to_i64()
-            let okm: bool = try { v = v.checked_mul(10)?; true } catch { std.Overflow { .. } => false }
-            if !okm {
-                okp = false
-            } else {
-                let oka: bool = try { v = v.checked_add(d)?; true } catch { std.Overflow { .. } => false }
-                if !oka { okp = false }
-            }
-        }
-        i = i + 1u64
+    let okp: bool = try { v = std.num.parse_i64(text)?; true } catch {
+        std.Malformed { .. } => false,
+        std.Overflow { .. } => false,
     }
-    if okp && neg {
-        let okn: bool = try { v = v.checked_neg()?; true } catch { std.Overflow { .. } => false }
-        if !okn { okp = false }
-    }
+    if okp && v == -9223372036854775807i64 - 1i64 { return XaIntParse { ok: false, value: 0 } }
     XaIntParse { ok: okp, value: v }
 }
 
@@ -1668,8 +1720,8 @@ fn xa_path_word_bytes(m: Machine, h: u32) -> Vec<u8> {
 }
 
 fn xa_bytes_is_utf8(b: [u8]) -> bool {
-    let t = ""
-    try { t = std.bytes.to_str(b)?; true } catch { std.Malformed { .. } => false }
+    let ok: bool = try { std.bytes.validate_utf8(b)?; true } catch { std.Malformed { .. } => false }
+    ok
 }
 
 fn xa_list_contains_all(m: Machine, lh: u32, hay: str) -> bool {
@@ -1808,105 +1860,12 @@ fn xa_ctm_set_high(word: i64, v: i64) -> i64 {
 }
 
 fn xa_utf8_lossy(raw: [u8]) -> str {
-    let out = ""
-    let n = raw.len
-    let i: u64 = 0u64
-    let repl = std.text.from_scalar(65533u32)
-    while i < n {
-        let b = raw[i]
-        if b < 128u8 {
-            std.text.push_byte(mut out, b)
-            i = i + 1u64
-            continue
-        }
-        let need: u64 = 0u64
-        let lo: u8 = 128u8
-        let hi: u8 = 191u8
-        if b >= 194u8 && b <= 223u8 {
-            need = 2u64
-        } else if b >= 224u8 && b <= 239u8 {
-            need = 3u64
-            if b == 224u8 { lo = 160u8 } else if b == 237u8 { hi = 159u8 }
-        } else if b >= 240u8 && b <= 244u8 {
-            need = 4u64
-            if b == 240u8 { lo = 144u8 } else if b == 244u8 { hi = 143u8 }
-        } else {
-            out.push(repl)
-            i = i + 1u64
-            continue
-        }
-        let avail = n - i
-        let ok_seq = avail >= need
-        if ok_seq {
-            let b1 = raw[i + 1u64]
-            if b1 < lo || b1 > hi { ok_seq = false }
-        }
-        if ok_seq {
-            let k: u64 = 2u64
-            while k < need {
-                let bk = raw[i + k]
-                if bk < 128u8 || bk > 191u8 { ok_seq = false }
-                k = k + 1u64
-            }
-        }
-        if ok_seq {
-            let piece: [u8] = raw[i..i + need]
-            let txt = ""
-            let okv: bool = try { txt = std.bytes.to_str(piece)?; true } catch { std.Malformed { .. } => false }
-            if okv {
-                out.push(txt)
-                i = i + need
-                continue
-            }
-        }
-        let consume: u64 = 1u64
-        if avail >= 2u64 {
-            let b1 = raw[i + 1u64]
-            if b1 >= lo && b1 <= hi {
-                consume = 2u64
-                let k2: u64 = 2u64
-                while k2 < need && k2 < avail {
-                    let bk = raw[i + k2]
-                    if bk >= 128u8 && bk <= 191u8 {
-                        consume = k2 + 1u64
-                        k2 = k2 + 1u64
-                    } else { break }
-                }
-            }
-        }
-        out.push(repl)
-        i = i + consume
-    }
-    out
-}
-
-fn xa_ascii_upper(text: str) -> str {
-    let out = ""
-    let i: u64 = 0u64
-    while i < text.len() {
-        let b = std.text.byte(text, i)
-        if b >= 97u8 && b <= 122u8 { std.text.push_byte(mut out, b - 32u8) }
-        else if b < 128u8 { std.text.push_byte(mut out, b) }
-        else {
-            let w: u64 = if b < 224u8 { 2u64 } else if b < 240u8 { 3u64 } else { 4u64 }
-            let e = if i + w > text.len() { text.len() } else { i + w }
-            let part: view str = text[i..e]
-            out.push(part.to_owned())
-            i = e
-            continue
-        }
-        i = i + 1u64
-    }
-    out
+    std.text.from_utf8_lossy(raw)
 }
 
 fn xa_repeat_byte(b: u8, count: u64) -> str {
     let out = ""
-    let i: u64 = 0u64
-    while i < count {
-        std.text.push_byte(mut out, b)
-        i = i + 1u64
-    }
+    std.text.push_pad_start(mut out, "", count, std.text.Char(b.to_u32()))
     out
 }
 
@@ -2394,7 +2353,7 @@ fn xa_time_format_epoch(secs: i64, nanos: i64, format: str, utc: bool) -> XaStrR
         } else if mut_spec == 80u8 {
             let sp = xa_time_strftime_piece(tm, zone, "%p")
             if !sp.ok { fail.value = sp.value; return fail }
-            piece = xa_ascii_lower(sp.value)
+            piece = std.text.ascii_lower_str(sp.value)
         } else if mut_spec == 107u8 {
             piece = xa_pad2_space(xa_ctm_low(words[1u64]))
         } else if mut_spec == 108u8 {
@@ -2409,9 +2368,9 @@ fn xa_time_format_epoch(secs: i64, nanos: i64, format: str, utc: bool) -> XaStrR
             piece = sp.value
         }
         if has_caret {
-            piece = xa_ascii_upper(piece)
+            piece = std.text.ascii_upper_str(piece)
         } else if has_hash {
-            if mut_spec == 112u8 || mut_spec == 80u8 || mut_spec == 90u8 { piece = xa_ascii_lower(piece) } else { piece = xa_ascii_upper(piece) }
+            if mut_spec == 112u8 || mut_spec == 80u8 || mut_spec == 90u8 { piece = std.text.ascii_lower_str(piece) } else { piece = std.text.ascii_upper_str(piece) }
         }
         if mut_spec != 78u8 && colons == 0u64 {
             let is_numeric = xa_time_spec_numeric(mut_spec)
@@ -2607,6 +2566,16 @@ fn xa_process_run_text(prog: str, a1: str, a2: str) -> str needs { std.sys.Proce
     txt
 }
 
+pub struct CapturedProc {
+    spawned: bool,
+    ok: bool,
+    code: i64,
+    signal: i64,
+    timed_out: bool,
+    stdout: Vec<u8>,
+    stderr: Vec<u8>,
+}
+
 struct XaProcCapture {
     ran: bool,
     success: bool,
@@ -2641,11 +2610,9 @@ fn xa_proc_capture(argv: Vec<str>) -> XaProcCapture needs { std.sys.Process } {
 }
 
 fn xa_trim_newline(text: str) -> str {
-    let n = text.len()
-    if n > 0u64 && std.text.byte(text, n - 1u64) == 10u8 {
-        let v: view str = text[0u64..n - 1u64]
-        return v.to_owned()
-    }
+    let out = ""
+    let ok: bool = try { out = std.text.strip_suffix(text, "\n")?; true } catch { std.NotFound {} => false }
+    if ok { return out }
     text.clone()
 }
 
@@ -2827,7 +2794,7 @@ fn xa_digest_hex_data(mut m: Machine, algo: str, data: [u8]) -> u32 {
         hex = std.enc.hex_str(d)
     } else {
         let d: [u8; 32] = std.crypto.sha256(data)
-        hex = std.enc.hex_str(d)
+        hex = std.enc.hex_32(d)
     }
     m.store.new_digest(hex)
 }
@@ -2847,32 +2814,15 @@ fn xa_hex_bytes_to_base64(hex: str) -> str {
 }
 
 fn xa_is_hex_text(text: str) -> bool {
-    let n = text.len()
-    let i: u64 = 0u64
-    while i < n {
-        let b = std.text.byte(text, i)
-        let ok = (b >= 48u8 && b <= 57u8) || (b >= 97u8 && b <= 102u8) || (b >= 65u8 && b <= 70u8)
-        if !ok { return false }
-        i = i + 1u64
+    if text.len() == 0u64 { return false }
+    match std.text.find_byte_from(text, 0u64, |b: u8| -> bool { !std.text.is_ascii_hexdigit(b) }) {
+        Option.Some { .. } => false,
+        Option.None {} => true,
     }
-    n > 0u64
 }
 
 fn xa_hex_lower(text: str) -> str {
-    let out = ""
-    let n = text.len()
-    let i: u64 = 0u64
-    while i < n {
-        let b = std.text.byte(text, i)
-        if b >= 65u8 && b <= 90u8 {
-            std.text.push_byte(mut out, b + 32u8)
-        } else {
-            let v: view str = text[i..i + 1u64]
-            out.push(v.to_owned())
-        }
-        i = i + 1u64
-    }
-    out
+    std.text.ascii_lower_str(text)
 }
 
 fn xa_uname_flag(flag: str) -> str needs { std.sys.Process } {
@@ -3036,7 +2986,7 @@ fn xa_shlex_quote_word(value: str, command_position_safe: bool) -> str {
 
 fn xa_push_scalar_from(mut out: str, text: str, at: u64) -> u64 {
     let b = std.text.byte(text, at)
-    let sl = x12a_scalar_len(b)
+    let sl = std.text.scalar_len(b)
     let e = if at + sl > text.len() { text.len() } else { at + sl }
     let part: view str = text[at..e]
     out.push(part)
@@ -3736,7 +3686,7 @@ fn xa_json_set_apply(mut m: Machine, vh: u32, segs: Vec<XaJsonSegment>, replacem
                     parents.push(cur)
                     slots.push(-1i64)
                     kinds.push(0u8)
-                    keys.push(seg.key)
+                    keys.push(seg.key.clone())
                 } else {
                     return XaJsonSetRes { ok: false, value: 0u32, message: xa_json_msg_key_back("missing intermediate object key ", seg.key) }
                 }
@@ -3744,7 +3694,7 @@ fn xa_json_set_apply(mut m: Machine, vh: u32, segs: Vec<XaJsonSegment>, replacem
                 parents.push(cur)
                 slots.push(slot)
                 kinds.push(0u8)
-                keys.push(seg.key)
+                keys.push(seg.key.clone())
                 if !leaf { cur = m.store.map_val(cur, slot.to_u32()) }
             }
         }
@@ -3809,7 +3759,7 @@ fn xa_json_remove_apply(mut m: Machine, vh: u32, segs: Vec<XaJsonSegment>) -> Xa
             parents.push(cur)
             slots.push(slot)
             kinds.push(0u8)
-            keys.push(seg.key)
+            keys.push(seg.key.clone())
             if !leaf { cur = m.store.map_val(cur, slot.to_u32()) }
         }
         i = i + 1u64
@@ -4495,6 +4445,44 @@ fn xa_libc_poll_raw(mut batch: std.os.PollBatch, timeout: i32) -> i64 needs { st
     out
 }
 
+fn xa_fd_is_fifo(fd: i32) -> bool needs { std.os.Libc } {
+    let st: std.sys.CStat = std.sys.zero_stat()
+    let ok: bool = try {
+        let _r = std.os.Libc.fstat(fd, mut st)?
+        true
+    } catch {
+        std.os.Errno { .. } => false,
+    }
+    if !ok { return false }
+    return (std.sys.stat_mode(st).to_i64() & 61440i64) == 4096i64
+}
+
+// Darwin reports a FIFO whose reader closed as writable or silent under poll(2),
+// where a zero-length write fails with EPIPE. Suppress SIGPIPE around the probe
+// so it reports the condition instead of ending the process.
+fn xa_poll_fd_fifo_writer_without_reader(fd: i32) -> bool needs { std.os.Libc } {
+    if !(std.os.target() is .MacOs) { return false }
+    if !xa_fd_is_fifo(fd) { return false }
+    let saved = x12a_sigaction_get(13i64)
+    if !saved.ok { return false }
+    let guarded = saved.act.handler != std.os.SIG_IGN
+    if guarded {
+        let st = x12a_sigaction_install_action(13i64, std.os.DarwinSigaction { handler: std.os.SIG_IGN, mask: 0u32, flags: 0i32 })
+        if !st.ok { return false }
+    }
+    let empty: [u8] = []
+    let code: i64 = try {
+        let _n = std.os.Libc.write(fd, empty)?
+        0i64
+    } catch {
+        std.os.Errno { code } => code.to_i64(),
+    }
+    if guarded {
+        let _ = x12a_sigaction_install_action(13i64, saved.act)
+    }
+    return code == std.os.EPIPE.to_i64()
+}
+
 fn xa_open_flag(name: view str) -> i64 {
     if name == "nofollow" { return std.os.o_nofollow().to_i64() }
     if name == "directory" { return std.os.o_directory().to_i64() }
@@ -4938,14 +4926,14 @@ fn xa_make_filestat(mut m: Machine, st: std.sys.CStat) -> u32 {
     mut_mp = xa_put_int(mut m, mut_mp, "blksize", 4096i64)
     mut_mp = xa_put_int(mut m, mut_mp, "blocks_512", std.sys.stat_blocks(st))
     mut_mp = xa_put_int(mut m, mut_mp, "ctime_ns", ct.sec * 1000000000i64 + ct.nsec)
-    mut_mp = xa_put_int(mut m, mut_mp, "dev", std.sys.stat_dev(st).to_i64())
+    mut_mp = xa_put_int(mut m, mut_mp, "dev", std.sys.stat_dev(st).to_u32().to_i32().to_i64())
     mut_mp = xa_put_int(mut m, mut_mp, "gid", std.sys.stat_gid(st).to_i64())
     mut_mp = xa_put_int(mut m, mut_mp, "ino", std.sys.stat_ino(st).to_i64())
     mut_mp = xa_put_str(mut m, mut_mp, "kind", xa_stat_kind(mid))
     mut_mp = xa_put_int(mut m, mut_mp, "mode", mid)
     mut_mp = xa_put_int(mut m, mut_mp, "mtime_ns", mt.sec * 1000000000i64 + mt.nsec)
     mut_mp = xa_put_int(mut m, mut_mp, "nlink", std.sys.stat_nlink(st).to_i64())
-    mut_mp = xa_put_int(mut m, mut_mp, "rdev", std.sys.stat_rdev(st).to_i64())
+    mut_mp = xa_put_int(mut m, mut_mp, "rdev", std.sys.stat_rdev(st).to_u32().to_i32().to_i64())
     mut_mp = xa_put_int(mut m, mut_mp, "size", std.sys.stat_size(st))
     mut_mp = xa_put_int(mut m, mut_mp, "uid", std.sys.stat_uid(st).to_i64())
     mut_mp
@@ -5416,7 +5404,7 @@ fn xa_fs_lock_identity(mut m: Machine, lock_h: u32) -> u32 needs { std.os.Libc }
     ok = try { let _r = std.os.Libc.fstat(fd_i.to_i32(), mut st)?; true } catch { std.os.Errno { code: c } => { errc = c.to_i64(); false } }
     if !ok { return m.host_result_err(xa_oserr_text(errc), "fs-lock", errc) }
     let mp = m.store.new_map()
-    let mp2 = xa_put_int(mut m, mp, "dev", std.sys.stat_dev(st).to_i64())
+    let mp2 = xa_put_int(mut m, mp, "dev", std.sys.stat_dev(st).to_u32().to_i32().to_i64())
     let mp3 = xa_put_int(mut m, mp2, "ino", std.sys.stat_ino(st).to_i64())
     let rr = m.store.new_result_ok(mp3)
     let _ = m.store.destroy(mp3)
@@ -5612,7 +5600,7 @@ fn xa_hex_clean(text: str) -> str {
     let i: u64 = 0u64
     while i < text.len() {
         let b = std.text.byte(text, i)
-        if (b >= 48u8 && b <= 57u8) || (b >= 97u8 && b <= 102u8) || (b >= 65u8 && b <= 70u8) { std.text.push_byte(mut out, b) }
+        if std.text.is_ascii_hexdigit(b) { std.text.push_byte(mut out, b) }
         i = i + 1u64
     }
     out
@@ -5795,74 +5783,22 @@ fn xa_env_missing_err(mut m: Machine) -> u32 {
 }
 
 fn xa_env_bool_true(value: str) -> bool {
-    let v = xa_ascii_lower(xa_trim_ws(value))
+    let v = std.text.ascii_lower_str(xa_trim_ws(value))
     v == "1" || v == "true" || v == "yes" || v == "on"
 }
 
 fn xa_env_parse_i64(text_in: str) -> XaIntParse {
     let text = xa_trim_ws(text_in)
-    let n = text.len()
-    let okp = n > 0u64
-    let first = if n > 0u64 { std.text.byte(text, 0u64) } else { 0u8 }
-    let neg = first == 45u8
-    let plus = first == 43u8
-    let di: u64 = if neg || plus { 1u64 } else { 0u64 }
-    if di >= n { okp = false }
-    let limit: u64 = if neg { 9223372036854775808u64 } else { 9223372036854775807u64 }
-    let acc: u64 = 0u64
-    let i: u64 = di
-    while i < n && okp {
-        let b = std.text.byte(text, i)
-        if b < 48u8 || b > 57u8 {
-            okp = false
-        } else {
-            let d = (b - 48u8).to_u64()
-            if acc > (limit - d) / 10u64 {
-                okp = false
-            } else {
-                acc = acc * 10u64 + d
-            }
-        }
-        i = i + 1u64
-    }
     let v: i64 = 0i64
-    if okp {
-        if neg {
-            if acc == 9223372036854775808u64 { v = -9223372036854775807i64 - 1i64 }
-            else { v = -acc.to_i64() }
-        } else {
-            v = acc.to_i64()
-        }
+    let okp: bool = try { v = std.num.parse_i64(text)?; true } catch {
+        std.Malformed { .. } => false,
+        std.Overflow { .. } => false,
     }
     XaIntParse { ok: okp, value: v }
 }
 
 fn xa_trim_ws(text: str) -> str {
-    let n = text.len()
-    let i: u64 = 0u64
-    while i < n {
-        let b = std.text.byte(text, i)
-        if b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 { i = i + 1u64 } else { break }
-    }
-    let e: u64 = n
-    while e > i {
-        let b = std.text.byte(text, e - 1u64)
-        if b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 { e = e - 1u64 } else { break }
-    }
-    if e <= i { return "" }
-    let v: view str = text[i..e]
-    v.to_owned()
-}
-
-fn xa_ascii_lower(text: str) -> str {
-    let out = ""
-    let i: u64 = 0u64
-    while i < text.len() {
-        let b = std.text.byte(text, i)
-        if b >= 65u8 && b <= 90u8 { std.text.push_byte(mut out, b + 32u8) } else { std.text.push_byte(mut out, b) }
-        i = i + 1u64
-    }
-    out
+    std.text.trim_bytes(text, |b: u8| -> bool { b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 })
 }
 
 fn xa_split_ws(text: str) -> Vec<str> {
@@ -5870,19 +5806,12 @@ fn xa_split_ws(text: str) -> Vec<str> {
     let n = text.len()
     let i: u64 = 0u64
     while i < n {
-        let b = std.text.byte(text, i)
-        if b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 {
-            i = i + 1u64
-        } else {
-            let s = i
-            while i < n {
-                let c = std.text.byte(text, i)
-                if c == 32u8 || c == 9u8 || c == 10u8 || c == 13u8 { break }
-                i = i + 1u64
-            }
-            let v: view str = text[s..i]
-            parts.push(v.to_owned())
-        }
+        let s = std.text.skip_bytes(text, i, |b: u8| -> bool { b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 })
+        if s >= n { break }
+        let e = std.text.find_byte_from(text, s, |b: u8| -> bool { b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 }) ?? n
+        let v: view str = text[s..e]
+        parts.push(v.to_owned())
+        i = e
     }
     parts
 }
@@ -5892,7 +5821,7 @@ fn xa_mime_normalize_ext(ext: str) -> str {
     while start < ext.len() && std.text.byte(ext, start) == 46u8 { start = start + 1u64 }
     if start >= ext.len() { return "" }
     let v: view str = ext[start..ext.len()]
-    xa_ascii_lower(v.to_owned())
+    std.text.ascii_lower_str(v.to_owned())
 }
 
 fn xa_mime_is_token(t: str) -> bool {
@@ -5948,9 +5877,9 @@ fn xa_mime_parse(value: str) -> XaMimeParse {
     let ty = tyv.to_owned()
     let sub = subv.to_owned()
     if !xa_mime_is_token(ty) || !xa_mime_is_token(sub) { return XaMimeParse { ok: false, ty: "", keys: keys, vals: vals } }
-    let ty_out = xa_ascii_lower(ty)
+    let ty_out = std.text.ascii_lower_str(ty)
     ty_out.push("/")
-    ty_out.push(xa_ascii_lower(sub))
+    ty_out.push(std.text.ascii_lower_str(sub))
     let pi: u64 = 1u64
     while pi < parts.len() {
         let part = xa_trim_ws(parts[pi])
@@ -5958,7 +5887,7 @@ fn xa_mime_parse(value: str) -> XaMimeParse {
             let eq = std.text.find_byte_in(part, 0u64, part.len(), 61u8)
             if eq >= part.len() { return XaMimeParse { ok: false, ty: "", keys: keys, vals: vals } }
             let nv: view str = part[0u64..eq]
-            let name = xa_ascii_lower(xa_trim_ws(nv.to_owned()))
+            let name = std.text.ascii_lower_str(xa_trim_ws(nv.to_owned()))
             if !xa_mime_is_token(name) { return XaMimeParse { ok: false, ty: "", keys: keys, vals: vals } }
             let rv: view str = part[eq + 1u64..part.len()]
             let pv = xa_mime_param_value(xa_trim_ws(rv.to_owned()))
@@ -6047,7 +5976,7 @@ fn xa_mime_find(ext_norm: str) -> XaMimeHit needs { std.sys.Fs } {
                 let mime_raw = toks[0]
                 let parsed = xa_mime_parse(mime_raw)
                 if parsed.ok {
-                    let mime = xa_ascii_lower(mime_raw)
+                    let mime = std.text.ascii_lower_str(mime_raw)
                     let nparts: Vec<str> = Vec.new()
                     let exts = ""
                     let ti: u64 = 1u64
@@ -6086,18 +6015,11 @@ struct XaBytesDec {
     bytes: Vec<u8>,
 }
 
-fn xa_b64_val(b: u8) -> i64 {
-    if b >= 65u8 && b <= 90u8 { return (b - 65u8).to_i64() }
-    if b >= 97u8 && b <= 122u8 { return (b - 97u8 + 26u8).to_i64() }
-    if b >= 48u8 && b <= 57u8 { return (b - 48u8 + 52u8).to_i64() }
-    if b == 43u8 { return 62i64 }
-    if b == 47u8 { return 63i64 }
-    -1i64
-}
 
 fn xa_base64_decode(text: str) -> XaBytesDec {
-    let vals: Vec<i64> = Vec.new()
-    let pad = 0i64
+    let cleaned = ""
+    let nd: u64 = 0u64
+    let pad: u64 = 0u64
     let started_pad = false
     let i: u64 = 0u64
     while i < text.len() {
@@ -6106,57 +6028,34 @@ fn xa_base64_decode(text: str) -> XaBytesDec {
             i = i + 1u64
         } else if b == 61u8 {
             started_pad = true
-            pad = pad + 1i64
+            pad = pad + 1u64
+            std.text.push_byte(mut cleaned, b)
             i = i + 1u64
         } else {
             if started_pad { return XaBytesDec { ok: false, text: "invalid base64: padding before end", bytes: Vec.new() } }
-            let v = xa_b64_val(b)
-            if v < 0i64 { return XaBytesDec { ok: false, text: "invalid base64: invalid symbol", bytes: Vec.new() } }
-            vals.push(v)
+            let sym = (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || (b >= 48u8 && b <= 57u8) || b == 43u8 || b == 47u8
+            if !sym { return XaBytesDec { ok: false, text: "invalid base64: invalid symbol", bytes: Vec.new() } }
+            std.text.push_byte(mut cleaned, b)
+            nd = nd + 1u64
             i = i + 1u64
         }
     }
-    if pad > 2i64 { return XaBytesDec { ok: false, text: "invalid base64: invalid padding", bytes: Vec.new() } }
-    let nd = vals.len()
+    if pad > 2u64 { return XaBytesDec { ok: false, text: "invalid base64: invalid padding", bytes: Vec.new() } }
     if nd % 4u64 == 1u64 { return XaBytesDec { ok: false, text: "invalid base64: invalid length", bytes: Vec.new() } }
-    if pad > 0i64 && (nd + pad.to_u64()) % 4u64 != 0u64 { return XaBytesDec { ok: false, text: "invalid base64: invalid length", bytes: Vec.new() } }
-    let out: Vec<u8> = Vec.new()
-    let acc: i64 = 0i64
-    let bits: i64 = 0i64
-    let j: u64 = 0u64
-    while j < nd {
-        acc = (acc << 6i64) | vals[j]
-        bits = bits + 6i64
-        if bits >= 8i64 {
-            bits = bits - 8i64
-            let byte = ((acc >> bits) & 255i64)
-            out.push(byte.to_u8())
-        }
-        j = j + 1u64
+    if pad > 0u64 && (nd + pad) % 4u64 != 0u64 {
+        return XaBytesDec { ok: false, text: "invalid base64: invalid length", bytes: Vec.new() }
     }
-    XaBytesDec { ok: true, text: "", bytes: move out }
+    let decoded: Vec<u8> = Vec.new()
+    let okv: bool = try {
+        decoded = std.enc.base64_decode_vec_with(cleaned, std.enc.Base64.Standard, std.enc.Base64Mode.Lenient)?
+        true
+    } catch { std.Malformed { .. } => false }
+    if !okv { return XaBytesDec { ok: false, text: "invalid base64: invalid symbol", bytes: Vec.new() } }
+    XaBytesDec { ok: true, text: "", bytes: move decoded }
 }
 
 fn xa_utf8_cp(text: str, at: u64) -> i64 {
-    let n = text.len()
-    let b = std.text.byte(text, at)
-    if b < 128u8 { return b.to_i64() }
-    if b < 224u8 && at + 1u64 < n {
-        let b1 = std.text.byte(text, at + 1u64) & 63u8
-        return ((b & 31u8).to_i64() * 64i64) + b1.to_i64()
-    }
-    if b < 240u8 && at + 2u64 < n {
-        let b1 = std.text.byte(text, at + 1u64) & 63u8
-        let b2 = std.text.byte(text, at + 2u64) & 63u8
-        return ((b & 15u8).to_i64() * 4096i64) + (b1.to_i64() * 64i64) + b2.to_i64()
-    }
-    if at + 3u64 < n {
-        let b1 = std.text.byte(text, at + 1u64) & 63u8
-        let b2 = std.text.byte(text, at + 2u64) & 63u8
-        let b3 = std.text.byte(text, at + 3u64) & 63u8
-        return ((b & 7u8).to_i64() * 262144i64) + (b1.to_i64() * 4096i64) + (b2.to_i64() * 64i64) + b3.to_i64()
-    }
-    65533i64
+    std.text.scalar_at(text, at).to_i64()
 }
 
 fn xa_utf8_clen(cp: i64) -> u64 {
@@ -7167,7 +7066,6 @@ fn Machine.fsroot_call(mut m: Machine, p: Program, member: view str, recv: u32, 
     if member == "write" || member == "write_atomic" || member == "write_new" {
         if !xa_root_confined(root, path) { return m.host_result_err("path escapes root", "fs-root-write", -1i64) }
         let dh = xa_arg(p, names, vals, 1u64, "data")
-        let txt = xa_text_of(m, dh)
         let mh = xa_arg(p, names, vals, 2u64, "mode")
         let modev: i64 = if xa_opt_int(m, mh).has { xa_opt_int(m, mh).value } else { 420i64 }
         if member == "write_new" {
@@ -7175,7 +7073,14 @@ fn Machine.fsroot_call(mut m: Machine, p: Program, member: view str, recv: u32, 
             let okex: bool = try { exists = std.sys.Fs.exists(path)?; true } catch { std.sys.IoError { .. } => false }
             if okex && exists { return m.host_result_err("file exists", "fs-root-write", std.os.EEXIST.to_i64()) }
         }
-        let okw = host_fs_write(path, txt, modev.to_u32())
+        let okw: i64 = 0i64
+        if dh != 0u32 && m.store.kind(dh) == VK_BYTES {
+            let data = m.store.byte_owned(dh)
+            okw = host_fs_write_bytes(path, data.view_of(), modev.to_u32())
+        } else {
+            let txt = xa_text_of(m, dh)
+            okw = host_fs_write(path, txt, modev.to_u32())
+        }
         if okw == 0i64 { return xa_ok_unit(mut m) }
         return m.host_result_err(xa_oserr_text(0i64 - okw), "fs-root-write", 0i64 - okw)
     }
@@ -7301,7 +7206,7 @@ fn Machine.fsroot_call(mut m: Machine, p: Program, member: view str, recv: u32, 
         rec = xa_put_int(mut m, rec, "uid", std.sys.stat_uid(sr.st).to_i64())
         rec = xa_put_int(mut m, rec, "gid", std.sys.stat_gid(sr.st).to_i64())
         rec = xa_put_int(mut m, rec, "nlink", std.sys.stat_nlink(sr.st).to_i64())
-        rec = xa_put_int(mut m, rec, "dev", std.sys.stat_dev(sr.st).to_i64())
+        rec = xa_put_int(mut m, rec, "dev", std.sys.stat_dev(sr.st).to_u32().to_i32().to_i64())
         rec = xa_put_int(mut m, rec, "ino", std.sys.stat_ino(sr.st).to_i64())
         let rr = m.store.new_result_ok(rec)
         let _ = m.store.destroy(rec)
@@ -7791,11 +7696,17 @@ fn xa_read_stdin_all(mut m: Machine) -> XaStdioRead needs { std.sys.Stdio } {
         return XaStdioRead { ok: true, code: 0i64, data: move taken }
     }
     let b = std.bytes.Bytes.new()
-    let errc: i64 = try {
-        let _ = std.sys.Stdio.read_in(mut b)?
-        0i64
-    } catch {
-        std.sys.IoError { kind, .. } => xa_io_errno(kind),
+    let errc: i64 = 0i64
+    let done: bool = false
+    while !done {
+        let got: bool = try {
+            let n = std.sys.Stdio.read_in(mut b)?
+            if n == 0u64 { done = true }
+            true
+        } catch {
+            std.sys.IoError { kind, .. } => { errc = xa_io_errno(kind); false },
+        }
+        if !got { done = true }
     }
     if errc != 0i64 { return XaStdioRead { ok: false, code: errc, data: Vec.new() } }
     let rawb: [u8] = std.bytes.Bytes.view_of(b)
@@ -7830,9 +7741,152 @@ struct XaHashErrInfo {
     msg: str,
 }
 
+
+// ---------------------------------------------------------------------------
+// Recursive `fs.walk` / `fs.files` / `fs.dirs` entries.
+// ---------------------------------------------------------------------------
+
+struct XaWalkRun {
+    ok: bool,
+    code: i64,
+}
+
+fn xa_walk_kind_str(kind: std.sys.FileKind) -> str {
+    match kind {
+        std.sys.FileKind.File => "file".clone(),
+        std.sys.FileKind.Dir => "dir".clone(),
+        std.sys.FileKind.Symlink => "symlink".clone(),
+        std.sys.FileKind.Other => "other".clone(),
+    }
+}
+
+fn xa_walk_ext_ok(m: Machine, ename: str, exts_h: u32) -> bool {
+    if exts_h == 0u32 || m.store.kind(exts_h) != VK_LIST || m.store.list_len(exts_h) == 0u32 { return true }
+    let dot = x12a_str_find(ename, ".", 0i64)
+    if dot < 0i64 { return false }
+    let l = ename.len()
+    let pos: u64 = dot.to_u64()
+    let suffix: view str = ename[pos..l]
+    let sx: str = suffix.to_owned()
+    let exn = m.store.list_len(exts_h)
+    let xi: u32 = 0u32
+    while xi < exn {
+        let eh = m.store.list_at(exts_h, xi)
+        let ext = m.store.text(eh).to_owned()
+        let dotted = "."
+        let dd = dotted
+        dd.push(ext)
+        if sx == dd { return true }
+        xi = xi + 1u32
+    }
+    false
+}
+
+fn xa_walk_add(mut m: Machine, mut out: Vec<u32>, name: str, kind_s: str, path: str) {
+    let k1 = m.store.new_str("name")
+    let v1 = m.store.new_str(name)
+    let k2 = m.store.new_str("kind")
+    let v2 = m.store.new_str(kind_s)
+    let k3 = m.store.new_str("path")
+    let v3 = m.store.new_path(path)
+    let mm0 = m.store.new_map()
+    let mm1 = m.store.new_map_with(mm0, -1i64, k1, v1)
+    let _ = m.store.destroy(mm0)
+    let mm2 = m.store.new_map_with(mm1, -1i64, k2, v2)
+    let _ = m.store.destroy(mm1)
+    let mm3 = m.store.new_map_with(mm2, -1i64, k3, v3)
+    let _ = m.store.destroy(mm2)
+    let _ = m.store.destroy(k1)
+    let _ = m.store.destroy(v1)
+    let _ = m.store.destroy(k2)
+    let _ = m.store.destroy(v2)
+    let _ = m.store.destroy(k3)
+    let _ = m.store.destroy(v3)
+    out.push(mm3)
+}
+
+fn xa_walk_rec(mut m: Machine, base: str, want_hidden: bool, emit_mode: i64, exts_h: u32, mut out: Vec<u32>) -> XaWalkRun needs { std.sys.Fs } {
+    let entries: std.Vec<std.sys.DirEntry> = try { std.sys.Fs.list(base)? } catch { std.sys.IoError { kind, .. } => { return XaWalkRun { ok: false, code: xa_io_errno(kind) } } }
+    let n = entries.len()
+    let i: u64 = 0u64
+    while i < n {
+        let e = entries[i]
+        let ename = e.name.clone()
+        i = i + 1u64
+        if !want_hidden && e.hidden { continue }
+        let kind_s = xa_walk_kind_str(e.kind)
+        let child = base.clone()
+        if child.len() == 0u64 || std.text.byte(child, child.len() - 1u64) != 47u8 { child.push("/") }
+        child.push(ename)
+        let emit = emit_mode == 0i64 || (emit_mode == 1i64 && kind_s == "file") || (emit_mode == 2i64 && kind_s == "dir")
+        let ok_ext = !(emit_mode == 1i64) || xa_walk_ext_ok(m, ename, exts_h)
+        if emit && ok_ext { xa_walk_add(mut m, mut out, ename, kind_s, child) }
+        if e.kind is std.sys.FileKind.Dir {
+            let rr = xa_walk_rec(mut m, child, want_hidden, emit_mode, exts_h, mut out)
+            if !rr.ok { return rr }
+        }
+    }
+    XaWalkRun { ok: true, code: 0i64 }
+}
+
+fn xa_format_spec(text: str, spec: str) -> str {
+    let n = spec.len
+    if n == 0u64 { return text.clone() }
+    let pos: u64 = 0u64
+    let fill: u8 = 32u8
+    let align: u8 = 0u8
+    if n >= 1u64 {
+        let b0 = std.text.byte(spec, 0u64)
+        if b0 == 60u8 || b0 == 62u8 || b0 == 94u8 { align = b0; pos = 1u64 }
+    }
+    if align == 0u8 && n >= 2u64 {
+        let b1 = std.text.byte(spec, 1u64)
+        if b1 == 60u8 || b1 == 62u8 || b1 == 94u8 { fill = std.text.byte(spec, 0u64); align = b1; pos = 2u64 }
+    }
+    if pos < n && std.text.byte(spec, pos) == 48u8 {
+        if align == 0u8 { fill = 48u8; align = 62u8 }
+        pos += 1u64
+    }
+    let width: u64 = 0u64
+    while pos < n {
+        let b = std.text.byte(spec, pos)
+        if b >= 48u8 && b <= 57u8 {
+            width = width * 10u64 + (b - 48u8).to_u64()
+            pos += 1u64
+        } else {
+            break
+        }
+    }
+    if align == 0u8 { align = 60u8 }
+    let slen: u64 = text.len()
+    if width <= slen { return text.clone() }
+    let pad: u64 = width - slen
+    let out = ""
+    if align == 62u8 {
+        out.push(xa_repeat_byte(fill, pad))
+        out.push(text)
+    } else if align == 94u8 {
+        let left_pad: u64 = pad / 2u64
+        let right_pad: u64 = pad - left_pad
+        out.push(xa_repeat_byte(fill, left_pad))
+        out.push(text)
+        out.push(xa_repeat_byte(fill, right_pad))
+    } else {
+        out.push(text)
+        out.push(xa_repeat_byte(fill, pad))
+    }
+    out
+}
+
 fn Machine.call_module_core(mut m: Machine, p: Program, modname: view str, member: view str, names: Vec<u32>, vals: Vec<u32>) -> u32 needs { std.sys.Fs, std.sys.Stdio, std.os.Libc } {
     let mhit = m.xa_mock_intercept(p, modname, member, names, vals)
     if mhit.hit { return mhit.value }
+    if modname == "system" && member == "__xsh_fstring_format" {
+        let vh = xa_arg(p, names, vals, 0u64, "value")
+        let sh = xa_arg(p, names, vals, 1u64, "spec")
+        let out = xa_format_spec(xa_text_of(m, vh), xa_text_of(m, sh))
+        return m.store.new_str(out)
+    }
     if modname == "resource" {
         if member == "release" { return m.xa_resource_release(vals) }
     }
@@ -8271,6 +8325,11 @@ fn Machine.call_module_core(mut m: Machine, p: Program, modname: view str, membe
             if maxv > 1073741824i64 { return m.host_result_err("max_bytes is too large", "unix-read-fd", -1i64) }
             let raw = fdv.to_i32()
             let count = maxv.to_u64()
+            if m.cap_active && raw == 0i32 {
+                let chunk: Vec<u8> = if m.stdin_active { m.take_stdin_count(count) } else { Vec.new() }
+                let piece0: [u8] = chunk.view_of()
+                return xa_ok_bytes_slice(mut m, piece0)
+            }
             let buf = std.bytes.Bytes.zeroed(count)
             let got: i64 = 0i64
             let done = false
@@ -8297,6 +8356,11 @@ fn Machine.call_module_core(mut m: Machine, p: Program, modname: view str, membe
             let data = xa_byte_data(m, dh)
             let arr: [u8] = data.view_of()
             let raw = fdv.to_i32()
+            if m.cap_active && (raw == 1i32 || raw == 2i32) {
+                let txt = std.sys.decode_utf8_lossy(data.clone())
+                if raw == 1i32 { m.cap_out.push(txt) } else { m.cap_err.push(txt) }
+                return xa_ok_int(mut m, data.len().to_i64())
+            }
             let got = xa_libc_write_raw(raw, arr)
             if got < 0i64 { return m.host_result_err(xa_errno_message(0i64 - got), "unix-write-fd", 0i64 - got) }
             return xa_ok_int(mut m, got)
@@ -8446,28 +8510,20 @@ fn Machine.call_module_core(mut m: Machine, p: Program, modname: view str, membe
                 eidx = eidx + 1u64
             }
             let raw = fdv.to_i32()
+            let invalid = false
             if mask == 0i16 && ev.len() == 0u64 {
                 let chk = xa_libc_fcntl_raw(raw, XA_F_GETFD, 0i32)
-                if chk < 0i64 && (0i64 - chk) == std.os.EBADF.to_i64() {
-                    let hs: Vec<u32> = Vec.new()
-                    hs.push(m.store.new_str("invalid"))
-                    let lh = m.store.new_list(hs)
-                    let _ = m.store.destroy(hs[0u64])
-                    let r = m.store.new_result_ok(lh)
-                    let _ = m.store.destroy(lh)
-                    return r
-                }
-                let hs2: Vec<u32> = Vec.new()
-                let lh2 = m.store.new_list(hs2)
-                let r2 = m.store.new_result_ok(lh2)
-                let _ = m.store.destroy(lh2)
-                return r2
+                if chk < 0i64 && (0i64 - chk) == std.os.EBADF.to_i64() { invalid = true }
             }
-            let timeout_i: i32 = if timeout_ms > 2147483647i64 { 2147483647i32 } else { timeout_ms.to_i32() }
+            let orphaned = false
+            if !invalid && (mask & XA_POLLIN) == 0i16 { orphaned = xa_poll_fd_fifo_writer_without_reader(raw) }
+            let timeout_i: i32 = if invalid || orphaned { 0i32 } else if timeout_ms > 2147483647i64 { 2147483647i32 } else { timeout_ms.to_i32() }
             let pb = std.os.poll_batch(raw, mask)
             let rc = xa_libc_poll_raw(mut pb, timeout_i)
             if rc < 0i64 { return m.host_result_err(xa_errno_message(0i64 - rc), "unix-poll-fd", 0i64 - rc) }
             let rev = pb.items[0u64].revents
+            if invalid { rev = rev | XA_POLLNVAL }
+            if orphaned { rev = rev | XA_POLLERR }
             let hs: Vec<u32> = Vec.new()
             if (rev & XA_POLLIN) != 0i16 { hs.push(m.store.new_str("readable")) }
             if (rev & XA_POLLOUT) != 0i16 { hs.push(m.store.new_str("writable")) }
@@ -9124,7 +9180,7 @@ fn Machine.call_module_core(mut m: Machine, p: Program, modname: view str, membe
         }
         if member == "count_chars" {
             let h = xa_arg(p, names, vals, 0u64, "text")
-            return m.store.new_int(x12a_count_chars(xa_text_of(m, h)))
+            return m.store.new_int(std.text.char_count(xa_text_of(m, h)).to_i64())
         }
         if member == "count_lines" {
             let h = xa_arg(p, names, vals, 0u64, "text")
@@ -9174,12 +9230,12 @@ fn Machine.call_module_core(mut m: Machine, p: Program, modname: view str, membe
         if member == "starts_with" {
             let h = xa_arg(p, names, vals, 0u64, "text")
             let aff = xa_text_of(m, xa_arg(p, names, vals, 1u64, "prefix"))
-            return m.store.new_bool(x12a_starts_with(xa_text_of(m, h), aff))
+            return m.store.new_bool(std.text.starts_with(xa_text_of(m, h), aff))
         }
         if member == "ends_with" {
             let h = xa_arg(p, names, vals, 0u64, "text")
             let aff = xa_text_of(m, xa_arg(p, names, vals, 1u64, "suffix"))
-            return m.store.new_bool(x12a_ends_with(xa_text_of(m, h), aff))
+            return m.store.new_bool(std.text.ends_with(xa_text_of(m, h), aff))
         }
         if member == "trim" {
             let h = xa_arg(p, names, vals, 0u64, "text")
@@ -9335,76 +9391,36 @@ fn Machine.call_module_core(mut m: Machine, p: Program, modname: view str, membe
             let raw = m.store.x12a_fs_children(path)
             return m.wrap_result_list_stream(raw)
         }
-        if member == "files" || member == "walk" {
+        if member == "files" || member == "walk" || member == "dirs" {
             let h = xa_arg(p, names, vals, 0u64, "path")
-            let root = m.abs_path(xa_text_of(m, h))
-            let entries: std.Vec<std.sys.DirEntry> = try { std.sys.Fs.list(root)? } catch { std.sys.IoError { .. } => { return xa_err(mut m, "fs.list failed") } }
+            let raw_in = xa_text_of(m, h)
+            let cut: u64 = raw_in.len()
+            while cut > 1u64 && std.text.byte(raw_in, cut - 1u64) == 47u8 { cut = cut - 1u64 }
+            let trimmed_view: view str = raw_in[0u64..cut]
+            let root_abs = m.abs_path(trimmed_view.to_owned())
+            let sr = xa_read_stat(root_abs, false)
+            if !sr.ok { return xa_path_oserr(mut m, root_abs, "fs-walk", sr.code) }
+            let root_kind = xa_stat_kind(std.sys.stat_mode(sr.st).to_i64())
             let exts_h = xa_arg(p, names, vals, 5u64, "exts")
             let want_hidden = false
             let hh = xa_arg(p, names, vals, 4u64, "hidden")
             if hh != 0u32 && m.store.kind(hh) == VK_BOOL { want_hidden = m.store.flag_bool(hh) }
+            let emit_mode: i64 = if member == "files" { 1i64 } else if member == "dirs" { 2i64 } else { 0i64 }
             let item_handles: Vec<u32> = Vec.new()
-            let n = entries.len()
-            let i: u64 = 0u64
-            while i < n {
-                let e = entries[i]
-                let ename = e.name.clone()
-                let mut_skip = false
-                if !want_hidden && e.hidden { mut_skip = true }
-                if member == "files" && exts_h != 0u32 && m.store.kind(exts_h) == VK_LIST && m.store.list_len(exts_h) > 0u32 {
-                    let ok_ext = false
-                    let dot = x12a_str_find(ename, ".", 0i64)
-                    if dot >= 0i64 {
-                        let l = ename.len()
-                        let pos: u64 = dot.to_u64()
-                        let suffix: view str = ename[pos..l]
-                        let sx: str = suffix.to_owned()
-                        let exn = m.store.list_len(exts_h)
-                        let xi: u32 = 0u32
-                        while xi < exn {
-                            let eh = m.store.list_at(exts_h, xi)
-                            let ext = m.store.text(eh).to_owned()
-                            let dotted = "."
-                            let dd = dotted
-                            dd.push(ext)
-                            if sx == dd { ok_ext = true }
-                            xi = xi + 1u32
-                        }
+            let root_name = xa_path_name(root_abs)
+            let emit_root = emit_mode == 0i64 || (emit_mode == 1i64 && root_kind == "file") || (emit_mode == 2i64 && root_kind == "dir")
+            let root_ext_ok = !(emit_mode == 1i64) || xa_walk_ext_ok(m, root_name, exts_h)
+            if emit_root && root_ext_ok { xa_walk_add(mut m, mut item_handles, root_name, root_kind, root_abs) }
+            if root_kind == "dir" {
+                let rr = xa_walk_rec(mut m, root_abs, want_hidden, emit_mode, exts_h, mut item_handles)
+                if !rr.ok {
+                    let li0: u64 = 0u64
+                    while li0 < item_handles.len() {
+                        let _ = m.store.destroy(item_handles[li0])
+                        li0 = li0 + 1u64
                     }
-                    if !ok_ext { mut_skip = true }
+                    return m.host_result_err(xa_oserr_text(rr.code), "fs-walk", rr.code)
                 }
-                if !mut_skip {
-                    let k1 = m.store.new_str("name")
-                    let v1 = m.store.new_str(ename)
-                    let k2 = m.store.new_str("kind")
-                    let kind_s = match e.kind {
-                        std.sys.FileKind.File => "file",
-                        std.sys.FileKind.Dir => "dir",
-                        std.sys.FileKind.Symlink => "symlink",
-                        std.sys.FileKind.Other => "other",
-                    }
-                    let v2 = m.store.new_str(kind_s)
-                    let k3 = m.store.new_str("path")
-                    let pout = root.clone()
-                    if std.text.byte(pout, pout.len() - 1u64) != 47u8 { pout.push("/") }
-                    pout.push(ename)
-                    let v3 = m.store.new_path(pout)
-                    let mm0 = m.store.new_map()
-                    let mm1 = m.store.new_map_with(mm0, -1i64, k1, v1)
-                    let _ = m.store.destroy(mm0)
-                    let mm2 = m.store.new_map_with(mm1, -1i64, k2, v2)
-                    let _ = m.store.destroy(mm1)
-                    let mm3 = m.store.new_map_with(mm2, -1i64, k3, v3)
-                    let _ = m.store.destroy(mm2)
-                    let _ = m.store.destroy(k1)
-                    let _ = m.store.destroy(v1)
-                    let _ = m.store.destroy(k2)
-                    let _ = m.store.destroy(v2)
-                    let _ = m.store.destroy(k3)
-                    let _ = m.store.destroy(v3)
-                    item_handles.push(mm3)
-                }
-                i = i + 1u64
             }
             let lh = m.store.new_list(item_handles)
             let li: u64 = 0u64
@@ -9597,6 +9613,35 @@ fn Machine.call_module_core(mut m: Machine, p: Program, modname: view str, membe
             return xa_ok_unit(mut m)
         }
         if member == "stdin_line" || member == "stdin_text" || member == "stdin_read" || member == "stdin_bytes" {
+            if member == "stdin_read" {
+                let ch = xa_arg(p, names, vals, 0u64, "max_bytes")
+                let count: i64 = if ch != 0u32 && m.store.kind(ch) == VK_INT { m.store.int(ch) } else { 0i64 }
+                if count <= 0i64 || count > 1073741824i64 {
+                    return xa_err(mut m, "max_bytes must be positive")
+                }
+                let want = count.to_u64()
+                if m.stdin_active {
+                    let gotb = m.take_stdin_upto(want)
+                    let gb: [u8] = gotb.view_of()
+                    return xa_ok_bytes_slice(mut m, gb)
+                }
+                let b = std.bytes.Bytes.new()
+                let okr: bool = try { let _ = std.sys.Stdio.read_in_max(mut b, want)?; true } catch { std.sys.IoError { .. } => false }
+                if !okr { return xa_err(mut m, "io stdin failed") }
+                let rb: [u8] = std.bytes.Bytes.view_of(b)
+                return xa_ok_bytes_slice(mut m, rb)
+            }
+            if member == "stdin_bytes" {
+                if m.stdin_active {
+                    let all = m.take_stdin_all()
+                    let ab: [u8] = all.view_of()
+                    return xa_ok_bytes_slice(mut m, ab)
+                }
+                let sr = xa_read_stdin_all(mut m)
+                if !sr.ok { return xa_err(mut m, "io stdin failed") }
+                let rb: [u8] = sr.data.view_of()
+                return xa_ok_bytes_slice(mut m, rb)
+            }
             if m.stdin_active {
                 if member == "stdin_line" {
                     let line = m.take_stdin_line_bytes()
@@ -9634,10 +9679,31 @@ fn Machine.call_module_core(mut m: Machine, p: Program, modname: view str, membe
                 }
             }
             let b = std.bytes.Bytes.new()
+            if member == "stdin_line" {
+                let out: Vec<u8> = Vec.new()
+                let done: bool = false
+                while !done {
+                    let tmp = std.bytes.Bytes.new()
+                    let got: bool = try { let _ = std.sys.Stdio.read_in_max(mut tmp, 1u64)?; true } catch { std.sys.IoError { .. } => false }
+                    if !got { return xa_err(mut m, "io stdin failed") }
+                    let tb: [u8] = std.bytes.Bytes.view_of(tmp)
+                    if tb.len() == 0u64 { done = true } else if tb[0] == 10u8 { done = true } else { out.push(tb[0]) }
+                }
+                let last = out.len()
+                if last > 0u64 && out[last - 1u64] == 13u8 { out.truncate(last - 1u64) }
+                let lb: [u8] = out.view_of()
+                let txt = ""
+                let okv: bool = try { txt = std.bytes.to_str(lb)?; true } catch { std.Malformed { .. } => false }
+                if !okv {
+                    let msg = "byte data is not valid UTF-8 at byte "
+                    msg.push_u64(x12a_utf8_bad_index(lb))
+                    return xa_err(mut m, msg)
+                }
+                return xa_ok_str(mut m, txt)
+            }
             let okr: bool = try { let _ = std.sys.Stdio.read_in(mut b)?; true } catch { std.sys.IoError { .. } => false }
             if !okr { return xa_err(mut m, "io stdin failed") }
             let rawb: [u8] = std.bytes.Bytes.view_of(b)
-            if member == "stdin_read" || member == "stdin_bytes" { return xa_ok_bytes_slice(mut m, rawb) }
             let txt = ""
             let okv2: bool = try { txt = std.bytes.to_str(rawb)?; true } catch { std.Malformed { .. } => false }
             if !okv2 { return m.store.x12a_err_str(x12a_utf8_error_message(rawb)) }
@@ -10016,7 +10082,7 @@ fn Machine.call_module_core(mut m: Machine, p: Program, modname: view str, membe
                 let q: u64 = pi
                 while q < parts.len() {
                     if suffix.len() > 0u64 { suffix.push(".") }
-                    suffix.push(xa_ascii_lower(parts[q]))
+                    suffix.push(std.text.ascii_lower_str(parts[q]))
                     q = q + 1u64
                 }
                 let h = xa_mime_find(suffix)
@@ -10236,23 +10302,6 @@ fn Machine.call_module_core(mut m: Machine, p: Program, modname: view str, membe
     0u32
 }
 
-fn xa_trim_right(text: str) -> str {
-    let n = text.len()
-    while n > 0u64 && x12a_byte_is_space(std.text.byte(text, n - 1u64)) { n = n - 1u64 }
-    if n == text.len() { return text.clone() }
-    let v: view str = text[0u64..n]
-    v.to_owned()
-}
-
-fn xa_trim_left(text: str) -> str {
-    let n = text.len()
-    let i: u64 = 0u64
-    while i < n && x12a_byte_is_space(std.text.byte(text, i)) { i = i + 1u64 }
-    if i == 0u64 { return text.clone() }
-    let v: view str = text[i..n]
-    v.to_owned()
-}
-
 fn xa_path_name(path: str) -> str {
     let n = path.len()
     let end: u64 = if n > 1u64 && std.text.byte(path, n - 1u64) == 47u8 { n - 1u64 } else { n }
@@ -10267,22 +10316,6 @@ fn xa_path_name(path: str) -> str {
     }
     let v2: view str = path[0u64..end]
     v2.to_owned()
-}
-
-fn xa_split_colon_parts(text: str) -> Vec<str> {
-    let out: Vec<str> = Vec.new()
-    let n = text.len()
-    let start: u64 = 0u64
-    let i: u64 = 0u64
-    while i <= n {
-        if i == n || std.text.byte(text, i) == 58u8 {
-            let v: view str = text[start..i]
-            out.push(v.to_owned())
-            start = i + 1u64
-        }
-        i = i + 1u64
-    }
-    out
 }
 
 fn xa_join_colon_parts(parts: Vec<str>) -> str {
@@ -10394,7 +10427,7 @@ fn Machine.overflow_message(m: Machine) -> str {
 fn Machine.env_path_active(mut m: Machine) -> Vec<str> needs { std.sys.Env } {
     let ev = m.env_lookup("PATH")
     let text = if ev.found { ev.value } else { "".clone() }
-    xa_split_colon_parts(text)
+    std.text.split(text, ":")
 }
 
 fn Machine.env_path_call(mut m: Machine, p: Program, member: view str, names: Vec<u32>, vals: Vec<u32>) -> u32 needs { std.sys.Env } {
@@ -10666,7 +10699,7 @@ fn Machine.call_method_core(mut m: Machine, p: Program, member: view str, recv: 
         let start = xa_int_of(m, xa_arg(p, names, vals, 0u64, "start"))
         let lh = xa_arg(p, names, vals, 1u64, "length")
         let text = m.store.text(recv).to_owned()
-        let total = x12a_count_chars(text)
+        let total = std.text.char_count(text).to_i64()
         let mut_s = start
         if mut_s < 0 { mut_s = total + mut_s }
         if mut_s < 0 { mut_s = 0 }
@@ -11004,17 +11037,17 @@ fn Machine.call_method_core(mut m: Machine, p: Program, member: view str, recv: 
         if rk == VK_BYTES {
             let data = m.store.byte_owned(recv)
             let aff = xa_byte_data(m, affh)
-            if member == "starts_with" { res = x12a_bytes_starts_with(data.view_of(), aff.view_of()) }
-            else { res = x12a_bytes_ends_with(data.view_of(), aff.view_of()) }
+            if member == "starts_with" { res = std.bytes.starts_with(data.view_of(), aff.view_of()) }
+            else { res = std.bytes.ends_with(data.view_of(), aff.view_of()) }
         } else if rk == VK_PATH {
             let data = m.store.path_byte_owned(recv)
             let aff = xa_byte_data(m, affh)
-            if member == "starts_with" { res = x12a_bytes_starts_with(data.view_of(), aff.view_of()) }
-            else { res = x12a_bytes_ends_with(data.view_of(), aff.view_of()) }
+            if member == "starts_with" { res = std.bytes.starts_with(data.view_of(), aff.view_of()) }
+            else { res = std.bytes.ends_with(data.view_of(), aff.view_of()) }
         } else {
             let text = m.store.text(recv).to_owned()
             let aff = xa_text_of(m, affh)
-            if member == "starts_with" { res = x12a_starts_with(text, aff) } else { res = x12a_ends_with(text, aff) }
+            if member == "starts_with" { res = std.text.starts_with(text, aff) } else { res = std.text.ends_with(text, aff) }
         }
         return m.store.new_bool(res)
     }
@@ -11103,9 +11136,9 @@ fn Machine.call_method_core(mut m: Machine, p: Program, member: view str, recv: 
         let text = m.store.text(recv).to_owned()
         let n = text.len()
         if n == 0u64 { return m.store.new_option_none() }
-        let sl = x12a_scalar_len(std.text.byte(text, 0u64))
+        let sl = std.text.scalar_len(std.text.byte(text, 0u64))
         if sl < n { return m.store.new_option_none() }
-        let cp = x12a_scalar_at(text, 0u64)
+        let cp = std.text.scalar_at(text, 0u64)
         let ih = m.store.new_int(cp.to_i64())
         let oh = m.store.new_option_some(ih)
         let _ = m.store.destroy(ih)
@@ -11389,6 +11422,22 @@ fn Machine.call_method_core(mut m: Machine, p: Program, member: view str, recv: 
         return nm
     }
     if member == "repeat" {
+        if rk == VK_BYTES {
+            let raw = m.store.byte_owned(recv)
+            let sv: [u8] = raw.view_of()
+            let count = xa_int_of(m, xa_arg(p, names, vals, 0u64, "count"))
+            if count < 0i64 || count > 1000000i64 { return xa_err(mut m, "repeat count out of range") }
+            let n = count.to_u64()
+            if sv.len > 0u64 && n > 268435456u64 / sv.len { return xa_err(mut m, "repeat result too large") }
+            let total: u64 = sv.len * n
+            let out: Vec<u8> = Vec.with_capacity_u8(total)
+            let i: u64 = 0u64
+            while i < n {
+                out.push_bytes(sv)
+                i = i + 1u64
+            }
+            return xa_ok_bytes_vec(mut m, move out)
+        }
         if rk != VK_STR { m.set_status(EVAL_TRAP, "repeat on non-Str value"); return 0u32 }
         let text = m.store.text(recv).to_owned()
         let count = xa_int_of(m, xa_arg(p, names, vals, 0u64, "count"))
@@ -12083,6 +12132,527 @@ fn xa_put_bool(mut m: Machine, cur: u32, key: view str, value: bool) -> u32 {
     nl
 }
 
+struct XaExecStr {
+    ok: bool,
+    code: i64,
+    text: str,
+}
+
+struct XaExecFound {
+    found: bool,
+    text: str,
+}
+
+struct XaExecCwd {
+    has: bool,
+    ok: bool,
+    code: i64,
+    abs: str,
+}
+
+struct XaExecResolve {
+    ok: bool,
+    kind: str,
+    msg: str,
+    path: str,
+}
+
+struct XaExecOpen {
+    ok: bool,
+    code: i64,
+    fd: i32,
+}
+
+fn xa_exec_join(base: str, rel: str) -> str {
+    let out = base.clone()
+    if out.len() > 0u64 && std.text.byte(out, out.len() - 1u64) != 47u8 { out.push("/") }
+    out.push(rel)
+    out
+}
+
+fn xa_exec_resolve_dot() -> XaExecStr needs { std.sys.Fs } {
+    let base = ""
+    let code: i64 = 0i64
+    let ok: bool = try { base = std.sys.Fs.resolve(".")?; true } catch {
+        std.sys.IoError { kind, .. } => { code = xa_io_errno(kind); false },
+    }
+    if !ok { return XaExecStr { ok: false, code: code, text: "" } }
+    XaExecStr { ok: true, code: 0i64, text: base }
+}
+
+fn xa_exec_abs_under(base_raw: str, raw: str) -> XaExecStr needs { std.sys.Fs } {
+    if raw.len() > 0u64 && std.text.byte(raw, 0u64) == 47u8 {
+        return XaExecStr { ok: true, code: 0i64, text: raw.clone() }
+    }
+    let base = xa_exec_resolve_dot()
+    if !base.ok { return base }
+    if base_raw.len() > 0u64 {
+        let abs: XaExecStr = if std.text.byte(base_raw, 0u64) == 47u8 {
+            XaExecStr { ok: true, code: 0i64, text: base_raw.clone() }
+        } else {
+            XaExecStr { ok: true, code: 0i64, text: xa_exec_join(base.text, base_raw) }
+        }
+        return XaExecStr { ok: true, code: 0i64, text: xa_exec_join(abs.text, raw) }
+    }
+    XaExecStr { ok: true, code: 0i64, text: xa_exec_join(base.text, raw) }
+}
+
+fn xa_exec_effective_cwd(m: Machine, explicit: str) -> XaExecCwd needs { std.sys.Fs } {
+    let cur = m.current_cwd()
+    if explicit.len() > 0u64 {
+        let ab = xa_exec_abs_under(cur, explicit)
+        if !ab.ok { return XaExecCwd { has: true, ok: false, code: ab.code, abs: "" } }
+        return XaExecCwd { has: true, ok: true, code: 0i64, abs: ab.text }
+    }
+    if cur.len() > 0u64 {
+        let ab = xa_exec_abs_under("", cur)
+        if !ab.ok { return XaExecCwd { has: true, ok: false, code: ab.code, abs: "" } }
+        return XaExecCwd { has: true, ok: true, code: 0i64, abs: ab.text }
+    }
+    XaExecCwd { has: false, ok: true, code: 0i64, abs: "" }
+}
+
+fn xa_exec_base_abs(ec: XaExecCwd) -> XaExecStr needs { std.sys.Fs } {
+    if ec.has { return XaExecStr { ok: ec.ok, code: ec.code, text: ec.abs.clone() } }
+    xa_exec_resolve_dot()
+}
+
+fn xa_exec_env_get(entries: Vec<str>, want: view str) -> XaExecFound {
+    let i: u64 = 0u64
+    while i < entries.len() {
+        let e = entries[i]
+        let n = e.len()
+        let eq = n
+        let j: u64 = 0u64
+        while j < n {
+            if std.text.byte(e, j) == 61u8 { eq = j; break }
+            j = j + 1u64
+        }
+        if eq < n {
+            let key: view str = e[0u64..eq]
+            if key == want {
+                let val: view str = e[eq + 1u64..n]
+                return XaExecFound { found: true, text: val.to_owned() }
+            }
+        }
+        i = i + 1u64
+    }
+    XaExecFound { found: false, text: "" }
+}
+
+fn xa_exec_argv_words(argv: Vec<str>, target: str, has_a0: bool, a0: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    if has_a0 { out.push(a0.clone()) }
+    else if argv.len() > 0u64 { out.push(argv[0u64].clone()) }
+    else { out.push(target.clone()) }
+    let i: u64 = 1u64
+    while i < argv.len() {
+        out.push(argv[i].clone())
+        i = i + 1u64
+    }
+    out
+}
+
+fn xa_exec_resolve(target: str, ec: XaExecCwd, entries: Vec<str>) -> XaExecResolve needs { std.sys.Fs } {
+    if xa_has_nul(target) {
+        return XaExecResolve { ok: false, kind: "unix-exec-env", msg: "command target contains NUL".clone(), path: "" }
+    }
+    if ec.has && !ec.ok {
+        return XaExecResolve { ok: false, kind: "spawn", msg: xa_oserr_text(ec.code), path: "" }
+    }
+    let has_slash = std.text.find_byte_in(target, 0u64, target.len(), 47u8) < target.len()
+    if has_slash {
+        let candidate = target.clone()
+        if target.len() > 0u64 && std.text.byte(target, 0u64) != 47u8 {
+            let base = xa_exec_base_abs(ec)
+            if !base.ok {
+                return XaExecResolve { ok: false, kind: "spawn", msg: xa_oserr_text(base.code), path: "" }
+            }
+            candidate = xa_exec_join(base.text, target)
+        }
+        let st = xa_proc_exec_status(candidate)
+        if st == "ok" { return XaExecResolve { ok: true, kind: "", msg: "", path: candidate } }
+        if st == "not-found" {
+            return XaExecResolve { ok: false, kind: "not-found", msg: xa_proc_missing_exec_msg(target), path: "" }
+        }
+        if st == "not-executable" {
+            return XaExecResolve { ok: false, kind: "not-executable", msg: "path is not an executable file".clone(), path: "" }
+        }
+        if st == "permission-denied" {
+            return XaExecResolve { ok: false, kind: "permission-denied", msg: "permission denied resolving executable".clone(), path: "" }
+        }
+        return XaExecResolve { ok: false, kind: "spawn", msg: "executable resolution failed".clone(), path: "" }
+    }
+    let pv = xa_exec_env_get(entries, "PATH")
+    if !pv.found {
+        return XaExecResolve { ok: false, kind: "not-found", msg: xa_proc_missing_exec_msg(target), path: "" }
+    }
+    let base = xa_exec_base_abs(ec)
+    if !base.ok {
+        return XaExecResolve { ok: false, kind: "spawn", msg: xa_oserr_text(base.code), path: "" }
+    }
+    let found_non_exec = false
+    let path_text = pv.text
+    let n = path_text.len()
+    let dir_start: u64 = 0u64
+    let i: u64 = 0u64
+    let going = true
+    while going {
+        let dir_end = i
+        while dir_end < n && std.text.byte(path_text, dir_end) != 58u8 { dir_end = dir_end + 1u64 }
+        let dir: view str = path_text[dir_start..dir_end]
+        let dir_s = dir.to_owned()
+        let dir_base = base.text.clone()
+        if dir_s.len() > 0u64 {
+            if std.text.byte(dir_s, 0u64) == 47u8 { dir_base = dir_s.clone() } else { dir_base = xa_exec_join(base.text, dir_s) }
+        }
+        let candidate = xa_exec_join(dir_base, target)
+        let st = xa_proc_exec_status(candidate)
+        if st == "ok" { return XaExecResolve { ok: true, kind: "", msg: "", path: candidate } }
+        if st == "not-executable" || st == "permission-denied" { found_non_exec = true }
+        if dir_end >= n {
+            going = false
+        } else {
+            i = dir_end + 1u64
+            dir_start = i
+        }
+    }
+    if found_non_exec {
+        return XaExecResolve { ok: false, kind: "not-executable", msg: "executable was found but is not executable".clone(), path: "" }
+    }
+    XaExecResolve { ok: false, kind: "not-found", msg: xa_proc_missing_exec_msg(target), path: "" }
+}
+
+fn xa_exec_open_input(path: str) -> XaExecOpen needs { std.os.Libc } {
+    let flags: i32 = std.os.O_RDONLY | std.os.O_CLOEXEC | XA_O_NOCTTY
+    let raw = xa_libc_open_raw(path, flags, 0u32)
+    if raw < 0i64 { return XaExecOpen { ok: false, code: 0i64 - raw, fd: -1i32 } }
+    XaExecOpen { ok: true, code: 0i64, fd: raw.to_i32() }
+}
+
+fn xa_exec_open_output(path: str, append: bool) -> XaExecOpen needs { std.os.Libc } {
+    let flags: i32 = std.os.O_WRONLY | std.os.O_CREAT | std.os.O_CLOEXEC | XA_O_NOCTTY
+    if append { flags = flags | std.os.O_APPEND } else { flags = flags | std.os.O_TRUNC }
+    let raw = xa_libc_open_raw(path, flags, 438u32)
+    if raw < 0i64 { return XaExecOpen { ok: false, code: 0i64 - raw, fd: -1i32 } }
+    XaExecOpen { ok: true, code: 0i64, fd: raw.to_i32() }
+}
+
+fn xa_exec_seek_start(fd: i32) -> i64 needs { std.os.Libc } {
+    let f = std.os.from_raw(fd)
+    let r: i64 = try {
+        f.lseek(0i64, std.os.SEEK_SET)?
+        0i64
+    } catch {
+        std.os.Errno { code } => 0i64 - code.to_i64(),
+    }
+    let _ = std.os.into_raw(move f)
+    r
+}
+
+fn xa_exec_chdir(path: str) -> i64 needs { std.os.Libc, XaExecSys } {
+    if xa_has_nul(path) { return 0i64 - std.os.EINVAL.to_i64() }
+    let pb = xa_cpath_bytes(path)
+    let out: i64 = 0i64
+    let done = false
+    while !done {
+        let step: i64 = try {
+            let _ = XaExecSys.chdir(pb.view_of())?
+            0i64
+        } catch {
+            std.os.Errno { code } => code.to_i64(),
+        }
+        out = step
+        done = true
+    }
+    out
+}
+
+fn xa_exec_write_temp_bytes(path: str, bytes: [u8]) -> XaExecOpen needs { std.os.Libc } {
+    let flags: i32 = std.os.O_RDWR | std.os.O_CREAT | std.os.O_TRUNC | std.os.O_CLOEXEC
+    let raw = xa_libc_open_raw(path, flags, 384u32)
+    if raw < 0i64 { return XaExecOpen { ok: false, code: 0i64 - raw, fd: -1i32 } }
+    let fd = raw.to_i32()
+    let w = xa_write_all_fd(fd, bytes)
+    if w != 0i64 {
+        let _ = xa_libc_close_raw(fd)
+        return XaExecOpen { ok: false, code: w, fd: -1i32 }
+    }
+    let sr = xa_exec_seek_start(fd)
+    if sr < 0i64 {
+        let _ = xa_libc_close_raw(fd)
+        return XaExecOpen { ok: false, code: 0i64 - sr, fd: -1i32 }
+    }
+    XaExecOpen { ok: true, code: 0i64, fd: fd }
+}
+
+fn xa_exec_unlink_quiet(path: str) needs { std.os.Libc } {
+    if path.len() == 0u64 { return }
+    let _ = try {
+        std.os.Libc.unlink(path)?
+        true
+    } catch {
+        std.os.Errno { .. } => false,
+    }
+}
+
+fn xa_exec_install_one(src: i32, dst: i32) -> i64 needs { std.os.Libc } {
+    let rc = xa_dup_to(src, dst)
+    if rc < 0i64 { return 0i64 - rc }
+    if src != dst { let _ = xa_libc_close_raw(src) }
+    0i64
+}
+
+fn xa_exec_sigset(mask: u64) -> std.sys.SigSet {
+    std.sys.SigSet { words: [mask, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64] }
+}
+
+fn Machine.xa_exec_nested(mut m: Machine, plan: XaProcPlan, exec_path: str, argv_words: Vec<str>, entries: Vec<str>, ec: XaExecCwd, block_mask: u64) -> u32 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.os.Libc } {
+    let in_fd: i32 = -1i32
+    let out_fd: i32 = -1i32
+    let err_fd: i32 = -1i32
+    let shared_out = false
+    let out_capture_path = ""
+    let out_path = plan.stdout_path.clone()
+    if out_path.len() == 0u64 && m.cap_active {
+        out_capture_path = xa_run_temp_path(mut m, "eout")
+        out_path = out_capture_path.clone()
+    }
+    let err_capture_path = ""
+    let err_path = plan.stderr_path.clone()
+    if err_path.len() == 0u64 && m.cap_active {
+        err_capture_path = xa_run_temp_path(mut m, "eerr")
+        err_path = err_capture_path.clone()
+    }
+    let failed = false
+    let fail_code: i64 = -1i64
+    if plan.stdin_kind == 1i64 {
+        let p = xa_run_temp_path(mut m, "exin")
+        let bytes = plan.stdin_bytes.clone()
+        let op = xa_exec_write_temp_bytes(p, bytes.view_of())
+        xa_exec_unlink_quiet(p)
+        if !op.ok { fail_code = op.code; failed = true } else { in_fd = op.fd }
+    } else if plan.stdin_kind == 2i64 {
+        let op = xa_exec_open_input(plan.stdin_path.clone())
+        if !op.ok { fail_code = op.code; failed = true } else { in_fd = op.fd }
+    } else if m.stdin_active {
+        let rem: Vec<u8> = Vec.new()
+        let pos = m.stdin_pos
+        let n = m.stdin_data.len()
+        while pos < n {
+            rem.push(m.stdin_data[pos])
+            pos = pos + 1u64
+        }
+        m.stdin_pos = pos
+        let p = xa_run_temp_path(mut m, "exin")
+        let op = xa_exec_write_temp_bytes(p, rem.view_of())
+        xa_exec_unlink_quiet(p)
+        if !op.ok { fail_code = op.code; failed = true } else { in_fd = op.fd }
+    }
+    if !failed && out_path.len() > 0u64 {
+        if err_path.len() > 0u64 && out_path == err_path && plan.stdout_append == plan.stderr_append {
+            let op = xa_exec_open_output(out_path.clone(), plan.stdout_append)
+            if !op.ok { fail_code = op.code; failed = true } else { out_fd = op.fd; err_fd = op.fd; shared_out = true }
+        } else {
+            let op = xa_exec_open_output(out_path.clone(), plan.stdout_append)
+            if !op.ok { fail_code = op.code; failed = true } else { out_fd = op.fd }
+        }
+    }
+    if !failed && !shared_out && err_path.len() > 0u64 {
+        let op = xa_exec_open_output(err_path.clone(), plan.stderr_append)
+        if !op.ok { fail_code = op.code; failed = true } else { err_fd = op.fd }
+    }
+    if failed {
+        xa_close_raw_if(in_fd)
+        xa_close_raw_if(out_fd)
+        if err_fd != out_fd { xa_close_raw_if(err_fd) }
+        xa_exec_unlink_quiet(out_capture_path)
+        xa_exec_unlink_quiet(err_capture_path)
+        return m.host_result_err(xa_oserr_text(fail_code), "redirection", fail_code)
+    }
+    let actions: std.sys.SpawnActions = std.sys.SpawnActions { words: [0u64; 12] }
+    let attrs: std.sys.SpawnAttrs = std.sys.SpawnAttrs { words: [0u64; 48] }
+    let actions_ready = false
+    let attrs_ready = false
+    let stage_failed = false
+    let stage_kind = "spawn".clone()
+    let stage_code: i64 = -1i64
+    let stage_msg = "".clone()
+    let ir: i32 = provide { std.sys.ProcSys } { std.sys.ProcSys.actions_init(mut actions) }
+    if ir != 0i32 {
+        stage_failed = true
+        stage_code = ir.to_i64()
+        stage_msg = xa_oserr_text(stage_code)
+    } else {
+        actions_ready = true
+    }
+    if !stage_failed && in_fd >= 0i32 {
+        let rc: i32 = provide { std.sys.ProcSys } { std.sys.ProcSys.actions_dup(mut actions, in_fd, 0i32) }
+        if rc != 0i32 { stage_failed = true; stage_code = rc.to_i64(); stage_msg = xa_oserr_text(stage_code) }
+    }
+    if !stage_failed && out_fd >= 0i32 {
+        let rc: i32 = provide { std.sys.ProcSys } { std.sys.ProcSys.actions_dup(mut actions, out_fd, 1i32) }
+        if rc != 0i32 { stage_failed = true; stage_code = rc.to_i64(); stage_msg = xa_oserr_text(stage_code) }
+    }
+    if !stage_failed && err_fd >= 0i32 {
+        let rc: i32 = provide { std.sys.ProcSys } { std.sys.ProcSys.actions_dup(mut actions, err_fd, 2i32) }
+        if rc != 0i32 { stage_failed = true; stage_code = rc.to_i64(); stage_msg = xa_oserr_text(stage_code) }
+    }
+    if !stage_failed && ec.has {
+        let crc: i32 = provide { std.sys.ProcSys } { std.sys.actions_dir(mut actions, ec.abs.clone()) }
+        if crc != 0i32 {
+            stage_failed = true
+            stage_kind = "unix-exec-env".clone()
+            stage_code = crc.to_i64()
+            stage_msg = xa_oserr_text(stage_code)
+        }
+    }
+    if !stage_failed {
+        let ar: i32 = provide { std.sys.ProcSys } { std.sys.ProcSys.attrs_init(mut attrs) }
+        if ar != 0i32 {
+            stage_failed = true
+            stage_code = ar.to_i64()
+            stage_msg = xa_oserr_text(stage_code)
+        } else {
+            attrs_ready = true
+            let af: i32 = provide { std.sys.ProcSys } { std.sys.ProcSys.attrs_flags(mut attrs, std.sys.SPAWN_SETSIGMASK) }
+            if af != 0i32 {
+                stage_failed = true
+                stage_code = af.to_i64()
+                stage_msg = xa_oserr_text(stage_code)
+            } else {
+                let sset = xa_exec_sigset(block_mask)
+                let am: i32 = provide { std.sys.ProcSys } { std.sys.ProcSys.attrs_sigmask(mut attrs, mut sset) }
+                if am != 0i32 {
+                    stage_failed = true
+                    stage_code = am.to_i64()
+                    stage_msg = xa_oserr_text(stage_code)
+                }
+            }
+        }
+    }
+    let pidv: std.sys.SpawnPid = std.sys.SpawnPid { value: 0i32 }
+    if !stage_failed {
+        let got: i32 = try {
+            provide { std.sys.ProcSys } {
+                std.sys.ProcSys.spawn_attrs(mut pidv, exec_path.clone(), std.Option.Some { value: actions }, std.Option.Some { value: attrs }, argv_words.clone(), entries.clone())?
+            }
+        } catch {
+            std.os.Errno { code } => code,
+        }
+        if got != 0i32 || pidv.value <= 0i32 {
+            stage_failed = true
+            stage_kind = "unix-exec-env".clone()
+            stage_code = if got != 0i32 { got.to_i64() } else { std.os.EINVAL.to_i64() }
+            stage_msg = xa_oserr_text(stage_code)
+        }
+    }
+    if actions_ready { let _ = provide { std.sys.ProcSys } { std.sys.ProcSys.actions_destroy(mut actions) } }
+    if attrs_ready { let _ = provide { std.sys.ProcSys } { std.sys.ProcSys.attrs_destroy(mut attrs) } }
+    xa_close_raw_if(in_fd)
+    xa_close_raw_if(out_fd)
+    if err_fd != out_fd { xa_close_raw_if(err_fd) }
+    if stage_failed {
+        xa_exec_unlink_quiet(out_capture_path)
+        xa_exec_unlink_quiet(err_capture_path)
+        return m.host_result_err(stage_msg, stage_kind, stage_code)
+    }
+    let w = xa_proc_wait_pid(pidv.value, 0i64, false)
+    if !w.ok {
+        xa_exec_unlink_quiet(out_capture_path)
+        xa_exec_unlink_quiet(err_capture_path)
+        return m.host_result_err("failed to wait for exec target".clone(), "unix-exec-env", -1i64)
+    }
+    if out_capture_path.len() > 0u64 {
+        let outb = xa_run_read_file(out_capture_path.clone())
+        if outb.len() > 0u64 { m.cap_out.push(std.sys.decode_utf8_lossy(outb)) }
+        xa_exec_unlink_quiet(out_capture_path)
+    }
+    if err_capture_path.len() > 0u64 {
+        let errb = xa_run_read_file(err_capture_path.clone())
+        if errb.len() > 0u64 { m.cap_err.push(std.sys.decode_utf8_lossy(errb)) }
+        xa_exec_unlink_quiet(err_capture_path)
+    }
+    if w.code >= 0i64 && w.code <= 255i64 { m.exit_code = w.code.to_u8() }
+    else if w.signal >= 0i64 && w.signal <= 127i64 { m.exit_code = (128i64 + w.signal).to_u8() }
+    m.exited = true
+    xa_ok_unit(mut m)
+}
+
+fn Machine.xa_exec_real(mut m: Machine, plan: XaProcPlan, exec_path: str, argv_words: Vec<str>, entries: Vec<str>, ec: XaExecCwd, block_mask: u64) -> u32 needs { XaExecSys, std.sys.Fs, std.sys.Env, std.sys.Process, std.os.Libc } {
+    let in_fd: i32 = -1i32
+    let out_fd: i32 = -1i32
+    let err_fd: i32 = -1i32
+    let shared_out = false
+    let failed = false
+    let fail_code: i64 = -1i64
+    if plan.stdin_kind == 1i64 {
+        let p = xa_run_temp_path(mut m, "exin")
+        let bytes = plan.stdin_bytes.clone()
+        let op = xa_exec_write_temp_bytes(p, bytes.view_of())
+        xa_exec_unlink_quiet(p)
+        if !op.ok { fail_code = op.code; failed = true } else { in_fd = op.fd }
+    } else if plan.stdin_kind == 2i64 {
+        let op = xa_exec_open_input(plan.stdin_path.clone())
+        if !op.ok { fail_code = op.code; failed = true } else { in_fd = op.fd }
+    }
+    if !failed && plan.stdout_path.len() > 0u64 {
+        if plan.stderr_path.len() > 0u64 && plan.stdout_path == plan.stderr_path && plan.stdout_append == plan.stderr_append {
+            let op = xa_exec_open_output(plan.stdout_path.clone(), plan.stdout_append)
+            if !op.ok { fail_code = op.code; failed = true } else { out_fd = op.fd; err_fd = op.fd; shared_out = true }
+        } else {
+            let op = xa_exec_open_output(plan.stdout_path.clone(), plan.stdout_append)
+            if !op.ok { fail_code = op.code; failed = true } else { out_fd = op.fd }
+        }
+    }
+    if !failed && !shared_out && plan.stderr_path.len() > 0u64 {
+        let op = xa_exec_open_output(plan.stderr_path.clone(), plan.stderr_append)
+        if !op.ok { fail_code = op.code; failed = true } else { err_fd = op.fd }
+    }
+    if failed {
+        xa_close_raw_if(in_fd)
+        xa_close_raw_if(out_fd)
+        if err_fd != out_fd { xa_close_raw_if(err_fd) }
+        return m.host_result_err(xa_oserr_text(fail_code), "redirection", fail_code)
+    }
+    let install_code: i64 = 0i64
+    if install_code == 0i64 && in_fd >= 0i32 { install_code = xa_exec_install_one(in_fd, 0i32) }
+    if install_code == 0i64 && shared_out {
+        let rc1 = xa_dup_to(out_fd, 1i32)
+        if rc1 < 0i64 { install_code = 0i64 - rc1 }
+        else {
+            let src2 = out_fd
+            let rc2 = xa_dup_to(src2, 2i32)
+            if rc2 < 0i64 { install_code = 0i64 - rc2 }
+            else if out_fd != 1i32 && out_fd != 2i32 { let _ = xa_libc_close_raw(out_fd) }
+        }
+    }
+    if install_code == 0i64 && !shared_out && out_fd >= 0i32 { install_code = xa_exec_install_one(out_fd, 1i32) }
+    if install_code == 0i64 && !shared_out && err_fd >= 0i32 { install_code = xa_exec_install_one(err_fd, 2i32) }
+    if install_code != 0i64 {
+        return m.host_result_err(xa_oserr_text(install_code), "unix-exec-env", install_code)
+    }
+    if ec.has {
+        let crc = xa_exec_chdir(ec.abs.clone())
+        if crc != 0i64 { return m.host_result_err(xa_oserr_text(crc), "unix-exec-env", crc) }
+    }
+    let sset = xa_exec_sigset(block_mask)
+    let sold = xa_exec_sigset(0u64)
+    let smrc: i32 = provide { std.sys.ProcSys } { std.sys.ProcSys.sigmask(std.sys.SIG_SETMASK, mut sset, mut sold) }
+    if smrc != 0i32 { return m.host_result_err("failed to set the signal mask".clone(), "unix-exec-env", -1i64) }
+    let err_code: i64 = 0i64
+    let returned = false
+    let ok: bool = try {
+        let _rc: i32 = provide { std.sys.ProcSys } { std.sys.ProcSys.execve(exec_path.clone(), argv_words.clone(), entries.clone())? }
+        returned = true
+        true
+    } catch {
+        std.os.Errno { code } => { err_code = code.to_i64(); false },
+    }
+    if ok && returned { return m.host_result_err("exec returned without replacing the process".clone(), "unix-exec-env", -1i64) }
+    m.host_result_err(xa_oserr_text(err_code), "unix-exec-env", err_code)
+}
+
 fn xa_proc_exec_status(path: str) -> str needs { std.sys.Fs } {
     if path.len() == 0u64 { return "not-found" }
     let is_file = false
@@ -12118,7 +12688,385 @@ fn xa_put_handle(mut m: Machine, cur: u32, key: view str, val_h: u32) -> u32 {
     nl
 }
 
-fn Machine.call_module_host(mut m: Machine, p: Program, modname: view str, member: view str, names: Vec<u32>, vals: Vec<u32>) -> u32 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, std.os.Libc } {
+// ---------------------------------------------------------------------------
+// Standard `compression` module: compression.transform and compression.gzip_name.
+// ---------------------------------------------------------------------------
+
+struct XaCompOptPath {
+    present: bool,
+    text: str,
+}
+
+struct XaCompPlan {
+    ok: bool,
+    msg: str,
+    kind: i64,
+    codecs: Vec<i64>,
+    decode: bool,
+    pass_through: bool,
+    level: i64,
+    metadata: bool,
+    overwrite: bool,
+    is_test: bool,
+}
+
+fn xa_comp_opt_path(m: Machine, h: u32) -> XaCompOptPath {
+    if h == 0u32 { return XaCompOptPath { present: false, text: "" } }
+    let k = m.store.kind(h)
+    if k == VK_OPTION {
+        if m.store.option_tag(h) == 0u32 { return XaCompOptPath { present: false, text: "" } }
+        let ph = m.store.result_payload(h)
+        return XaCompOptPath { present: true, text: xa_text_of(m, ph) }
+    }
+    if k == VK_PATH || k == VK_STR {
+        return XaCompOptPath { present: true, text: xa_text_of(m, h) }
+    }
+    XaCompOptPath { present: false, text: "" }
+}
+
+fn xa_comp_codec_named(name: view str) -> i64 {
+    let nm = name.to_owned()
+    if nm == "gz" || nm == "gzip" { return 1i64 }
+    if nm == "bz2" || nm == "bzip2" { return 2i64 }
+    if nm == "xz" { return 3i64 }
+    if nm == "lzma" { return 4i64 }
+    if nm == "zstd" || nm == "zst" { return 5i64 }
+    0i64
+}
+
+fn xa_comp_plan_fail(msg: str) -> XaCompPlan {
+    XaCompPlan { ok: false, msg: msg.clone(), kind: 0i64, codecs: Vec.new<i64>(), decode: false, pass_through: false, level: 6i64, metadata: true, overwrite: false, is_test: false }
+}
+
+fn xa_comp_plan(format: str, decode: bool, level: i64, is_test: bool, metadata: bool, overwrite: bool, pass_through: bool, dest_present: bool) -> XaCompPlan {
+    if is_test && (dest_present || !decode) {
+        return xa_comp_plan_fail("integrity testing requires decode and no destination")
+    }
+    if pass_through && (!decode || is_test || dest_present) {
+        return xa_comp_plan_fail("pass-through requires decoding to stdout without integrity testing")
+    }
+    if format == "zlib" || format == "deflate-raw" {
+        if pass_through { return xa_comp_plan_fail("explicit DEFLATE framing does not support pass-through") }
+        if level < 0i64 || level > 9i64 { return xa_comp_plan_fail("DEFLATE level must be between 0 and 9") }
+        let zl: i64 = if format == "zlib" { 0i64 } else { 1i64 }
+        return XaCompPlan { ok: true, msg: "", kind: zl, codecs: Vec.new<i64>(), decode: decode, pass_through: false, level: level, metadata: metadata, overwrite: overwrite, is_test: is_test }
+    }
+    let codecs: Vec<i64> = Vec.new<i64>()
+    if format == "auto" {
+        codecs.push(1i64)
+        codecs.push(2i64)
+        codecs.push(3i64)
+        codecs.push(4i64)
+        codecs.push(5i64)
+    } else {
+        let n = format.len
+        let start: u64 = 0u64
+        let i: u64 = 0u64
+        while true {
+            if i == n || std.text.byte(format, i) == 44u8 {
+                let part: view str = format[start..i]
+                let pn = part.to_owned()
+                if pn == "auto" || pn.len() == 0u64 {
+                    return xa_comp_plan_fail("explicit compression format required")
+                }
+                let cid = xa_comp_codec_named(part)
+                if cid == 0i64 { return xa_comp_plan_fail("unsupported compression") }
+                codecs.push(cid)
+                if i == n { break }
+                start = i + 1u64
+            }
+            i = i + 1u64
+        }
+    }
+    if codecs.len() > 1u64 {
+        if !decode { return xa_comp_plan_fail("explicit compression format required") }
+        return XaCompPlan { ok: true, msg: "", kind: 2i64, codecs: codecs, decode: true, pass_through: pass_through, level: level, metadata: metadata, overwrite: overwrite, is_test: is_test }
+    }
+    let c = codecs[0]
+    let low: i64 = if c == 2i64 { 1i64 } else if c == 5i64 { -131072i64 } else { 0i64 }
+    let high: i64 = if c == 2i64 { 9i64 } else if c == 5i64 { 22i64 } else { 9i64 }
+    if level < low || level > high { return xa_comp_plan_fail("compression level out of range") }
+    let kind: i64 = if decode { 2i64 } else { 3i64 }
+    XaCompPlan { ok: true, msg: "", kind: kind, codecs: codecs, decode: decode, pass_through: pass_through, level: level, metadata: metadata, overwrite: overwrite, is_test: is_test }
+}
+
+fn xa_comp_recognizes(codec: i64, input: [u8], detected: bool) -> bool {
+    if codec == 1i64 { return compress.gzip_recognizes(input) }
+    if codec == 2i64 { return compress.bzip2_recognizes(input) }
+    if codec == 3i64 { return compress.xz_recognizes(input) }
+    if codec == 4i64 { return compress.lzma_recognizes(input, detected) }
+    if codec == 5i64 { return compress.zstd_recognizes(input) }
+    false
+}
+
+fn xa_comp_ns_timespec(ns: i64) -> std.os.Timespec {
+    let sec = ns / 1000000000i64
+    let nsec = ns % 1000000000i64
+    if nsec < 0i64 { return std.os.Timespec { sec: sec - 1i64, nsec: nsec + 1000000000i64 } }
+    std.os.Timespec { sec: sec, nsec: nsec }
+}
+
+fn xa_compression_gzip_name(mut m: Machine, p: Program, names: Vec<u32>, vals: Vec<u32>) -> u32 needs { std.sys.Fs } {
+    let sh = xa_arg(p, names, vals, 0u64, "source")
+    let opt = xa_comp_opt_path(m, sh)
+    if !opt.present { return m.host_result_err("source path is required", "compression-header", -1i64) }
+    let path = m.abs_path(opt.text)
+    let data: Vec<u8> = try { std.sys.Fs.read_os(std.path.OsPath.from_str(path))? } catch {
+        std.sys.IoError { kind, .. } => { let code = xa_io_errno(kind); return m.host_result_err(xa_oserr_text(code), "compression-header", code) },
+    }
+    let raw: [u8] = data.view_of()
+    let hdr: compress.GzipHeader = try { compress.gzip_header(raw)? } catch {
+        _ => { return m.host_result_err("invalid gzip header", "compression-header", -1i64) },
+    }
+    if !hdr.has_name {
+        let oh = m.store.new_option_none()
+        let rr = m.store.new_result_ok(oh)
+        let _ = m.store.destroy(oh)
+        return rr
+    }
+    let safe: Vec<u8> = compress.gzip_safe_name(hdr.name.view_of())
+    if safe.len() == 0u64 {
+        let oh = m.store.new_option_none()
+        let rr = m.store.new_result_ok(oh)
+        let _ = m.store.destroy(oh)
+        return rr
+    }
+    let ph = m.store.new_path_bytes(move safe)
+    let oh2 = m.store.new_option_some(ph)
+    let rr2 = m.store.new_result_ok(oh2)
+    let _ = m.store.destroy(ph)
+    let _ = m.store.destroy(oh2)
+    rr2
+}
+
+fn xa_compression_transform(mut m: Machine, p: Program, names: Vec<u32>, vals: Vec<u32>) -> u32 needs { std.sys.Fs, std.sys.Stdio, std.os.Libc } {
+    let src = xa_comp_opt_path(m, xa_arg(p, names, vals, 0u64, "source"))
+    let dst = xa_comp_opt_path(m, xa_arg(p, names, vals, 1u64, "destination"))
+    let fh = xa_arg(p, names, vals, 2u64, "format")
+    let format: str = if fh != 0u32 && (m.store.kind(fh) == VK_STR || m.store.kind(fh) == VK_PATH) { xa_text_of(m, fh) } else { "gzip".clone() }
+    let decode: bool = xa_bool_default(m, xa_arg(p, names, vals, 3u64, "decode"), false)
+    let level: i64 = xa_int_default(m, xa_arg(p, names, vals, 4u64, "level"), 6i64)
+    let is_test: bool = xa_bool_default(m, xa_arg(p, names, vals, 5u64, "test"), false)
+    let metadata: bool = xa_bool_default(m, xa_arg(p, names, vals, 6u64, "metadata"), true)
+    let overwrite: bool = xa_bool_default(m, xa_arg(p, names, vals, 7u64, "overwrite"), false)
+    let pass_through: bool = xa_bool_default(m, xa_arg(p, names, vals, 8u64, "pass_through"), false)
+
+    let plan = xa_comp_plan(format, decode, level, is_test, metadata, overwrite, pass_through, dst.present)
+    if !plan.ok { return m.host_result_err(plan.msg, "compression-transform", -1i64) }
+
+    let src_path: str = if src.present { m.abs_path(src.text) } else { "".clone() }
+    let dst_path: str = if dst.present { m.abs_path(dst.text) } else { "".clone() }
+    let src_stat: std.sys.CStat = std.sys.zero_stat()
+    let src_mode: u32 = 0u32
+    let src_mtime_sec: i64 = 0i64
+    let src_mtime_ns: i64 = 0i64
+    let src_atime: std.os.Timespec = std.os.Timespec { sec: 0i64, nsec: 0i64 }
+    if src.present {
+        let sr = xa_read_stat(src_path, true)
+        if !sr.ok { return m.host_result_err(xa_oserr_text(sr.code), "compression-transform", sr.code) }
+        src_stat = sr.st
+        src_mode = std.sys.stat_mode(sr.st).to_u32() & 4095u32
+        let mt = std.sys.stat_mtime(sr.st)
+        src_mtime_sec = mt.sec
+        src_mtime_ns = mt.sec * 1000000000i64 + mt.nsec
+        src_atime = std.sys.stat_atime(sr.st)
+    }
+    if src.present && dst.present {
+        if src_path == dst_path {
+            return m.host_result_err("source and destination are the same file", "compression-transform", -1i64)
+        }
+        let dr = xa_read_stat(dst_path, true)
+        if dr.ok {
+            if std.sys.stat_dev(dr.st) == std.sys.stat_dev(src_stat) && std.sys.stat_ino(dr.st) == std.sys.stat_ino(src_stat) {
+                return m.host_result_err("source and destination are the same file", "compression-transform", -1i64)
+            }
+        } else if dr.code != 2i64 {
+            return m.host_result_err(xa_oserr_text(dr.code), "compression-transform", dr.code)
+        }
+    }
+
+    let input: Vec<u8> = Vec.new<u8>()
+    if src.present {
+        let okr: bool = try { input = std.sys.Fs.read_os(std.path.OsPath.from_str(src_path))?; true } catch {
+            std.sys.IoError { kind, .. } => { let code = xa_io_errno(kind); return m.host_result_err(xa_oserr_text(code), "compression-transform", code) },
+        }
+        if !okr { return m.host_result_err("compression-transform: read failed", "compression-transform", -1i64) }
+    } else {
+        let sr2 = xa_read_stdin_all(mut m)
+        if !sr2.ok { return m.host_result_err(xa_oserr_text(sr2.code), "compression-transform", sr2.code) }
+        input = sr2.data
+    }
+    let in_raw: [u8] = input.view_of()
+
+    let output: Vec<u8> = Vec.new<u8>()
+    let orig_has_mtime: bool = false
+    let orig_mtime_sec: i64 = 0i64
+    if plan.kind == 0i64 || plan.kind == 1i64 {
+        let zl: bool = plan.kind == 0i64
+        if decode {
+            let okd: bool = try { output = compress.deflate_decode(in_raw, compress.DEFAULT_MAX_OUT, zl)?; true } catch { _ => false }
+            if !okd { return m.host_result_err("compression-transform: corrupt compressed data", "compression-transform", -1i64) }
+        } else {
+            output = compress.deflate_encode(in_raw, plan.level.to_u8(), zl)
+        }
+    } else if plan.kind == 2i64 {
+        let detected: bool = plan.codecs.len() > 1u64
+        let chosen: i64 = 0i64
+        if detected || plan.pass_through {
+            let found: i64 = 0i64
+            let ci: u64 = 0u64
+            while ci < plan.codecs.len() && found == 0i64 {
+                let cid = plan.codecs[ci]
+                if xa_comp_recognizes(cid, in_raw, detected) { found = cid }
+                ci += 1u64
+            }
+            if found == 0i64 {
+                if plan.pass_through {
+                    chosen = 0i64
+                } else if in_raw.len >= 4u64 && in_raw[0] == 0x4cu8 && in_raw[1] == 0x5au8 && in_raw[2] == 0x49u8 && in_raw[3] == 0x50u8 {
+                    return m.host_result_err("lzip streams are not supported", "compression-transform", -1i64)
+                } else if detected {
+                    return m.host_result_err("File format not recognized", "compression-transform", -1i64)
+                } else {
+                    chosen = plan.codecs[0]
+                }
+            } else {
+                chosen = found
+            }
+        } else {
+            chosen = plan.codecs[0]
+        }
+        if chosen == 0i64 {
+            output.push_bytes(in_raw)
+        } else {
+            let okd: bool = true
+            if chosen == 1i64 {
+                let hdr: compress.GzipHeader = compress.GzipHeader { mtime: 0u32, has_name: false, name: Vec.new<u8>() }
+                let hok: bool = try { hdr = compress.gzip_header(in_raw)?; true } catch { _ => false }
+                if hok && hdr.mtime != 0u32 {
+                    orig_has_mtime = true
+                    orig_mtime_sec = hdr.mtime.to_i64()
+                }
+                okd = try { output = compress.gzip_decode(in_raw, compress.DEFAULT_MAX_OUT)?; true } catch { _ => false }
+            } else if chosen == 2i64 {
+                okd = try { output = compress.bzip2_decode(in_raw, compress.DEFAULT_MAX_OUT)?; true } catch { _ => false }
+            } else if chosen == 3i64 {
+                okd = try { output = compress.xz_decode(in_raw, compress.DEFAULT_MAX_OUT)?; true } catch { _ => false }
+            } else if chosen == 4i64 {
+                okd = try { output = compress.lzma_decode(in_raw, compress.DEFAULT_MAX_OUT)?; true } catch { _ => false }
+            } else if chosen == 5i64 {
+                okd = try { output = compress.zstd_decode(in_raw, compress.DEFAULT_MAX_OUT)?; true } catch { _ => false }
+            } else {
+                okd = false
+            }
+            if !okd { return m.host_result_err("compression-transform: corrupt compressed data", "compression-transform", -1i64) }
+        }
+    } else {
+        let cid = plan.codecs[0]
+        if cid == 1i64 {
+            let name_b: Vec<u8> = Vec.new<u8>()
+            let mut_mtime: u32 = 0u32
+            if plan.metadata && src.present {
+                let n = src_path.len
+                let slash: u64 = 0u64
+                let i: u64 = 0u64
+                while i < n {
+                    if std.text.byte(src_path, i) == 47u8 { slash = i + 1u64 }
+                    i += 1u64
+                }
+                let k: u64 = slash
+                while k < n {
+                    name_b.push(std.text.byte(src_path, k))
+                    k += 1u64
+                }
+                if src_mtime_sec > 0i64 {
+                    if src_mtime_sec > 4294967295i64 { mut_mtime = 4294967295u32 } else { mut_mtime = src_mtime_sec.to_u32() }
+                }
+            }
+            output = compress.gzip_encode(in_raw, plan.level, name_b.view_of(), mut_mtime, plan.metadata)
+        } else if cid == 2i64 {
+            output = compress.bzip2_encode(in_raw, plan.level.to_u8())
+        } else if cid == 3i64 {
+            output = compress.xz_encode(in_raw)
+        } else if cid == 4i64 {
+            output = compress.lzma_encode(in_raw)
+        } else if cid == 5i64 {
+            output = compress.zstd_encode(in_raw)
+        } else {
+            return m.host_result_err("unsupported compression", "compression-transform", -1i64)
+        }
+    }
+
+    if plan.is_test { return xa_ok_unit(mut m) }
+    if !dst.present {
+        let out_raw: [u8] = output.view_of()
+        let okw: bool = try { std.sys.Stdio.write_out(out_raw)?; true } catch {
+            std.sys.IoError { kind, .. } => { let code = xa_io_errno(kind); return m.host_result_err(xa_oserr_text(code), "compression-transform", code) },
+        }
+        if !okw { return m.host_result_err("compression-transform: write failed", "compression-transform", -1i64) }
+        return xa_ok_unit(mut m)
+    }
+
+    let af: std.sys.AtomicFile = try { std.sys.AtomicFile.create(dst_path, 438u32)? } catch {
+        std.sys.IoError { kind, .. } => { let code = xa_io_errno(kind); return m.host_result_err(xa_oserr_text(code), "compression-transform", code) },
+    }
+    let write_code: i64 = 0i64
+    let wok: bool = try { std.sys.AtomicFile.write_all(af, output.view_of())?; true } catch {
+        std.sys.IoError { kind, .. } => { write_code = xa_io_errno(kind); false },
+    }
+    if !wok {
+        std.sys.AtomicFile.abort(move af)
+        return m.host_result_err(xa_oserr_text(write_code), "compression-transform", write_code)
+    }
+    let rawfd: i32 = std.sys.AtomicFile.borrow_fd(af).raw_fd()
+    let meta_code: i64 = 0i64
+    if src.present {
+        let mok: bool = try { std.os.fchmod(rawfd, src_mode)?; true } catch {
+            std.os.Errno { code } => { meta_code = code.to_i64(); false },
+        }
+        if meta_code == 0i64 {
+            let dest_mtime_ns: i64 = if plan.metadata && decode && orig_has_mtime { orig_mtime_sec * 1000000000i64 } else { src_mtime_ns }
+            let ft: std.os.FileTimes = std.os.FileTimes { access: src_atime, modified: xa_comp_ns_timespec(dest_mtime_ns) }
+            let tok: bool = try { std.os.futimens(rawfd, ft)?; true } catch {
+                std.os.Errno { code } => { meta_code = code.to_i64(); false },
+            }
+        }
+    }
+    if meta_code == 0i64 {
+        let sok: bool = try { std.os.Libc.fsync(rawfd)?; true } catch {
+            std.os.Errno { code } => { meta_code = code.to_i64(); false },
+        }
+    }
+    if meta_code != 0i64 {
+        std.sys.AtomicFile.abort(move af)
+        return m.host_result_err(xa_oserr_text(meta_code), "compression-transform", meta_code)
+    }
+    if plan.overwrite {
+        let pcode: i64 = 0i64
+        let cok: bool = try { std.sys.AtomicFile.commit(move af)?; true } catch {
+            std.sys.IoError { kind, .. } => { pcode = xa_io_errno(kind); false },
+        }
+        if !cok { return m.host_result_err(xa_oserr_text(pcode), "compression-transform", pcode) }
+        return xa_ok_unit(mut m)
+    }
+    let (tmp_os, fd) = std.sys.AtomicFile.into_parts(move af)
+    std.sys.close_quiet(move fd)
+    let tmppath: [u8] = tmp_os.view_of()
+    let dstbytes: [u8] = dst_path
+    let pcode2: i64 = 0i64
+    let lok: bool = try { std.os.link_bytes(tmppath, dstbytes)?; true } catch {
+        std.os.Errno { code } => { pcode2 = code.to_i64(); false },
+    }
+    std.os.unlink_bytes_quiet(tmppath)
+    if !lok { return m.host_result_err(xa_oserr_text(pcode2), "compression-transform", pcode2) }
+    xa_ok_unit(mut m)
+}
+
+fn Machine.call_module_host(mut m: Machine, p: Program, modname: view str, member: view str, names: Vec<u32>, vals: Vec<u32>) -> u32 needs { XaExecSys, std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, std.os.Libc } {
+    if modname == "compression" {
+        if member == "gzip_name" { return xa_compression_gzip_name(mut m, p, names, vals) }
+        if member == "transform" { return xa_compression_transform(mut m, p, names, vals) }
+    }
     if modname == "unix" && member == "id" { return xa_unix_id_value(mut m) }
     if modname == "unix" && member == "fd_stat" {
         let fh = xa_arg(p, names, vals, 0u64, "fd")
@@ -12726,7 +13674,16 @@ fn Machine.call_module_host(mut m: Machine, p: Program, modname: view str, membe
                 return m.host_result_err("unix.exec_env expected Str or Bytes values", "type-error", -1i64)
             }
             let key = m.store.text(kh).to_owned()
-            let val = xa_env_text(m, vh)
+            let val = ""
+            if vk == VK_BYTES {
+                let data = m.store.byte_owned(vh)
+                let decoded: bool = try { val = std.bytes.to_str(data.view_of())?; true } catch { std.Malformed { .. } => false }
+                if !decoded {
+                    return m.host_result_err("environment value contains non-UTF-8 bytes", "unix-exec-env", -1i64)
+                }
+            } else {
+                val = xa_env_text(m, vh)
+            }
             let bad_key = key.len() == 0u64 || xa_has_nul(key)
             let bad_k2 = false
             let ki: u64 = 0u64
@@ -12743,27 +13700,86 @@ fn Machine.call_module_host(mut m: Machine, p: Program, modname: view str, membe
             entries.push(line)
             ei = ei + 1u32
         }
-        let plan = xa_plan_from_map(m, plan_h)
-        plan.env = entries
-        plan.env_clear = true
-        plan.stdin_kind = 0i64
-        plan.stdout_path = ""
-        plan.stderr_path = ""
-        let chld_q = x12a_sigaction_query(20i64)
-        let chld_ignored = chld_q.ok && chld_q.handler == std.os.SIG_IGN
-        if chld_ignored { let _ = x12a_sigaction_install(20i64, std.os.SIG_DFL) }
-        let c = m.xa_spawn_child(plan)
-        if !c.ok {
-            if chld_ignored { let _ = x12a_sigaction_install(20i64, std.os.SIG_IGN) }
-            return m.host_result_err(c.msg, "unix-exec-env", -1i64)
+        let a0h = xa_arg(p, names, vals, 2u64, "argv0")
+        let has_a0 = false
+        let a0 = "".clone()
+        if a0h != 0u32 {
+            let ak = m.store.kind(a0h)
+            if ak == VK_OPTION {
+                if m.store.option_tag(a0h) != 0u32 {
+                    let ph = m.store.result_payload(a0h)
+                    if ph != 0u32 {
+                        let pk = m.store.kind(ph)
+                        if pk != VK_STR && pk != VK_PATH {
+                            return m.host_result_err("unix.exec_env expected Str argv0", "type-error", -1i64)
+                        }
+                        a0 = xa_text_of(m, ph)
+                        if xa_has_nul(a0) {
+                            return m.host_result_err("argv0 contains NUL", "unix-exec-env", -1i64)
+                        }
+                        has_a0 = true
+                    }
+                }
+            } else if ak == VK_STR || ak == VK_PATH {
+                a0 = xa_text_of(m, a0h)
+                if xa_has_nul(a0) {
+                    return m.host_result_err("argv0 contains NUL", "unix-exec-env", -1i64)
+                }
+                has_a0 = true
+            } else if ak != VK_UNIT {
+                return m.host_result_err("unix.exec_env expected Str argv0", "type-error", -1i64)
+            }
         }
-        let w = xa_proc_wait_pid(c.pid.to_i32(), 0i64, true)
-        if chld_ignored { let _ = x12a_sigaction_install(20i64, std.os.SIG_IGN) }
-        if !w.ok { return m.host_result_err("unix.exec_env wait failed", "unix-exec-env", -1i64) }
-        if w.code >= 0i64 && w.code <= 255i64 { m.exit_code = w.code.to_u8() }
-        else if w.signal >= 0i64 && w.signal <= 127i64 { m.exit_code = (128i64 + w.signal).to_u8() }
-        m.exited = true
-        return xa_ok_unit(mut m)
+        let bsh = xa_arg(p, names, vals, 3u64, "block_signals")
+        let block_mask: u64 = 0u64
+        if bsh != 0u32 && m.store.kind(bsh) != VK_UNIT {
+            if m.store.kind(bsh) != VK_LIST {
+                return m.host_result_err("unix.exec_env expected List[Str] block_signals", "type-error", -1i64)
+            }
+            let bnames = xa_str_list_of(m, bsh)
+            let bi: u64 = 0u64
+            while bi < bnames.len() {
+                let sinfo = x12a_signal_info(bnames[bi].clone())
+                if !sinfo.ok {
+                    return m.host_result_err(sinfo.message, "invalid-signal", -1i64)
+                }
+                if sinfo.number <= 0i64 {
+                    let bmsg = "cannot block signal ".clone()
+                    bmsg.push(bnames[bi].clone())
+                    return m.host_result_err(bmsg, "unix-exec-env", -1i64)
+                }
+                if sinfo.number <= 64i64 {
+                    block_mask = block_mask | (1u64 << (sinfo.number - 1i64).to_u64())
+                }
+                bi = bi + 1u64
+            }
+        }
+        let plan = xa_plan_from_map(m, plan_h)
+        if plan.raw_argv {
+            return m.host_result_err("raw byte argv is not supported for unix.exec_env", "spawn", -1i64)
+        }
+        plan.env = entries.clone()
+        plan.env_clear = true
+        let ec = xa_exec_effective_cwd(m, plan.cwd.clone())
+        if ec.has && !ec.ok {
+            return m.host_result_err(xa_oserr_text(ec.code), "spawn", ec.code)
+        }
+        let res = xa_exec_resolve(plan.target.clone(), ec, entries.clone())
+        if !res.ok {
+            return m.host_result_err(res.msg, res.kind, -1i64)
+        }
+        let argv_words = xa_exec_argv_words(plan.argv.clone(), plan.target.clone(), has_a0, a0)
+        let wi: u64 = 0u64
+        while wi < argv_words.len() {
+            if xa_has_nul(argv_words[wi]) {
+                return m.host_result_err("argv contains NUL", "unix-exec-env", -1i64)
+            }
+            wi = wi + 1u64
+        }
+        if m.nested_eval {
+            return m.xa_exec_nested(plan, res.path, argv_words, entries, ec, block_mask)
+        }
+        return m.xa_exec_real(plan, res.path, argv_words, entries, ec, block_mask)
     }
     if modname == "fs" && member == "temp_sibling" {
         let h = xa_arg(p, names, vals, 0u64, "path")
@@ -13060,18 +14076,6 @@ fn xa_variant_facets(family: view str, variant: view str) -> u32 {
         return 0u32
     }
     0u32
-}
-
-fn xa_split_dot(name: view str, target: view str) -> bool {
-    let n = name.len()
-    let t = target.len()
-    if t == 0u64 || t >= n { return false }
-    let off = n - t - 1u64
-    if std.text.byte(name, off) != 46u8 { return false }
-    let v: view str = name[off + 1u64..n]
-    if v != target { return false }
-    let pv: view str = name[0u64..off]
-    true
 }
 
 fn xa_kind_leaf_norm(text: view str) -> str {
@@ -15963,7 +16967,7 @@ fn Machine.xa_forward_signal_to_children(mut m: Machine, num: i64) needs { std.o
     }
 }
 
-fn Machine.xa_service_signals(mut m: Machine, p: Program) -> bool needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, std.os.Libc } {
+fn Machine.xa_service_signals(mut m: Machine, p: Program) -> bool needs { XaExecSys, std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, std.os.Libc } {
     if m.hook_running || m.hook_armed_mask == 0u8 { return false }
     let num: i64 = 0i64
     if m.hook_pending != 0i64 {
@@ -16914,10 +17918,11 @@ fn xa_cmp_handles(m: Machine, a: u32, b: u32) -> i32 {
     if ak == VK_BYTES {
         let x = m.store.byte_owned(a)
         let y = m.store.byte_owned(b)
-        let c = x12a_bytes_cmp(x.view_of(), y.view_of())
-        if c < 0 { return -1 }
-        if c > 0 { return 1 }
-        return 0
+        match std.bytes.cmp(x.view_of(), y.view_of()) {
+            Ordering.Less => return -1,
+            Ordering.Greater => return 1,
+            Ordering.Equal => return 0,
+        }
     }
     if ak == VK_STR || ak == VK_PATH {
         let x = m.store.text(a)
@@ -18133,10 +19138,17 @@ fn Machine.eval_fn(mut m: Machine, p: Program, fn_id: u32, argv: Vec<u32>) -> u3
             let fam = p.var_owner[vidx]
             let argc = p.ir_arg_count(inst).to_u64()
             let fields: Vec<u32> = Vec.new()
+            let temps: Vec<u32> = Vec.new()
+            let fstart = p.var_field_start[vidx]
+            let fcount = p.var_field_len[vidx].to_u64()
             let k: u64 = 0u64
             while k < argc {
                 let r = p.ir_arg_at(inst, k.to_u32())
-                fields.push(vals[(r - start).to_u64()])
+                let raw = vals[(r - start).to_u64()]
+                let want: u32 = if k < fcount { p.field_type[fstart.to_u64() + k] } else { NONE }
+                let ch = m.coerce_to(p, want, raw)
+                fields.push(ch)
+                temps.push(ch)
                 k = k + 1u64
             }
             let wire_sid = p.var_wire[vidx]
@@ -18146,6 +19158,18 @@ fn Machine.eval_fn(mut m: Machine, p: Program, fn_id: u32, argv: Vec<u32>) -> u3
             } else {
                 m.store.new_variant(fam, vid, fields)
             }
+            let ti: u64 = 0u64
+            while ti < temps.len() {
+                if temps[ti] != 0u32 { let _ = m.store.destroy(temps[ti]) }
+                ti = ti + 1u64
+            }
+            vals[ri] = h
+            seq[ri] = m.steps
+            inst = inst + 1u32
+        } else if op == OP_COERCE {
+            let arg = p.ir_arg_at(inst, 0u32)
+            let vh = vals[(arg - start).to_u64()]
+            let h = m.coerce_to(p, ia, vh)
             vals[ri] = h
             seq[ri] = m.steps
             inst = inst + 1u32
@@ -19117,6 +20141,18 @@ fn Machine.eval_fn(mut m: Machine, p: Program, fn_id: u32, argv: Vec<u32>) -> u3
             } else {
                 inst = inst + 1u32
             }
+        } else if op == OP_OPTION_PAYLOAD_SOFT {
+            let arg = p.ir_arg_at(inst, 0u32)
+            let vh = vals[(arg - start).to_u64()]
+            let h: u32 = if m.store.kind(vh) == VK_OPTION && m.store.option_tag(vh) == 1u32 {
+                let ph = m.store.result_payload(vh)
+                if ph == 0u32 { 0u32 } else { m.store.alias(ph) }
+            } else {
+                m.store.alias(vh)
+            }
+            vals[ri] = h
+            seq[ri] = m.steps
+            inst = inst + 1u32
         } else if op == OP_OPTION_PAYLOAD {
             let arg = p.ir_arg_at(inst, 0u32)
             let vh = vals[(arg - start).to_u64()]
@@ -19371,7 +20407,7 @@ fn Machine.eval_fn(mut m: Machine, p: Program, fn_id: u32, argv: Vec<u32>) -> u3
                 } else {
                     let text = m.store.text(r0).to_owned()
                     let aff = m.store.text(r1).to_owned()
-                    let res: bool = if sel == SM_STARTS_WITH { x12a_starts_with(text, aff) } else { x12a_ends_with(text, aff) }
+                    let res: bool = if sel == SM_STARTS_WITH { std.text.starts_with(text, aff) } else { std.text.ends_with(text, aff) }
                     h = m.store.new_bool(res)
                 }
             } else if sel == SM_BYTE_LEN {
@@ -19383,7 +20419,7 @@ fn Machine.eval_fn(mut m: Machine, p: Program, fn_id: u32, argv: Vec<u32>) -> u3
             } else if sel == SM_COUNT_CHARS {
                 if k0 != VK_STR { bad = true } else {
                     let text = m.store.text(r0).to_owned()
-                    h = m.store.new_int(x12a_count_chars(text))
+                    h = m.store.new_int(std.text.char_count(text).to_i64())
                 }
             } else if sel == SM_BYTE_SLICE {
                 if k0 != VK_STR || m.store.kind(r1) != VK_INT {
@@ -19524,11 +20560,11 @@ fn Machine.eval_fn(mut m: Machine, p: Program, fn_id: u32, argv: Vec<u32>) -> u3
                     h = m.store.new_str(text)
                 } else { bad = true }
             } else if sel == SM_ITER_LEN {
-                if k0 != VK_LIST && k0 != VK_MAP && k0 != VK_STR { bad = true } else {
+                if k0 != VK_LIST && k0 != VK_MAP && k0 != VK_STR && k0 != VK_BYTES { bad = true } else {
                     h = m.store.new_int(x12a_iter_len(m.store, r0))
                 }
             } else if sel == SM_ITER_AT {
-                if (k0 != VK_LIST && k0 != VK_MAP && k0 != VK_STR) || m.store.kind(r1) != VK_INT { bad = true } else {
+                if (k0 != VK_LIST && k0 != VK_MAP && k0 != VK_STR && k0 != VK_BYTES) || m.store.kind(r1) != VK_INT { bad = true } else {
                     let idx = m.store.int(r1)
                     if idx < 0 { bad = true } else {
                         h = m.store.x12a_iter_at(r0, idx.to_u32())
@@ -19613,46 +20649,7 @@ fn Machine.eval_fn(mut m: Machine, p: Program, fn_id: u32, argv: Vec<u32>) -> u3
             let vh = mut_vh
             let none_opt = vh0 != 0u32 && m.store.kind(vh0) == VK_OPTION && m.store.option_tag(vh0) == 0u32 && tk != TY_OPTION && tk != TY_ANY && tk != TY_ERROR
             let vk = if vh == 0u32 { VK_UNIT } else { m.store.kind(vh) }
-            let isok = if tk == TY_ANY || tk == TY_ERROR {
-                true
-            } else if none_opt {
-                false
-            } else if tk == TY_UNIT {
-                vk == VK_UNIT
-            } else if tk == TY_INT {
-                vk == VK_INT
-            } else if tk == TY_STR {
-                vk == VK_STR
-            } else if tk == TY_BOOL {
-                vk == VK_BOOL
-            } else if tk == TY_PATH {
-                vk == VK_PATH
-            } else if tk == TY_BYTES {
-                vk == VK_BYTES
-            } else if tk == TY_REGEX {
-                vk == VK_REGEX
-            } else if tk == TY_LIST {
-                vk == VK_LIST
-            } else if tk == TY_MAP {
-                vk == VK_MAP
-            } else if tk == TY_RECORD || tk == TY_STATUS || tk == TY_RUNRESP {
-                if tk == TY_RECORD && ia.to_u64() < p.ty_a.len() {
-                    let rec = p.ty_a[ia.to_u64()]
-                    if rec.to_u64() < p.rec_name.len() && p.rec_module[rec.to_u64()] == 4294967295u32 && p.str_is(p.rec_name[rec.to_u64()], "Stream") {
-                        vk == VK_STREAM
-                    } else { vk == VK_MAP || vk == VK_DIGEST }
-                } else { vk == VK_MAP || vk == VK_DIGEST }
-            } else if tk == TY_RESULT {
-                vk == VK_RESULT
-            } else if tk == TY_OPTION {
-                vk == VK_OPTION
-            } else if tk == TY_FAMILY {
-                vk == VK_VARIANT
-            } else if tk == TY_FN {
-                vk == VK_CLOSURE
-            } else {
-                false
-            }
+            let isok = if none_opt { false } else { eval_value_type_match(p, ia, vk) }
             let ish = m.store.new_bool(isok)
             vals[ri] = ish
             seq[ri] = m.steps
@@ -19803,7 +20800,25 @@ fn Machine.eval_fn(mut m: Machine, p: Program, fn_id: u32, argv: Vec<u32>) -> u3
                     cast_ok = false
                 }
             } else if tk == TY_INT {
-                if vk == VK_INT {
+                if ib == 1u32 {
+                    if vk == VK_FLOAT {
+                        ch = if vh == 0u32 { 0u32 } else { m.store.alias(vh) }
+                    } else if vk == VK_STR {
+                        let ftxt = m.store.text(vh).to_owned()
+                        let pr = x12a_parse_float_exact(ftxt.clone())
+                        if pr.ok {
+                            ch = m.store.new_float(pr.value)
+                        } else {
+                            let bad = "parse-float: invalid float `"
+                            bad.push(ftxt)
+                            bad.push("`")
+                            m.set_status(EVAL_TRAP, bad)
+                            break
+                        }
+                    } else {
+                        cast_ok = false
+                    }
+                } else if vk == VK_INT {
                     ch = if vh == 0u32 { 0u32 } else { m.store.alias(vh) }
                 } else if vk == VK_STR {
                     let pr = xa_parse_i64(m.store.text(vh).to_owned())
@@ -20393,7 +21408,7 @@ fn Machine.eval_fn(mut m: Machine, p: Program, fn_id: u32, argv: Vec<u32>) -> u3
     ret
 }
 
-fn Machine.eval_fn_host(mut m: Machine, p: Program, fn_id: u32, argv: Vec<u32>) -> u32 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, std.os.Libc } {
+fn Machine.eval_fn_host(mut m: Machine, p: Program, fn_id: u32, argv: Vec<u32>) -> u32 needs { XaExecSys, std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, std.os.Libc } {
     if m.depth >= m.max_depth {
         m.record_depth_overflow(p)
         m.set_status(EVAL_TRAP, "call depth exceeded")
@@ -20881,10 +21896,17 @@ fn Machine.eval_fn_host(mut m: Machine, p: Program, fn_id: u32, argv: Vec<u32>) 
             let fam = p.var_owner[vidx]
             let argc = p.ir_arg_count(inst).to_u64()
             let fields: Vec<u32> = Vec.new()
+            let temps: Vec<u32> = Vec.new()
+            let fstart = p.var_field_start[vidx]
+            let fcount = p.var_field_len[vidx].to_u64()
             let k: u64 = 0u64
             while k < argc {
                 let r = p.ir_arg_at(inst, k.to_u32())
-                fields.push(vals[(r - start).to_u64()])
+                let raw = vals[(r - start).to_u64()]
+                let want: u32 = if k < fcount { p.field_type[fstart.to_u64() + k] } else { NONE }
+                let ch = m.coerce_to(p, want, raw)
+                fields.push(ch)
+                temps.push(ch)
                 k = k + 1u64
             }
             let wire_sid = p.var_wire[vidx]
@@ -20894,6 +21916,18 @@ fn Machine.eval_fn_host(mut m: Machine, p: Program, fn_id: u32, argv: Vec<u32>) 
             } else {
                 m.store.new_variant(fam, vid, fields)
             }
+            let ti: u64 = 0u64
+            while ti < temps.len() {
+                if temps[ti] != 0u32 { let _ = m.store.destroy(temps[ti]) }
+                ti = ti + 1u64
+            }
+            vals[ri] = h
+            seq[ri] = m.steps
+            inst = inst + 1u32
+        } else if op == OP_COERCE {
+            let arg = p.ir_arg_at(inst, 0u32)
+            let vh = vals[(arg - start).to_u64()]
+            let h = m.coerce_to(p, ia, vh)
             vals[ri] = h
             seq[ri] = m.steps
             inst = inst + 1u32
@@ -21869,6 +22903,18 @@ fn Machine.eval_fn_host(mut m: Machine, p: Program, fn_id: u32, argv: Vec<u32>) 
             } else {
                 inst = inst + 1u32
             }
+        } else if op == OP_OPTION_PAYLOAD_SOFT {
+            let arg = p.ir_arg_at(inst, 0u32)
+            let vh = vals[(arg - start).to_u64()]
+            let h: u32 = if m.store.kind(vh) == VK_OPTION && m.store.option_tag(vh) == 1u32 {
+                let ph = m.store.result_payload(vh)
+                if ph == 0u32 { 0u32 } else { m.store.alias(ph) }
+            } else {
+                m.store.alias(vh)
+            }
+            vals[ri] = h
+            seq[ri] = m.steps
+            inst = inst + 1u32
         } else if op == OP_OPTION_PAYLOAD {
             let arg = p.ir_arg_at(inst, 0u32)
             let vh = vals[(arg - start).to_u64()]
@@ -22401,7 +23447,7 @@ fn Machine.eval_fn_host(mut m: Machine, p: Program, fn_id: u32, argv: Vec<u32>) 
                 } else {
                     let text = m.store.text(r0).to_owned()
                     let aff = m.store.text(r1).to_owned()
-                    let res: bool = if sel == SM_STARTS_WITH { x12a_starts_with(text, aff) } else { x12a_ends_with(text, aff) }
+                    let res: bool = if sel == SM_STARTS_WITH { std.text.starts_with(text, aff) } else { std.text.ends_with(text, aff) }
                     h = m.store.new_bool(res)
                 }
             } else if sel == SM_BYTE_LEN {
@@ -22413,7 +23459,7 @@ fn Machine.eval_fn_host(mut m: Machine, p: Program, fn_id: u32, argv: Vec<u32>) 
             } else if sel == SM_COUNT_CHARS {
                 if k0 != VK_STR { bad = true } else {
                     let text = m.store.text(r0).to_owned()
-                    h = m.store.new_int(x12a_count_chars(text))
+                    h = m.store.new_int(std.text.char_count(text).to_i64())
                 }
             } else if sel == SM_BYTE_SLICE {
                 if k0 != VK_STR || m.store.kind(r1) != VK_INT {
@@ -22554,11 +23600,11 @@ fn Machine.eval_fn_host(mut m: Machine, p: Program, fn_id: u32, argv: Vec<u32>) 
                     h = m.store.new_str(text)
                 } else { bad = true }
             } else if sel == SM_ITER_LEN {
-                if k0 != VK_LIST && k0 != VK_MAP && k0 != VK_STR { bad = true } else {
+                if k0 != VK_LIST && k0 != VK_MAP && k0 != VK_STR && k0 != VK_BYTES { bad = true } else {
                     h = m.store.new_int(x12a_iter_len(m.store, r0))
                 }
             } else if sel == SM_ITER_AT {
-                if (k0 != VK_LIST && k0 != VK_MAP && k0 != VK_STR) || m.store.kind(r1) != VK_INT { bad = true } else {
+                if (k0 != VK_LIST && k0 != VK_MAP && k0 != VK_STR && k0 != VK_BYTES) || m.store.kind(r1) != VK_INT { bad = true } else {
                     let idx = m.store.int(r1)
                     if idx < 0 { bad = true } else {
                         h = m.store.x12a_iter_at(r0, idx.to_u32())
@@ -22659,46 +23705,7 @@ fn Machine.eval_fn_host(mut m: Machine, p: Program, fn_id: u32, argv: Vec<u32>) 
             let vh = mut_vh
             let none_opt = vh0 != 0u32 && m.store.kind(vh0) == VK_OPTION && m.store.option_tag(vh0) == 0u32 && tk != TY_OPTION && tk != TY_ANY && tk != TY_ERROR
             let vk = if vh == 0u32 { VK_UNIT } else { m.store.kind(vh) }
-            let isok = if tk == TY_ANY || tk == TY_ERROR {
-                true
-            } else if none_opt {
-                false
-            } else if tk == TY_UNIT {
-                vk == VK_UNIT
-            } else if tk == TY_INT {
-                vk == VK_INT
-            } else if tk == TY_STR {
-                vk == VK_STR
-            } else if tk == TY_BOOL {
-                vk == VK_BOOL
-            } else if tk == TY_PATH {
-                vk == VK_PATH
-            } else if tk == TY_BYTES {
-                vk == VK_BYTES
-            } else if tk == TY_REGEX {
-                vk == VK_REGEX
-            } else if tk == TY_LIST {
-                vk == VK_LIST
-            } else if tk == TY_MAP {
-                vk == VK_MAP
-            } else if tk == TY_RECORD || tk == TY_STATUS || tk == TY_RUNRESP {
-                if tk == TY_RECORD && ia.to_u64() < p.ty_a.len() {
-                    let rec = p.ty_a[ia.to_u64()]
-                    if rec.to_u64() < p.rec_name.len() && p.rec_module[rec.to_u64()] == 4294967295u32 && p.str_is(p.rec_name[rec.to_u64()], "Stream") {
-                        vk == VK_STREAM
-                    } else { vk == VK_MAP || vk == VK_DIGEST }
-                } else { vk == VK_MAP || vk == VK_DIGEST }
-            } else if tk == TY_RESULT {
-                vk == VK_RESULT
-            } else if tk == TY_OPTION {
-                vk == VK_OPTION
-            } else if tk == TY_FAMILY {
-                vk == VK_VARIANT
-            } else if tk == TY_FN {
-                vk == VK_CLOSURE
-            } else {
-                false
-            }
+            let isok = if none_opt { false } else { eval_value_type_match(p, ia, vk) }
             let ish = m.store.new_bool(isok)
             vals[ri] = ish
             seq[ri] = m.steps
@@ -22853,7 +23860,25 @@ fn Machine.eval_fn_host(mut m: Machine, p: Program, fn_id: u32, argv: Vec<u32>) 
                     cast_ok = false
                 }
             } else if tk == TY_INT {
-                if vk == VK_INT {
+                if ib == 1u32 {
+                    if vk == VK_FLOAT {
+                        ch = if vh == 0u32 { 0u32 } else { m.store.alias(vh) }
+                    } else if vk == VK_STR {
+                        let ftxt = m.store.text(vh).to_owned()
+                        let pr = x12a_parse_float_exact(ftxt.clone())
+                        if pr.ok {
+                            ch = m.store.new_float(pr.value)
+                        } else {
+                            let bad = "parse-float: invalid float `"
+                            bad.push(ftxt)
+                            bad.push("`")
+                            m.set_status(EVAL_TRAP, bad)
+                            break
+                        }
+                    } else {
+                        cast_ok = false
+                    }
+                } else if vk == VK_INT {
                     ch = if vh == 0u32 { 0u32 } else { m.store.alias(vh) }
                 } else if vk == VK_STR {
                     let pr = xa_parse_i64(m.store.text(vh).to_owned())
@@ -23558,11 +24583,11 @@ pub fn eval_program(mut p: Program, limits: Limits) -> Outcome needs { std.sys.F
     eval_program_run(mut p, limits)
 }
 
-pub fn eval_program_args(mut p: Program, limits: Limits, args: Vec<str>) -> Outcome needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, std.os.Libc } {
+pub fn eval_program_args(mut p: Program, limits: Limits, args: Vec<str>) -> Outcome needs { XaExecSys, std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, std.os.Libc } {
     eval_program_run_host(mut p, limits, args, 0i64, false)
 }
 
-pub fn eval_program_args_clock(mut p: Program, limits: Limits, args: Vec<str>, wall_offset_ns: i64, wall_set: bool) -> Outcome needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, std.os.Libc } {
+pub fn eval_program_args_clock(mut p: Program, limits: Limits, args: Vec<str>, wall_offset_ns: i64, wall_set: bool) -> Outcome needs { XaExecSys, std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, std.os.Libc } {
     eval_program_run_host(mut p, limits, args, wall_offset_ns, wall_set)
 }
 
@@ -23576,7 +24601,7 @@ pub fn program_main_accepts_bytes(p: Program) -> bool {
     ty_kind_is(p, p.ty_a[pty.to_u64()], TY_BYTES)
 }
 
-pub fn eval_program_args_bytes_clock(mut p: Program, limits: Limits, args: Vec<Vec<u8>>, wall_offset_ns: i64, wall_set: bool) -> Outcome needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, std.os.Libc } {
+pub fn eval_program_args_bytes_clock(mut p: Program, limits: Limits, args: Vec<Vec<u8>>, wall_offset_ns: i64, wall_set: bool) -> Outcome needs { XaExecSys, std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, std.os.Libc } {
     eval_program_run_host_bytes(mut p, limits, args, wall_offset_ns, wall_set)
 }
 
@@ -23624,7 +24649,7 @@ fn Machine.build_module_map_core(mut m: Machine, p: Program, mod_id: u32) -> u32
     mh
 }
 
-fn Machine.build_module_map_host(mut m: Machine, p: Program, mod_id: u32) -> u32 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, std.os.Libc } {
+fn Machine.build_module_map_host(mut m: Machine, p: Program, mod_id: u32) -> u32 needs { XaExecSys, std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, std.os.Libc } {
     let mh = m.store.new_map()
     let i: u64 = 0u64
     while i < p.ex_module.len() {
@@ -23677,7 +24702,7 @@ fn Machine.run_module_scripts_core(mut m: Machine, p: Program, include_zero: boo
     true
 }
 
-fn Machine.run_module_scripts_host(mut m: Machine, p: Program, include_zero: bool) -> bool needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, std.os.Libc } {
+fn Machine.run_module_scripts_host(mut m: Machine, p: Program, include_zero: bool) -> bool needs { XaExecSys, std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, std.os.Libc } {
     let mods = p.mod_name.len()
     let mi: u64 = mods
     while mi > 0u64 {
@@ -23835,7 +24860,7 @@ fn Machine.x12a_main_argv_bytes(mut m: Machine, p: Program, main_id: u32, args: 
     margv
 }
 
-fn eval_program_run_host_bytes(mut p: Program, limits: Limits, args: Vec<Vec<u8>>, wall_offset_ns: i64, wall_set: bool) -> Outcome needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, std.os.Libc } {
+fn eval_program_run_host_bytes(mut p: Program, limits: Limits, args: Vec<Vec<u8>>, wall_offset_ns: i64, wall_set: bool) -> Outcome needs { XaExecSys, std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, std.os.Libc } {
     if !verify_program(mut p) {
         return invalid_ir_outcome()
     }
@@ -23913,7 +24938,7 @@ fn eval_program_run_host_bytes(mut p: Program, limits: Limits, args: Vec<Vec<u8>
     outcome_from(mut m, EVAL_OK, 0u8, "")
 }
 
-fn eval_program_run_host(mut p: Program, limits: Limits, args: Vec<str>, wall_offset_ns: i64, wall_set: bool) -> Outcome needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, std.os.Libc } {
+fn eval_program_run_host(mut p: Program, limits: Limits, args: Vec<str>, wall_offset_ns: i64, wall_set: bool) -> Outcome needs { XaExecSys, std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, std.os.Libc } {
     if !verify_program(mut p) {
         return invalid_ir_outcome()
     }
@@ -24479,7 +25504,7 @@ fn xa_push_root(mut out: Vec<str>, root: str) {
 
 fn xa_split_into_roots(mut out: Vec<str>, text: str) {
     if text.len() == 0u64 { return }
-    let parts = x12a_split_parts(text, ":")
+    let parts = std.text.split(text, ":")
     let i: u64 = 0u64
     while i < parts.len() {
         if parts[i].len() > 0u64 { xa_push_root(mut out, parts[i].clone()) }
@@ -24617,6 +25642,7 @@ fn x12a_run_nested_plain(source: str, args: Vec<str>, env_keys: Vec<str>, env_va
     let m = machine_new(default_limits())
     m.xacli_set_command_name(p)
     m.script_operand = script_path.clone()
+    m.nested_eval = true
     if wall_set {
         m.wall_offset_ns = wall_offset_ns
         m.wall_set = true
@@ -24694,7 +25720,7 @@ fn x12a_run_nested_plain(source: str, args: Vec<str>, env_keys: Vec<str>, env_va
     NestedRun { status: mut_status, stdout: m.cap_out.clone(), stderr: m.cap_err.clone() }
 }
 
-fn x12a_run_nested(source: str, args: Vec<str>, env_keys: Vec<str>, env_vals: Vec<str>, stdin: Vec<u8>, script_path: str, test_file: str, wall_offset_ns: i64, wall_set: bool) -> NestedRun needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, std.os.Libc } {
+fn x12a_run_nested(source: str, args: Vec<str>, env_keys: Vec<str>, env_vals: Vec<str>, stdin: Vec<u8>, script_path: str, test_file: str, wall_offset_ns: i64, wall_set: bool) -> NestedRun needs { XaExecSys, std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, std.os.Libc } {
     let p = program_new()
     let inherited = std.sys.Env.var("XSH_MODULE_PATH") ?? ""
     let roots = xa_nested_module_roots(env_keys.clone(), env_vals.clone(), test_file, script_path, inherited)
@@ -24722,6 +25748,7 @@ fn x12a_run_nested(source: str, args: Vec<str>, env_keys: Vec<str>, env_vals: Ve
     let m = machine_new(default_limits())
     m.xacli_set_command_name(p)
     m.script_operand = script_path.clone()
+    m.nested_eval = true
     if wall_set {
         m.wall_offset_ns = wall_offset_ns
         m.wall_set = true
@@ -24822,7 +25849,7 @@ fn x12a_write_err(text: str) -> bool needs { std.sys.Stdio } {
     wrote
 }
 
-pub fn run_file_args(path: str, args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, std.os.Libc } {
+pub fn run_file_args(path: str, args: Vec<str>) -> u8 needs { XaExecSys, std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, std.os.Libc } {
     let p = program_new()
     let loaded = load_program(mut p, path)
     if !loaded {
@@ -25036,15 +26063,15 @@ fn Machine.xa_test_error_info(m: Machine, p: Program, eh: u32) -> XaTestErrorInf
     XaTestErrorInfo { class: xa_test_error_class(kind), label: kind, message: msg }
 }
 
-pub fn eval_fn_entry(mut p: Program, fn_id: u32, limits: Limits) -> Outcome needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, std.os.Libc } {
+pub fn eval_fn_entry(mut p: Program, fn_id: u32, limits: Limits) -> Outcome needs { XaExecSys, std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, std.os.Libc } {
     eval_fn_entry_clock(mut p, fn_id, limits, 0i64, false)
 }
 
-pub fn eval_fn_entry_clock(mut p: Program, fn_id: u32, limits: Limits, wall_offset_ns: i64, wall_set: bool) -> Outcome needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, std.os.Libc } {
+pub fn eval_fn_entry_clock(mut p: Program, fn_id: u32, limits: Limits, wall_offset_ns: i64, wall_set: bool) -> Outcome needs { XaExecSys, std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, std.os.Libc } {
     eval_fn_entry_test(mut p, fn_id, limits, wall_offset_ns, wall_set, true, false)
 }
 
-pub fn eval_fn_entry_test(mut p: Program, fn_id: u32, limits: Limits, wall_offset_ns: i64, wall_set: bool, capture: bool, keep_temp: bool) -> Outcome needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, std.os.Libc } {
+pub fn eval_fn_entry_test(mut p: Program, fn_id: u32, limits: Limits, wall_offset_ns: i64, wall_set: bool, capture: bool, keep_temp: bool) -> Outcome needs { XaExecSys, std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, std.os.Libc } {
     if fn_id == NONE_U32 || fn_id.to_u64() >= p.fn_name.len() {
         return Outcome {
             status: EVAL_UNSUPPORTED,
@@ -26254,7 +27281,7 @@ fn Machine.x12a_cli_prevalidate(mut m: Machine, p: Program, args: Vec<str>) -> u
     0u8
 }
 
-fn Machine.x12a_cli_dispatch(mut m: Machine, p: Program, args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, std.os.Libc } {
+fn Machine.x12a_cli_dispatch(mut m: Machine, p: Program, args: Vec<str>) -> u8 needs { XaExecSys, std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, std.os.Libc } {
     let commands = cli_build_commands(p)
     let prog = cli_build_prog(p)
     let rs = m.x12a_cli_resolve(p, args.clone(), commands.clone(), prog.clone())

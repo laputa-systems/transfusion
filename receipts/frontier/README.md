@@ -1190,3 +1190,261 @@ All five unchanged Repomod workloads were re-run byte-identically on the
   verification runs (check 0 diagnostics, bxsh 353/353, oracles s1 7/7, x12a
   2/2, argv 12/12, protected 5,992-id gate non-infra regressed 0, refused 0,
   180 s infra recheck, 4096 MB cap recheck 2/2)
+
+## Compiler promotion — Blood v0.0.25 with a documented 1-id demotion (baseline 8,636)
+
+Main promoted the Blood compiler from v0.0.22 to **v0.0.25** (`427981f4d5a53da52eaa1f70b75170bd23c2de46`,
+tree `d2645f8f6e8825259deb1effe81929de3c09bb8d`, bootstrap seed v0.0.23
+`f211878a…`, store entry `4146322f…`) per owner decision f1f0c758 (option (a)). The v0.0.25
+candidate passed check (0 diags), bxsh tests 375/375, oracles 7/2/12, and matched **8,636 of the
+8,637 protected ids** (gate 8,606 + infra reruns: 30 infra rows at 180 s/2048 MB → 28 matched, the
+2 large `dev/tests/test-stdlib-port.xsh` rows matched 2/2 at 4096 MB).
+
+**Demoted (1 id, upstream-blocked):** `core/tests/test-gnu-touch.xsh::test_gnu_touch_no_dereference_log`.
+Upstream Blood #5286 (`da2e07787 fix(llvm): reserve closed stdio descriptors on POSIX startup`)
+reopens closed fds 0/1/2 onto `/dev/null` before `main` (no opt-out; skipped only for cdylib/library
+builds), so `touch -h -` with stdout closed exits 0 instead of 1 (`setting times of '-': Bad file
+descriptor`). Reproducer: `sh -c 'exec "$@" 1>&-;' touch-descriptor <xsh> <ascii> <touch.xsh> -- -h -`.
+Recorded in `apps/bxsh/compat/frontier/baseline.json` `demotions[]`, and its `frontier.tsv.gz` row
+is `differ` with first cause `demoted/upstream-blocked`. Re-instate the id when upstream allows an
+opt-out of the startup stdio reservation or changes the behavior back (upstream report filed: anomalyco/blood#10480). Protected set is now
+**8,636** (7,442 passed, 1,181 skipped, 13 failed); `python3 scripts/frontier.py verify` → ok.
+The next confirming strict-v2 pair on the promoted main re-anchors the baseline honestly (removing
+the demotion entry when the id passes again or keeping it recorded as upstream-blocked).
+
+### Landing gate evidence — main c6ee2a63 (checker-display-field + compression)
+
+`receipts/frontier/landing-gate/main-c6ee2a63.json`: main `c6ee2a63` (binaries `xsh 427dbf85…`,
+`xsht a88e8cf3…`) passed check (0 diagnostics), bxsh tests 380/380, oracles s1 7/7 x12a 2/2
+argv 12/12, Repomod 5/5 byte-exact, and the 8,636-id protected gate: 8,600 matched at the
+30 s/1024 MB job cap, 36 regressed rows all infrastructure (25 timeout, 10 memory-limit, 1 infra
+passed-to-failed). 180 s/2048 MB recheck of their 22 files matched 406/408; the two
+`dev/tests/test-stdlib-port.xsh` memory-cap rows matched 10/10 at 300 s/4096 MB. Every one of the
+8,636 protected ids has matching evidence. Prior to merge, each lane was qualified individually on
+the same baseline (checker-display-field: 300 s/4096 MB recheck left only the syslog-limit
+busy-sender row, matching 15/15 on both cd and main binaries; compression: 27/27 matched at
+300 s/4096 MB).
+
+### Landing gate evidence — main acaf5fad (evaluator-std-sub + delete-dead-libs + applet-awk-fix)
+
+`receipts/frontier/landing-gate/main-acaf5fad.json`: main `acaf5fad` (binaries `xsh e0807fbc…`,
+`xsht 07208c72…`) passed check (0 diagnostics), bxsh tests 386/386, oracles s1 7/7 x12a 2/2
+argv 12/12, Repomod 5/5 byte-exact, targeted `core/tests/test-awk.xsh` 306/318, and the 8,636-id
+protected gate: 8,627 matched at the 30 s/1024 MB job cap, 9 regressed rows all infrastructure
+(7 timeout, 2 memory-limit). 180 s/2048 MB recheck of their 6 files matched 59/60; the one
+`dev/tests/test-stdlib-port.xsh` memory-cap row matched 10/10 at 300 s/4096 MB. Every one of the
+8,636 protected ids has matching evidence. Landed content: evaluator-std-sub (−877 LOC /
+−25,983 B), delete-dead-libs (17 files, −7,246 LOC / −267,436 B; `libs/` now keeps only
+`formats/ini.blood` + `unicode/`), applet-awk-fix (13 strictness regressions of `lane/applet-awk`
+restored: 8 by the main merge, 3 by scoping leftmost-longest matching to POSIX ERE
+(`RProg.posix`) and 2 by `type_mismatch` tolerating `TY_INFER` only outside untyped parameters,
+plus unbound generic params back to `ty_any()`).
+
+### Landing gate evidence — main 9150c23a (exec-env-fix: real execve for unix.exec_env)
+
+`receipts/frontier/landing-gate/main-9150c23a.json`: main `9150c23a` (binaries `xsh c11d1e0e…`,
+`xsht 664551cb…`) passed check (0 diagnostics), bxsh tests 393/393, oracles s1 7/7 x12a 2/2
+argv 12/12, Repomod 5/5 byte-exact, and the 8,636-id protected gate: 8,627 matched at the
+30 s/1024 MB job cap, 9 regressed rows all infrastructure (7 timeout, 2 memory-limit).
+180 s/2048 MB recheck of their 6 files matched 59/60; the last
+`dev/tests/test-stdlib-port.xsh` memory-cap row matched 10/10 at 300 s/4096 MB. Every one of
+the 8,636 protected ids has matching evidence.
+
+Landed content: lane `exec-env-fix` (`2b8c3667` impl + wiring, `8cfb12e7` tests/receipt) —
+`unix.exec_env` now performs a real `execve` (argv0, PATH resolution from the replacement
+environment, cwd via `XaExecSys.chdir`, stdin/stdout/stderr redirections incl. byte temp files,
+block_signals mask, script SIGPIPE disposition, `unix-exec-env`/`redirection`/`not-found`
+error kinds), matching the reference Rust XSH instead of the previous spawn+wait emulation. The
+emulation left the exec'd applet alive in its own process group after `child.cancel(KILL)`
+(`core/tests/support/uu-launch.xsh` execs applets) — the cause of 37–38 `error/runner-problem`
+rows per full sweep (28/109 in a jobs-1 tail probe, now 0) and of the 5 flake rows that kept
+pair 25–26 from ratcheting. Captain fix `9150c23a`: accept `argv0: Str?` (Option) which
+`env.xsh` passes — the first gate on the lane merge failed 38 env tests (8589/8636); after the
+unwrap env files are 78/78 protected and bxsh 393/393. New `apps/bxsh/tests/exec_env_tests.blood`
+(7 tests: nested argv0/env/redirection/bytes-stdin/validation/optional-argv0, real exec pid
+replacement + cancel reaps, cwd/redirection/ENOEXEC, cwd inheritance/scoped relative cwd).
+
+### Landing gate evidence — main 24b97f17 (tail-fifo-exit: unix.poll_fd closed-reader FIFO detection)
+
+`receipts/frontier/landing-gate/main-24b97f17.json`: main `24b97f17` (binaries `xsh fbf8590a…`,
+`xsht 1acc2a07…`) passed check (0 diagnostics), bxsh tests 394/394, oracles s1 7/7 x12a 2/2
+argv 12/12, Repomod 5/5 byte-exact, and the 8,636-id protected gate: 8,627 matched at the
+30 s/1024 MB job cap (jobs 4), 9 regressed rows all infrastructure (7 timeout, 2 memory-limit).
+180 s/2048 MB recheck of their 6 files matched 59/60 (both syslog-limit rows pass at 180 s);
+the one `dev/tests/test-stdlib-port.xsh` memory-cap row matched 10/10 at 300 s/4096 MB. Every
+one of the 8,636 protected ids has matching evidence.
+
+Landed content: lane `tail-fifo-exit` (`13d5699d` fix + regression test
+`frontier_unix_path_poll_fd_reports_closed_fifo_reader`, `b7a2276e` receipt) — `unix.poll_fd`
+now always calls `poll(2)` (it fast-pathed an empty `events` list without polling) and detects a
+closed-reader FIFO writer on macOS via a zero-length write probe with SIGPIPE temporarily
+ignored (restoring the prior sigaction) plus an `F_GETFD` probe, merging `POLLERR`/`POLLNVAL`
+into the canonical event ordering — matching the reference Rust XSH workaround. `core/tail.xsh`
+polls stdout with `unix.poll_fd(1, [])` to detect its FIFO reader closing; before the fix a
+`tail -f` writing to a closed FIFO never exited (FIFO reproducer 0/20 exited in 2 s vs reference
+20/20; now 20/20 in 1.3 s). This removes the last candidate-side flake that kept pair 27–28
+from ratcheting. Note for the next pair: the two protected `test-syslog-limit.xsh` rows are
+CPU-bound loops taking 41 s and 62 s solo (74 s under load) on bxsh, so the confirming pair
+uses `--timeout 120 --memory-mb 2048`.
+
+## Strict re-anchor — `main` `a90d4a13` (runs 29–30, strict-v2 judge): baseline 10,893
+
+After the landed wave since the v0.0.25 promotion — checker-display-field (`470de24b`),
+compression (`bb1f570b`), applet-awk-fix (`5057305a` + `85414960`), exec-env-fix
+(`2b8c3667` + captain `argv0: Str?` fix `9150c23a`), tail-fifo-exit (`13d5699d`) and the
+deletion-first consolidation slice (delete-dead-libs, evaluator-std-sub; no behaviour change) —
+the strict-v2 protected baseline was **ratcheted from the preserved 8,636** (all retained,
+0 outcome changed; the upstream-blocked `gnu-touch` demotion carried forward) to two agreeing
+complete strict-v2 runs on the `a90d4a13` binaries:
+
+- `xsh`  `fbf8590a5bb19c931502426d6129a5132e06d29bd4d518d686b2ca3a1a245044` (4,695,120 B)
+- `xsht` `1acc2a07df665d2e796ffd27376196d87f9a19aafcf2be30f660077e006e0255` (5,307,185 B)
+
+| run | elapsed s | scope | matched | refused | differ | problems | run.json |
+|---|---|---|---|---|---|---|---|
+| 29 | 2,974.1 | 1,235 files / 17,829 tests (complete, full scope) | 10,893 | 243 | 6,693 | none | [`run-29/run.json`](run-29/run.json) |
+| 30 | 2,972.2 | 1,235 files / 17,829 tests (complete, full scope) | 10,893 | 243 | 6,693 | none | [`run-30/run.json`](run-30/run.json) |
+
+Both runs agree exactly on `matched_sha256`
+(`6d64284ef442f107d2e80a4d0cf72c7c80aa23baef20c10ec3a553326dbd44a3`), `by_root` totals and
+`classification_only` (341: 286 host-blocked + 55 failure-class-only). `counts` agree except
+the load-dependent `timeouts_excluded` (47 vs 45); `first_cause` differs only in load-dependent
+buckets (`timeout/candidate` 36 vs 34, `error/memory-limit` 7 vs 9, `error/unknown` 3 vs 2,
+`signaled/signal-9` 3 vs 4). Both ran in parallel at `--jobs 4 --timeout 120 --memory-mb 4096`.
+
+Why 120 s / 4096 MB: the two protected `test-syslog-limit.xsh` rows are CPU-bound loops taking
+41 s and 62 s solo on bxsh (74 s under load), and the protected
+`dev/tests/test-stdlib-port.xsh::test_the_unicode_workload_is_restored_when_its_bytes_change`
+has a solo peak RSS of 3.41 GiB (3,579,330,560 B). A first attempt at `--timeout 120
+--memory-mb 2048` agreed exactly at **10,892** but the ratchet refused on that one memory-capped
+protected row (its diagnostic receipt is `receipts/frontier/diag-runs-29-30-2048/README.md`);
+at 4096 MB it passes and is the 10,892 → 10,893 difference. Rows are per-run: run-29 rows are
+committed as `apps/bxsh/compat/frontier/frontier.tsv.gz`; run-30 rows differ only in
+load-dependent `detail` strings and are committed as `receipts/frontier/run-30/frontier.tsv.gz`.
+
+`python3 scripts/frontier.py ratchet --run receipts/frontier/run-29/run.json --run
+receipts/frontier/run-30/run.json --out-dir apps/bxsh/compat/frontier`, followed by re-attaching
+the documented demotion (`demotions[]`, dropped by the ratchet rewrite) and refreshing
+`summary.json`'s baseline digest, wrote:
+
+- **matched 10,893 / 17,829 (61.10%), protected outcomes: 10,893** — judge `strict-v2`,
+  `strict: true`
+- protection: **9,685 passed** (genuine passing), **1,195 skipped** (correctly matched skips),
+  **13 failed** (exact failure-detail matches)
+- previous 8,636 all retained; **2,257 added** (2,243 passed, 14 skipped); 0 removed
+- refused 243, differ 6,693; `python3 scripts/frontier.py verify` → `verify: ok`, protected 10,893
+- baseline sha256 `0a5f821baa4098814a84fbd9908826ef3e4f893ce115d6e176c0daa26a32dbec`
+  (`frontier.tsv.gz` `a4041d17f4367f38…`, 366,602 B; rows `3a25df042a6c5851…`, 3,570,769 B;
+  `passing.txt` `fdbf1814996201fd…`, 846,831 B)
+- demotion carried forward: `core/tests/test-gnu-touch.xsh::test_gnu_touch_no_dereference_log`
+  stays demoted (upstream-blocked by Blood #5286 startup stdio reservation; upstream report
+  `anomalyco/blood#10480` open, [receipts/blood-v0.0.25-candidate/README.md](../blood-v0.0.25-candidate/README.md))
+
+### Five-part breakdown (strict-v2, runs 29–30)
+
+1. **Genuine passing tests: 9,685** (+2,243 beyond the preserved 8,636 passes: 1,998 in
+   `core/tests`, 129 in `dev/tests`, 108 in `tests/xsh`, 5 in `bench/codemode/harness_xsh/tests`,
+   3 in `formal/tests/scripts` — awk (`test-awk.xsh` 306 rows, `test-bb-awk.xsh` 48),
+   `test-compress.xsh` 46 and xz/lzma, `uu-*` coreutils (`uu-tail-1` 45, `uu-cksum-*` 105,
+   `uu-split-*` 95, `uu-mv-*` 106, `uu-head` 51, `uu-ptx` 48, `uu-shuf` 34, `uu-ln` 33,
+   `uu-printf-1` 32), display-field/checker, `env` applet via real `execve`, tail-FIFO exit).
+2. **Correctly matched skips: 1,195** (+14 newly matched skips: 10 in `dev/tests/test-cargo-steps.xsh`
+   + `test-targets`, 4 in `core/tests`). Counted separately: outcome parity, not newly executable
+   functionality.
+3. **Exact failure matches: 13** (+0; same 13 failure-detail matches as runs 23–24).
+4. **Remaining unsupported functionality and runtime divergences: 6,936 rows** = refused 243 +
+   differ 6,693:
+   - `outcome/passed-to-failed` 6,207 (runtime semantic divergences)
+   - refused: `refused/check.type-mismatch` 131, `refused/check.for-source` 44,
+     `refused/parse.unexpected-token` 26, `refused/check.unknown-module-api` 18,
+     `refused/check.named-arg` 14, `refused/check.unknown-method` 10
+   - other differ: `host-blocked/failed` 286, `failure-class-only` 55, `timeout/candidate` 36,
+     `outcome/skipped-to-passed` 22, `outcome/skipped-to-failed` 21, `timeout/reference` 11,
+     `error/trap-integer_overflow` 9, `outcome/failed-to-passed` 8, `outcome/passed-to-skipped` 8,
+     `error/memory-limit` 7, `signaled/signal-15` 6, `error/exit-1` 4,
+     `error/trap-requires_violation` 4, `error/runner-problem` 3, `error/unknown` 3,
+     `signaled/signal-9` 3
+5. **Infrastructure failures excluded from qualification: 47 timeouts** (`timeouts_excluded` in
+   run 29, 45 in run 30; either side timed out; never matched or protected), plus among the
+   non-matching rows: `host-blocked/failed` 286, `timeout/candidate` 36, `timeout/reference` 11,
+   `error/memory-limit` 7, `error/runner-problem` 3, `signaled/signal-15` 6, `signaled/signal-9` 3,
+   `error/unknown` 3. Timeout rows were never counted as matches.
+
+First-cause distribution (run 29; all rows):
+
+| first cause | tests | share |
+|---|---:|---:|
+| `match` | 10,893 | 61.1% |
+| `outcome/passed-to-failed` | 6,207 | 34.8% |
+| `host-blocked/failed` | 286 | 1.6% |
+| `refused/check.type-mismatch` | 131 | 0.7% |
+| `failure-class-only` | 55 | 0.3% |
+| `refused/check.for-source` | 44 | 0.2% |
+| `timeout/candidate` | 36 | 0.2% |
+| `refused/parse.unexpected-token` | 26 | 0.1% |
+| `outcome/skipped-to-passed` | 22 | 0.1% |
+| `outcome/skipped-to-failed` | 21 | 0.1% |
+| other | 108 | 0.6% |
+
+By root (matched / tests): `core/tests` 7,446/10,374, `tests/xsh` 2,738/6,032, `dev/tests`
+615/1,216, `bench/codemode/harness_xsh/tests` 43/74, `showcase/tests` 33/88,
+`formal/tests/scripts` 18/45.
+
+`scripts/refresh.py` `DEFAULT_RATCHET_RUNS` now points at `run-29`/`run-30`.
+
+### Permanent regression gates (unchanged Repomod workloads)
+
+All five unchanged Repomod workloads were re-run byte-identically on the `24b97f17`/`a90d4a13`
+binaries (`xsh fbf8590a…`, `xsht 1acc2a07…`) against the recorded D10 reference digests (exit,
+stdout/stderr bytes and sha256 identical: `workflows` 314 B `b1176c72f0fb…`, `languages` 237 B
+`47dd1e87aa97…`, `substitute` 77 B `869d4100abcc…`, `missing` exit 1 / 3 B `37517e5f3dc6…` /
+54 B `48232cd8db89…`, `titles` 11,339 B `82f2214000f9…`); `receipts/D10/repomod-rerun/run_repomod.py`
+variant gate run `5/5`, `recorded_reference_all_match: true` (`.work/tmp/repomod-gate-24b9.json`).
+
+### Lane evidence (this re-anchor wave)
+
+- `receipts/checker-display-field/README.md`
+- `receipts/compression/README.md`
+- `receipts/applet-awk-fix/README.md`
+- `receipts/exec-env-fix/README.md`
+- `receipts/tail-fifo-exit/README.md`
+- `receipts/consolidation-slice1/README.md`, `receipts/evaluator-std-sub/README.md` (no behaviour change)
+- `receipts/frontier/landing-gate/main-c6ee2a63.json`, `main-acaf5fad.json`, `main-9150c23a.json`,
+  `main-24b97f17.json`
+- Not-ratcheted pair diagnostics: `receipts/frontier/diag-runs-25-26/` (exec-env defect),
+  `receipts/frontier/diag-runs-27-28/` (tail-FIFO / syslog-timeout / memory-cap flippers),
+  `receipts/frontier/diag-runs-29-30-2048/` (one protected row over the 2048 MB cap)
+
+### Landing gate evidence — main 1e078290 (xz-staging: stage upstream pkg/xz from the pristine snapshot)
+
+`receipts/frontier/landing-gate/main-1e078290.json`: main `1e078290` (binaries `xsh 8772cac4…`
+4,695,120 B / `xsht 0d39a573…` 5,307,185 B, identical to the lane-gated binaries; built with
+`SDKROOT` Xcode 27.2 SDK per `docs/toolchain.md` "Host SDK pin") passed check (0 diagnostics,
+packages `bxsh, bxsht, compress, formats, unicode, xz` — no `xz-ext`), bxsh tests 394/394,
+oracles s1 7/7 x12a 2/2 argv 12/12, Repomod 5/5 byte-exact, compress/xz tests 127/127 +
+152/152 (including the upstream `xz_tests.blood`), compression probes byte-identical to the
+recorded reference, scoped frontier probe on the 5 compression/xz files 76/76.
+
+Protected gate against the **10,893-id** baseline: the lane's gate on the same tree
+(`cecd83c6`, identical binaries) matched 10,891 at `--timeout 120 --memory-mb 4096 --jobs 8`
+(2 infra: dd FIFO watchdog, tail large-file memory cap) and 10,892 at `--timeout 180
+--memory-mb 8192` (dd timeout); solo rechecks matched both at 8192 MB (tail 7.7 s, peak RSS
+3,965,452,288 B) — union 10,893/10,893. The captain's main gate at `--timeout 120 --memory-mb
+4096 --jobs 6` under load ~26 matched 10,890 with 3 load/infra regressed rows (syslog-limit
+sender_table watchdog, tail FIFO-follow timing, tail large-file memory cap); a solo recheck of
+`core/tests/test-syslog-limit.xsh` + `core/tests/test-tail.xsh` at `--timeout 180 --memory-mb
+8192 --jobs 1` matched 47/47 with `regressed: []`. Every one of the 10,893 protected ids has
+matching evidence.
+
+Landed content: lane `xz-staging` (`cb9a3d3d` refactor): `libs/xz` duplicate deleted (1,745
+LOC / 69,744 B — six upstream package sources plus the copied README), narrow LZMA1 extension
+moved to `libs/xz-ext/` (non-package), `scripts/bootstrap-chain.sh` `apps_build_with` now
+copies `upstream/blood/pkg/xz` verbatim into `apps-ws/libs/xz` and applies
+`libs/xz-ext/lzma1.blood` as `xz/lzma1.blood`, failing closed on missing/symlinked inputs and
+logging staged digests (staged-xz-tree-sha256 `35f7e3ab…`). Because `scripts/bootstrap-chain.sh`
+is a dev-build identity input this sealed a new store entry
+`4213651914397fbafd55f0d02f652ca55d59029e227f71330567ecbed132b0cc` (only diff vs `4146322f…`
+is `bootstrap-chain.sh`); old entries `4146322f…` (v0.0.25), `6b2ddd24…` (v0.0.22),
+`c580e06d…` (v0.0.19) preserved. Host SDK drift finding (`MacOSX27.3.sdk` default shifts only
+`LC_BUILD_VERSION` `sdk` and refuses to seal; `SDKROOT` to the installed Xcode 27.2 SDK
+reproduces the pins) recorded in `docs/toolchain.md` and `receipts/xz-staging/README.md`.
