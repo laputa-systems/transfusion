@@ -1239,3 +1239,27 @@ protected gate: 8,627 matched at the 30 s/1024 MB job cap, 9 regressed rows all 
 restored: 8 by the main merge, 3 by scoping leftmost-longest matching to POSIX ERE
 (`RProg.posix`) and 2 by `type_mismatch` tolerating `TY_INFER` only outside untyped parameters,
 plus unbound generic params back to `ty_any()`).
+
+### Landing gate evidence — main 9150c23a (exec-env-fix: real execve for unix.exec_env)
+
+`receipts/frontier/landing-gate/main-9150c23a.json`: main `9150c23a` (binaries `xsh c11d1e0e…`,
+`xsht 664551cb…`) passed check (0 diagnostics), bxsh tests 393/393, oracles s1 7/7 x12a 2/2
+argv 12/12, Repomod 5/5 byte-exact, and the 8,636-id protected gate: 8,627 matched at the
+30 s/1024 MB job cap, 9 regressed rows all infrastructure (7 timeout, 2 memory-limit).
+180 s/2048 MB recheck of their 6 files matched 59/60; the last
+`dev/tests/test-stdlib-port.xsh` memory-cap row matched 10/10 at 300 s/4096 MB. Every one of
+the 8,636 protected ids has matching evidence.
+
+Landed content: lane `exec-env-fix` (`2b8c3667` impl + wiring, `8cfb12e7` tests/receipt) —
+`unix.exec_env` now performs a real `execve` (argv0, PATH resolution from the replacement
+environment, cwd via `XaExecSys.chdir`, stdin/stdout/stderr redirections incl. byte temp files,
+block_signals mask, script SIGPIPE disposition, `unix-exec-env`/`redirection`/`not-found`
+error kinds), matching the reference Rust XSH instead of the previous spawn+wait emulation. The
+emulation left the exec'd applet alive in its own process group after `child.cancel(KILL)`
+(`core/tests/support/uu-launch.xsh` execs applets) — the cause of 37–38 `error/runner-problem`
+rows per full sweep (28/109 in a jobs-1 tail probe, now 0) and of the 5 flake rows that kept
+pair 25–26 from ratcheting. Captain fix `9150c23a`: accept `argv0: Str?` (Option) which
+`env.xsh` passes — the first gate on the lane merge failed 38 env tests (8589/8636); after the
+unwrap env files are 78/78 protected and bxsh 393/393. New `apps/bxsh/tests/exec_env_tests.blood`
+(7 tests: nested argv0/env/redirection/bytes-stdin/validation/optional-argv0, real exec pid
+replacement + cancel reaps, cwd/redirection/ENOEXEC, cwd inheritance/scoped relative cwd).
