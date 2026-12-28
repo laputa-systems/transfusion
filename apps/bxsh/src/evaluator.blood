@@ -27,7 +27,7 @@ const NONE_U32: u32 = 4294967295u32;
 const HOST_ERR_FAMILY: u32 = 4294967295u32;
 const DEFAULT_MAX_STEPS: u64 = 64000000u64;
 const DEFAULT_MAX_DEPTH: u32 = 128u32;
-const DEFAULT_MAX_LIVE: u64 = 65536u64;
+const DEFAULT_MAX_LIVE: u64 = 1048576u64;
 
 fn eval_value_type_match(p: Program, ty: u32, vk: u8) -> bool {
     let tk: u8 = if ty.to_u64() < p.ty_kind.len() { p.ty_kind[ty.to_u64()] } else { TY_ANY }
@@ -249,6 +249,7 @@ pub struct Outcome {
     created: u64,
     destroyed: u64,
     peak_live: u64,
+    elem_capacity: u64,
     clean: bool,
     double_frees: u64,
     host_calls: u64,
@@ -329,6 +330,9 @@ struct XaStreamFrame {
     deleg_active: bool,
     queue_state: u8,
     cancel_target: u32,
+    range_next: i64,
+    range_remaining: u64,
+    range_descending: bool,
 }
 
 struct XaPull {
@@ -575,6 +579,9 @@ fn Machine.stream_new_frame(mut m: Machine, fn_id: u32, argv: Vec<u32>, cancel_t
         deleg_active: false,
         queue_state: 0u8,
         cancel_target: cancel_target,
+        range_next: 0i64,
+        range_remaining: 0u64,
+        range_descending: false,
     })
     fid
 }
@@ -600,8 +607,61 @@ fn Machine.new_eager_stream(mut m: Machine, list_h: u32) -> u32 {
         deleg_active: false,
         queue_state: 0u8,
         cancel_target: NONE_U32,
+        range_next: 0i64,
+        range_remaining: 0u64,
+        range_descending: false,
     })
     m.store.new_stream(fid)
+}
+
+fn xa_neg_magnitude(v: i64) -> u64 {
+    if v == 0i64 - 9223372036854775807i64 - 1i64 { return 9223372036854775808u64 }
+    (0i64 - v).to_u64()
+}
+
+fn xa_range_distance(start: i64, end: i64) -> u64 {
+    if start >= end {
+        if end >= 0i64 { return (start - end).to_u64() }
+        if start < 0i64 { return (start - end).to_u64() }
+        return start.to_u64() + xa_neg_magnitude(end)
+    }
+    if start >= 0i64 { return (end - start).to_u64() }
+    if end < 0i64 { return (end - start).to_u64() }
+    end.to_u64() + xa_neg_magnitude(start)
+}
+
+fn Machine.new_range_stream(mut m: Machine, start: i64, end: i64) -> u32 {
+    let remaining: u64 = xa_range_distance(start, end)
+    let descending = start > end
+    let fid = m.stream_frames.len().to_u32()
+    m.stream_frames.push(XaStreamFrame {
+        fn_id: NONE_U32,
+        args: Vec.new(),
+        locals: Vec.new(),
+        vals: Vec.new(),
+        seq: Vec.new(),
+        inst: 0u32,
+        started: true,
+        finished: false,
+        failed: false,
+        cancelled: false,
+        error: 0u32,
+        yield_val: 0u32,
+        deleg_mode: 5u8,
+        deleg_handle: 0u32,
+        deleg_idx: 0u32,
+        deleg_active: false,
+        queue_state: 0u8,
+        cancel_target: NONE_U32,
+        range_next: start,
+        range_remaining: remaining,
+        range_descending: descending,
+    })
+    m.store.new_stream(fid)
+}
+
+fn xa_range_fits(start: i64, end: i64) -> bool {
+    xa_range_distance(start, end) <= 576460752303423487u64
 }
 
 fn Machine.wrap_result_list_stream(mut m: Machine, res_h: u32) -> u32 {
@@ -698,6 +758,21 @@ fn Machine.stream_pull_core(mut m: Machine, p: Program, stream_h: u32) -> XaPull
     if m.stream_frames[fni].finished || m.stream_frames[fni].cancelled {
         return XaPull { ok: true, done: true, failed: false, value: 0u32, err: 0u32 }
     }
+    if m.stream_frames[fni].deleg_mode == 5u8 {
+        if m.stream_frames[fni].range_remaining == 0u64 {
+            m.stream_frames[fni].finished = true
+            m.release_stream_frame(fid)
+            return XaPull { ok: true, done: true, failed: false, value: 0u32, err: 0u32 }
+        }
+        let item = m.stream_frames[fni].range_next
+        m.stream_frames[fni].range_remaining = m.stream_frames[fni].range_remaining - 1u64
+        if m.stream_frames[fni].range_descending {
+            m.stream_frames[fni].range_next = item - 1i64
+        } else {
+            m.stream_frames[fni].range_next = item + 1i64
+        }
+        return XaPull { ok: true, done: false, failed: false, value: m.store.new_int(item), err: 0u32 }
+    }
     if m.stream_frames[fni].deleg_mode == 4u8 {
         if m.stream_frames[fni].queue_state != 1u8 {
             m.stream_frames[fni].finished = true
@@ -782,6 +857,21 @@ fn Machine.stream_pull_host(mut m: Machine, p: Program, stream_h: u32) -> XaPull
     }
     if m.stream_frames[fni].finished || m.stream_frames[fni].cancelled {
         return XaPull { ok: true, done: true, failed: false, value: 0u32, err: 0u32 }
+    }
+    if m.stream_frames[fni].deleg_mode == 5u8 {
+        if m.stream_frames[fni].range_remaining == 0u64 {
+            m.stream_frames[fni].finished = true
+            m.release_stream_frame(fid)
+            return XaPull { ok: true, done: true, failed: false, value: 0u32, err: 0u32 }
+        }
+        let item = m.stream_frames[fni].range_next
+        m.stream_frames[fni].range_remaining = m.stream_frames[fni].range_remaining - 1u64
+        if m.stream_frames[fni].range_descending {
+            m.stream_frames[fni].range_next = item - 1i64
+        } else {
+            m.stream_frames[fni].range_next = item + 1i64
+        }
+        return XaPull { ok: true, done: false, failed: false, value: m.store.new_int(item), err: 0u32 }
     }
     if m.stream_frames[fni].deleg_mode == 4u8 {
         if m.stream_frames[fni].queue_state != 1u8 {
@@ -12321,6 +12411,9 @@ fn Machine.call_method_core(mut m: Machine, p: Program, member: view str, recv: 
             deleg_active: false,
             queue_state: 1u8,
             cancel_target: NONE_U32,
+            range_next: 0i64,
+            range_remaining: 0u64,
+            range_descending: false,
         })
         return m.store.new_stream(fid)
     }
@@ -16789,6 +16882,41 @@ fn Machine.xa_pipe_error_action(mut m: Machine, p: Program, fi: u64, err_kind: s
     XaRunConv { produced: false, stopped: false, trapped: true, h: 0u32, target: NONE_U32 }
 }
 
+fn Machine.host_io_error_action(mut m: Machine, p: Program, fi: u64, msg: str, code: i64) -> XaRunConv {
+    let mh = m.store.new_str(msg)
+    let kh = m.store.new_str("HostIo")
+    let ih = m.store.new_int(code)
+    let oh = m.store.new_option_some(ih)
+    let fields: Vec<u32> = Vec.new()
+    fields.push(mh)
+    fields.push(kh)
+    fields.push(oh)
+    let eh = m.store.new_variant(HOST_ERR_FAMILY, 0u32, fields)
+    let _ = m.store.destroy(mh)
+    let _ = m.store.destroy(kh)
+    let _ = m.store.destroy(ih)
+    let _ = m.store.destroy(oh)
+    if m.try_targets.len() > 0u64 && m.try_depths[m.try_depths.len() - 1u64] == m.depth {
+        let t = m.throw_error(eh)
+        let _ = m.store.destroy(eh)
+        if t == NONE_U32 {
+            return XaRunConv { produced: false, stopped: false, trapped: true, h: 0u32, target: NONE_U32 }
+        }
+        return XaRunConv { produced: false, stopped: false, trapped: false, h: 0u32, target: t }
+    }
+    if ty_kind_is(p, p.fn_ret[fi], TY_RESULT) {
+        let rr = m.store.new_result_err(HOST_ERR_FAMILY, 0u32, eh)
+        let _ = m.store.destroy(eh)
+        return XaRunConv { produced: false, stopped: true, trapped: false, h: rr, target: NONE_U32 }
+    }
+    let t = m.throw_error(eh)
+    let _ = m.store.destroy(eh)
+    if t == NONE_U32 {
+        return XaRunConv { produced: false, stopped: false, trapped: true, h: 0u32, target: NONE_U32 }
+    }
+    XaRunConv { produced: false, stopped: false, trapped: false, h: 0u32, target: t }
+}
+
 fn xa_pipe_label(multi: bool, rej_index: i64, target: str) -> str {
     let out = ""
     if multi {
@@ -17855,6 +17983,7 @@ fn xa_hook_open_failure() -> Outcome {
         created: 0u64,
         destroyed: 0u64,
         peak_live: 0u64,
+        elem_capacity: 0u64,
         clean: true,
         double_frees: 0u64,
         host_calls: 0u64,
@@ -20120,6 +20249,20 @@ fn Machine.eval_fn(mut m: Machine, p: Program, fn_id: u32, argv: Vec<u32>) -> u3
                 let _ = m.store.destroy(old)
             }
             inst = inst + 1u32
+        } else if op == OP_LIST_APPEND_LOCAL {
+            let slot = ia.to_u64()
+            let vh = vals[(ib - start).to_u64()]
+            let old = locals[slot]
+            if old == 0u32 || m.store.kind(old) != VK_LIST {
+                m.set_status(EVAL_TRAP, "list append expects a List")
+                break
+            }
+            let nh = m.store.x12a_list_append_local(old, vh)
+            if nh != old {
+                let _ = m.store.destroy(old)
+                locals[slot] = nh
+            }
+            inst = inst + 1u32
         } else if op == OP_GET_TOP_LET {
             let tidx = ia.to_u64()
             let lh: u32 = if tidx < m.root_lets.len() { m.root_lets[tidx] } else { 0u32 }
@@ -22139,19 +22282,14 @@ fn Machine.eval_fn(mut m: Machine, p: Program, fn_id: u32, argv: Vec<u32>) -> u3
                 m.set_status(EVAL_TRAP, "range expects Int bounds")
                 break
             }
-            let hs: Vec<u32> = Vec.new()
-            let v = begin
-            while v < endv {
-                hs.push(m.store.new_int(v))
-                v = v + 1
+            if !xa_range_fits(begin, endv) {
+                let act = m.host_io_error_action(p, fi, "Cannot allocate memory (os error 12)", 12i64)
+                if act.trapped { break }
+                if act.stopped { ret = act.h; stopped = true; break }
+                inst = act.target
+                continue
             }
-            let lh = m.store.new_list(hs)
-            let lv: u64 = 0u64
-            while lv < hs.len() {
-                let _ = m.store.destroy(hs[lv])
-                lv = lv + 1u64
-            }
-            vals[ri] = lh
+            vals[ri] = m.new_range_stream(begin, endv)
             seq[ri] = m.steps
             inst = inst + 1u32
         } else if op == OP_TEST_RUN {
@@ -22875,6 +23013,20 @@ fn Machine.eval_fn_host(mut m: Machine, p: Program, fn_id: u32, argv: Vec<u32>) 
             locals[slot] = fresh
             if old != 0u32 {
                 let _ = m.store.destroy(old)
+            }
+            inst = inst + 1u32
+        } else if op == OP_LIST_APPEND_LOCAL {
+            let slot = ia.to_u64()
+            let vh = vals[(ib - start).to_u64()]
+            let old = locals[slot]
+            if old == 0u32 || m.store.kind(old) != VK_LIST {
+                m.set_status(EVAL_TRAP, "list append expects a List")
+                break
+            }
+            let nh = m.store.x12a_list_append_local(old, vh)
+            if nh != old {
+                let _ = m.store.destroy(old)
+                locals[slot] = nh
             }
             inst = inst + 1u32
         } else if op == OP_GET_TOP_LET {
@@ -25222,19 +25374,14 @@ fn Machine.eval_fn_host(mut m: Machine, p: Program, fn_id: u32, argv: Vec<u32>) 
                 m.set_status(EVAL_TRAP, "range expects Int bounds")
                 break
             }
-            let hs: Vec<u32> = Vec.new()
-            let v = begin
-            while v < endv {
-                hs.push(m.store.new_int(v))
-                v = v + 1
+            if !xa_range_fits(begin, endv) {
+                let act = m.host_io_error_action(p, fi, "Cannot allocate memory (os error 12)", 12i64)
+                if act.trapped { break }
+                if act.stopped { ret = act.h; stopped = true; break }
+                inst = act.target
+                continue
             }
-            let lh = m.store.new_list(hs)
-            let lv: u64 = 0u64
-            while lv < hs.len() {
-                let _ = m.store.destroy(hs[lv])
-                lv = lv + 1u64
-            }
-            vals[ri] = lh
+            vals[ri] = m.new_range_stream(begin, endv)
             seq[ri] = m.steps
             inst = inst + 1u32
         } else if op == OP_TEST_RUN {
@@ -25632,6 +25779,7 @@ fn outcome_from(mut m: Machine, status_in: u8, exit_in: u8, msg_in: str) -> Outc
         created: m.store.created_count(),
         destroyed: m.store.destroyed_count(),
         peak_live: m.store.max_live_count(),
+        elem_capacity: m.store.elem_capacity(),
         clean: clean,
         double_frees: m.store.double_free_count(),
         host_calls: m.hosts.total_calls(),
@@ -26080,6 +26228,7 @@ fn invalid_ir_outcome() -> Outcome {
         created: 0u64,
         destroyed: 0u64,
         peak_live: 0u64,
+        elem_capacity: 0u64,
         clean: true,
         double_frees: 0u64,
         host_calls: 0u64,
@@ -27145,6 +27294,7 @@ pub fn eval_fn_entry_test(mut p: Program, fn_id: u32, limits: Limits, wall_offse
             created: 0u64,
             destroyed: 0u64,
             peak_live: 0u64,
+            elem_capacity: 0u64,
             clean: true,
             double_frees: 0u64,
             host_calls: 0u64,
@@ -27162,6 +27312,7 @@ pub fn eval_fn_entry_test(mut p: Program, fn_id: u32, limits: Limits, wall_offse
             created: 0u64,
             destroyed: 0u64,
             peak_live: 0u64,
+            elem_capacity: 0u64,
             clean: true,
             double_frees: 0u64,
             host_calls: 0u64,
