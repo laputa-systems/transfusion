@@ -4419,6 +4419,44 @@ fn xa_libc_poll_raw(mut batch: std.os.PollBatch, timeout: i32) -> i64 needs { st
     out
 }
 
+fn xa_fd_is_fifo(fd: i32) -> bool needs { std.os.Libc } {
+    let st: std.sys.CStat = std.sys.zero_stat()
+    let ok: bool = try {
+        let _r = std.os.Libc.fstat(fd, mut st)?
+        true
+    } catch {
+        std.os.Errno { .. } => false,
+    }
+    if !ok { return false }
+    return (std.sys.stat_mode(st).to_i64() & 61440i64) == 4096i64
+}
+
+// Darwin reports a FIFO whose reader closed as writable or silent under poll(2),
+// where a zero-length write fails with EPIPE. Suppress SIGPIPE around the probe
+// so it reports the condition instead of ending the process.
+fn xa_poll_fd_fifo_writer_without_reader(fd: i32) -> bool needs { std.os.Libc } {
+    if !(std.os.target() is .MacOs) { return false }
+    if !xa_fd_is_fifo(fd) { return false }
+    let saved = x12a_sigaction_get(13i64)
+    if !saved.ok { return false }
+    let guarded = saved.act.handler != std.os.SIG_IGN
+    if guarded {
+        let st = x12a_sigaction_install_action(13i64, std.os.DarwinSigaction { handler: std.os.SIG_IGN, mask: 0u32, flags: 0i32 })
+        if !st.ok { return false }
+    }
+    let empty: [u8] = []
+    let code: i64 = try {
+        let _n = std.os.Libc.write(fd, empty)?
+        0i64
+    } catch {
+        std.os.Errno { code } => code.to_i64(),
+    }
+    if guarded {
+        let _ = x12a_sigaction_install_action(13i64, saved.act)
+    }
+    return code == std.os.EPIPE.to_i64()
+}
+
 fn xa_open_flag(name: view str) -> i64 {
     if name == "nofollow" { return std.os.o_nofollow().to_i64() }
     if name == "directory" { return std.os.o_directory().to_i64() }
@@ -8322,28 +8360,20 @@ fn Machine.call_module_core(mut m: Machine, p: Program, modname: view str, membe
                 eidx = eidx + 1u64
             }
             let raw = fdv.to_i32()
+            let invalid = false
             if mask == 0i16 && ev.len() == 0u64 {
                 let chk = xa_libc_fcntl_raw(raw, XA_F_GETFD, 0i32)
-                if chk < 0i64 && (0i64 - chk) == std.os.EBADF.to_i64() {
-                    let hs: Vec<u32> = Vec.new()
-                    hs.push(m.store.new_str("invalid"))
-                    let lh = m.store.new_list(hs)
-                    let _ = m.store.destroy(hs[0u64])
-                    let r = m.store.new_result_ok(lh)
-                    let _ = m.store.destroy(lh)
-                    return r
-                }
-                let hs2: Vec<u32> = Vec.new()
-                let lh2 = m.store.new_list(hs2)
-                let r2 = m.store.new_result_ok(lh2)
-                let _ = m.store.destroy(lh2)
-                return r2
+                if chk < 0i64 && (0i64 - chk) == std.os.EBADF.to_i64() { invalid = true }
             }
-            let timeout_i: i32 = if timeout_ms > 2147483647i64 { 2147483647i32 } else { timeout_ms.to_i32() }
+            let orphaned = false
+            if !invalid && (mask & XA_POLLIN) == 0i16 { orphaned = xa_poll_fd_fifo_writer_without_reader(raw) }
+            let timeout_i: i32 = if invalid || orphaned { 0i32 } else if timeout_ms > 2147483647i64 { 2147483647i32 } else { timeout_ms.to_i32() }
             let pb = std.os.poll_batch(raw, mask)
             let rc = xa_libc_poll_raw(mut pb, timeout_i)
             if rc < 0i64 { return m.host_result_err(xa_errno_message(0i64 - rc), "unix-poll-fd", 0i64 - rc) }
             let rev = pb.items[0u64].revents
+            if invalid { rev = rev | XA_POLLNVAL }
+            if orphaned { rev = rev | XA_POLLERR }
             let hs: Vec<u32> = Vec.new()
             if (rev & XA_POLLIN) != 0i16 { hs.push(m.store.new_str("readable")) }
             if (rev & XA_POLLOUT) != 0i16 { hs.push(m.store.new_str("writable")) }
