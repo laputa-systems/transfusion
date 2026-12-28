@@ -57,7 +57,7 @@ efficiency gap to revisit later (no optimization campaign now).
 | `core/tests/test-gnu-split.xsh::test_gnu_split_fail_log` | still running at 240 s (killed) | — | slow/hung candidate path; hit memory cap in run-29 sweep |
 | `tests/xsh/collections.xsh::test_repeat_statement_capacity_failure_is_catchable` | still running at 240 s (killed) | — | capacity-failure path slow/hung |
 | `tests/xsh/proof-provenance.xsh::test_record_projection_alias_dag_is_bounded_without_expansion` | still running at 240 s (killed) | — | DAG bound path slow/hung |
-| `tests/xsh/statement-driver.xsh::test_frames_only_empty_iterations_stop_at_a_deadline` | still running at 240 s (killed) | — | deadline path slow/hung |
+| `tests/xsh/statement-driver.xsh::test_frames_only_empty_iterations_stop_at_a_deadline` | `error/memory-limit`, 2.2 s (frontier harness, 1024 MiB cap) | **16,612,224 KiB RSS (16.6 GiB)** | memory blow-up: exceeds the 1024 MiB cap at ~16.6 GiB (observed in pair 31–32 solo recheck; earlier 240 s measurement was under load) |
 | `tests/xsh/signal-hook-pipelines.xsh::test_a_deadline_expiring_inside_a_callback_pipeline_reports_tim` | exit 2, 0.13 s | 4,751,360 B (4.5 MiB) | direct `xsht test --exact-id` invocation returns usage error; the frontier harness runs it with context (run-29 sweep itself excluded it as a timeout/candidate) |
 
 Reproduce: `.work/tmp/measure-rss.py` (solo loop, 13 ids; log at `.work/verify/rss-measure.log`).
