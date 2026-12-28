@@ -35,8 +35,8 @@ root=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)
 chain=${TRANSFUSION_CHAIN:-$root/.work/chain}
 cache=${TRANSFUSION_CACHE:-$root/.work/cache}
 tmp=${TRANSFUSION_TMP:-$root/.work/tmp}
-seed_archive_expected_size=128252662
-seed_archive_expected_sha256=c25990eff1787df0a1be04a66173f5f46c32d0c9c90766ec3b28a70d6f17d5c4
+seed_archive_expected_size=130238671
+seed_archive_expected_sha256=f211878a859e2c230a952092a10b07979783afc18d68ab321f4ea927c3e34355
 
 step=${1:-}
 [ -n "$step" ] || die 'usage: scripts/bootstrap-chain.sh STEP'
@@ -56,8 +56,8 @@ HOME=$chain/home
 TMPDIR=$tmp
 XDG_CACHE_HOME=$cache
 BLOOD_COLOR=never
-BLOOD_OBJ_CACHE=$chain/obj-cache
-export HOME TMPDIR XDG_CACHE_HOME BLOOD_COLOR BLOOD_OBJ_CACHE
+unset BLOOD_OBJ_CACHE BLOOD_CACHE_DIR BLOOD_PKG_CACHE 2>/dev/null || true
+export HOME TMPDIR XDG_CACHE_HOME BLOOD_COLOR
 unset BLOOD_QUERY_V2 B2_QUERY_V2 BLOOD_STD_STORE BLOOD_DB BLOOD_CC BLOOD_COMPTIME_NATIVE \
       BLOOD_COMPTIME_DIFF BLOOD_QUERY_PROFILE BLOOD_LIBLLVM_TRACE BLOOD_NO_VERDICT_CACHE \
       BLOOD_MAX_STAGE2_RSS_GIB BLOOD_VERIFY 2>/dev/null || true
@@ -126,13 +126,13 @@ artifacts() {
 # every stored entry are verified against these constants; a store entry is never
 # trusted on its own manifest alone.
 dev_schema=1
-dev_expected_stage3_bytes=45679059
-dev_expected_stage3_sha256=0436d9625a4d1892e2b7555a3d0708945e3a73ae3e566bdea2596e8be79ac5a9
-dev_expected_stage4_bytes=45679059
-dev_expected_stage4_sha256=c3ee21e946aedfb12469d5bb210bc942593ff98e915c6a04df65faba6e66e348
-dev_expected_std_manifest_sha256=345972e6124c3c35dcfa9df5095890a7af920673349419a5362148a933efc83d
-dev_expected_std_sysroot_bytes=9295
-dev_expected_std_sysroot_sha256=76653b87d6afc0ea716b385377d17257d6b012ccf1c10673d25b5f5ae229786a
+dev_expected_stage3_bytes=44267267
+dev_expected_stage3_sha256=1cce6b1bc2161f3242bdd49728b234fef257e862625613d1cf0371dd4feb0268
+dev_expected_stage4_bytes=44267267
+dev_expected_stage4_sha256=ab9059cb3614d3b8d735ef48814c7b4c8a365dece59193b570322916046bb798
+dev_expected_std_manifest_sha256=f7e8665322af887795611871740c4ccf1cddefeb911716f1dfc785dc3b44c608
+dev_expected_std_sysroot_bytes=9529
+dev_expected_std_sysroot_sha256=42d417035706183e1026d1d7ef8bc84f5b9d7bd1fd1eb79620c55730c739e7f9
 dev_lock_dir=
 dev_stage_dir=
 dev_identity_file=
