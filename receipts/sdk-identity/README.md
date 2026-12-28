@@ -5,7 +5,7 @@ identity in the dev-build identity/cache key). No app source, pin, lock or share
 
 | Field | Value |
 | --- | --- |
-| Host | macOS 27.3 (build 26C62), Darwin 27.3.0 arm64, Apple clang 21.0.0 (`clang-2100.4.1.1`) |
+| Host | macOS 27.3.1 (build 26C91), Darwin 27.3.0 arm64, Apple clang 21.0.0 (`clang-2100.4.1.1`) |
 | Selected SDK (`SDKROOT`) | `/Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX.sdk` (SDK 27.2, Xcode 27.2) |
 | Default SDK (unset `SDKROOT`) | `/Library/Developer/CommandLineTools/SDKs/MacOSX27.3.sdk` (SDK 27.3, host CLT default) |
 | New dev-build identity (SDK 27.2, sealed) | `23bbda29cabbb774133e1eae8dc5eb7200ef6efbce6c4a430de88f5794247ca0` |
