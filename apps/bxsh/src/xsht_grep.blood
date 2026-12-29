@@ -1,0 +1,981 @@
+namespace bxsh
+
+// `xsht grep` and `xsht refactor`: structural pattern matching over the
+// candidate AST, with metavariable capture and span-based replacement.
+
+const GX_NONE: u32 = 4294967295u32
+const GX_NO_BIND: u64 = 18446744073709551615u64
+
+struct GxCtx {
+    names: Vec<str>,
+    texts: Vec<str>,
+}
+
+struct GxEdit {
+    start: u64,
+    end: u64,
+    text: str,
+}
+
+fn gx_is_metavar(name: view str) -> bool {
+    let n = name.len()
+    if n == 0u64 { return false }
+    let i: u64 = 0u64
+    while i < n {
+        let b = std.text.byte(name, i)
+        if !((b >= 65u8 && b <= 90u8) || b == 95u8) { return false }
+        i = i + 1u64
+    }
+    true
+}
+
+fn gx_find(c: GxCtx, name: view str) -> u64 {
+    let i: u64 = 0u64
+    while i < c.names.len() {
+        if c.names[i] == name { return i }
+        i = i + 1u64
+    }
+    GX_NO_BIND
+}
+
+fn gx_bind(mut c: GxCtx, name: view str, text: str) -> bool {
+    let idx = gx_find(c, name)
+    if idx != GX_NO_BIND {
+        return c.texts[idx] == text
+    }
+    c.names.push(name.to_owned())
+    c.texts.push(text.clone())
+    true
+}
+
+fn gx_node_text(p: Program, node: u32, src: view str) -> str {
+    let span = p.ast_span[node.to_u64()]
+    if span == GX_NONE { return "" }
+    let start = p.span_start[span.to_u64()].to_u64()
+    let end = p.span_end[span.to_u64()].to_u64()
+    if start > end || end > src.len() { return "" }
+    let v: view str = src[start..end]
+    v.to_owned()
+}
+
+fn gx_node_first_byte(p: Program, node: u32, src: view str) -> u8 {
+    let span = p.ast_span[node.to_u64()]
+    if span == GX_NONE { return 0u8 }
+    let start = p.span_start[span.to_u64()].to_u64()
+    if start >= src.len() { return 0u8 }
+    std.text.byte(src, start)
+}
+
+fn gx_name_eq(p: Program, pid: u32, t: Program, tid: u32) -> bool {
+    p.text(p.ast_a[pid.to_u64()]) == t.text(t.ast_a[tid.to_u64()])
+}
+
+fn gx_is_expr_kind(k: u8) -> bool {
+    if k == NK_INT || k == NK_FLOAT || k == NK_DURATION || k == NK_STR || k == NK_FSTR { return true }
+    if k == NK_PATH || k == NK_PATHFMT || k == NK_REGEX || k == NK_BYTES || k == NK_GLOB || k == NK_ENV { return true }
+    if k == NK_BOOL || k == NK_IDENT || k == NK_NULL || k == NK_UNIT || k == NK_PLACEHOLDER { return true }
+    if k == NK_DOT || k == NK_CALL || k == NK_BIN || k == NK_UNARY || k == NK_QUESTION { return true }
+    if k == NK_ENUM || k == NK_MATCH || k == NK_LIST || k == NK_RECORD { return true }
+    if k == NK_INDEX || k == NK_SLICE || k == NK_IS || k == NK_SPREAD || k == NK_CAST { return true }
+    if k == NK_PIPE || k == NK_SPAWN || k == NK_SCOPE || k == NK_TRY || k == NK_WAIT || k == NK_WITH { return true }
+    if k == NK_RUN || k == NK_IF || k == NK_IFLET || k == NK_WHILE || k == NK_COLLECT { return true }
+    false
+}
+
+fn gx_pattern_root(pp: Program) -> u32 {
+    if pp.mod_root.len() == 0u64 { return GX_NONE }
+    let root = pp.mod_root[0u64]
+    let n = pp.child_count(root)
+    let i: u32 = 0u32
+    while i < n {
+        let ch = pp.child(root, i)
+        if pp.ast_kind[ch.to_u64()] == NK_LET && pp.child_count(ch) > 0u32 {
+            return pp.child(ch, 0u32)
+        }
+        i = i + 1u32
+    }
+    GX_NONE
+}
+
+// ---------------------------------------------------------------------------
+// Structural matching
+// ---------------------------------------------------------------------------
+
+fn gx_match_expr(p: Program, pid: u32, t: Program, tid: u32, src: view str, mut c: GxCtx) -> bool {
+    let mark = c.names.len()
+    let ok = gx_match_expr_inner(p, pid, t, tid, src, mut c)
+    if !ok {
+        c.names.truncate(mark)
+        c.texts.truncate(mark)
+    }
+    ok
+}
+
+fn gx_match_expr_inner(p: Program, pid: u32, t: Program, tid: u32, src: view str, mut c: GxCtx) -> bool {
+    let pk = p.ast_kind[pid.to_u64()]
+    let tk = t.ast_kind[tid.to_u64()]
+    if pk == NK_IDENT {
+        let name = p.text(p.ast_a[pid.to_u64()])
+        if gx_is_metavar(name) {
+            let txt = gx_node_text(t, tid, src)
+            return gx_bind(mut c, name, txt)
+        }
+    }
+    if pk != tk { return false }
+
+    if pk == NK_IDENT || pk == NK_WORD {
+        return gx_name_eq(p, pid, t, tid)
+    }
+    if pk == NK_INT {
+        return p.ast_i[pid.to_u64()] == t.ast_i[tid.to_u64()]
+    }
+    if pk == NK_FLOAT {
+        return p.text(p.ast_a[pid.to_u64()]) == t.text(t.ast_a[tid.to_u64()])
+    }
+    if pk == NK_DURATION {
+        return p.ast_i[pid.to_u64()] == t.ast_i[tid.to_u64()]
+    }
+    if pk == NK_STR || pk == NK_PATH || pk == NK_GLOB || pk == NK_ENV || pk == NK_REGEX {
+        return p.text(p.ast_a[pid.to_u64()]) == t.text(t.ast_a[tid.to_u64()])
+    }
+    if pk == NK_BOOL {
+        return p.ast_i[pid.to_u64()] == t.ast_i[tid.to_u64()]
+    }
+    if pk == NK_NULL || pk == NK_UNIT {
+        return true
+    }
+    if pk == NK_BYTES {
+        let plen = p.ast_b[pid.to_u64()]
+        let tlen = t.ast_b[tid.to_u64()]
+        if plen != tlen { return false }
+        let poff = p.ast_a[pid.to_u64()].to_u64()
+        let toff = t.ast_a[tid.to_u64()].to_u64()
+        let i: u64 = 0u64
+        while i < plen.to_u64() {
+            let a = p.byte_blobs[(poff + i)]
+            let b = t.byte_blobs[(toff + i)]
+            if a != b { return false }
+            i = i + 1u64
+        }
+        return true
+    }
+    if pk == NK_PLACEHOLDER {
+        if p.ast_a[pid.to_u64()] == 0u32 || t.ast_a[tid.to_u64()] == 0u32 {
+            return p.ast_a[pid.to_u64()] == t.ast_a[tid.to_u64()]
+        }
+        return p.text(p.ast_a[pid.to_u64()]) == t.text(t.ast_a[tid.to_u64()])
+    }
+    if pk == NK_DOT {
+        if !gx_name_eq(p, pid, t, tid) { return false }
+        if p.child_count(pid) != 1u32 || t.child_count(tid) != 1u32 { return false }
+        return gx_match_expr(p, p.child(pid, 0u32), t, t.child(tid, 0u32), src, mut c)
+    }
+    if pk == NK_CALL {
+        if p.child_count(pid) != t.child_count(tid) { return false }
+        if !gx_match_expr(p, p.child(pid, 0u32), t, t.child(tid, 0u32), src, mut c) { return false }
+        let n = p.child_count(pid)
+        let i: u32 = 1u32
+        while i < n {
+            let pa = p.child(pid, i)
+            let ta = t.child(tid, i)
+            if p.ast_kind[pa.to_u64()] != NK_ARG || t.ast_kind[ta.to_u64()] != NK_ARG { return false }
+            if p.text(p.ast_a[pa.to_u64()]) != t.text(t.ast_a[ta.to_u64()]) { return false }
+            if p.child_count(pa) == 0u32 || t.child_count(ta) == 0u32 {
+                if p.child_count(pa) != t.child_count(ta) { return false }
+            } else {
+                let pv = p.child(pa, 0u32)
+                let tv = t.child(ta, 0u32)
+                let psp = p.ast_kind[pv.to_u64()] == NK_SPREAD
+                let tsp = t.ast_kind[tv.to_u64()] == NK_SPREAD
+                if psp != tsp { return false }
+                if psp {
+                    let pb = gx_node_first_byte(p, pv, p.file_texts[0u64])
+                    let tb = gx_node_first_byte(t, tv, src)
+                    if (pb == 64u8) != (tb == 64u8) { return false }
+                    if p.child_count(pv) != 1u32 || t.child_count(tv) != 1u32 { return false }
+                    if !gx_match_expr(p, p.child(pv, 0u32), t, t.child(tv, 0u32), src, mut c) { return false }
+                } else {
+                    if !gx_match_expr(p, pv, t, tv, src, mut c) { return false }
+                }
+            }
+            i = i + 1u32
+        }
+        return true
+    }
+    if pk == NK_BIN {
+        if p.ast_a[pid.to_u64()] != t.ast_a[tid.to_u64()] { return false }
+        if p.child_count(pid) != 2u32 || t.child_count(tid) != 2u32 { return false }
+        if !gx_match_expr(p, p.child(pid, 0u32), t, t.child(tid, 0u32), src, mut c) { return false }
+        return gx_match_expr(p, p.child(pid, 1u32), t, t.child(tid, 1u32), src, mut c)
+    }
+    if pk == NK_UNARY {
+        if p.ast_a[pid.to_u64()] != t.ast_a[tid.to_u64()] { return false }
+        if p.child_count(pid) != 1u32 || t.child_count(tid) != 1u32 { return false }
+        return gx_match_expr(p, p.child(pid, 0u32), t, t.child(tid, 0u32), src, mut c)
+    }
+    if pk == NK_QUESTION {
+        if p.child_count(pid) != 1u32 || t.child_count(tid) != 1u32 { return false }
+        return gx_match_expr(p, p.child(pid, 0u32), t, t.child(tid, 0u32), src, mut c)
+    }
+    if pk == NK_INDEX {
+        if p.child_count(pid) != t.child_count(tid) { return false }
+        let n = p.child_count(pid)
+        let i: u32 = 0u32
+        while i < n {
+            if !gx_match_expr(p, p.child(pid, i), t, t.child(tid, i), src, mut c) { return false }
+            i = i + 1u32
+        }
+        return true
+    }
+    if pk == NK_SLICE {
+        let pf = p.ast_flags[pid.to_u64()] & 3u8
+        let tf = t.ast_flags[tid.to_u64()] & 3u8
+        if pf != tf { return false }
+        if p.child_count(pid) != t.child_count(tid) { return false }
+        let n = p.child_count(pid)
+        let i: u32 = 0u32
+        while i < n {
+            if !gx_match_expr(p, p.child(pid, i), t, t.child(tid, i), src, mut c) { return false }
+            i = i + 1u32
+        }
+        return true
+    }
+    if pk == NK_SPREAD {
+        let ps = gx_node_first_byte(p, pid, p.file_texts[0u64])
+        let ts = gx_node_first_byte(t, tid, src)
+        if (ps == 64u8) != (ts == 64u8) { return false }
+        if p.child_count(pid) != 1u32 || t.child_count(tid) != 1u32 { return false }
+        return gx_match_expr(p, p.child(pid, 0u32), t, t.child(tid, 0u32), src, mut c)
+    }
+    if pk == NK_LIST {
+        if (p.ast_flags[pid.to_u64()] & 1u8) != (t.ast_flags[tid.to_u64()] & 1u8) { return false }
+        if p.child_count(pid) != t.child_count(tid) { return false }
+        let n = p.child_count(pid)
+        let i: u32 = 0u32
+        while i < n {
+            let pc = p.child(pid, i)
+            let tc = t.child(tid, i)
+            let psp = p.ast_kind[pc.to_u64()] == NK_SPREAD
+            let tsp = t.ast_kind[tc.to_u64()] == NK_SPREAD
+            if psp != tsp { return false }
+            if psp {
+                if p.child_count(pc) != 1u32 || t.child_count(tc) != 1u32 { return false }
+                if !gx_match_expr(p, p.child(pc, 0u32), t, t.child(tc, 0u32), src, mut c) { return false }
+            } else {
+                if !gx_match_expr(p, pc, t, tc, src, mut c) { return false }
+            }
+            i = i + 1u32
+        }
+        return true
+    }
+    if pk == NK_RECORD {
+        if (p.ast_flags[pid.to_u64()] & 2u8) != (t.ast_flags[tid.to_u64()] & 2u8) { return false }
+        if p.child_count(pid) != t.child_count(tid) { return false }
+        let n = p.child_count(pid)
+        let i: u32 = 0u32
+        while i < n {
+            if !gx_match_field(p, p.child(pid, i), t, t.child(tid, i), src, mut c) { return false }
+            i = i + 1u32
+        }
+        return true
+    }
+    if pk == NK_PIPE {
+        if p.child_count(pid) != 2u32 || t.child_count(tid) != 2u32 { return false }
+        if !gx_match_expr(p, p.child(pid, 0u32), t, t.child(tid, 0u32), src, mut c) { return false }
+        return gx_match_expr(p, p.child(pid, 1u32), t, t.child(tid, 1u32), src, mut c)
+    }
+    if pk == NK_BLOCK {
+        return gx_match_block(p, pid, t, tid, src, mut c)
+    }
+    if pk == NK_IS {
+        if p.child_count(pid) != 2u32 || t.child_count(tid) != 2u32 { return false }
+        if !gx_match_expr(p, p.child(pid, 0u32), t, t.child(tid, 0u32), src, mut c) { return false }
+        return gx_match_pat(p, p.child(pid, 1u32), t, t.child(tid, 1u32), src, mut c)
+    }
+    if pk == NK_SCOPE {
+        if p.ast_a[pid.to_u64()] != t.ast_a[tid.to_u64()] { return false }
+        if p.child_count(pid) != t.child_count(tid) { return false }
+        let n = p.child_count(pid)
+        let i: u32 = 0u32
+        while i < n {
+            if !gx_match_expr(p, p.child(pid, i), t, t.child(tid, i), src, mut c) { return false }
+            i = i + 1u32
+        }
+        return true
+    }
+    if pk == NK_TRY {
+        let pretry = (p.ast_flags[pid.to_u64()] & 1u8) != 0u8
+        let tretry = (t.ast_flags[tid.to_u64()] & 1u8) != 0u8
+        if pretry != tretry { return false }
+        if !pretry {
+            if p.child_count(pid) != t.child_count(tid) { return false }
+            if p.child_count(pid) == 0u32 { return true }
+            return gx_match_expr(p, p.child(pid, 0u32), t, t.child(tid, 0u32), src, mut c)
+        }
+        if p.ast_a[pid.to_u64()] != t.ast_a[tid.to_u64()] { return false }
+        let ppat = p.ast_b[pid.to_u64()]
+        let tpat = t.ast_b[tid.to_u64()]
+        if (ppat == GX_NONE) != (tpat == GX_NONE) { return false }
+        if ppat != GX_NONE && !gx_match_pat(p, ppat, t, tpat, src, mut c) { return false }
+        if p.child_count(pid) != t.child_count(tid) { return false }
+        let n = p.child_count(pid)
+        let i: u32 = 0u32
+        while i < n {
+            if !gx_match_expr(p, p.child(pid, i), t, t.child(tid, i), src, mut c) { return false }
+            i = i + 1u32
+        }
+        return true
+    }
+    if pk == NK_WITH {
+        if p.ast_a[pid.to_u64()] != t.ast_a[tid.to_u64()] { return false }
+        if p.child_count(pid) != t.child_count(tid) { return false }
+        let n = p.child_count(pid)
+        if n == 0u32 { return true }
+        let i: u32 = 0u32
+        while i + 1u32 < n {
+            let pb = p.child(pid, i)
+            let tb = t.child(tid, i)
+            if p.ast_kind[pb.to_u64()] != NK_LET || t.ast_kind[tb.to_u64()] != NK_LET { return false }
+            let pname = p.text(p.ast_a[pb.to_u64()])
+            if !gx_is_metavar(pname) && !gx_name_eq(p, pb, t, tb) { return false }
+            if p.child_count(pb) != t.child_count(tb) { return false }
+            if p.child_count(pb) > 0u32 {
+                if !gx_match_expr(p, p.child(pb, 0u32), t, t.child(tb, 0u32), src, mut c) { return false }
+            }
+            i = i + 1u32
+        }
+        let pblk = p.child(pid, n - 1u32)
+        let tblk = t.child(tid, n - 1u32)
+        if p.ast_kind[pblk.to_u64()] != NK_BLOCK || t.ast_kind[tblk.to_u64()] != NK_BLOCK { return false }
+        return gx_match_block(p, pblk, t, tblk, src, mut c)
+    }
+    if pk == NK_MATCH {
+        if p.child_count(pid) == 0u32 || t.child_count(tid) == 0u32 { return false }
+        if p.child_count(pid) != t.child_count(tid) { return false }
+        if !gx_match_expr(p, p.child(pid, 0u32), t, t.child(tid, 0u32), src, mut c) { return false }
+        let n = p.child_count(pid)
+        let i: u32 = 1u32
+        while i < n {
+            let pa = p.child(pid, i)
+            let ta = t.child(tid, i)
+            if p.ast_kind[pa.to_u64()] != NK_ARM || t.ast_kind[ta.to_u64()] != NK_ARM { return false }
+            if (p.ast_flags[pa.to_u64()] & 1u8) != (t.ast_flags[ta.to_u64()] & 1u8) { return false }
+            let ppat = p.ast_a[pa.to_u64()]
+            let tpat = t.ast_a[ta.to_u64()]
+            if (ppat == GX_NONE) != (tpat == GX_NONE) { return false }
+            if ppat != GX_NONE && !gx_match_pat(p, ppat, t, tpat, src, mut c) { return false }
+            let pguard = p.ast_b[pa.to_u64()]
+            let tguard = t.ast_b[ta.to_u64()]
+            if (pguard == GX_NONE) != (tguard == GX_NONE) { return false }
+            if pguard != GX_NONE && !gx_match_expr(p, pguard, t, tguard, src, mut c) { return false }
+            if p.child_count(pa) != t.child_count(ta) { return false }
+            if p.child_count(pa) > 0u32 {
+                if !gx_match_expr(p, p.child(pa, 0u32), t, t.child(ta, 0u32), src, mut c) { return false }
+            }
+            i = i + 1u32
+        }
+        return true
+    }
+    false
+}
+
+fn gx_match_field(p: Program, pf: u32, t: Program, tf: u32, src: view str, mut c: GxCtx) -> bool {
+    if p.ast_kind[pf.to_u64()] != NK_FIELDINIT || t.ast_kind[tf.to_u64()] != NK_FIELDINIT { return false }
+    let pspread = p.ast_b[pf.to_u64()] == 1u32
+    let tspread = t.ast_b[tf.to_u64()] == 1u32
+    if pspread != tspread { return false }
+    if pspread {
+        if p.child_count(pf) != 1u32 || t.child_count(tf) != 1u32 { return false }
+        return gx_match_expr(p, p.child(pf, 0u32), t, t.child(tf, 0u32), src, mut c)
+    }
+    let pn = p.child_count(pf)
+    let tn = t.child_count(tf)
+    if pn != tn { return false }
+    if pn == 2u32 {
+        if p.ast_a[pf.to_u64()] != 0u32 || t.ast_a[tf.to_u64()] != 0u32 { return false }
+        let pcomp = gx_node_first_byte(p, pf, p.file_texts[0u64]) == 91u8
+        let tcomp = gx_node_first_byte(t, tf, src) == 91u8
+        if pcomp != tcomp { return false }
+        if !gx_match_expr(p, p.child(pf, 0u32), t, t.child(tf, 0u32), src, mut c) { return false }
+        return gx_match_expr(p, p.child(pf, 1u32), t, t.child(tf, 1u32), src, mut c)
+    }
+    if pn == 1u32 {
+        if p.ast_a[pf.to_u64()] == 0u32 || t.ast_a[tf.to_u64()] == 0u32 { return false }
+        if p.text(p.ast_a[pf.to_u64()]) != t.text(t.ast_a[tf.to_u64()]) { return false }
+        let pstr = gx_node_first_byte(p, pf, p.file_texts[0u64]) == 34u8
+        let tstr = gx_node_first_byte(t, tf, src) == 34u8
+        if pstr != tstr { return false }
+        return gx_match_expr(p, p.child(pf, 0u32), t, t.child(tf, 0u32), src, mut c)
+    }
+    false
+}
+
+fn gx_match_block(p: Program, pb: u32, t: Program, tb: u32, src: view str, mut c: GxCtx) -> bool {
+    let mark = c.names.len()
+    let ok = gx_match_block_inner(p, pb, t, tb, src, mut c)
+    if !ok {
+        c.names.truncate(mark)
+        c.texts.truncate(mark)
+    }
+    ok
+}
+
+fn gx_block_stmts(p: Program, b: u32) -> Vec<u32> {
+    let out: Vec<u32> = Vec.new()
+    let n = p.child_count(b)
+    let i: u32 = 0u32
+    while i < n {
+        let ch = p.child(b, i)
+        if p.ast_kind[ch.to_u64()] != NK_PARAM { out.push(ch) }
+        i = i + 1u32
+    }
+    out
+}
+
+fn gx_stmt_metavar(p: Program, stmt: u32) -> str {
+    if p.ast_kind[stmt.to_u64()] != NK_EXPRSTMT || p.child_count(stmt) != 1u32 { return "" }
+    let ch = p.child(stmt, 0u32)
+    if p.ast_kind[ch.to_u64()] != NK_IDENT { return "" }
+    let name = p.text(p.ast_a[ch.to_u64()])
+    if !gx_is_metavar(name) { return "" }
+    name.to_owned()
+}
+
+fn gx_match_block_inner(p: Program, pb: u32, t: Program, tb: u32, src: view str, mut c: GxCtx) -> bool {
+    let ps = gx_block_stmts(p, pb)
+    let ts = gx_block_stmts(t, tb)
+    if ps.len() != ts.len() { return false }
+    let i: u64 = 0u64
+    while i < ps.len() {
+        let pstmt = ps[i]
+        let tstmt = ts[i]
+        let name = gx_stmt_metavar(p, pstmt)
+        if name.len() > 0u64 {
+            let txt = gx_node_text(t, tstmt, src)
+            if !gx_bind(mut c, name, txt) { return false }
+        } else {
+            if p.ast_kind[pstmt.to_u64()] != NK_EXPRSTMT || t.ast_kind[tstmt.to_u64()] != NK_EXPRSTMT { return false }
+            if p.child_count(pstmt) != 1u32 || t.child_count(tstmt) != 1u32 { return false }
+            if !gx_match_expr(p, p.child(pstmt, 0u32), t, t.child(tstmt, 0u32), src, mut c) { return false }
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+fn gx_match_pat(p: Program, pid: u32, t: Program, tid: u32, src: view str, mut c: GxCtx) -> bool {
+    let mark = c.names.len()
+    let ok = gx_match_pat_inner(p, pid, t, tid, src, mut c)
+    if !ok {
+        c.names.truncate(mark)
+        c.texts.truncate(mark)
+    }
+    ok
+}
+
+fn gx_match_pat_inner(p: Program, pid: u32, t: Program, tid: u32, src: view str, mut c: GxCtx) -> bool {
+    if p.ast_kind[pid.to_u64()] == NK_PATFIELD || t.ast_kind[tid.to_u64()] == NK_PATFIELD {
+        if p.ast_kind[pid.to_u64()] != NK_PATFIELD || t.ast_kind[tid.to_u64()] != NK_PATFIELD { return false }
+        if p.text(p.ast_a[pid.to_u64()]) != t.text(t.ast_a[tid.to_u64()]) { return false }
+        if p.child_count(pid) != t.child_count(tid) { return false }
+        if p.child_count(pid) == 0u32 { return true }
+        return gx_match_pat(p, p.child(pid, 0u32), t, t.child(tid, 0u32), src, mut c)
+    }
+    if p.ast_kind[pid.to_u64()] != NK_PAT || t.ast_kind[tid.to_u64()] != NK_PAT { return false }
+    let pk = p.ast_a[pid.to_u64()]
+    let tk = t.ast_a[tid.to_u64()]
+    if pk != tk { return false }
+    if pk == PK_WILD { return true }
+    if pk == PK_BIND {
+        return p.text(p.ast_b[pid.to_u64()]) == t.text(t.ast_b[tid.to_u64()])
+    }
+    if pk == PK_ALIAS {
+        if p.text(p.ast_b[pid.to_u64()]) != t.text(t.ast_b[tid.to_u64()]) { return false }
+    }
+    if pk == PK_FAMILY {
+        if p.text(p.ast_b[pid.to_u64()]) != t.text(t.ast_b[tid.to_u64()]) { return false }
+        return p.text(p.ast_c[pid.to_u64()]) == t.text(t.ast_c[tid.to_u64()])
+    }
+    if pk == PK_VARIANT {
+        if p.text(p.ast_b[pid.to_u64()]) != t.text(t.ast_b[tid.to_u64()]) { return false }
+    }
+    if pk == PK_LIT {
+        let pb = p.ast_c[pid.to_u64()]
+        let tb = t.ast_c[tid.to_u64()]
+        if pb != tb { return false }
+        if pb == 1u32 {
+            let plen = p.ast_d[pid.to_u64()]
+            let tlen = t.ast_d[tid.to_u64()]
+            if plen != tlen { return false }
+            let poff = p.ast_b[pid.to_u64()].to_u64()
+            let toff = t.ast_b[tid.to_u64()].to_u64()
+            let i: u64 = 0u64
+            while i < plen.to_u64() {
+                if p.byte_blobs[(poff + i)] != t.byte_blobs[(toff + i)] { return false }
+                i = i + 1u64
+            }
+            return true
+        }
+        if p.ast_i[pid.to_u64()] != t.ast_i[tid.to_u64()] { return false }
+        if p.text(p.ast_b[pid.to_u64()]) != t.text(t.ast_b[tid.to_u64()]) { return false }
+        if p.child_count(pid) != t.child_count(tid) { return false }
+        if p.child_count(pid) == 0u32 { return true }
+        return gx_match_pat(p, p.child(pid, 0u32), t, t.child(tid, 0u32), src, mut c)
+    }
+    if pk == PK_BOOL {
+        return p.ast_b[pid.to_u64()] == t.ast_b[tid.to_u64()]
+    }
+    if pk == PK_REST {
+        if p.child_count(pid) == 0u32 && t.child_count(tid) == 0u32 { return true }
+        if p.child_count(pid) != t.child_count(tid) { return false }
+        if p.child_count(pid) == 0u32 { return true }
+        let pc = p.child(pid, 0u32)
+        let tc = t.child(tid, 0u32)
+        if p.ast_kind[pc.to_u64()] != NK_PAT || t.ast_kind[tc.to_u64()] != NK_PAT { return false }
+        if p.ast_a[pc.to_u64()] != PK_BIND || t.ast_a[tc.to_u64()] != PK_BIND { return false }
+        return p.text(p.ast_b[pc.to_u64()]) == t.text(t.ast_b[tc.to_u64()])
+    }
+    // Children-carrying patterns: alternation, list, record, constructors.
+    if p.child_count(pid) != t.child_count(tid) { return false }
+    let n = p.child_count(pid)
+    let i: u32 = 0u32
+    while i < n {
+        if !gx_match_pat(p, p.child(pid, i), t, t.child(tid, i), src, mut c) { return false }
+        i = i + 1u32
+    }
+    true
+}
+
+// ---------------------------------------------------------------------------
+// Replacement rendering
+// ---------------------------------------------------------------------------
+
+fn gx_sort_edits(mut v: Vec<GxEdit>) {
+    let i: u64 = 1u64
+    while i < v.len() {
+        let key = GxEdit { start: v[i].start, end: v[i].end, text: v[i].text.clone() }
+        let j = i
+        while j > 0u64 && v[j - 1u64].start > key.start {
+            let prev = GxEdit { start: v[j - 1u64].start, end: v[j - 1u64].end, text: v[j - 1u64].text.clone() }
+            v[j] = prev
+            j = j - 1u64
+        }
+        v[j] = key
+        i = i + 1u64
+    }
+}
+
+fn gx_render_replacement(rp: Program, root: u32, c: GxCtx) -> str {
+    if root == GX_NONE { return "" }
+    let src = rp.file_texts[0u64]
+    let span = rp.ast_span[root.to_u64()]
+    if span == GX_NONE { return "" }
+    let rstart = rp.span_start[span.to_u64()].to_u64()
+    let rend = rp.span_end[span.to_u64()].to_u64()
+    if rstart > rend || rend > src.len() { return "" }
+    let edits: Vec<GxEdit> = Vec.new()
+    let ni: u64 = 0u64
+    while ni < rp.ast_kind.len() {
+        if rp.ast_kind[ni] == NK_IDENT {
+            let node = ni.to_u32()
+            let name = rp.text(rp.ast_a[ni])
+            if gx_is_metavar(name) {
+                let idx = gx_find(c, name)
+                if idx != GX_NO_BIND {
+                    let ns = rp.ast_span[ni]
+                    if ns != GX_NONE {
+                        let start = rp.span_start[ns.to_u64()].to_u64()
+                        let end = rp.span_end[ns.to_u64()].to_u64()
+                        if start >= rstart && end <= rend && start < end {
+                            edits.push(GxEdit { start: start, end: end, text: c.texts[idx].clone() })
+                        }
+                    }
+                }
+            }
+        }
+        ni = ni + 1u64
+    }
+    gx_sort_edits(mut edits)
+    let out = ""
+    let cursor = rstart
+    let k: u64 = 0u64
+    while k < edits.len() {
+        let e = edits[k]
+        if e.start >= cursor && e.end <= rend {
+            let before: view str = src[cursor..e.start]
+            out.push(before)
+            out.push(e.text)
+            cursor = e.end
+        }
+        k = k + 1u64
+    }
+    let tail: view str = src[cursor..rend]
+    out.push(tail)
+    out
+}
+
+fn gx_apply_edits(src: view str, reps: Vec<GxEdit>) -> str {
+    let out = ""
+    let cursor: u64 = 0u64
+    let i: u64 = 0u64
+    while i < reps.len() {
+        let r = reps[i]
+        if r.start >= cursor && r.end <= src.len() && r.start <= r.end {
+            let before: view str = src[cursor..r.start]
+            out.push(before)
+            out.push(r.text)
+            cursor = r.end
+        }
+        i = i + 1u64
+    }
+    let tail: view str = src[cursor..src.len()]
+    out.push(tail)
+    out
+}
+
+// ---------------------------------------------------------------------------
+// CLI
+// ---------------------------------------------------------------------------
+
+fn gx_line_of(src: view str, off: u64) -> u64 {
+    let lim = if off > src.len() { src.len() } else { off }
+    let i: u64 = 0u64
+    let line: u64 = 1u64
+    while i < lim {
+        if std.text.byte(src, i) == 10u8 { line = line + 1u64 }
+        i = i + 1u64
+    }
+    line
+}
+
+fn gx_line_text(src: view str, off: u64) -> str {
+    let lim = if off > src.len() { src.len() } else { off }
+    let s = lim
+    while s > 0u64 {
+        if std.text.byte(src, s - 1u64) == 10u8 { break }
+        s = s - 1u64
+    }
+    let e = lim
+    while e < src.len() {
+        if std.text.byte(src, e) == 10u8 { break }
+        e = e + 1u64
+    }
+    let v: view str = src[s..e]
+    v.to_owned()
+}
+
+fn gx_parse_pattern(pattern: str, mut pp: Program) -> u32 {
+    let wrapped = "let _x = "
+    wrapped.push(pattern)
+    let _ = load_source(mut pp, "pattern.xsh", wrapped)
+    if pp.has_errors() { return GX_NONE }
+    gx_pattern_root(pp)
+}
+
+fn gx_collect_positionals(args_start: u64, allow_dry_run: bool, mut dry_run: bool, mut positionals: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Stdio } {
+    let stop = false
+    let i: u64 = args_start
+    while true {
+        let a = xs_arg(i)
+        if a == "" { break }
+        if !stop && a == "--" {
+            stop = true
+            i = i + 1u64
+            continue
+        }
+        if !stop && xs_starts(a, "-") && a.len() > 1u64 {
+            if allow_dry_run && a == "--dry-run" {
+                dry_run = true
+            } else {
+                let m = "xsht: unknown option '"
+                m.push(a)
+                m.push("'\n")
+                let _ = bxsht_err(m)
+                return 2u8
+            }
+        } else {
+            positionals.push(a)
+        }
+        i = i + 1u64
+    }
+    0u8
+}
+
+pub fn xsht_grep(args_start: u64) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    let dry = false
+    let positionals: Vec<str> = Vec.new()
+    let rc = gx_collect_positionals(args_start, false, mut dry, mut positionals)
+    if rc != 0u8 { return rc }
+    if positionals.len() == 0u64 {
+        let _ = bxsht_err("xsht: `xsht grep` requires PATTERN\n")
+        return 2u8
+    }
+    let pattern = positionals[0].clone()
+    let pp = program_new()
+    let proot = gx_parse_pattern(pattern, mut pp)
+    if proot == GX_NONE {
+        let m = "xsht grep: failed to parse pattern '"
+        m.push(pattern)
+        m.push("': ")
+        m.push(pp.render_diags())
+        let _ = bxsht_err(m)
+        return 2u8
+    }
+    let file_args: Vec<str> = Vec.new()
+    let pi: u64 = 1u64
+    while pi < positionals.len() {
+        file_args.push(positionals[pi].clone())
+        pi = pi + 1u64
+    }
+    let files: Vec<str> = Vec.new()
+    let cfg_errors: Vec<str> = Vec.new()
+    xs_tool_discover(file_args, false, mut files, mut cfg_errors)
+    if cfg_errors.len() > 0u64 {
+        let ei: u64 = 0u64
+        while ei < cfg_errors.len() {
+            let _ = bxsht_err(cfg_errors[ei].clone())
+            ei = ei + 1u64
+        }
+        return 2u8
+    }
+    let out = ""
+    let err = ""
+    let total: u64 = 0u64
+    let status: u8 = 0u8
+    let fi: u64 = 0u64
+    while fi < files.len() {
+        let path = files[fi].clone()
+        let tp = program_new()
+        let loaded = load_single(mut tp, path.clone())
+        if !loaded {
+            err.push("xsht grep: failed to read '")
+            err.push(path.clone())
+            err.push("'\n")
+            status = 2u8
+            fi = fi + 1u64
+            continue
+        }
+        if tp.has_errors() {
+            fi = fi + 1u64
+            continue
+        }
+        let src = tp.file_texts[0u64]
+        let ni: u64 = 0u64
+        while ni < tp.ast_kind.len() {
+            if gx_is_expr_kind(tp.ast_kind[ni]) {
+                let ctx = GxCtx { names: Vec.new(), texts: Vec.new() }
+                if gx_match_expr(pp, proot, tp, ni.to_u32(), src, mut ctx) {
+                    let span = tp.ast_span[ni]
+                    let start = tp.span_start[span.to_u64()].to_u64()
+                    let line = gx_line_of(src, start)
+                    let lt = gx_line_text(src, start)
+                    out.push(path.clone())
+                    out.push(":")
+                    out.push_u64(line)
+                    out.push(":")
+                    out.push(lt)
+                    out.push("\n")
+                    total = total + 1u64
+                }
+            }
+            ni = ni + 1u64
+        }
+        fi = fi + 1u64
+    }
+    out.push_u64(total)
+    if total == 1u64 { out.push(" match\n") } else { out.push(" matches\n") }
+    let _ = bxsht_out(out)
+    if err.len() > 0u64 { let _ = bxsht_err(err) }
+    if status == 0u8 && total == 0u64 { status = 1u8 }
+    status
+}
+
+pub fn xsht_refactor(args_start: u64) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    let dry_run = false
+    let positionals: Vec<str> = Vec.new()
+    let rc = gx_collect_positionals(args_start, true, mut dry_run, mut positionals)
+    if rc != 0u8 { return rc }
+    if positionals.len() < 1u64 {
+        let _ = bxsht_err("xsht: `xsht refactor` requires PATTERN\n")
+        return 2u8
+    }
+    if positionals.len() < 2u64 {
+        let _ = bxsht_err("xsht: `xsht refactor` requires REPLACEMENT\n")
+        return 2u8
+    }
+    let pattern = positionals[0].clone()
+    let replacement = positionals[1].clone()
+    let pp = program_new()
+    let proot = gx_parse_pattern(pattern.clone(), mut pp)
+    if proot == GX_NONE {
+        let m = "xsht refactor: failed to parse pattern '"
+        m.push(pattern)
+        m.push("'\n")
+        let _ = bxsht_err(m)
+        return 2u8
+    }
+    let rp = program_new()
+    let rroot = gx_parse_pattern(replacement.clone(), mut rp)
+    if rroot == GX_NONE {
+        let m = "xsht refactor: failed to parse replacement '"
+        m.push(replacement)
+        m.push("'\n")
+        let _ = bxsht_err(m)
+        return 2u8
+    }
+    let file_args: Vec<str> = Vec.new()
+    let pi: u64 = 2u64
+    while pi < positionals.len() {
+        file_args.push(positionals[pi].clone())
+        pi = pi + 1u64
+    }
+    let files: Vec<str> = Vec.new()
+    let cfg_errors: Vec<str> = Vec.new()
+    xs_tool_discover(file_args, false, mut files, mut cfg_errors)
+    if cfg_errors.len() > 0u64 {
+        let ei: u64 = 0u64
+        while ei < cfg_errors.len() {
+            let _ = bxsht_err(cfg_errors[ei].clone())
+            ei = ei + 1u64
+        }
+        return 2u8
+    }
+    let out = ""
+    let err = ""
+    let total: u64 = 0u64
+    let status: u8 = 0u8
+    let fi: u64 = 0u64
+    while fi < files.len() {
+        let path = files[fi].clone()
+        let tp = program_new()
+        let loaded = load_single(mut tp, path.clone())
+        if !loaded {
+            err.push("xsht refactor: failed to read '")
+            err.push(path.clone())
+            err.push("'\n")
+            status = 2u8
+            fi = fi + 1u64
+            continue
+        }
+        if tp.has_errors() {
+            fi = fi + 1u64
+            continue
+        }
+        let src = tp.file_texts[0u64]
+        let reps: Vec<GxEdit> = Vec.new()
+        let ni: u64 = 0u64
+        while ni < tp.ast_kind.len() {
+            if gx_is_expr_kind(tp.ast_kind[ni]) {
+                let ctx = GxCtx { names: Vec.new(), texts: Vec.new() }
+                if gx_match_expr(pp, proot, tp, ni.to_u32(), src, mut ctx) {
+                    let span = tp.ast_span[ni]
+                    let start = tp.span_start[span.to_u64()].to_u64()
+                    let end = tp.span_end[span.to_u64()].to_u64()
+                    let text = gx_render_replacement(rp, rroot, ctx)
+                    reps.push(GxEdit { start: start, end: end, text: text })
+                }
+            }
+            ni = ni + 1u64
+        }
+        if reps.len() > 0u64 {
+            gx_sort_edits(mut reps)
+            let uniq: Vec<GxEdit> = Vec.new()
+            let ri: u64 = 0u64
+            while ri < reps.len() {
+                if uniq.len() == 0u64 || uniq[uniq.len() - 1u64].start != reps[ri].start {
+                    uniq.push(GxEdit { start: reps[ri].start, end: reps[ri].end, text: reps[ri].text.clone() })
+                }
+                ri = ri + 1u64
+            }
+            let ci: u64 = 0u64
+            while ci < uniq.len() {
+                let r = uniq[ci]
+                let line = gx_line_of(src, r.start)
+                let old_line = gx_line_text(src, r.start)
+                out.push(path.clone())
+                out.push(":")
+                out.push_u64(line)
+                out.push(": ")
+                out.push(old_line)
+                out.push("\n      -> ")
+                out.push(r.text)
+                out.push("\n")
+                total = total + 1u64
+                ci = ci + 1u64
+            }
+            if !dry_run {
+                let new_text = gx_apply_edits(src, uniq)
+                let w = host_fs_write_plain(path.clone(), new_text)
+                if w != 0i64 {
+                    err.push("xsht refactor: failed to write '")
+                    err.push(path.clone())
+                    err.push("'\n")
+                    status = 4u8
+                }
+            }
+        }
+        fi = fi + 1u64
+    }
+    out.push_u64(total)
+    if total == 1u64 { out.push(" change") } else { out.push(" changes") }
+    if dry_run { out.push(" (dry run)") }
+    out.push("\n")
+    let _ = bxsht_out(out)
+    if err.len() > 0u64 { let _ = bxsht_err(err) }
+    if status == 0u8 && total == 0u64 { status = 1u8 }
+    status
+}
+
+pub fn xsht_desugar(args_start: u64) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    let status: u8 = 0u8
+    let saw: bool = false
+    let i: u64 = args_start
+    while true {
+        let a = xs_arg(i)
+        if a == "" { break }
+        if a == "--help" || a == "-h" {
+            let _ = bxsht_out(xsht_cmd_help_page("desugar"))
+            return 0u8
+        }
+        if xs_starts(a, "-") && a.len() > 1u64 {
+            let m = "xsht: unknown `xsht desugar` option '"
+            m.push(a)
+            m.push("'\n")
+            let _ = bxsht_err(m)
+            return 2u8
+        }
+        saw = true
+        let okr = false
+        let text = ""
+        let ok: bool = try {
+            text = std.sys.Fs.read_text(a.clone())?
+            okr = true
+            true
+        } catch {
+            std.sys.IoError { .. } => { okr = false; false },
+            std.Malformed { .. } => { okr = false; false },
+        }
+        if !okr || !ok {
+            let m = "xsht desugar: failed to read '"
+            m.push(a)
+            m.push("'\n")
+            let _ = bxsht_err(m)
+            status = 2u8
+            i = i + 1u64
+            continue
+        }
+        let p = program_new()
+        let _ = load_source(mut p, a.clone(), text)
+        if p.has_errors() {
+            let rendered = p.render_diags()
+            let _ = bxsht_err(rendered)
+            if status == 0u8 { status = 1u8 }
+        }
+        i = i + 1u64
+    }
+    if !saw {
+        let _ = bxsht_err("xsht: `xsht desugar` requires PATH\n")
+        return 2u8
+    }
+    status
+}
