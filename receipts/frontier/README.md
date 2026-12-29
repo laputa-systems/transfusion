@@ -1744,3 +1744,31 @@ All five unchanged Repomod workloads were re-run byte-identically on the `138734
   `main-13873460.json`
 - Not-ratcheted pair diagnostics: `receipts/frontier/diag-runs-31-32/`, `diag-runs-33-34/`,
   `diag-runs-35-36/`
+
+### Landing gate evidence — main 3d63db1a (pipeline-range-lazy + tail-follow-flake)
+
+`receipts/frontier/landing-gate/main-3d63db1a.json`: main `3d63db1a` merges
+`lane/pipeline-range-lazy` (`8611f107`) and `lane/tail-follow-flake` (`14f74631`) on `9d0389cc`.
+Binaries `xsh 5fe75b42…` (4,828,160 B) / `xsht 6c736b29…` (5,456,881 B) at identity
+`23bbda29…` (SDKROOT 27.2; store HIT).
+
+- pipeline-range-lazy (owner steering d12bd149): the pipeline `.range(...)` stage now shares the
+  lazy range machinery's bounds/direction/error path (`xa_range_fits` → catchable HostIo ENOMEM
+  errno 12; `xa_range_step` shared with the deleg-mode-5 stream pulls; `new_range_list` keeps the
+  reference's eager `List[Int]` result). `tests/xsh/collections.xsh::test_eager_pipeline_range_capacity_failure_is_catchable`
+  now matches (5.81 MiB vs 849 MiB killed); huge-range probe 4.33 MiB vs 767 MiB;
+  `within.xsh::test_within_preserves_eager_range_order_and_endpoints` fixed; protected
+  collections rows 16/16 regressed [].
+- tail-follow-flake: protected `test-uu-tail-1` liveness flake root cause was macOS `fdesc`
+  `stat("/dev/fd/N")` returning transient `EBADF` under load (~3.1–3.5% with the fd open) which
+  `tail`'s `descriptor_truncated` propagated as exit; `xa_read_stat` now retries `EBADF` up to 32
+  times, and `time.sleep` is an in-process sliced pause (was spawning `/bin/sleep` per call).
+  `unix.poll_fd` untouched (awk rows stay fixed). tail-1 file 74/74 protected matched twice, both
+  target rows match; 10× solo + 40 concurrent loops pass.
+
+Gates on `3d63db1a`: check 0 diagnostics; bxsh 421/421; oracles s1 7/7 x12a 2/2 argv 12/12;
+Repomod 5/5 byte-exact; 12,109-id gate 12,105 at `--jobs 4 --timeout 120 --memory-mb 4096`
+under host load 25–31 (other warps resumed): 4 infra regressions (`test-basenc` base58 large
+zero-input timeout, `test-gnu-od` big-`w` timeout, `test-gnu-sort` discrim-log timeout,
+`test-uu-sort-3` sigpipe_panic timeout); solo recheck of the four files `--jobs 1 --timeout
+400 --memory-mb 8192` → 49/49 protected matched, `regressed: []` → all 12,109 covered.
