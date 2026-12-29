@@ -115,6 +115,9 @@ struct Checker {
     collect_depth: u32,
     stage_collect_base: Vec<u32>,
     abort_stmt: bool,
+    param_scan: bool,
+    param_cand: Vec<u32>,
+    param_cand_state: Vec<u8>,
 }
 
 fn checker_new() -> Checker {
@@ -178,6 +181,9 @@ fn checker_new() -> Checker {
         collect_depth: 0u32,
         stage_collect_base: Vec.new(),
         abort_stmt: false,
+        param_scan: false,
+        param_cand: Vec.new(),
+        param_cand_state: Vec.new(),
     }
 }
 
@@ -4277,6 +4283,83 @@ fn ty_contains_infer(p: Program, ty: u32, depth: u32) -> bool {
     false
 }
 
+fn body_has_field_write(p: Program, node: u32, depth: u32) -> bool {
+    if node == NONE || depth > 48u32 { return false }
+    if p.ast_kind[node.to_u64()] == NK_ASSIGN {
+        let lhs = p.child(node, 0u32)
+        if lhs != NONE && p.ast_kind[lhs.to_u64()] == NK_DOT { return true }
+        let rhs = p.child(node, 1u32)
+        if rhs != NONE && p.ast_kind[rhs.to_u64()] == NK_RECORD { return true }
+    }
+    let n = p.child_count(node)
+    let i: u32 = 0u32
+    while i < n {
+        if body_has_field_write(p, p.child(node, i), depth + 1u32) { return true }
+        i = i + 1u32
+    }
+    false
+}
+
+fn param_cand_usable(p: Program, at: u32) -> bool {
+    if at == NONE { return false }
+    if ty_kind_is(p, at, TY_INFER) || ty_kind_is(p, at, TY_ANY) || ty_kind_is(p, at, TY_ERROR) { return false }
+    if ty_kind_is(p, at, TY_FN) || ty_kind_is(p, at, TY_CALLABLE) { return false }
+    if ty_contains_lax(p, at, 0u32) { return false }
+    if ty_kind_is(p, at, TY_RESULT) { return false }
+    true
+}
+
+fn param_ty_same(p: Program, a: u32, b: u32, depth: u32) -> bool {
+    if a == b { return true }
+    if a == NONE || b == NONE || depth > 8u32 { return false }
+    let ai = a.to_u64()
+    let bi = b.to_u64()
+    if ai >= p.ty_kind.len() || bi >= p.ty_kind.len() { return false }
+    let ka = p.ty_kind[ai]
+    let kb = p.ty_kind[bi]
+    if ka != kb { return false }
+    if ka == TY_OPTION || ka == TY_LIST {
+        return param_ty_same(p, p.ty_a[ai], p.ty_a[bi], depth + 1u32)
+    }
+    if ka == TY_RESULT {
+        return param_ty_same(p, p.ty_a[ai], p.ty_a[bi], depth + 1u32) && param_ty_same(p, p.ty_b[ai], p.ty_b[bi], depth + 1u32)
+    }
+    if ka == TY_MAP {
+        return param_ty_same(p, p.ty_a[ai], p.ty_a[bi], depth + 1u32) && param_ty_same(p, p.ty_b[ai], p.ty_b[bi], depth + 1u32)
+    }
+    if ka == TY_RECORD {
+        let ra = p.ty_a[ai]
+        let rb = p.ty_a[bi]
+        if ra == rb { return ty_eq_depth(p, a, b, 0u32) }
+        let anon_a = p.rec_module[ra.to_u64()] == NONE && p.str_is(p.rec_name[ra.to_u64()], "Record")
+        let anon_b = p.rec_module[rb.to_u64()] == NONE && p.str_is(p.rec_name[rb.to_u64()], "Record")
+        if !anon_a && !anon_b { return ty_eq_depth(p, a, b, 0u32) }
+        let na = p.rec_field_len[ra.to_u64()]
+        let nb = p.rec_field_len[rb.to_u64()]
+        if na != nb { return false }
+        let sa = p.rec_field_start[ra.to_u64()]
+        let sb = p.rec_field_start[rb.to_u64()]
+        let i: u32 = 0u32
+        while i < na {
+            let fna = p.rec_field_name[(sa + i).to_u64()]
+            let fta = p.rec_field_type[(sa + i).to_u64()]
+            let j: u32 = 0u32
+            let found = false
+            while j < nb && !found {
+                if p.rec_field_name[(sb + j).to_u64()] == fna {
+                    found = true
+                    if !param_ty_same(p, fta, p.rec_field_type[(sb + j).to_u64()], depth + 1u32) { return false }
+                }
+                j = j + 1u32
+            }
+            if !found { return false }
+            i = i + 1u32
+        }
+        return true
+    }
+    ty_eq_depth(p, a, b, 0u32)
+}
+
 fn subst_infer_type(mut p: Program, ty: u32, repl: u32, depth: u32) -> u32 {
     if ty == NONE || depth > 16u32 { return ty }
     let i = ty.to_u64()
@@ -4307,11 +4390,18 @@ fn subst_infer_type(mut p: Program, ty: u32, repl: u32, depth: u32) -> u32 {
         if na == 0u32 { return ty }
         let sa = p.rec_field_start[rec.to_u64()]
         let out = p.add_record("Record", NONE)
+        let repl_rec: u32 = if ty_kind_is(p, repl, TY_RECORD) { p.ty_a[repl.to_u64()] } else { NONE }
         let fi: u32 = 0u32
         while fi < na {
-            let fname = p.text(p.rec_field_name[(sa + fi).to_u64()]).to_owned()
+            let fname_id = p.rec_field_name[(sa + fi).to_u64()]
+            let fname = p.text(fname_id).to_owned()
             let fty = p.rec_field_type[(sa + fi).to_u64()]
-            let nty = subst_infer_type(mut p, fty, repl, depth + 1u32)
+            let nty: u32 = NONE
+            if repl_rec != NONE && ty_contains_infer(p, fty, 0u32) {
+                let rf = find_record_field(p, repl_rec, fname_id)
+                if rf != NONE { nty = p.rec_field_type[(p.rec_field_start[repl_rec.to_u64()] + rf).to_u64()] }
+            }
+            if nty == NONE { nty = subst_infer_type(mut p, fty, repl, depth + 1u32) }
             p.add_record_field(out, fname, nty)
             fi = fi + 1u32
         }
@@ -4744,6 +4834,30 @@ fn Checker.check_call_fn(mut c: Checker, mut p: Program, call: u32, f: u32) -> u
         msg.push_u64((got - extra_pos).to_u64())
         p.diag("check.arity-mismatch", msg, sp, "")
         c.errs = c.errs + 1u64
+    }
+    if c.param_scan {
+        let qi: u32 = 0u32
+        while qi < want {
+            let pslot = (pbase + qi).to_u64()
+            let is_rest = variadic && qi + 1u32 == want
+            if !is_rest && ty_kind_is(p, p.fn_param_type[pslot], TY_INFER) && pslot < c.param_cand.len() {
+                let at = arg_tys[qi.to_u64()]
+                if at != NONE {
+                    let usable = param_cand_usable(p, at)
+                    if usable {
+                        if c.param_cand_state[pslot] == 0u8 {
+                            c.param_cand[pslot] = at
+                            c.param_cand_state[pslot] = 1u8
+                        } else if c.param_cand_state[pslot] == 1u8 && !param_ty_same(p, c.param_cand[pslot], at, 0u32) {
+                            c.param_cand_state[pslot] = 2u8
+                        }
+                    } else {
+                        c.param_cand_state[pslot] = 2u8
+                    }
+                }
+            }
+            qi = qi + 1u32
+        }
     }
     let ret_val = p.fn_ret[f.to_u64()]
     let untyped_n = 0u32
@@ -14460,6 +14574,32 @@ pub fn collect_module_exports(mut p: Program) {
     }
 }
 
+fn Checker.infer_return_types(mut c: Checker, mut p: Program) {
+    let fcount = p.fn_name.len()
+    let round: u32 = 0u32
+    while round < 6u32 {
+        let changed = false
+        let f: u64 = 0
+        while f < fcount {
+            let fi = f.to_u32()
+            if p.fn_ret_missing[fi.to_u64()] == 1u8 {
+                let mark = p.diag_len()
+                let rt = c.infer_one_fn(mut p, fi)
+                p.diag_truncate(mark)
+                let old = p.fn_ret[fi.to_u64()]
+                let same = ty_eq(p, rt, old) && (ty_contains_infer(p, rt, 0u32) == ty_contains_infer(p, old, 0u32)) && (ty_kind_is(p, rt, TY_INFER) == ty_kind_is(p, old, TY_INFER)) && (ty_kind_is(p, rt, TY_ANY) == ty_kind_is(p, old, TY_ANY))
+                if rt != NONE && !same {
+                    p.fn_ret[fi.to_u64()] = rt
+                    changed = true
+                }
+            }
+            f = f + 1u64
+        }
+        if !changed { break }
+        round = round + 1u32
+    }
+}
+
 pub fn check_program(mut p: Program) {
     let c = checker_new()
     register_std_families(mut p)
@@ -14486,34 +14626,123 @@ pub fn check_program(mut p: Program) {
         if canonical_module(p, m.to_u32()) == m.to_u32() { c.validate_cli_entries(mut p, m.to_u32()) }
         m = m + 1u64
     }
+    c.infer_return_types(mut p)
+    c.prepass_env_params(mut p)
     let fcount = p.fn_name.len()
-    let round: u32 = 0u32
-    while round < 6u32 {
-        let changed = false
+    let has_untyped = false
+    let pn: u64 = p.fn_param_type.len()
+    let pu: u64 = 0
+    while pu < pn {
+        if ty_kind_is(p, p.fn_param_type[pu], TY_INFER) { has_untyped = true }
+        pu = pu + 1u64
+    }
+    if !has_untyped {
         let f: u64 = 0
         while f < fcount {
-            let fi = f.to_u32()
-            if p.fn_ret_missing[fi.to_u64()] == 1u8 {
-                let mark = p.diag_len()
-                let rt = c.infer_one_fn(mut p, fi)
-                p.diag_truncate(mark)
-                let old = p.fn_ret[fi.to_u64()]
-                let same = ty_eq(p, rt, old) && (ty_contains_infer(p, rt, 0u32) == ty_contains_infer(p, old, 0u32)) && (ty_kind_is(p, rt, TY_INFER) == ty_kind_is(p, old, TY_INFER)) && (ty_kind_is(p, rt, TY_ANY) == ty_kind_is(p, old, TY_ANY))
-                if rt != NONE && !same {
-                    p.fn_ret[fi.to_u64()] = rt
-                    changed = true
-                }
-            }
+            c.check_one_fn(mut p, f.to_u32())
             f = f + 1u64
         }
-        if !changed { break }
-        round = round + 1u32
-    }
-    c.prepass_env_params(mut p)
-    let f: u64 = 0
-    while f < fcount {
-        c.check_one_fn(mut p, f.to_u32())
-        f = f + 1u64
+    } else {
+        // First check pass discovers concrete argument types at call sites of
+        // unannotated parameters. When every concrete call agrees on one type
+        // the parameter is refined from its callers and the program is
+        // checked again, matching full body inference for monomorphic uses.
+        let flags_n = p.ast_flags.len()
+        let flags_save: Vec<u8> = Vec.new()
+        let fi0: u64 = 0
+        while fi0 < flags_n { flags_save.push(p.ast_flags[fi0]); fi0 = fi0 + 1u64 }
+        let ret_save: Vec<u32> = Vec.new()
+        let missing_save: Vec<u8> = Vec.new()
+        let ptype_save: Vec<u32> = Vec.new()
+        let sv: u64 = 0
+        while sv < p.fn_ret.len() {
+            ret_save.push(p.fn_ret[sv])
+            missing_save.push(p.fn_ret_missing[sv])
+            sv = sv + 1u64
+        }
+        let pv: u64 = 0
+        while pv < p.fn_param_type.len() { ptype_save.push(p.fn_param_type[pv]); pv = pv + 1u64 }
+        c.param_cand.clear()
+        c.param_cand_state.clear()
+        let cv: u64 = 0
+        while cv < p.fn_param_type.len() {
+            c.param_cand.push(NONE)
+            c.param_cand_state.push(0u8)
+            cv = cv + 1u64
+        }
+        let mark = p.diag_len()
+        let errs0 = c.errs
+        let loc_len0 = p.loc_ty.len()
+        c.param_scan = true
+        let f: u64 = 0
+        while f < fcount {
+            c.check_one_fn(mut p, f.to_u32())
+            f = f + 1u64
+        }
+        c.param_scan = false
+        // A function's unannotated parameters are refined only when every one
+        // of them has a single consistent concrete call type and the body
+        // does not write through a field of a copied receiver.
+        let ff: u64 = 0
+        while ff < fcount {
+            let fbase = p.fn_param_start[ff].to_u64()
+            let flen = p.fn_param_len[ff].to_u64()
+            let fbody = p.fn_body[ff]
+            let ok = true
+            let any_infer = false
+            let pi: u64 = 0
+            while pi < flen {
+                let slot = fbase + pi
+                if slot < ptype_save.len() && ty_kind_is(p, ptype_save[slot], TY_INFER) {
+                    any_infer = true
+                    if c.param_cand_state[slot] != 1u8 { ok = false }
+                }
+                pi = pi + 1u64
+            }
+            if any_infer && ok && fbody != NONE && body_has_field_write(p, fbody, 0u32) { ok = false }
+            if any_infer && !ok {
+                let pi2: u64 = 0
+                while pi2 < flen {
+                    let slot2 = fbase + pi2
+                    if slot2 < ptype_save.len() && ty_kind_is(p, ptype_save[slot2], TY_INFER) { c.param_cand_state[slot2] = 0u8 }
+                    pi2 = pi2 + 1u64
+                }
+            }
+            ff = ff + 1u64
+        }
+        let refined = false
+        let vs: u64 = 0
+        while vs < ptype_save.len() {
+            if c.param_cand_state[vs] == 1u8 && ty_kind_is(p, ptype_save[vs], TY_INFER) { refined = true }
+            vs = vs + 1u64
+        }
+        if refined {
+            let rv: u64 = 0
+            while rv < flags_n { p.ast_flags[rv] = flags_save[rv]; rv = rv + 1u64 }
+            let rv2: u64 = 0
+            while rv2 < ret_save.len() {
+                p.fn_ret[rv2] = ret_save[rv2]
+                p.fn_ret_missing[rv2] = missing_save[rv2]
+                rv2 = rv2 + 1u64
+            }
+            let rv3: u64 = 0
+            while rv3 < ptype_save.len() {
+                p.fn_param_type[rv3] = ptype_save[rv3]
+                if c.param_cand_state[rv3] == 1u8 && ty_kind_is(p, ptype_save[rv3], TY_INFER) {
+                    p.fn_param_type[rv3] = c.param_cand[rv3]
+                }
+                rv3 = rv3 + 1u64
+            }
+            p.loc_ty.truncate(loc_len0)
+            p.diag_truncate(mark)
+            c.errs = errs0
+            c.infer_return_types(mut p)
+            let f2: u64 = 0
+            while f2 < fcount {
+                c.check_one_fn(mut p, f2.to_u32())
+                f2 = f2 + 1u64
+            }
+        }
     }
     c.check_effect_bounds(mut p)
     collect_module_exports(mut p)
