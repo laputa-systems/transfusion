@@ -559,3 +559,17 @@ skipped + 13 failed):
 - `plan --out receipts/TRF-41/plan-v0.0.22.json --inventory-out receipts/TRF-41/plan-v0.0.22-inventory.tsv --recorded-utc 2026-12-29T18:53:29Z` → rc=0, `kind: noop`; long-form detail (v0.0.25 pin already current); `promotion.gates`: oracles 3 (7/2/12), frontier 2 runs agreeing `matched_sha256 aea25b93…`, baseline sha `66a32a36…` protected 12,828 / protection 11,575+1,240+13, protected subset 8/8, logs 6, dev-store identity `23bbda29…`.
 - `verify --plan receipts/TRF-41/plan-v0.0.22.json --out receipts/TRF-41/verify-v0.0.22.json --recorded-utc 2026-12-29T18:53:29Z` → rc=0, status **pass**, **17/17 checks**, problems [].
 - `selftest --out receipts/TRF-41/selftest.json` → rc=0, **31/31 pass** (`ok: true`).
+
+## Strict-v2 ratchet to 12,958 (runs 47–48, 2026-12-29T23:02Z)
+
+Main `864206d4` (language/runtime wave 2: xsht-grep-refactor, full-inference-triage,
+xsht-trace-raw, xsht-check-annotate, plus the `TY_UNIT` refinement fix) on binaries `xsh
+c9665beb…` (4,877,872 B) / `xsht d0e78ff2…` (5,655,793 B) ratcheted the strict-v2 protected
+baseline from 12,828 to **12,958** (72.68% of 17,829): runs 47–48 in
+`receipts/frontier/run-47`/`run-48` (`--jobs 4 --timeout 300 --memory-mb 8192`), agreeing
+exactly on `matched_sha256` `8ec3a01c…`, counts, `by_root`, `protected` (12,828/12,828,
+`regressed: []`) and every row verdict (no waiver; first attempt pair a115a had one harness
+flake per run — `diag-runs-a115a/`); 11,705 passed + 1,240 matched skips + 13 exact failure
+matches; refused 49; baseline sha256 `55c138e8…`; old 12,828 all retained, 130 added (all
+passed). `scripts/refresh.py` `DEFAULT_RATCHET_RUNS` now points at `run-47`/`run-48`. The
+v0.0.25 TRF-41 receipt set is regenerated against this baseline (frontier sweeps = `run-39|40`).
