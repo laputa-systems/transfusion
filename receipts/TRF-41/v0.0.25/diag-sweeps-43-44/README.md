@@ -16,7 +16,9 @@ outcome counts to equal the baseline protection exactly. Run a qualifies; b diff
 non-protected row (`tests/xsh/within.xsh::test_within_nearest_deadline_wins` matched in b; it is
 `differ outcome/passed-to-failed` in a — the same nested-`within` timing flake as in pair
 41–42), and c had a load-induced timeout of the protected `test-uu-sort-3` sigpipe row (host
-load rose to ~26 after the window ended at 09:40Z).
+load rose to ~26 after the window ended at 09:40Z; the row passes solo at t400/m8192 — see
+`receipts/frontier/landing-gate/main-3d63db1a.json` — so it is a load-world timeout, not a
+candidate change).
 
 Next: fix the nested-`within` nearest-deadline race (lane `within-nested-deadline`: `within 30s
 { within 50ms { time.sleep(30s) } ; timed_out(inner) }` must deterministically give
