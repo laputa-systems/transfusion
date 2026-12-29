@@ -450,3 +450,19 @@ anomalyco/blood#10480) carried forward; `host_flake_waivers: []` (no waiver need
 `scripts/frontier.py` gained the host-flake waiver mechanism (owner decision 4575f755): listed
 non-protected rows may differ only in the classification-only list; every waiver is printed and
 recorded; `frontier.py self-test` 30/30.
+
+## Strict-v2 ratchet to 12,113 (runs 41–42, 2026-12-29T08:47Z)
+
+Main `1791c4bd` (pipeline-range-lazy, tail-follow-flake, closing the memory-lifecycle wave) on
+binaries `xsh 5fe75b42…` (4,828,160 B) / `xsht 6c736b29…` (5,456,881 B) ratcheted the strict-v2
+protected baseline from 12,109 to **12,113** (67.95% of 17,829): runs 41–42 in
+`receipts/frontier/run-41`/`run-42` (`--jobs 4 --timeout 300 --memory-mb 8192`; run 41 = pair 41
+run a, run 42 = tiebreak run c that agreed with it exactly; pair run b differed by one
+non-protected flake row, `tests/xsh/within.xsh::test_within_nearest_deadline_wins`), agreeing on
+`matched_sha256` `e2de74ac3c928b3f…`, counts, `by_root` totals and `protected`
+(12,109/12,109, `regressed: []`); 10,894 passed + 1,206 matched skips + 13 exact failure
+matches; judge `strict-v2`; baseline sha256
+`41931c3a4d85b224a765a8310b573983dc741f2b27657088196bb16700b6cb6e`; old 12,109 retained, 4 added
+(two `test-uu-sleep` rows via in-process `time.sleep`, `collections.xsh` pipeline range capacity,
+`within.xsh` eager range order); demotion carried forward; `host_flake_waivers: []`.
+`scripts/refresh.py` `DEFAULT_RATCHET_RUNS` now points at `run-41`/`run-42`.

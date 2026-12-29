@@ -1772,3 +1772,81 @@ under host load 25–31 (other warps resumed): 4 infra regressions (`test-basenc
 zero-input timeout, `test-gnu-od` big-`w` timeout, `test-gnu-sort` discrim-log timeout,
 `test-uu-sort-3` sigpipe_panic timeout); solo recheck of the four files `--jobs 1 --timeout
 400 --memory-mb 8192` → 49/49 protected matched, `regressed: []` → all 12,109 covered.
+
+## Strict re-anchor — `main` `1791c4bd` (runs 41–42, strict-v2 judge): baseline 12,113
+
+After pipeline-range-lazy (`8611f107`) and tail-follow-flake (`14f74631`) landed on `9d0389cc`
+(main `3d63db1a`, landing receipt `e53f7b85`, refresh defaults `1791c4bd`), the strict-v2
+protected baseline was **ratcheted from the preserved 12,109** (all retained, 0 outcome changed;
+the upstream-blocked `gnu-touch` demotion carried forward) to two agreeing complete strict-v2
+runs on the `1791c4bd` binaries:
+
+- `xsh`  `5fe75b429feac5399b755bcf4dc25ada939fce89f065b78eeb7772f49c5ed1d0` (4,828,160 B)
+- `xsht` `6c736b29d08b79af0cefb60e650abe80a394edf4aad98d626d76fa0162bb51ef` (5,456,881 B)
+
+| run | elapsed s | scope | matched | refused | differ | problems | run.json |
+|---|---|---|---|---|---|---|---|
+| 41 | 2,779 | 1,235 files / 17,829 tests (complete, full scope) | 12,113 | 103 | 5,613 | none | [`run-41/run.json`](run-41/run.json) |
+| 42 | 2,661 | 1,235 files / 17,829 tests (complete, full scope) | 12,113 | 103 | 5,613 | none | [`run-42/run.json`](run-42/run.json) |
+
+`--jobs 4 --timeout 300 --memory-mb 8192` on a quiet box (load 3–6). The first pair (runs 41–42
+launched at 07:15Z: a=41, b=42) differed by one non-protected flake row
+(`tests/xsh/within.xsh::test_within_nearest_deadline_wins`, a failed / b matched);
+tiebreak run-c (08:01:43Z) agreed exactly with run a — counts, `matched_sha256`
+(`e2de74ac3c928b3f…`), `by_root`, `protected` and row verdicts — so the ratchet used (a, c).
+Diagnostic record: [`diag-runs-41-42/README.md`](diag-runs-41-42/README.md). No host-flake
+waiver was needed (`host_flake_waived: []`).
+
+`python3 scripts/frontier.py ratchet --run receipts/frontier/run-41/run.json --run
+receipts/frontier/run-42/run.json --out-dir apps/bxsh/compat/frontier`, followed by re-attaching
+the documented demotion (`demotions[]`) and refreshing `summary.json`'s baseline digest, wrote:
+
+- **matched 12,113 / 17,829 (67.95%), protected outcomes: 12,113** — judge `strict-v2`, `strict: true`
+- protection: **10,894 passed**, **1,206 skipped**, **13 failed**
+- previous 12,109 all retained; **4 added** (`core/tests/test-uu-sleep.xsh::test_sleep_child_remains_alive_through_one_second_wait`,
+  `core/tests/test-uu-sleep.xsh::test_sleep_child_remains_alive_through_one_point_one_second_wait`,
+  `tests/xsh/collections.xsh::test_eager_pipeline_range_capacity_failure_is_catchable`,
+  `tests/xsh/within.xsh::test_within_preserves_eager_range_order_and_endpoints`); 0 removed
+- refused 103, differ 5,613; `python3 scripts/frontier.py verify` → `verify: ok`, protected 12,113
+- baseline sha256 `41931c3a4d85b224a765a8310b573983dc741f2b27657088196bb16700b6cb6e`
+  (`frontier.tsv.gz` `b3eabdb8…` 355,647 B; `passing.txt` `d93163ea…`)
+- demotion carried forward: `core/tests/test-gnu-touch.xsh::test_gnu_touch_no_dereference_log`
+  (upstream-blocked, Blood #5286 / anomalyco/blood#10480)
+- `host_flake_waivers: []`
+
+### Five-part breakdown (strict-v2, runs 41 / c)
+
+1. **Genuine passing tests: 10,894** (+4 beyond the 12,109 baseline's 10,890 passed).
+2. **Correctly matched skips: 1,206** (0 change).
+3. **Exact failure matches: 13** (0 change).
+4. **Remaining unsupported functionality and runtime divergences: 5,716 rows** = refused 103 +
+   differ 5,613: `outcome/passed-to-failed` 5,160; refused `check.for-source` 44,
+   `parse.unexpected-token` 26, `check.named-arg` 14, `check.unknown-method` 10,
+   `check.env-value` 6, `check.type-mismatch` 3; other differ `host-blocked/failed` 286,
+   `failure-class-only` 57, `timeout/candidate` 20, `outcome/skipped-to-passed` 22,
+   `outcome/skipped-to-failed` 15, `timeout/reference` 11, `error/trap-integer_overflow` 9,
+   `outcome/failed-to-passed` 9, `outcome/passed-to-skipped` 7, `signaled/signal-15` 6,
+   `error/exit-1` 4, `error/memory-limit` 3, `error/exit-101` 1, `error/output-overflow` 1,
+   `error/runner-problem` 1, `signaled/signal-9` 1
+5. **Infrastructure failures excluded from qualification: 31 timeouts** (`timeouts_excluded`),
+   `host-blocked/failed` 286, `timeout/candidate` 20, `timeout/reference` 11,
+   `error/memory-limit` 3, `error/runner-problem` 1, `signaled/signal-15` 6,
+   `signaled/signal-9` 1.
+
+First-cause distribution (run 41; all rows): `match` 12,113 (67.9%), `outcome/passed-to-failed`
+5,160 (28.9%), `host-blocked/failed` 286 (1.6%), `failure-class-only` 57 (0.3%),
+`refused/check.for-source` 44, `refused/parse.unexpected-token` 26, `outcome/skipped-to-passed`
+22, `timeout/candidate` 20, `outcome/skipped-to-failed` 15, other 132.
+
+By root (matched / tests): `core/tests` 8,261/10,374, `tests/xsh` 3,002/6,032, `dev/tests`
+739/1,216, `bench/codemode/harness_xsh/tests` 51/74, `showcase/tests` 35/88,
+`formal/tests/scripts` 25/45.
+
+`scripts/refresh.py` `DEFAULT_RATCHET_RUNS` now points at `run-41`/`run-42`.
+
+### Lane evidence (this re-anchor wave)
+
+- `receipts/pipeline-range-lazy/README.md`
+- `receipts/tail-follow-flake/README.md`
+- `receipts/frontier/landing-gate/main-3d63db1a.json`
+- `receipts/frontier/diag-runs-41-42/README.md`
