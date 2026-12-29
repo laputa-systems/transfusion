@@ -1976,3 +1976,76 @@ Repomod 5/5 byte-exact; 12,116-id gate 12,113 at `--jobs 4 --timeout 120 --memor
 under load ~20–24: 3 infra timeouts (`test-gnu-basenc` large-input, `test-gnu-od` big-`w`,
 `test-gnu-sort` discrim-log); solo recheck of the three files `--jobs 1 --timeout 400
 --memory-mb 8192` → 18/18 protected matched, `regressed: []` → all 12,116 covered.
+
+## Strict re-anchor — `main` `1941088c` (runs 45–46, strict-v2 judge): baseline 12,828
+
+After the semantic-parity wave 1 landed on `51fcf321` (named-arg-binding `c837fb7c`,
+bytes-compare-countlines `bc288de1`, ls-check-types `3ce9c62a`, struct-invariance `fee8ffae`;
+merge `0950e628`, landing receipt `1941088c`), the strict-v2 protected baseline was **ratcheted
+from the preserved 12,116** (all retained, 0 outcome changed; the upstream-blocked `gnu-touch`
+demotion carried forward) to two agreeing complete strict-v2 runs on the `1941088c` binaries:
+
+- `xsh`  `d7cffb16dfbfbdb3ce5efaba898db8bf9908ff93570c7e544d68506bb6ff814b` (4,828,176 B)
+- `xsht` `69d9a8ca8aa7cd808a73d3fb245166c14f7b5d4b78efe1cb49440ade9a80b4b1` (5,456,929 B)
+
+| run | elapsed s | scope | matched | refused | differ | problems | run.json |
+|---|---|---|---|---|---|---|---|
+| 45 | 2,794 | 1,235 files / 17,829 tests (complete, full scope) | 12,828 | 49 | 4,952 | none | [`run-45/run.json`](run-45/run.json) |
+| 46 | 2,795 | 1,235 files / 17,829 tests (complete, full scope) | 12,828 | 49 | 4,952 | none | [`run-46/run.json`](run-46/run.json) |
+
+`--jobs 4 --timeout 300 --memory-mb 8192` on a quiet box (load ~6). Both runs agree exactly on
+`matched_sha256` (`aea25b937d414c…`), counts, `by_root`, `protected` (12,116/12,116,
+`regressed: []`), `first_cause` and every row verdict — **no host-flake waiver needed**
+(`host_flake_waived: []`).
+
+`python3 scripts/frontier.py ratchet --run receipts/frontier/run-45/run.json --run
+receipts/frontier/run-46/run.json --out-dir apps/bxsh/compat/frontier`, followed by re-attaching
+the documented demotion and refreshing `summary.json`'s baseline digest, wrote:
+
+- **matched 12,828 / 17,829 (71.95%), protected outcomes: 12,828** — judge `strict-v2`
+- protection: **11,575 passed**, **1,240 skipped**, **13 failed**
+- previous 12,116 all retained; **712 added** (0 removed): `test-uu-date-1` 73, `test-uu-ls-2`
+  73, `test-uu-ls-1` 68, `test-uu-date-2` 66, `test-ls` 48, `test-storage` 39, `test-uu-wc` 37,
+  `test-uu-comm` 36, `test-gnu-ls` 32, `test-uu-ls-3` 32, `test-uu-join` 31, `test-date` 24,
+  `test-wc` 14, `test-smartctl` 11, `test-join` 9, `test-uu-stty` 9,
+  `tests/xsh/stdlib/linux_block_control` 9, `test-bb-comm` 8, `test-comm` 8, `test-stty` 8,
+  and 110 more across `test-bb-date`, `test-bb-ls`, `test-gnu-date`, `test-uu-date-3`, … (712
+  total)
+- refused **49** (from 103), differ 4,952; `python3 scripts/frontier.py verify` → `verify: ok`,
+  protected 12,828
+- baseline sha256 `66a32a363d835328dc2f21de7b1a22b467c11bd9383797896d846063bc271dc2`
+  (`frontier.tsv.gz` `c2421253…` 346,801 B; `passing.txt` `c3880beb…`)
+- demotion carried forward: `core/tests/test-gnu-touch.xsh::test_gnu_touch_no_dereference_log`
+- `host_flake_waivers: []`
+
+### Five-part breakdown (strict-v2, run 45)
+
+1. **Genuine passing tests: 11,575** (+678 beyond the 12,116 baseline's 10,897 passed).
+2. **Correctly matched skips: 1,240** (+34).
+3. **Exact failure matches: 13** (0 change).
+4. **Remaining unsupported functionality and runtime divergences: 5,001 rows** = refused 49 +
+   differ 4,952: `outcome/passed-to-failed` 4,500; refused `parse.unexpected-token` 26,
+   `check.named-arg` 14, `check.env-value` 6, `check.type-mismatch` 3; other differ
+   `host-blocked/failed` 286, `failure-class-only` 57, `outcome/skipped-to-passed` 22,
+   `timeout/candidate` 19, `outcome/skipped-to-failed` 15, `timeout/reference` 11,
+   `error/trap-integer_overflow` 9, `outcome/failed-to-passed` 9, `outcome/passed-to-skipped` 7,
+   `signaled/signal-15` 6, `error/exit-1` 4, `error/memory-limit` 3, `error/exit-101` 1,
+   `error/output-overflow` 1, `error/runner-problem` 1, `signaled/signal-9` 1
+5. **Infrastructure failures excluded from qualification: 30 timeouts** (`timeouts_excluded`),
+   `host-blocked/failed` 286, `timeout/candidate` 19, `timeout/reference` 11,
+   `error/memory-limit` 3, `error/runner-problem` 1, `signaled/signal-15` 6,
+   `signaled/signal-9` 1.
+
+By root (matched / tests): `core/tests` 8,959/10,374, `tests/xsh` 3,017/6,032, `dev/tests`
+740/1,216, `bench/codemode/harness_xsh/tests` 51/74, `showcase/tests` 36/88,
+`formal/tests/scripts` 25/45.
+
+`scripts/refresh.py` `DEFAULT_RATCHET_RUNS` now points at `run-45`/`run-46`.
+
+### Lane evidence (this re-anchor wave)
+
+- `receipts/named-arg-binding/README.md`
+- `receipts/bytes-compare-countlines/README.md`
+- `receipts/ls-check-types/README.md`
+- `receipts/struct-invariance/README.md`
+- `receipts/frontier/landing-gate/main-0950e628.json`

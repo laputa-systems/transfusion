@@ -66,8 +66,8 @@ CURRENT_BASELINE_PATH = "apps/bxsh/compat/frontier/baseline.json"
 DEFAULT_CURRENT_BASELINE = CURRENT_BASELINE_PATH
 DEFAULT_PRESERVED_BASELINE = "receipts/frontier/baseline-protected-486.json"
 DEFAULT_RATCHET_RUNS = [
-    "receipts/frontier/run-43/run.json",
-    "receipts/frontier/run-44/run.json",
+    "receipts/frontier/run-45/run.json",
+    "receipts/frontier/run-46/run.json",
 ]
 STRICT_README_MARKER = "## Strict re-anchor"
 REMANDED_IDS_LEDGER = "receipts/fail-closed/remanded-ids.tsv"

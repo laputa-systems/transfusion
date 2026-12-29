@@ -518,3 +518,16 @@ Commands (run from the repo root with `SDKROOT=/Applications/Xcode.app/Contents/
 
 Second confirming ratchet pair for the same line: runs 43–44 (`receipts/frontier/run-43|44`, 12,116,
 one listed host-flake row waived) and the sweeps 45–46 above agree on `matched_sha256 807d454e…`.
+
+## Strict-v2 ratchet to 12,828 (runs 45–46, 2026-12-29T15:17Z)
+
+Main `1941088c` (semantic-parity wave 1: named-arg-binding, bytes-compare-countlines,
+ls-check-types, struct-invariance) on binaries `xsh d7cffb16…` (4,828,176 B) / `xsht 69d9a8ca…`
+(5,456,929 B) ratcheted the strict-v2 protected baseline from 12,116 to **12,828** (71.95% of
+17,829): runs 45–46 in `receipts/frontier/run-45`/`run-46` (`--jobs 4 --timeout 300 --memory-mb
+8192`), agreeing exactly on `matched_sha256` `aea25b93…`, counts, `by_root`, `protected`
+(12,116/12,116, `regressed: []`) and every row verdict (no waiver); 11,575 passed + 1,240
+matched skips + 13 exact failure matches; refused 49; baseline sha256 `66a32a36…`; old 12,116
+all retained, 712 added. `scripts/refresh.py` `DEFAULT_RATCHET_RUNS` now points at
+`run-45`/`run-46`. The v0.0.25 TRF-41 receipt set is regenerated against this baseline
+(frontier sweeps 47–48 = `receipts/TRF-41/v0.0.25/run-39|40`).
