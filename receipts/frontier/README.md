@@ -1850,3 +1850,26 @@ By root (matched / tests): `core/tests` 8,261/10,374, `tests/xsh` 3,002/6,032, `
 - `receipts/tail-follow-flake/README.md`
 - `receipts/frontier/landing-gate/main-3d63db1a.json`
 - `receipts/frontier/diag-runs-41-42/README.md`
+
+### Landing gate evidence — main 4035830f (within-nested-deadline)
+
+`receipts/frontier/landing-gate/main-4035830f.json`: main `4035830f` merges
+`lane/within-nested-deadline` (`7ea1258a`, fix `c943680b`) on `58e115b1` (`3ec338a5` + diag note).
+Binaries `xsh eb6fa31b…` (4,828,160 B) / `xsht 5e06acc6…` (5,457,897 B) at identity `23bbda29…`
+(SDKROOT 27.2; store HIT).
+
+- within-nested-deadline: nested `within` nearest-deadline race fixed — both eval loops use the
+  earliest due deadline across the stack (outermost on ties, `>=`) and discard scopes nested
+  inside the expired scope, preserving the `EVAL_WITHIN`/`within_expired_here` unwind; `time.sleep`
+  slices check the nearest active `within` deadline and return early. `test_within_nearest_deadline_wins`
+  20/20 solo (0.20 s); `within.xsh` frontier twice identical with the row matching and protected
+  10/10 regressed []; +2 more non-protected within rows now match
+  (`test_within_stops_a_sleep_and_reports_timeout`, `test_within_is_not_retried_from_inside`);
+  protected statement-driver + scalar-routes exact-ID 31/31.
+
+Gates on `4035830f`: check 0 diagnostics; bxsh 423/423; oracles s1 7/7 x12a 2/2 argv 12/12;
+Repomod 5/5 byte-exact; 12,113-id gate 12,109 at `--jobs 4 --timeout 120 --memory-mb 4096`
+under host load 32–36: 4 infra regressions (`test-gnu-basenc` large-input timeout,
+`test-gnu-od` big-`w` timeout, `test-gnu-sort` discrim-log timeout, `test-uu-sort-3`
+sigpipe_panic timeout); solo recheck of the four files `--jobs 1 --timeout 400 --memory-mb 8192`
+→ 41/41 protected matched, `regressed: []` → all 12,113 covered.
