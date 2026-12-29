@@ -59,9 +59,9 @@ RUN_SCHEMA = "transfusion.compat.frontier-run/v1"
 BASELINE_SCHEMA = "transfusion.compat.frontier-baseline/v1"
 
 DEFAULT_PLAN = "receipts/TRF-41/plan-v0.0.22.json"
-DEFAULT_IDENTITY_RECORD = "receipts/TRF-33/promotion/dev-identity.tsv"
-DEFAULT_PROMOTION_BASELINE = "receipts/frontier/baseline-protected-486.json"
-DEFAULT_BASELINE_USED = "receipts/TRF-33/frontier-final2/baseline-used.json"
+DEFAULT_IDENTITY_RECORD = "receipts/sdk-identity/dev-identity.tsv"
+DEFAULT_PROMOTION_BASELINE = "apps/bxsh/compat/frontier/baseline.json"
+DEFAULT_BASELINE_USED = "receipts/TRF-41/v0.0.25/frontier-baseline-used.json"
 CURRENT_BASELINE_PATH = "apps/bxsh/compat/frontier/baseline.json"
 DEFAULT_CURRENT_BASELINE = CURRENT_BASELINE_PATH
 DEFAULT_PRESERVED_BASELINE = "receipts/frontier/baseline-protected-486.json"
@@ -72,25 +72,23 @@ DEFAULT_RATCHET_RUNS = [
 STRICT_README_MARKER = "## Strict re-anchor"
 REMANDED_IDS_LEDGER = "receipts/fail-closed/remanded-ids.tsv"
 DEFAULT_ORACLES = [
-    ("s1-promotion", "receipts/TRF-33/promotion/verify-s1.json"),
-    ("x12a-promotion", "receipts/TRF-33/promotion/verify-x12a.json"),
-    ("s1-final2", "receipts/TRF-33/oracle-final2/s1/verify.json"),
-    ("x10-final2", "receipts/TRF-33/oracle-final2/x10/verify.json"),
-    ("cpu-final2", "receipts/TRF-33/oracle-final2/cpu/verify.json"),
+    ("s1", "receipts/TRF-41/v0.0.25/verify-s1.json"),
+    ("x12a", "receipts/TRF-41/v0.0.25/verify-x12a.json"),
+    ("argv", "receipts/TRF-41/v0.0.25/verify-argv.json"),
 ]
 DEFAULT_FRONTIER_RUNS = [
-    "receipts/TRF-33/frontier-final2/run-1/run.json",
-    "receipts/TRF-33/frontier-final2/run-2/run.json",
+    "receipts/TRF-41/v0.0.25/run-39/run.json",
+    "receipts/TRF-41/v0.0.25/run-40/run.json",
 ]
-DEFAULT_SUBSET_RECEIPT = "receipts/TRF-33/promotion/frontier-protected-subset.json"
-DEFAULT_SUBSET_BASELINE = "receipts/TRF-33/promotion/frontier-protected-subset-baseline.json"
+DEFAULT_SUBSET_RECEIPT = "receipts/TRF-41/v0.0.25/frontier-protected-subset/run.json"
+DEFAULT_SUBSET_BASELINE = "receipts/TRF-41/v0.0.25/frontier-protected-subset-baseline.json"
 DEFAULT_LOGS = [
-    ("bootstrap-check", "receipts/TRF-33/promotion/bootstrap-check.log"),
-    ("dev-store-check", "receipts/TRF-33/promotion/dev-store-check.log"),
-    ("dev-apps-build", "receipts/TRF-33/promotion/dev-apps-build.log"),
-    ("binary-digests", "receipts/TRF-33/promotion/binary-digests.txt"),
-    ("check-json", "receipts/TRF-33/promotion/check.json"),
-    ("test-bxsh", "receipts/TRF-33/promotion/test-bxsh.json"),
+    ("bootstrap-check", "receipts/TRF-41/v0.0.25/bootstrap-check.log"),
+    ("dev-store-check", "receipts/TRF-41/v0.0.25/dev-store-check.log"),
+    ("dev-apps-build", "receipts/TRF-41/v0.0.25/dev-apps-build.log"),
+    ("binary-digests", "receipts/TRF-41/v0.0.25/binary-digests.txt"),
+    ("check-json", "receipts/TRF-41/v0.0.25/check.json"),
+    ("test-bxsh", "receipts/TRF-41/v0.0.25/test-bxsh.json"),
 ]
 LOG_RECORD_KEYS = [
     ("bootstrap-check", "bootstrap_check"),
