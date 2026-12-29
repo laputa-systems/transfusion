@@ -51,7 +51,7 @@ Every generated store stays under this worktree's ignored `.work/` directory:
 | `.work/cache/buildlib-xsh/` | Buildlib XSH runtime and extracted modules (cold acquisition once; warm runs are offline) |
 | `.work/cache/seed/` | Locked Blood macOS arm64 seed archive (verified by size and SHA-256, never committed) |
 | `.work/blood-git/` | Fetched Blood Git object store used only to verify the pristine source tree |
-| `.work/tmp/` | Disposable scratch (`TMPDIR`) |
+| `.work/tmp/` | Disposable scratch (`TMPDIR`); lane scratch goes in `.work/tmp/<lane>/`, never `~/` or system temp — on any other host (e.g. an ssh target) scratch must live under that host's owning repo `.work/tmp/<lane>/` too |
 | `.work/home/` | Isolated `HOME` for chain and relocation checks |
 | `.work/chain/` | Per-worktree B1 compiler stage stores, std-stores, app workspace (`apps-ws` with staged `bxsh`, `bxsht` and `libs/*`, including the upstream `xz` package), app outputs (`out/xsh`, `out/xsht`) and per-step logs (`bootstrap/build`, `apps/build` fallback) |
 | `<common-checkout>/.work/cache/devbuild/` | Shared verified dev-build store keyed by input identity: immutable stage4 compiler, sealed stage3 std-store and identity record (see below); gitignored |

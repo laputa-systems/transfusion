@@ -1654,3 +1654,93 @@ Repomod 5/5 byte-exact; 10,893-id gate 10,892 at `--jobs 4 --timeout 120 --memor
 one infra regression (`test-gnu-od` big-`w` watchdog); solo recheck `--file
 core/tests/test-gnu-od.xsh --jobs 1 --timeout 400 --memory-mb 8192` → 2/2 protected matched
 (174 s), `regressed: []` → all 10,893 covered. `frontier.py self-test` 30/30 passed.
+
+## Strict re-anchor — `main` `1c5c1036` (runs 37–38, strict-v2 judge): baseline 12,109
+
+After the landed wave since the 10,893 ratchet — tier-a-status-kind (`eaa0f067`), tier-a-diagnostics
+(`be84632c`), mem-lifecycle (`109e529a`), fs-tempdir-race (`109e529a`), scalar-deadline-flake
+(`ce41760d`), awk-shard-flake (`16d813f1`), cp-nanotime-flake receipt (`13873460`), host-flake
+waiver tooling (`1c5c1036`) — the strict-v2 protected baseline was **ratcheted from the preserved
+10,893** (all retained, 0 outcome changed; the upstream-blocked `gnu-touch` demotion carried
+forward) to two agreeing complete strict-v2 runs:
+
+- `xsh`  `9cf8b58e5c68c931c8d42f0753b9a51d75451b7d624fae664922477093e94758` (4,828,160 B)
+- `xsht` `017c19e5f9e38858ee1b2f9691b18b4aab395ae82ab3e089246790f7ee1e8988` (5,456,881 B)
+
+| run | elapsed s | scope | matched | refused | differ | problems | run.json |
+|---|---|---|---|---|---|---|---|
+| 37 | 2,848 | 1,235 files / 17,829 tests (complete, full scope) | 12,109 | 103 | 5,617 | none | [`run-37/run.json`](run-37/run.json) |
+| 38 | 2,848 | 1,235 files / 17,829 tests (complete, full scope) | 12,109 | 103 | 5,617 | none | [`run-38/run.json`](run-38/run.json) |
+
+`--jobs 4 --timeout 300 --memory-mb 8192`, both runs launched in parallel at 02:01:35Z on an idle
+box (relaunched after the host restart killed the 01:16Z attempt). Both runs agree exactly on
+`matched_sha256` (`95007a75c73123e72318982d0c7a041715078c5d19f785452adf0ed3156da466`), counts,
+`by_root` totals and `protected` (10,893/10,893 matched, `regressed: []`). **No host-flake
+waiver was needed** (`host_flake_waived: []`): the cp rows both failed the same way in both runs,
+and the awk row is fixed. `first_cause` differs only in one non-protected row's bucket
+(`error/unknown` 1 vs 0, `error/memory-limit` 3 vs 4 — same non-matching row).
+
+`python3 scripts/frontier.py ratchet --run receipts/frontier/run-37/run.json --run
+receipts/frontier/run-38/run.json --out-dir apps/bxsh/compat/frontier`, followed by re-attaching
+the documented demotion (`demotions[]`) and refreshing `summary.json`'s baseline digest, wrote:
+
+- **matched 12,109 / 17,829 (67.92%), protected outcomes: 12,109** — judge `strict-v2`, `strict: true`
+- protection: **10,890 passed**, **1,206 skipped**, **13 failed**
+- previous 10,893 all retained; **1,216 added** (1,205 passed, 11 skipped); 0 removed
+- refused **103**, differ 5,617; `python3 scripts/frontier.py verify` → `verify: ok`, protected 12,109
+- baseline sha256 `1c07fefaf3941f7bd775c0c74e970a1d13636e8d6a23ab446de89bad08c25997`
+- demotion carried forward: `core/tests/test-gnu-touch.xsh::test_gnu_touch_no_dereference_log`
+  (upstream-blocked, Blood #5286 / upstream issue anomalyco/blood#10480)
+- `host_flake_waivers: []` in baseline.json and summary.json (see "Host-flake disposition": on
+  this host the ESF atime rows are listed in `receipts/frontier/host-flakes.tsv`; a waiver is
+  recorded only when a listed row's classification-only label differs between the two runs, and
+  is printed explicitly — none differed here)
+
+### Five-part breakdown (strict-v2, runs 37–38)
+
+1. **Genuine passing tests: 10,890** (+1,205 beyond the preserved 10,893 baseline's 9,685 passed).
+2. **Correctly matched skips: 1,206** (+11).
+3. **Exact failure matches: 13** (0 change).
+4. **Remaining unsupported functionality and runtime divergences: 5,720 rows** = refused 103 +
+   differ 5,617: `outcome/passed-to-failed` 5,161; refused `check.for-source` 44,
+   `parse.unexpected-token` 26, `check.named-arg` 14, `check.unknown-method` 10,
+   `check.env-value` 6, `check.type-mismatch` 3; other differ `host-blocked/failed` 286,
+   `failure-class-only` 57, `timeout/candidate` 20, `outcome/skipped-to-passed` 22,
+   `outcome/skipped-to-failed` 15, `timeout/reference` 11, `error/trap-integer_overflow` 9,
+   `outcome/failed-to-passed` 9, `outcome/passed-to-skipped` 7, `signaled/signal-15` 6,
+   `error/exit-1` 4, `error/memory-limit` 3, `error/runner-problem` 3, `error/exit-101` 1,
+   `error/output-overflow` 1, `error/unknown` 1, `signaled/signal-9` 1
+5. **Infrastructure failures excluded from qualification: 31 timeouts** (`timeouts_excluded` in
+   both runs), `host-blocked/failed` 286, `timeout/candidate` 20, `timeout/reference` 11,
+   `error/memory-limit` 3, `error/runner-problem` 3, `signaled/signal-15` 6,
+   `signaled/signal-9` 1. Timeout rows were never counted as matches.
+
+First-cause distribution (run 37; all rows): `match` 12,109 (67.9%), `outcome/passed-to-failed`
+5,161 (28.9%), `host-blocked/failed` 286 (1.6%), `failure-class-only` 57 (0.3%),
+`refused/check.for-source` 44, `refused/parse.unexpected-token` 26, `outcome/skipped-to-passed`
+22, `timeout/candidate` 20, `outcome/skipped-to-failed` 15, other 140.
+
+By root (matched / tests): `core/tests` 8,259/10,374, `tests/xsh` 3,000/6,032, `dev/tests`
+739/1,216, `bench/codemode/harness_xsh/tests` 51/74, `showcase/tests` 35/88,
+`formal/tests/scripts` 25/45.
+
+`scripts/refresh.py` `DEFAULT_RATCHET_RUNS` now points at `run-37`/`run-38`.
+
+### Permanent regression gates (unchanged Repomod workloads)
+
+All five unchanged Repomod workloads were re-run byte-identically on the `13873460` binaries
+(`xsh 9cf8b58e…`, `xsht 017c19e5…`): 5/5, `recorded_reference_all_match: true`.
+
+### Lane evidence (this re-anchor wave)
+
+- `receipts/tier-a-status-kind/README.md`
+- `receipts/tier-a-diagnostics/README.md`
+- `receipts/mem-lifecycle/README.md`
+- `receipts/fs-tempdir-race/README.md`
+- `receipts/scalar-deadline-flake/README.md`
+- `receipts/awk-shard-flake/README.md`
+- `receipts/cp-nanotime-flake/README.md` (host ESF receipt; no code change)
+- `receipts/frontier/landing-gate/main-eaa0f067.json`, `main-be84632c.json`, `main-109e529a.json`,
+  `main-13873460.json`
+- Not-ratcheted pair diagnostics: `receipts/frontier/diag-runs-31-32/`, `diag-runs-33-34/`,
+  `diag-runs-35-36/`

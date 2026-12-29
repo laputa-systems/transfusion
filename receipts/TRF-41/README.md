@@ -429,3 +429,24 @@ dev-store-check, dev-apps-build, binary-digests, check.json, test-bxsh.json) and
 re-run are a follow-up. The committed `plan-v0.0.22.json`/`verify-v0.0.22.json` remain the last
 verified receipts (2026-12-28T00:32Z, baseline 8,637), and `refresh.py selftest` currently fails
 its `plan/noop` step for the same reason (it runs `plan` against the real root).
+
+## Strict-v2 ratchet to 12,109 (runs 37–38, 2026-12-29T02:49Z)
+
+Main `1c5c1036` (tier-a-status-kind, tier-a-diagnostics, mem-lifecycle, fs-tempdir-race,
+scalar-deadline-flake, awk-shard-flake, cp-nanotime-flake receipt, host-flake waiver tooling) on
+binaries `xsh 9cf8b58e…` (4,828,160 B) / `xsht 017c19e5…` (5,456,881 B) ratcheted the strict-v2
+protected baseline from 10,893 to **12,109** (67.92% of 17,829): runs 37–38 in
+`receipts/frontier/run-37`/`run-38` (`--jobs 4 --timeout 300 --memory-mb 8192`), agreeing exactly
+on `matched_sha256` `95007a75c73123e72318982d0c7a041715078c5d19f785452adf0ed3156da466`, counts,
+`by_root` totals and `protected` (10,893/10,893, `regressed: []`); 10,890 passed + 1,206 matched
+skips + 13 exact failure matches; judge `strict-v2`; baseline sha256
+`1c07fefaf3941f7bd775c0c74e970a1d13636e8d6a23ab446de89bad08c25997`; old 10,893 retained, 1,216
+added; one upstream-blocked demotion (`test_gnu_touch_no_dereference_log`, Blood #5286,
+anomalyco/blood#10480) carried forward; `host_flake_waivers: []` (no waiver needed; the
+`receipts/frontier/host-flakes.tsv` disposition for the host ESF atime rows is documented in
+`receipts/frontier/README.md`). `scripts/refresh.py` `DEFAULT_RATCHET_RUNS` now points at
+`run-37`/`run-38`.
+
+`scripts/frontier.py` gained the host-flake waiver mechanism (owner decision 4575f755): listed
+non-protected rows may differ only in the classification-only list; every waiver is printed and
+recorded; `frontier.py self-test` 30/30.
