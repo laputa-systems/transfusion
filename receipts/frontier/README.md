@@ -2049,3 +2049,34 @@ By root (matched / tests): `core/tests` 8,959/10,374, `tests/xsh` 3,017/6,032, `
 - `receipts/ls-check-types/README.md`
 - `receipts/struct-invariance/README.md`
 - `receipts/frontier/landing-gate/main-0950e628.json`
+
+### Landing gate evidence — main a115d6ad (language/runtime wave 2: xsht-grep-refactor, full-inference-triage, xsht-trace-raw, xsht-check-annotate)
+
+`receipts/frontier/landing-gate/main-a115d6ad.json`: main `a115d6ad` = `d8d2ce06` (merges of four
+lanes on `fe8e7314` + `ca11d41d`) + the `TY_UNIT` refinement fix. Binaries `xsh c9665beb…`
+(4,877,872 B) / `xsht d0e78ff2…` (5,655,793 B) at identity `23bbda29…` (SDKROOT 27.2; store HIT).
+
+- xsht-grep-refactor (`64c84469`): `xsht grep` / `xsht refactor` (+ parse-only `desugar`) with a
+  structural AST pattern matcher and span replacements (`apps/bxsh/src/xsht_grep.blood`);
+  grep-tool 43/43 matched (was 0/43).
+- full-inference-triage (`725761f0`): call-site-driven refinement of unannotated parameters
+  (monomorphic only) + anonymous-record result field projection; full-inference-bodies 84→100
+  match, callables 10→12 (+18); 4 regression tests.
+- xsht-trace-raw (`5b72acdc`): trace events + `OP_TRACE_STAGE`/`OP_TRACE_RETRY`, `xsht trace
+  --raw/--trace-format/--trace-file/--trace-limit`, `test.run_xsht_trace` trace args; 0 rows fail
+  with `trace flags are not supported`, +7 newly matched (retry ×2, try-capture,
+  stage-engine-oracles, streams ×3), protected 91/91 reg [].
+- xsht-check-annotate (`3fa597cb`): `xsht check --annotate[=POLICY]` and `--compare-with`/
+  `--candidate-root` interface qualification; check-compare 16/16, tooling-check 32→39, +22
+  matched across 5 files, protected 44/44 reg [].
+- fix `a115d6ad`: `param_cand_usable` rejects `TY_UNIT` (stream calls in argument position type
+  as Unit here), so untyped aggregate params like `pure minimum(values) { values |> min() }` are
+  not pinned to Unit (first gate at `d8d2ce06` had regressed two `numeric-aggregate-regressions`
+  rows); regression test `cit_stream_call_arguments_are_not_pinned_to_unit`.
+
+Gates on `a115d6ad`: check 0 diagnostics; bxsh **430/430**; oracles s1 7/7 x12a 2/2 argv 12/12;
+Repomod 5/5 byte-exact (fixtures restored from the pinned local stuff/buildlib archives after the
+cleanup sweep removed `.work/tmp/repomod`; tar digests matched the D10 receipt); 12,828-id gate
+12,827 at `--jobs 4 --timeout 120 --memory-mb 4096`: only `test-gnu-od` big-`w` timeout; solo
+recheck of `core/tests/test-gnu-od.xsh` `--jobs 1 --timeout 400 --memory-mb 8192` → 5/5 protected
+matched, `regressed: []` → all 12,828 covered.
