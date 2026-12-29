@@ -1944,3 +1944,35 @@ By root (matched / tests): `core/tests` 8,261/10,374, `tests/xsh` 3,005/6,032, `
 - `receipts/within-nested-deadline/README.md`
 - `receipts/frontier/landing-gate/main-4035830f.json`
 - `receipts/frontier/host-flakes.tsv` (cp atime row; waiver used in this ratchet)
+
+### Landing gate evidence — main 0950e628 (semantic-parity wave 1: named-arg-binding, bytes-compare-countlines, ls-check-types, struct-invariance)
+
+`receipts/frontier/landing-gate/main-0950e628.json`: main `0950e628` merges four lanes on
+`51fcf321`: `lane/named-arg-binding` (`c837fb7c`), `lane/bytes-compare-countlines` (`bc288de1`),
+`lane/ls-check-types` (`3ce9c62a`), `lane/struct-invariance` (`fee8ffae`). Binaries
+`xsh d7cffb16…` (4,828,176 B) / `xsht 69d9a8ca…` (5,456,929 B) at identity `23bbda29…`
+(SDKROOT 27.2; store HIT).
+
+- named-arg-binding: positional args after named args fill the next unoccupied parameter per
+  reference `bind_parameter_layout` (4 binders in checker/lower). `core/date.xsh` checks clean;
+  date files (test-uu-date-1, test-uu-date-2, test-date) 179 differ → 16 (163 rows flipped to
+  match); protected 13/13 reg [].
+- bytes-compare-countlines: `Bytes.compare` (reference `compare_record`: `{equal, byte, line,
+  left, right}`) and `Bytes.count_lines()` on Bytes (`count_lines_bytes`); `core/comm.xsh`,
+  `join.xsh`, `wc.xsh` check clean. test-uu-comm 44/44 matched, test-uu-join 42/44,
+  test-uu-wc 58/59 (+7 extra user files 59/65); protected 8/8, 11/11, 21/21 reg [].
+- ls-check-types: literal patterns fit `Optional[T]` scrutinees (option-unwrapping pattern fit
+  helpers) + `unix.tty_attrs` implemented (`TIOCGETA`/`TCGETS` ioctl decode). 5 ls files: 20
+  match / 277 differ → **270 match / 27 differ** (uu-ls-1 74/84, uu-ls-2 77/81, uu-ls-3 34/34,
+  test-ls 50/54, gnu-ls 35/44); protected 20/20 reg [].
+- struct-invariance: nested `test.run_script` loader dedupes imports by canonical path; checker
+  `ty_eq` → recursive `ty_eq_depth` (plain records structural across declarations/modules,
+  nominal keep identity, collections match only themselves); linux storage module result
+  types. smartctl 8→19 match / 36 differ (11 flipped), test-storage 0→39 match / 5 differ
+  (26 skipped via requires.linux_kernel + 13 passed); 14 affected files protected 112/112 reg [].
+
+Gates on `0950e628`: check 0 diagnostics; bxsh **425/425**; oracles s1 7/7 x12a 2/2 argv 12/12;
+Repomod 5/5 byte-exact; 12,116-id gate 12,113 at `--jobs 4 --timeout 120 --memory-mb 4096`
+under load ~20–24: 3 infra timeouts (`test-gnu-basenc` large-input, `test-gnu-od` big-`w`,
+`test-gnu-sort` discrim-log); solo recheck of the three files `--jobs 1 --timeout 400
+--memory-mb 8192` → 18/18 protected matched, `regressed: []` → all 12,116 covered.
