@@ -480,3 +480,41 @@ waived and recorded — the one host-flake waiver in `baseline.json` and `summar
 sha256 `cbeb06f5…`; added 3 (`test_within_nearest_deadline_wins`,
 `test_within_stops_a_sleep_and_reports_timeout`, `test_within_is_not_retried_from_inside`).
 `scripts/refresh.py` `DEFAULT_RATCHET_RUNS` now points at `run-43`/`run-44`.
+
+## v0.0.25 promotion refresh — plan/verify/selftest against the 12,116 baseline (2026-12-29T12:50Z)
+
+The TRF-41 promotion gate now runs on the v0.0.25 main line: `receipts/refresh.py` defaults point at
+the v0.0.25 receipt set (`DEFAULT_IDENTITY_RECORD receipts/sdk-identity/dev-identity.tsv`,
+`DEFAULT_PROMOTION_BASELINE apps/bxsh/compat/frontier/baseline.json`, `DEFAULT_BASELINE_USED
+receipts/TRF-41/v0.0.25/frontier-baseline-used.json`, `DEFAULT_ORACLES s1/x12a/argv →
+receipts/TRF-41/v0.0.25/verify-*.json`, `DEFAULT_FRONTIER_RUNS receipts/TRF-41/v0.0.25/run-39|40/run.json`,
+`DEFAULT_SUBSET_RECEIPT receipts/TRF-41/v0.0.25/frontier-protected-subset/run.json`,
+`DEFAULT_SUBSET_BASELINE receipts/TRF-41/v0.0.25/frontier-protected-subset-baseline.json`,
+`DEFAULT_LOGS receipts/TRF-41/v0.0.25/*`, `DEFAULT_RATCHET_RUNS receipts/frontier/run-43|44/run.json`).
+
+Main `50a1d8fc` (36f57f94 code + the 12,116 ratchet; binaries `xsh eb6fa31b…` 4,828,160 B / `xsht
+5e06acc6…` 5,457,897 B, dev-build identity `23bbda29…` sealed, SDKROOT Xcode 27.2 SDK; store HIT).
+`receipts/TRF-41/v0.0.25/` holds:
+
+| receipt | content |
+|---|---|
+| `bootstrap-check.log` | check: OK (no seed archive or `.work` store path tracked) |
+| `dev-store-check.log` | `dev-store-check: OK identity=23bbda29…` (sealed entry, verify-ok) |
+| `dev-apps-build.log` | `dev-store HIT` at identity 23bbda29, `dev-apps-build: ok` |
+| `binary-digests.txt` | xsh `eb6fa31b…` 4,828,160 B; xsht `5e06acc6…` 5,457,897 B |
+| `check.json` | `ok: true`, route `query-v2`, 0 diagnostics |
+| `test-bxsh.json` | `ok: true`, picked 423 / executed 423 / passed 423 / failed 0 |
+| `verify-s1.json`, `verify-x12a.json`, `verify-argv.json` | 7/7, 2/2, 12/12 match, `problems: []`, `warnings: []` |
+| `frontier-protected-subset/` (+ baseline) | 8/8 reference, protected 8/8, `regressed: []`, candidate digests match the binaries |
+| `frontier-baseline-used.json` | byte-identical copy of `apps/bxsh/compat/frontier/baseline.json` (12,116; excluded from the 2 MiB commit-size hook via `owned-hooks.toml`) |
+| `run-39/run.json` + `frontier.tsv.gz`, `run-40/run.json` + `frontier.tsv.gz` | the two complete full-scope promotion-frontier sweeps on `36f57f94` binaries: both matched **12,116** / 17,829 (10,897 passed / 1,206 skipped / 13 failed), `matched_sha256` `807d454e0dbf…`, protected 12,116/12,116, `regressed: []`, `problems: []`, 2,751 s each (`--jobs 4 --timeout 300 --memory-mb 8192`) |
+| `diag-sweeps-39-40/`, `diag-sweeps-43-44/` | earlier non-ratcheted attempts (load-induced timeouts / the then-unfixed `within` flake), evidence only |
+
+Commands (run from the repo root with `SDKROOT=/Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX.sdk`, because the dev-build identity hashes the selected SDK — without it the identity is the unsealed CLT 27.3 one `dd5c0ab1…`):
+
+- `python3 scripts/refresh.py plan --out receipts/TRF-41/plan-v0.0.22.json --inventory-out receipts/TRF-41/plan-v0.0.22-inventory.tsv --recorded-utc 2026-12-29T12:49:24Z` → rc=0; `kind: noop` (pin v0.0.25@427981f4 is already the current tree, so no candidate promotion); `promotion.gates` records oracles 3 (7/2/12), frontier 2 runs agreeing `matched_sha256 807d454e0dbf…`, baseline sha `cbeb06f5…` protected 12,116 / protection 10,897+1,206+13, protected subset 8/8, logs 6, dev-store identity `23bbda29…`.
+- `python3 scripts/refresh.py verify --plan receipts/TRF-41/plan-v0.0.22.json --out receipts/TRF-41/verify-v0.0.22.json --recorded-utc 2026-12-29T12:49:26Z` → rc=0, `status: pass`, **17/17 checks ok**, `problems: []`, dev_store current-tree identity `23bbda29…` sealed and verified.
+- `python3 scripts/refresh.py selftest --out receipts/TRF-41/selftest.json` → rc=0, **31/31 checks pass** (`ok: true`, schema `transfusion.refresh.selftest/v1`).
+
+Second confirming ratchet pair for the same line: runs 43–44 (`receipts/frontier/run-43|44`, 12,116,
+one listed host-flake row waived) and the sweeps 45–46 above agree on `matched_sha256 807d454e…`.
