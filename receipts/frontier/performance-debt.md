@@ -67,6 +67,7 @@ recheck 2/2 at t400/m8192). A confirming pair can now run at `--timeout 300 --me
 | `tests/xsh/collections.xsh::test_eager_pipeline_range_capacity_failure_is_catchable` | diagnosed-only | pipeline `.range(...)` stage (`STAGE_RANGE`) is still eager and lacks the bounds/ENOMEM/descending handling (~7.8 GiB in an exploratory run) |
 | `core/tests/test-gnu-split.xsh::test_gnu_split_fail_log`, `tests/xsh/collections.xsh::test_repeat_statement_capacity_failure_is_catchable`, `tests/xsh/proof-provenance.xsh::test_record_projection_alias_dag_is_bounded_without_expansion` | re-classify after mem-lifecycle | were >240 s / memory-cap in the 18:00Z measurement; re-measure on the next classification pass |
 | `tests/xsh/signal-hook-pipelines.xsh::test_a_deadline_expiring_inside_a_callback_pipeline_reports_tim` | harness-context only | direct `xsht test --exact-id` returns usage error rc 2; frontier harness runs it with context |
+| `core/tests/test-cp.xsh::test_cp_attributes_only_retains_contents_and_special_type` | candidate timeout (~310 s per `core/tests/test-cp.xsh` file run; non-protected) | candidate `fs.xattr_list` shells to `/usr/bin/xattr -s <fifo>`, whose `open` blocks on the FIFO operand |
 
 Diagnosed-only notes from the mem-lifecycle receipt: `stream_frames` slots are retired but never
 compacted; `x12a_iter_at` on `VK_STR` copies the string and rescans offsets per index (remaining

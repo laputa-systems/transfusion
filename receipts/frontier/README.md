@@ -1596,3 +1596,61 @@ immediate reruns **s1 7/7, argv 12/12**; Repomod 5/5 byte-exact; 10,893-id prote
 matched, `regressed: []` → all 10,893 covered. (Note: big-`w` now takes ~290 s solo vs ~203 s
 before mem-lifecycle — watch the lazy-range iteration cost; `receipts/frontier/performance-debt.md`
 updated with resolved/remaining lists.)
+
+## Host-flake disposition (ratchet waiver, owner-decision a, 2026-12-29)
+
+`frontier.py ratchet` compares two complete runs on: matched set (`matched_sha256`), protected
+outcomes (against the current baseline), `by_root` totals, and the classification-only list
+(failed-classification rows where the reference also failed). One non-deterministic class is
+host-caused and cannot be fixed in candidate code: macOS EndpointSecurity sensors (CrowdStrike
+Falcon 8.12 + Kandji ESF 5.2.19) asynchronously read files written by ad-hoc developer binaries
+and bump **atime** to the scan wall-clock time. `fs.set_times` and `cp -p` are exact and match
+the reference; the reference Rust `xsht` flakes identically (25 failed/5 passed in 30 solo runs
+vs candidate 29F/1P and 25F/5P in two 30-run batches; a fresh ad-hoc C control is overwritten
+3/3 while Apple-signed `/usr/bin/python3` is 0/1050). The frozen reference detail also embeds a
+wall-clock `left:` value, so strict detail match is structurally impossible. Evidence:
+`receipts/cp-nanotime-flake/README.md`.
+
+Disposition (Chief of Staff decision 4575f755, owner decision (a); option (b) remains the owner
+option — on a scanner-free host, or with ESF paused, a clean zero-waiver pair should pass and
+this list should be empty):
+
+- `receipts/frontier/host-flakes.tsv` lists waived rows with the exact test id, host cause,
+  receipt path, evidence and record date. Seeded with the two evidenced cp rows
+  (`core/tests/test-cp.xsh::test_cp_preserve_mode_and_nanosecond_times` and
+  `core/tests/test-cp.xsh::test_cp_preserves_timestamps_captured_before_source_reads`). The awk
+  getline shard row is NOT listed — it was a real bug and is fixed (`receipts/awk-shard-flake/`).
+- A waived row may differ **only** between the two runs' classification-only lists. Matched
+  sets, protected outcomes (10,893/10,893, `regressed: []`) and `by_root` totals still compare
+  exactly; a waived row that is protected is refused; any unwaived disagreement refuses.
+- The ratchet prints `host_flake_waived` (test ids) and `host_flake_waived_detail` (cause,
+  receipt, evidence, both runs' labels), and records them in `baseline.json`
+  (`host_flake_waivers`) and `summary.json` (`host_flake_waivers`). Never silent.
+- Negative control: pair 35–36 runs (a, c) differ in the matched set (scalar-routes deadline
+  row) and are refused; (a, b) pass with the single cp row waived.
+
+### Landing gate evidence — main 13873460 (scalar-deadline-flake + awk-shard-flake; cp-nanotime-flake host receipt; host-flake waiver)
+
+`receipts/frontier/landing-gate/main-13873460.json`: main `13873460` = `1ea05535` + `lane/scalar-deadline-flake`
+(`a57363db`, `ce41760d`) + `lane/awk-shard-flake` (`6f0220e2`, `60b179ba`) + `lane/cp-nanotime-flake`
+receipt (`84a031e8`, no app change) + the host-flake waiver tooling. Binaries `xsh 9cf8b58e…`
+(4,828,160 B) / `xsht 017c19e5…` (5,456,881 B) at identity `23bbda29…` (SDKROOT 27.2; store HIT).
+
+- scalar-deadline-flake: when a `within` deadline tick landed in a callee frame (`step(i)`), the
+  callee broke with `EVAL_WITHIN` and the caller broke instead of reaching its owner-depth
+  handler, leaking exit-3 `EVAL_WITHIN`; fixed with `Machine.within_expired_here()` + continue at
+  nested-eval sites; exact id 5/11 failed → 10/10 passed; `deadline_tests.blood` added.
+- awk-shard-flake: `test_awk_matrix_getline_shard_003` hung in `unix.poll_fd` because Darwin's
+  `poll(2)` omits EOF/hangup for a drained FIFO whose writer closed; implemented the reference's
+  reader-side probe (`select(2)` + `FIONREAD`) and 20 ms FIFO slicing; exact id now 0.8 s pass;
+  5 of 6 previously timed-out awk rows now match; regression test added.
+- cp-nanotime-flake: host ESF atime flake (CrowdStrike Falcon / Kandji ESF bump atime on newly
+  written ad-hoc-binary files; reference Rust xsht flakes identically 25F/5P in 30) — no bxsh
+  code change; `receipts/cp-nanotime-flake/` + `host-flakes.tsv` waiver (see "Host-flake
+  disposition" above).
+
+Gates on `13873460`: check 0 diagnostics; bxsh 421/421; oracles s1 7/7 x12a 2/2 argv 12/12;
+Repomod 5/5 byte-exact; 10,893-id gate 10,892 at `--jobs 4 --timeout 120 --memory-mb 4096` with
+one infra regression (`test-gnu-od` big-`w` watchdog); solo recheck `--file
+core/tests/test-gnu-od.xsh --jobs 1 --timeout 400 --memory-mb 8192` → 2/2 protected matched
+(174 s), `regressed: []` → all 10,893 covered. `frontier.py self-test` 30/30 passed.

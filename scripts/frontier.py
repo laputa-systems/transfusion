@@ -68,6 +68,34 @@ TSV_COLUMNS = ("test_id", "root", "path", "reference_outcome", "candidate_outcom
                "verdict", "first_cause", "detail", "candidate_reason_kind")
 TSV_DIGEST_COLUMNS = 7
 REFERENCE_OUTCOMES = ("passed", "failed", "skipped", "timed_out", "cancelled", "not_executed")
+# Host-flake rows: non-protected rows whose classification-only label depends on a
+# documented host-side nondeterminism (e.g. macOS EndpointSecurity sensors bumping
+# atime). A waived row may differ ONLY between the two runs' classification-only
+# lists; matched sets, protected outcomes and by_root totals still compare exactly.
+HOST_FLAKES_TSV = REPO / "receipts/frontier/host-flakes.tsv"
+HOST_FLAKES_COLUMNS = ("test_id", "host_cause", "receipt", "evidence", "recorded_utc")
+
+
+def load_host_flakes():
+    """Read the committed host-flake disposition list (empty when the file is absent)."""
+    path = HOST_FLAKES_TSV
+    if not path.is_file():
+        return {}
+    lines = path.read_text(encoding="utf-8").splitlines()
+    if not lines or tuple(lines[0].split("\t")) != HOST_FLAKES_COLUMNS:
+        raise SystemExit("bad host-flakes header in %s" % path)
+    entries = {}
+    for line in lines[1:]:
+        if not line.strip() or line.startswith("#"):
+            continue
+        parts = line.split("\t")
+        if len(parts) != len(HOST_FLAKES_COLUMNS):
+            raise SystemExit("bad host-flakes row in %s: %r" % (path, line[:80]))
+        entry = dict(zip(HOST_FLAKES_COLUMNS, parts))
+        if entry["test_id"] in entries:
+            raise SystemExit("duplicate host-flakes test id: %s" % entry["test_id"])
+        entries[entry["test_id"]] = entry
+    return entries
 RESULT_LINE = re.compile(
     r"^(?P<id>\S.*?) \.\.\. (?P<label>ok|failed|skipped|timed out|cancelled|not executed|FAILED)"
     r"(?:: (?P<detail>.*?))?\s*$"
@@ -841,11 +869,6 @@ def cmd_ratchet(args):
         matched_maps.append(match_map)
     if matched_maps[0] != matched_maps[1]:
         problems.append("runs disagree on matched outcomes")
-    classification_lists = [classification_only_entries(reference, rows) for rows in rows_by_run]
-    if classification_lists[0] != classification_lists[1]:
-        problems.append("runs disagree on classification-only failures")
-    classification_only = classification_lists[0]
-    new_map = matched_maps[0]
     baseline_path = Path(args.out_dir) / "baseline.json"
     old_map = {}
     if baseline_path.exists():
@@ -853,6 +876,37 @@ def cmd_ratchet(args):
         if baseline["reference"]["inputs_sha256"] != runs[0]["reference"]["inputs_sha256"]:
             problems.append("existing baseline was recorded against different reference receipts")
         old_map = baseline["protected_map"]
+    classification_lists = [classification_only_entries(reference, rows) for rows in rows_by_run]
+    host_flakes = load_host_flakes()
+    classification_maps = [{item["test_id"]: item for item in items} for items in classification_lists]
+    cl_differing = sorted(test_id for test_id in set(classification_maps[0]) | set(classification_maps[1])
+                          if classification_maps[0].get(test_id) != classification_maps[1].get(test_id))
+    waived = []
+    unwaived = []
+    for test_id in cl_differing:
+        entry = host_flakes.get(test_id)
+        if entry is None:
+            unwaived.append(test_id)
+            continue
+        if test_id in old_map:
+            problems.append("host-flake row is protected: %s" % test_id)
+            continue
+        waived.append({
+            "test_id": test_id,
+            "host_cause": entry["host_cause"],
+            "receipt": entry["receipt"],
+            "evidence": entry["evidence"],
+            "recorded_utc": entry["recorded_utc"],
+            "runs": {
+                "run_a": classification_maps[0].get(test_id),
+                "run_b": classification_maps[1].get(test_id),
+            },
+        })
+    if unwaived:
+        problems.append("runs disagree on classification-only failures: %s" % ", ".join(unwaived[:5]))
+    classification_only = classification_lists[0]
+    new_map = matched_maps[0]
+    if old_map:
         regressed = sorted(test_id for test_id, expected in old_map.items()
                            if not expected_entry_matches(expected, new_map.get(test_id)))
         if regressed:
@@ -894,6 +948,7 @@ def cmd_ratchet(args):
         "judge": JUDGE_VERSION,
         "strict": True,
         "classification_only": classification_only,
+        "host_flake_waivers": waived,
         "scope": "native-test-body:all",
         "reference": {
             "inputs": runs[0]["reference"]["inputs"],
@@ -928,6 +983,11 @@ def cmd_ratchet(args):
             "count": len(classification_only),
             "by_why": dict(sorted(Counter(item["why"] for item in classification_only).items())),
         },
+        "host_flake_waivers": {
+            "count": len(waived),
+            "rows": [{"test_id": item["test_id"], "host_cause": item["host_cause"],
+                      "receipt": item["receipt"]} for item in waived],
+        },
         "scope": "native-test-body:all; macOS arm64; compatibility frontier, not qualification",
         "reference": baseline["reference"],
         "candidate": baseline["candidate"],
@@ -961,6 +1021,8 @@ def cmd_ratchet(args):
     print(json.dumps({
         "ratchet": "updated", "judge": JUDGE_VERSION, "protected": len(protected), "added": added,
         "classification_only": summary["classification_only"],
+        "host_flake_waived": [item["test_id"] for item in waived],
+        "host_flake_waived_detail": waived,
         "matched_by_outcome": summary["counts"]["matched_by_outcome"],
         "first_cause": summary["first_cause"], "out": str(out_dir),
     }, indent=2, sort_keys=True))
