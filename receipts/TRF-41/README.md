@@ -466,3 +466,17 @@ matches; judge `strict-v2`; baseline sha256
 (two `test-uu-sleep` rows via in-process `time.sleep`, `collections.xsh` pipeline range capacity,
 `within.xsh` eager range order); demotion carried forward; `host_flake_waivers: []`.
 `scripts/refresh.py` `DEFAULT_RATCHET_RUNS` now points at `run-41`/`run-42`.
+
+## Strict-v2 ratchet to 12,116 (runs 43–44, 2026-12-29T12:01Z)
+
+Main `36f57f94` (within-nested-deadline landed at `4035830f`) on binaries `xsh eb6fa31b…`
+(4,828,160 B) / `xsht 5e06acc6…` (5,457,897 B) ratcheted the strict-v2 protected baseline from
+12,113 to **12,116** (67.96% of 17,829): runs 43–44 in `receipts/frontier/run-43`/`run-44`
+(`--jobs 4 --timeout 300 --memory-mb 8192`), agreeing on `matched_sha256` `807d454e0dbf…`,
+counts, protected (12,113/12,113, `regressed: []`) and all row verdicts except one listed
+host-flake row's classification-only label (`test_cp_preserve_mode_and_nanosecond_times`,
+waived and recorded — the one host-flake waiver in `baseline.json` and `summary.json`);
+10,897 passed + 1,206 matched skips + 13 exact failure matches; judge `strict-v2`; baseline
+sha256 `cbeb06f5…`; added 3 (`test_within_nearest_deadline_wins`,
+`test_within_stops_a_sleep_and_reports_timeout`, `test_within_is_not_retried_from_inside`).
+`scripts/refresh.py` `DEFAULT_RATCHET_RUNS` now points at `run-43`/`run-44`.
