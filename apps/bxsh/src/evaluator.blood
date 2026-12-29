@@ -112,6 +112,20 @@ priv struct XaPunchRange {
     length: i64,
 }
 
+@derive(Copy)
+@repr(C)
+priv struct XaTimeval {
+    sec: i64,
+    usec: i32,
+    pad: i32,
+}
+
+@derive(Copy)
+@repr(C)
+priv struct XaFdSet {
+    bits: [u32; 32],
+}
+
 pub shareable extern service XaFsSys {
     fn openat(dirfd: i32, @ptr path: [u8], flags: i32, ...mode: u32) -> i32 fails { std.os.Errno } = "openat";
     fn fstatat(dirfd: i32, @ptr path: [u8], mut st: std.sys.CStat, flags: i32) -> i32 fails { std.os.Errno } = "fstatat";
@@ -135,6 +149,7 @@ pub shareable extern service XaFsSys {
     fn fcntl_punch(fd: i32, cmd: i32, ...@ptr mut range: [u64]) -> i32 fails { std.os.Errno } = "fcntl";
     fn fcntl_get(fd: i32, cmd: i32) -> i32 fails { std.os.Errno } = "fcntl";
     fn fcntl_set(fd: i32, cmd: i32, arg: i32) -> i32 fails { std.os.Errno } = "fcntl";
+    fn select(nfds: i32, mut read_set: XaFdSet, mut write_set: XaFdSet, mut except_set: XaFdSet, mut timeout: XaTimeval) -> i32 fails { std.os.Errno } = "select";
 }
 
 fn xa_fs_punch_hole(fd: i32, start: i64, length: i64) -> i64 needs { XaFsSys } {
@@ -5570,6 +5585,33 @@ fn xa_poll_fd_fifo_writer_without_reader(fd: i32) -> bool needs { std.os.Libc } 
     return code == std.os.EPIPE.to_i64()
 }
 
+// Darwin's poll and kqueue report neither readable nor hangup on a FIFO whose
+// last writer has closed, while select reports it readable (seen on macOS
+// 27.x). A FIFO select sees as readable with nothing buffered is at end of
+// file, which Linux reports as hangup; buffered bytes are readable.
+// Returns 0 for no missed readiness, 1 for readable, 2 for hangup.
+fn xa_poll_fd_fifo_readiness_missed(fd: i32) -> i64 needs { std.os.Libc, XaFsSys } {
+    if !(std.os.target() is .MacOs) { return 0i64 }
+    if fd < 0i32 || fd >= 1024i32 { return 0i64 }
+    if !xa_fd_is_fifo(fd) { return 0i64 }
+    let read_set: XaFdSet = XaFdSet { bits: [0u32; 32] }
+    let index: u64 = (fd / 32i32).to_u64()
+    read_set.bits[index] = read_set.bits[index] | (1u32 << (fd % 32i32).to_u32())
+    let write_set: XaFdSet = XaFdSet { bits: [0u32; 32] }
+    let except_set: XaFdSet = XaFdSet { bits: [0u32; 32] }
+    let timeout: XaTimeval = XaTimeval { sec: 0i64, usec: 0i32, pad: 0i32 }
+    let selected: i64 = try {
+        XaFsSys.select(fd + 1i32, mut read_set, mut write_set, mut except_set, mut timeout)?.to_i64()
+    } catch {
+        std.os.Errno { .. } => return 0i64,
+    }
+    if selected <= 0i64 { return 0i64 }
+    let value: std.os.SockValue = std.os.SockValue { bytes: [0u8; 128] }
+    let ir = xa_libc_ioctl_raw(fd, std.os.FIONREAD, mut value)
+    if ir == 0i64 && std.os.SockValue.load_u32_le(value, 0u64) > 0u32 { return 1i64 }
+    return 2i64
+}
+
 fn xa_open_flag(name: view str) -> i64 {
     if name == "nofollow" { return std.os.o_nofollow().to_i64() }
     if name == "directory" { return std.os.o_directory().to_i64() }
@@ -9627,10 +9669,24 @@ fn Machine.call_module_core(mut m: Machine, p: Program, modname: view str, membe
             let orphaned = false
             if !invalid && (mask & XA_POLLIN) == 0i16 { orphaned = xa_poll_fd_fifo_writer_without_reader(raw) }
             let timeout_i: i32 = if invalid || orphaned { 0i32 } else if timeout_ms > 2147483647i64 { 2147483647i32 } else { timeout_ms.to_i32() }
-            let pb = std.os.poll_batch(raw, mask)
-            let rc = xa_libc_poll_raw(mut pb, timeout_i)
-            if rc < 0i64 { return m.host_result_err(xa_errno_message(0i64 - rc), "unix-poll-fd", 0i64 - rc) }
-            let rev = pb.items[0u64].revents
+            let fifo_wait = !invalid && !orphaned && mask != 0i16 && (std.os.target() is .MacOs) && xa_fd_is_fifo(raw)
+            let fifo_read = fifo_wait && (mask & XA_POLLIN) != 0i16
+            let infinite = timeout_i < 0i32
+            let deadline_ns: u64 = if infinite { 0u64 } else { std.perf.now_ns() + timeout_i.to_u64() * 1000000u64 }
+            let rev: i16 = 0i16
+            loop {
+                let wait_i: i32 = if fifo_wait && timeout_i != 0i32 && (infinite || timeout_i > 20i32) { 20i32 } else { timeout_i }
+                let pb = std.os.poll_batch(raw, mask)
+                let rc = xa_libc_poll_raw(mut pb, wait_i)
+                if rc < 0i64 { return m.host_result_err(xa_errno_message(0i64 - rc), "unix-poll-fd", 0i64 - rc) }
+                rev = pb.items[0u64].revents
+                if rev == 0i16 && fifo_read {
+                    let missed = xa_poll_fd_fifo_readiness_missed(raw)
+                    if missed == 1i64 { rev = rev | XA_POLLIN } else if missed == 2i64 { rev = rev | XA_POLLHUP }
+                }
+                if rev != 0i16 || !fifo_wait || timeout_i == 0i32 { break }
+                if !infinite && std.perf.now_ns() >= deadline_ns { break }
+            }
             if invalid { rev = rev | XA_POLLNVAL }
             if orphaned { rev = rev | XA_POLLERR }
             let hs: Vec<u32> = Vec.new()
