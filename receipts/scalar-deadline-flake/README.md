@@ -116,8 +116,9 @@ env HOME="$PWD/.work/home" TMPDIR="$PWD/.work/tmp" \
   `deadline_within_interrupts_nested_helper_frames_reliably`,
   `deadline_within_returns_result_when_body_finishes`
   (`.work/tmp/test-bxsh.json`).
-- Oracles (from `<MAIN>` with `--deps ...` as in common brief, candidate dir
-  `<WT>/.work/chain/out`, reference dir `<MAIN>/.work/ref`):
+- Oracles (`scripts/oracle.py verify` from `<MAIN>`, `--candidate-dir
+  <WT>/.work/chain/out`, `--reference-dir <MAIN>/.work/ref`, `--build-record
+  receipts/oracle/build/reference-build.json`, `--sanitize-receipts`):
   - s1 (`apps/bxsh/parity/selection.tsv`): `pass: true`, `match: 7`,
     `problems: []` (`.work/tmp/ov-s1.json`).
   - x12a (`apps/bxsh/parity/x12a-selection.tsv`,
