@@ -1,0 +1,111 @@
+namespace bxsh
+
+// Regression controls for errdefer/defer cleanup semantics and with release
+// cleanup on every exit path.
+
+fn dc_prepare(source: view str) -> Program {
+    let p = program_new()
+    let loaded = load_source(mut p, "defer-cleanup.xsh", source)
+    assert loaded
+    if p.has_errors() { return p }
+    check_program(mut p)
+    if p.has_errors() { return p }
+    let lowered = lower_program(mut p)
+    assert lowered || p.has_errors()
+    if p.has_errors() { return p }
+    let _ = verify_program(mut p)
+    p
+}
+
+fn dc_eval(source: view str) -> Outcome needs { std.sys.Fs, std.sys.Stdio, std.os.Libc, XaFsSys } {
+    let p = dc_prepare(source)
+    if p.has_errors() {
+        let _d = p.render_diags()
+        assert false
+    }
+    assert verify_program(mut p)
+    eval_program(mut p, default_limits())
+}
+
+test "defer_cleanup_errdefer_lifo_with_defer" {
+    provide { std.sys.Stdio.Capture, std.sys.MemFs, std.os.Libc, XaFsSys } {
+        let out = dc_eval("""
+var log: List[Str] = []
+proc step(fail: Bool) -> Result[Int] {
+  defer { log += ["defer"] }
+  errdefer { log += ["errdefer"] }
+  if fail { let _ = "bad".parse_int()? }
+  1
+}
+let _ = step(true)
+let _ = step(false)
+assert log == ["errdefer", "defer", "defer"]
+""")
+        if out.status != EVAL_OK { let _m = out.message; assert false }
+    }
+}
+
+test "defer_cleanup_failure_keeps_primary_and_reports" {
+    provide { std.sys.Stdio.Capture, std.sys.MemFs, std.os.Libc, XaFsSys } {
+        let out = dc_eval("""
+proc exercise() [error] {
+  defer { print "remaining" }
+  defer {
+    print "failing"
+    let _ = "cleanup failure".parse_int()?
+  }
+  let _ = "primary failure".parse_int()?
+}
+exercise()?
+""")
+        assert out.status != EVAL_OK
+        assert out.exit_code == 3u8
+        assert std.text.contains(out.message, "primary failure")
+    }
+}
+
+test "defer_cleanup_failure_is_a_result_error" {
+    provide { std.sys.Stdio.Capture, std.sys.MemFs, std.os.Libc, XaFsSys } {
+        let out = dc_eval("""
+error Stop = Bad(message: Str)
+proc release(tag: Str) [error] -> Result[Unit] {
+  Err(Stop.Bad(message: tag))
+}
+proc at_function_scope() [error] -> Result[Int] {
+  defer release("function scope")
+  Ok(1)
+}
+match at_function_scope() {
+  Ok(_) => assert false
+  Err(failure) => assert failure.message == "function scope"
+}
+""")
+        if out.status != EVAL_OK { let _m = out.message; assert false }
+    }
+}
+
+test "defer_cleanup_checker_rules" {
+    provide { std.sys.Stdio.Capture, std.sys.MemFs, std.os.Libc, XaFsSys } {
+        let pure_defer = dc_prepare("pure step() -> Int {\n  errdefer { print \"x\" }\n  2\n}\n")
+        assert pure_defer.has_errors()
+        assert std.text.contains(pure_defer.render_diags(), "check.pure-defer")
+
+        let pure_with = dc_prepare("pure peek(root: FsRoot) -> Int {\n  with held = root {\n    1\n  }\n  2\n}\n")
+        assert pure_with.has_errors()
+        assert std.text.contains(pure_with.render_diags(), "check.pure-effect")
+
+        let not_resource = dc_prepare("with text = \"plain\" {\n  print $$text\n}\n")
+        assert not_resource.has_errors()
+        assert std.text.contains(not_resource.render_diags(), "check.with-resource")
+        assert std.text.contains(not_resource.render_diags(), "`Str` is not one")
+
+        let result_value = dc_prepare("with root = fs.open_root(p\".\") {\n  print root.exists(p\".\")?\n}\n")
+        assert result_value.has_errors()
+        assert std.text.contains(result_value.render_diags(), "propagate the `Result` with `?`")
+
+        let mutable_capture = dc_prepare("proc work(input: Str?) [] { var value: Str? = input; if value != null { defer { let text: Str = value; print $$text } } }\n")
+        assert mutable_capture.has_errors()
+        let immutable_capture = dc_prepare("proc work(input: Str?) [] { let value: Str? = input; if value != null { defer { let text: Str = value; print $$text } } }\n")
+        assert !immutable_capture.has_errors()
+    }
+}
