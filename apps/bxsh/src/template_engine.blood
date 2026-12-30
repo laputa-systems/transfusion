@@ -1,0 +1,1552 @@
+namespace bxsh
+
+// ---------------------------------------------------------------------------
+// Embedded template module engine (reference: stdlib/template.xsh).
+//
+// A small Go text/template-style renderer. Parsing builds a flat node table
+// with branch links and closing indices so records do not need to be
+// recursive. Values handed to the template are copied into a local arena so
+// temporary strings and collections never disturb the evaluator store's
+// ownership accounting.
+// ---------------------------------------------------------------------------
+
+const TV_NULL: u8 = 0u8
+const TV_BOOL: u8 = 1u8
+const TV_INT: u8 = 2u8
+const TV_FLOAT: u8 = 3u8
+const TV_STR: u8 = 4u8
+const TV_LIST: u8 = 5u8
+const TV_MAP: u8 = 6u8
+
+const TARG_FIELD: u8 = 0u8
+const TARG_VAR: u8 = 1u8
+const TARG_STR: u8 = 2u8
+const TARG_INT: u8 = 3u8
+const TARG_BOOL: u8 = 4u8
+const TARG_NULL: u8 = 5u8
+const TARG_FUNC: u8 = 6u8
+
+const TTOK_FIELD: u8 = 1u8
+const TTOK_VAR: u8 = 2u8
+const TTOK_STR: u8 = 3u8
+const TTOK_INT: u8 = 4u8
+const TTOK_IDENT: u8 = 5u8
+const TTOK_PIPE: u8 = 6u8
+const TTOK_COMMA: u8 = 7u8
+const TTOK_ASSIGN: u8 = 8u8
+
+const TN_TEXT: u8 = 0u8
+const TN_EMIT: u8 = 1u8
+const TN_IF: u8 = 2u8
+const TN_RANGE: u8 = 3u8
+const TN_WITH: u8 = 4u8
+const TN_ELSE: u8 = 5u8
+const TN_ELIF: u8 = 6u8
+const TN_END: u8 = 7u8
+const TN_DEFINE: u8 = 8u8
+const TN_TEMPLATE: u8 = 9u8
+
+const TMPL_MAX_DEPTH: i64 = 64i64
+
+struct TErr {
+    failed: bool,
+    kind: str,
+    msg: str,
+}
+
+fn tmpl_ok() -> TErr { TErr { failed: false, kind: "", msg: "" } }
+fn tmpl_fail(kind: str, msg: str) -> TErr { TErr { failed: true, kind: kind.clone(), msg: msg.clone() } }
+
+struct TVals {
+    kinds: Vec<u8>,
+    bools: Vec<bool>,
+    ints: Vec<i64>,
+    floats: Vec<f64>,
+    strs: Vec<str>,
+    offs: Vec<u32>,
+    lens: Vec<u32>,
+    elems: Vec<u32>,
+}
+
+fn tmpl_tvals_new() -> TVals {
+    TVals {
+        kinds: Vec.new(),
+        bools: Vec.new(),
+        ints: Vec.new(),
+        floats: Vec.new(),
+        strs: Vec.new(),
+        offs: Vec.new(),
+        lens: Vec.new(),
+        elems: Vec.new(),
+    }
+}
+
+fn tmpl_tv_push(mut a: TVals, kind: u8, b: bool, i: i64, f: f64, s: str, off: u32, len: u32) -> u32 {
+    a.kinds.push(kind)
+    a.bools.push(b)
+    a.ints.push(i)
+    a.floats.push(f)
+    a.strs.push(s.clone())
+    a.offs.push(off)
+    a.lens.push(len)
+    (a.kinds.len() - 1u64).to_u32()
+}
+
+fn tmpl_tv_null(mut a: TVals) -> u32 { tmpl_tv_push(mut a, TV_NULL, false, 0i64, 0.0, "", 0u32, 0u32) }
+fn tmpl_tv_bool(mut a: TVals, v: bool) -> u32 { tmpl_tv_push(mut a, TV_BOOL, v, 0i64, 0.0, "", 0u32, 0u32) }
+fn tmpl_tv_int(mut a: TVals, v: i64) -> u32 { tmpl_tv_push(mut a, TV_INT, false, v, 0.0, "", 0u32, 0u32) }
+fn tmpl_tv_str(mut a: TVals, v: str) -> u32 { tmpl_tv_push(mut a, TV_STR, false, 0i64, 0.0, v, 0u32, 0u32) }
+
+fn tmpl_tv_from_store(mut a: TVals, m: Machine, h: u32) -> u32 {
+    if h == 0u32 { return tmpl_tv_null(mut a) }
+    let k = m.store.kind(h)
+    if k == VK_UNIT { return tmpl_tv_null(mut a) }
+    if k == VK_BOOL { return tmpl_tv_bool(mut a, m.store.flag_bool(h)) }
+    if k == VK_INT { return tmpl_tv_int(mut a, m.store.int(h)) }
+    if k == VK_FLOAT {
+        let f = m.store.float(h)
+        return tmpl_tv_push(mut a, TV_FLOAT, false, 0i64, f, "", 0u32, 0u32)
+    }
+    if k == VK_STR || k == VK_PATH || k == VK_DIGEST {
+        let t = m.store.text(h).to_owned()
+        return tmpl_tv_str(mut a, t)
+    }
+    if k == VK_OPTION {
+        if m.store.option_tag(h) == 0u32 { return tmpl_tv_null(mut a) }
+        return tmpl_tv_from_store(mut a, m, m.store.result_payload(h))
+    }
+    if k == VK_RESULT {
+        if m.store.result_tag(h) == 0u32 { return tmpl_tv_from_store(mut a, m, m.store.result_payload(h)) }
+        return tmpl_tv_null(mut a)
+    }
+    if k == VK_LIST {
+        let n = m.store.list_len(h)
+        let kids: Vec<u32> = Vec.new()
+        let i: u32 = 0u32
+        while i < n {
+            kids.push(tmpl_tv_from_store(mut a, m, m.store.list_at(h, i)))
+            i = i + 1u32
+        }
+        let off = a.elems.len().to_u32()
+        let j: u32 = 0u32
+        while j < kids.len() {
+            a.elems.push(kids[j])
+            j = j + 1u32
+        }
+        return tmpl_tv_push(mut a, TV_LIST, false, 0i64, 0.0, "", off, n)
+    }
+    if k == VK_MAP {
+        let n = m.store.map_len(h)
+        let ks: Vec<u32> = Vec.new()
+        let vs: Vec<u32> = Vec.new()
+        let i: u32 = 0u32
+        while i < n {
+            let kh = m.store.map_key(h, i)
+            ks.push(tmpl_tv_from_store(mut a, m, kh))
+            vs.push(tmpl_tv_from_store(mut a, m, m.store.map_val(h, i)))
+            i = i + 1u32
+        }
+        let off = a.elems.len().to_u32()
+        let j: u32 = 0u32
+        while j < ks.len() {
+            a.elems.push(ks[j])
+            a.elems.push(vs[j])
+            j = j + 1u32
+        }
+        return tmpl_tv_push(mut a, TV_MAP, false, 0i64, 0.0, "", off, n)
+    }
+    tmpl_tv_null(mut a)
+}
+
+fn tmpl_tv_type_label(a: TVals, h: u32) -> str {
+    let k = a.kinds[h.to_u64()]
+    if k == TV_NULL { return "null" }
+    if k == TV_BOOL { return "Bool" }
+    if k == TV_INT { return "Int" }
+    if k == TV_FLOAT { return "Float" }
+    if k == TV_STR { return "Str" }
+    if k == TV_LIST { return "List" }
+    if k == TV_MAP { return "Map" }
+    "value"
+}
+
+fn tmpl_tv_truthy(a: TVals, h: u32) -> bool {
+    let k = a.kinds[h.to_u64()]
+    if k == TV_NULL { return false }
+    if k == TV_BOOL { return a.bools[h.to_u64()] }
+    if k == TV_INT { return a.ints[h.to_u64()] != 0i64 }
+    if k == TV_FLOAT { return a.floats[h.to_u64()] != 0.0 }
+    if k == TV_STR { return a.strs[h.to_u64()].len() > 0u64 }
+    if k == TV_LIST || k == TV_MAP { return a.lens[h.to_u64()] > 0u32 }
+    true
+}
+
+fn tmpl_tv_map_find(a: TVals, h: u32, key: str) -> i64 {
+    let n = a.lens[h.to_u64()]
+    let base = a.offs[h.to_u64()].to_u64()
+    let i: u32 = 0u32
+    while i < n {
+        let kh = a.elems[base + (i.to_u64() * 2u64)]
+        if a.kinds[kh.to_u64()] == TV_STR && a.strs[kh.to_u64()] == key { return i.to_i64() }
+        i = i + 1u32
+    }
+    -1i64
+}
+
+fn tmpl_tv_map_key(a: TVals, h: u32, idx: u32) -> u32 {
+    let base = a.offs[h.to_u64()].to_u64()
+    a.elems[base + (idx.to_u64() * 2u64)]
+}
+
+fn tmpl_tv_map_val(a: TVals, h: u32, idx: u32) -> u32 {
+    let base = a.offs[h.to_u64()].to_u64()
+    a.elems[base + (idx.to_u64() * 2u64) + 1u64]
+}
+
+fn tmpl_slice(s: view str, from: u64, to: u64) -> str {
+    let n = s.len()
+    let a = if from > n { n } else { from }
+    let b = if to > n { n } else { to }
+    if b <= a { return "" }
+    let v: view str = s[a..b]
+    v.to_owned()
+}
+
+fn tmpl_byte_at(s: view str, i: u64) -> i64 {
+    if i >= s.len() { return -1i64 }
+    std.text.byte(s, i).to_i64()
+}
+
+fn tmpl_is_space(b: i64) -> bool { b == 32i64 || b == 9i64 || b == 10i64 || b == 13i64 }
+fn tmpl_is_digit(b: i64) -> bool { b >= 48i64 && b <= 57i64 }
+fn tmpl_is_ident(b: i64) -> bool { b == 95i64 || tmpl_is_digit(b) || (b >= 65i64 && b <= 90i64) || (b >= 97i64 && b <= 122i64) }
+
+fn tmpl_find(s: view str, needle: view str, from: u64) -> i64 {
+    let n = s.len()
+    let m = needle.len()
+    if m == 0u64 { return from.to_i64() }
+    if from >= n || m > n { return -1i64 }
+    let i = from
+    while i + m <= n {
+        let j: u64 = 0u64
+        let same = true
+        while j < m {
+            if std.text.byte(s, i + j) != std.text.byte(needle, j) { same = false; break }
+            j = j + 1u64
+        }
+        if same { return i.to_i64() }
+        i = i + 1u64
+    }
+    -1i64
+}
+
+fn tmpl_trim_end(text: str) -> str {
+    let n = text.len()
+    let end = n
+    while end > 0u64 && tmpl_is_space(tmpl_byte_at(text, end - 1u64)) { end = end - 1u64 }
+    tmpl_slice(text, 0u64, end)
+}
+
+fn tmpl_trim_start(text: str) -> str {
+    let n = text.len()
+    let start: u64 = 0u64
+    while start < n && tmpl_is_space(tmpl_byte_at(text, start)) { start = start + 1u64 }
+    tmpl_slice(text, start, n)
+}
+
+fn tmpl_trim(text: str) -> str { tmpl_trim_start(tmpl_trim_end(text)) }
+
+fn tmpl_count_chars(s: view str) -> i64 {
+    let n = s.len()
+    let count: i64 = 0i64
+    let i: u64 = 0u64
+    while i < n {
+        let b = std.text.byte(s, i)
+        if (b & 192u8) != 128u8 { count = count + 1i64 }
+        i = i + 1u64
+    }
+    count
+}
+
+fn tmpl_err_at(source: str, offset: u64, kind: str, msg: str) -> TErr {
+    let lim = if offset > source.len() { source.len() } else { offset }
+    let line: i64 = 1i64
+    let last: u64 = 0u64
+    let i: u64 = 0u64
+    while i < lim {
+        if std.text.byte(source, i) == 10u8 { line = line + 1i64; last = i + 1u64 }
+        i = i + 1u64
+    }
+    let col: i64 = 1i64
+    let j = last
+    while j < lim {
+        let b = std.text.byte(source, j)
+        if (b & 192u8) != 128u8 { col = col + 1i64 }
+        j = j + 1u64
+    }
+    let out = "template:"
+    out.push_i64(line)
+    out.push(":")
+    out.push_i64(col)
+    out.push(": ")
+    out.push(msg)
+    tmpl_fail(kind, out)
+}
+
+fn tmpl_syntax(source: str, offset: u64, msg: str) -> TErr { tmpl_err_at(source, offset, "template-syntax", msg) }
+fn tmpl_render_err(source: str, offset: u64, msg: str) -> TErr { tmpl_err_at(source, offset, "template-render", msg) }
+
+struct TU32Out {
+    failed: bool,
+    kind: str,
+    msg: str,
+    value: u32,
+}
+
+fn tmpl_tu32_ok(v: u32) -> TU32Out { TU32Out { failed: false, kind: "", msg: "", value: v } }
+fn tmpl_tu32_err(e: TErr) -> TU32Out { TU32Out { failed: true, kind: e.kind.clone(), msg: e.msg.clone(), value: 0u32 } }
+
+struct TStrOut {
+    failed: bool,
+    kind: str,
+    msg: str,
+    text: str,
+}
+
+fn tmpl_tstr_ok(s: str) -> TStrOut { TStrOut { failed: false, kind: "", msg: "", text: s.clone() } }
+fn tmpl_tstr_err(e: TErr) -> TStrOut { TStrOut { failed: true, kind: e.kind.clone(), msg: e.msg.clone(), text: "" } }
+
+fn tmpl_tv_json_string(mut out: str, text: str) {
+    xa_json_push_str(mut out, text, false)
+}
+
+fn tmpl_tv_json_into(a: TVals, h: u32, mut out: str) -> bool {
+    let k = a.kinds[h.to_u64()]
+    if k == TV_NULL { out.push("null"); return true }
+    if k == TV_BOOL {
+        if a.bools[h.to_u64()] { out.push("true") } else { out.push("false") }
+        return true
+    }
+    if k == TV_INT { out.push_i64(a.ints[h.to_u64()]); return true }
+    if k == TV_FLOAT {
+        let f = a.floats[h.to_u64()]
+        out.push(xa_f64_display(f))
+        return true
+    }
+    if k == TV_STR {
+        let text = a.strs[h.to_u64()].clone()
+        tmpl_tv_json_string(mut out, text)
+        return true
+    }
+    if k == TV_LIST {
+        let n = a.lens[h.to_u64()]
+        let base = a.offs[h.to_u64()].to_u64()
+        out.push("[")
+        let i: u32 = 0u32
+        while i < n {
+            if i > 0u32 { out.push(",") }
+            let ch = a.elems[base + i.to_u64()]
+            if !tmpl_tv_json_into(a, ch, mut out) { return false }
+            i = i + 1u32
+        }
+        out.push("]")
+        return true
+    }
+    if k == TV_MAP {
+        let n = a.lens[h.to_u64()]
+        let base = a.offs[h.to_u64()].to_u64()
+        let ks: Vec<str> = Vec.new()
+        let khs: Vec<u32> = Vec.new()
+        let vs: Vec<u32> = Vec.new()
+        let i: u32 = 0u32
+        while i < n {
+            let kh = a.elems[base + (i.to_u64() * 2u64)]
+            let vh = a.elems[base + (i.to_u64() * 2u64) + 1u64]
+            if a.kinds[kh.to_u64()] != TV_STR { return false }
+            ks.push(a.strs[kh.to_u64()].clone())
+            khs.push(kh)
+            vs.push(vh)
+            i = i + 1u32
+        }
+        let count = ks.len()
+        let s: u64 = 1u64
+        while s < count {
+            let key = ks[s].clone()
+            let kh = khs[s]
+            let vh = vs[s]
+            let j = s
+            while j > 0u64 && xa_str_gt(ks[j - 1u64].clone(), key.clone()) {
+                ks[j] = ks[j - 1u64].clone()
+                khs[j] = khs[j - 1u64]
+                vs[j] = vs[j - 1u64]
+                j = j - 1u64
+            }
+            ks[j] = key
+            khs[j] = kh
+            vs[j] = vh
+            s = s + 1u64
+        }
+        out.push("{")
+        i = 0u32
+        while i < n {
+            if i > 0u32 { out.push(",") }
+            let key = ks[i.to_u64()].clone()
+            tmpl_tv_json_string(mut out, key)
+            out.push(":")
+            if !tmpl_tv_json_into(a, vs[i.to_u64()], mut out) { return false }
+            i = i + 1u32
+        }
+        out.push("}")
+        return true
+    }
+    false
+}
+
+fn tmpl_tv_scalar_text(a: TVals, source: str, offset: u64, h: u32) -> TStrOut {
+    let k = a.kinds[h.to_u64()]
+    if k == TV_STR { return tmpl_tstr_ok(a.strs[h.to_u64()].clone()) }
+    if k == TV_INT {
+        let t = ""
+        t.push_i64(a.ints[h.to_u64()])
+        return tmpl_tstr_ok(t)
+    }
+    if k == TV_FLOAT { return tmpl_tstr_ok(xa_f64_display(a.floats[h.to_u64()])) }
+    if k == TV_BOOL {
+        if a.bools[h.to_u64()] { return tmpl_tstr_ok("true") }
+        return tmpl_tstr_ok("false")
+    }
+    if k == TV_NULL {
+        return tmpl_tstr_err(tmpl_render_err(source, offset, "cannot render null; use `default` to supply a value"))
+    }
+    let msg = "cannot render a "
+    msg.push(tmpl_tv_type_label(a, h))
+    msg.push(" directly; use `join` or `json`")
+    tmpl_tstr_err(tmpl_render_err(source, offset, msg))
+}
+
+struct TVars {
+    keys: Vec<str>,
+    vals: Vec<u32>,
+}
+
+fn tmpl_tvars_new() -> TVars { TVars { keys: Vec.new(), vals: Vec.new() } }
+
+fn tmpl_tvars_find(v: TVars, key: str) -> i64 {
+    let n = v.keys.len()
+    let i: u64 = 0u64
+    while i < n {
+        if v.keys[i] == key { return i.to_i64() }
+        i = i + 1u64
+    }
+    -1i64
+}
+
+fn tmpl_tvars_set(base: TVars, key: str, val: u32) -> TVars {
+    let out = TVars { keys: Vec.new(), vals: Vec.new() }
+    let n = base.keys.len()
+    let i: u64 = 0u64
+    while i < n {
+        out.keys.push(base.keys[i].clone())
+        out.vals.push(base.vals[i])
+        i = i + 1u64
+    }
+    let slot = tmpl_tvars_find(out, key)
+    if slot >= 0i64 {
+        out.vals[slot.to_u64()] = val
+    } else {
+        out.keys.push(key.clone())
+        out.vals.push(val)
+    }
+    out
+}
+
+fn tmpl_tv_walk(a: TVals, source: str, offset: u64, value_in: u32, fields: Vec<str>) -> TU32Out {
+    let cur = value_in
+    let i: u64 = 0u64
+    while i < fields.len() {
+        let key = fields[i].clone()
+        if a.kinds[cur.to_u64()] != TV_MAP {
+            let msg = "cannot read field `"
+            msg.push(key)
+            msg.push("` of ")
+            msg.push(tmpl_tv_type_label(a, cur))
+            return tmpl_tu32_err(tmpl_render_err(source, offset, msg))
+        }
+        let slot = tmpl_tv_map_find(a, cur, key)
+        if slot < 0i64 {
+            let msg = "missing field `"
+            msg.push(key)
+            msg.push("`")
+            return tmpl_tu32_err(tmpl_render_err(source, offset, msg))
+        }
+        cur = tmpl_tv_map_val(a, cur, slot.to_u32())
+        i = i + 1u64
+    }
+    tmpl_tu32_ok(cur)
+}
+
+struct TArg {
+    kind: u8,
+    text: str,
+    fields: Vec<str>,
+    num: i64,
+    pos: i64,
+}
+
+struct TCmd {
+    args: Vec<TArg>,
+    pos: i64,
+}
+
+struct TPipe {
+    decl: Vec<str>,
+    cmds: Vec<TCmd>,
+    pos: i64,
+}
+
+fn tmpl_empty_pipe(pos: i64) -> TPipe { TPipe { decl: Vec.new(), cmds: Vec.new(), pos: pos } }
+
+fn tmpl_eval_arg(mut a: TVals, source: str, arg: TArg, dot: u32, vars: TVars) -> TU32Out {
+    if arg.kind == TARG_FIELD {
+        return tmpl_tv_walk(a, source, arg.pos.to_u64(), dot, arg.fields.clone())
+    }
+    if arg.kind == TARG_VAR {
+        let slot = tmpl_tvars_find(vars, arg.text)
+        if slot < 0i64 {
+            let msg = "undefined variable `"
+            msg.push(arg.text)
+            msg.push("`")
+            return tmpl_tu32_err(tmpl_render_err(source, arg.pos.to_u64(), msg))
+        }
+        let vh = vars.vals[slot.to_u64()]
+        return tmpl_tv_walk(a, source, arg.pos.to_u64(), vh, arg.fields.clone())
+    }
+    if arg.kind == TARG_STR { return tmpl_tu32_ok(tmpl_tv_str(mut a, arg.text.clone())) }
+    if arg.kind == TARG_INT { return tmpl_tu32_ok(tmpl_tv_int(mut a, arg.num)) }
+    if arg.kind == TARG_BOOL { return tmpl_tu32_ok(tmpl_tv_bool(mut a, arg.num == 1i64)) }
+    tmpl_tu32_ok(tmpl_tv_null(mut a))
+}
+
+fn tmpl_template_equal(mut a: TVals, source: str, offset: u64, left: u32, right: u32) -> TU32Out {
+    let lk = a.kinds[left.to_u64()]
+    let rk = a.kinds[right.to_u64()]
+    if lk == TV_NULL || rk == TV_NULL {
+        return tmpl_tu32_ok(tmpl_tv_bool(mut a, lk == TV_NULL && rk == TV_NULL))
+    }
+    let lt = tmpl_tv_type_label(a, left)
+    let rt = tmpl_tv_type_label(a, right)
+    if lt == "List" || lt == "Map" || lt != rt {
+        let msg = "cannot compare "
+        msg.push(lt)
+        msg.push(" with ")
+        msg.push(rt)
+        return tmpl_tu32_err(tmpl_render_err(source, offset, msg))
+    }
+    if lk == TV_STR { return tmpl_tu32_ok(tmpl_tv_bool(mut a, a.strs[left.to_u64()] == a.strs[right.to_u64()])) }
+    if lk == TV_INT { return tmpl_tu32_ok(tmpl_tv_bool(mut a, a.ints[left.to_u64()] == a.ints[right.to_u64()])) }
+    if lk == TV_FLOAT { return tmpl_tu32_ok(tmpl_tv_bool(mut a, a.floats[left.to_u64()] == a.floats[right.to_u64()])) }
+    if lk == TV_BOOL { return tmpl_tu32_ok(tmpl_tv_bool(mut a, a.bools[left.to_u64()] == a.bools[right.to_u64()])) }
+    tmpl_tu32_ok(tmpl_tv_bool(mut a, false))
+}
+
+fn tmpl_ascii_case(text: str, upper: bool) -> str {
+    let out = ""
+    let n = text.len()
+    let i: u64 = 0u64
+    while i < n {
+        let b = std.text.byte(text, i)
+        if upper && b >= 97u8 && b <= 122u8 {
+            std.text.push_byte(mut out, b - 32u8)
+        } else if !upper && b >= 65u8 && b <= 90u8 {
+            std.text.push_byte(mut out, b + 32u8)
+        } else {
+            std.text.push_byte(mut out, b)
+        }
+        i = i + 1u64
+    }
+    out
+}
+
+fn tmpl_call_function(mut a: TVals, source: str, name: str, offset: u64, args: Vec<u32>) -> TU32Out {
+    if name == "len" {
+        let h = args[0]
+        let k = a.kinds[h.to_u64()]
+        if k == TV_STR { return tmpl_tu32_ok(tmpl_tv_int(mut a, tmpl_count_chars(a.strs[h.to_u64()]))) }
+        if k == TV_LIST || k == TV_MAP { return tmpl_tu32_ok(tmpl_tv_int(mut a, a.lens[h.to_u64()].to_i64())) }
+        let msg = "`len` expects Str, List, or Map, found "
+        msg.push(tmpl_tv_type_label(a, h))
+        return tmpl_tu32_err(tmpl_render_err(source, offset, msg))
+    }
+    if name == "upper" || name == "lower" || name == "trim" {
+        let h = args[0]
+        if a.kinds[h.to_u64()] != TV_STR {
+            let msg = "`"
+            msg.push(name)
+            msg.push("` expects Str, found ")
+            msg.push(tmpl_tv_type_label(a, h))
+            return tmpl_tu32_err(tmpl_render_err(source, offset, msg))
+        }
+        let text = a.strs[h.to_u64()].clone()
+        if name == "upper" { return tmpl_tu32_ok(tmpl_tv_str(mut a, tmpl_ascii_case(text, true))) }
+        if name == "lower" { return tmpl_tu32_ok(tmpl_tv_str(mut a, tmpl_ascii_case(text, false))) }
+        return tmpl_tu32_ok(tmpl_tv_str(mut a, tmpl_trim(text)))
+    }
+    if name == "join" {
+        let sep_h = args[0]
+        if a.kinds[sep_h.to_u64()] != TV_STR {
+            let msg = "`join` separator must be Str, found "
+            msg.push(tmpl_tv_type_label(a, sep_h))
+            return tmpl_tu32_err(tmpl_render_err(source, offset, msg))
+        }
+        let list_h = args[1]
+        if a.kinds[list_h.to_u64()] != TV_LIST {
+            let msg = "`join` expects a List, found "
+            msg.push(tmpl_tv_type_label(a, list_h))
+            return tmpl_tu32_err(tmpl_render_err(source, offset, msg))
+        }
+        let sep = a.strs[sep_h.to_u64()].clone()
+        let n = a.lens[list_h.to_u64()]
+        let base = a.offs[list_h.to_u64()].to_u64()
+        let out = ""
+        let i: u32 = 0u32
+        while i < n {
+            if i > 0u32 { out.push(sep.clone()) }
+            let ch = a.elems[base + i.to_u64()]
+            let sr = tmpl_tv_scalar_text(a, source, offset, ch)
+            if sr.failed { return tmpl_tu32_err(tmpl_fail(sr.kind, sr.msg)) }
+            out.push(sr.text)
+            i = i + 1u32
+        }
+        return tmpl_tu32_ok(tmpl_tv_str(mut a, out))
+    }
+    if name == "default" {
+        if tmpl_tv_truthy(a, args[1]) { return tmpl_tu32_ok(args[1]) }
+        return tmpl_tu32_ok(args[0])
+    }
+    if name == "quote" {
+        let sr = tmpl_tv_scalar_text(a, source, offset, args[0])
+        if sr.failed { return tmpl_tu32_err(tmpl_fail(sr.kind, sr.msg)) }
+        let out = ""
+        tmpl_tv_json_string(mut out, sr.text)
+        return tmpl_tu32_ok(tmpl_tv_str(mut a, out))
+    }
+    if name == "json" {
+        let out = ""
+        if !tmpl_tv_json_into(a, args[0], mut out) {
+            return tmpl_tu32_err(tmpl_render_err(source, offset, "`json` failed: JSON encoding does not support this value"))
+        }
+        return tmpl_tu32_ok(tmpl_tv_str(mut a, out))
+    }
+    if name == "not" { return tmpl_tu32_ok(tmpl_tv_bool(mut a, !tmpl_tv_truthy(a, args[0]))) }
+    if name == "and" {
+        if tmpl_tv_truthy(a, args[0]) { return tmpl_tu32_ok(args[1]) }
+        return tmpl_tu32_ok(args[0])
+    }
+    if name == "or" {
+        if tmpl_tv_truthy(a, args[0]) { return tmpl_tu32_ok(args[0]) }
+        return tmpl_tu32_ok(args[1])
+    }
+    if name == "eq" {
+        let r = tmpl_template_equal(mut a, source, offset, args[0], args[1])
+        if r.failed { return tmpl_tu32_err(tmpl_fail(r.kind, r.msg)) }
+        let rv = r.value
+        return tmpl_tu32_ok(tmpl_tv_bool(mut a, tmpl_tv_truthy(a, rv)))
+    }
+    let r2 = tmpl_template_equal(mut a, source, offset, args[0], args[1])
+    if r2.failed { return tmpl_tu32_err(tmpl_fail(r2.kind, r2.msg)) }
+    let rv2 = r2.value
+    tmpl_tu32_ok(tmpl_tv_bool(mut a, !tmpl_tv_truthy(a, rv2)))
+}
+
+fn tmpl_eval_pipe(mut a: TVals, source: str, pipe: TPipe, dot: u32, vars: TVars) -> TU32Out {
+    let value: u32 = 0u32
+    let have = false
+    let stage: i64 = 0i64
+    let ci: u64 = 0u64
+    while ci < pipe.cmds.len() {
+        let cmd = pipe.cmds[ci].clone()
+        let head = cmd.args[0].clone()
+        if head.kind == TARG_FUNC {
+            let args: Vec<u32> = Vec.new()
+            let ai: u64 = 1u64
+            while ai < cmd.args.len() {
+                let r = tmpl_eval_arg(mut a, source, cmd.args[ai].clone(), dot, vars)
+                if r.failed { return r }
+                args.push(r.value)
+                ai = ai + 1u64
+            }
+            if stage > 0i64 { args.push(value) }
+            let fr = tmpl_call_function(mut a, source, head.text, head.pos.to_u64(), args)
+            if fr.failed { return fr }
+            value = fr.value
+            have = true
+        } else {
+            let r = tmpl_eval_arg(mut a, source, head, dot, vars)
+            if r.failed { return r }
+            value = r.value
+            have = true
+        }
+        stage = stage + 1i64
+        ci = ci + 1u64
+    }
+    if !have { return tmpl_tu32_ok(tmpl_tv_null(mut a)) }
+    tmpl_tu32_ok(value)
+}
+
+fn tmpl_render_nodes(mut a: TVals, prog: TProg, start: i64, stop: i64, dot: u32, vars: TVars, depth: i64, mut out: str) -> TErr {
+    let index = start
+    while index < stop {
+        let kind = prog.kinds[index.to_u64()]
+        if kind == TN_TEXT {
+            out.push(prog.texts[index.to_u64()].clone())
+            index = index + 1i64
+        } else if kind == TN_EMIT {
+            let r = tmpl_eval_pipe(mut a, prog.source, prog.pipes[index.to_u64()].clone(), dot, vars)
+            if r.failed { return tmpl_fail(r.kind, r.msg) }
+            let sr = tmpl_tv_scalar_text(a, prog.source, prog.positions[index.to_u64()].to_u64(), r.value)
+            if sr.failed { return tmpl_fail(sr.kind, sr.msg) }
+            out.push(sr.text)
+            index = index + 1i64
+        } else if kind == TN_IF {
+            let branch = index
+            let deciding = true
+            while deciding {
+                let next = prog.links[branch.to_u64()]
+                if prog.kinds[branch.to_u64()] == TN_ELSE {
+                    let e = tmpl_render_nodes(mut a, prog, branch + 1i64, next, dot, vars, depth, mut out)
+                    if e.failed { return e }
+                    deciding = false
+                } else {
+                    let r = tmpl_eval_pipe(mut a, prog.source, prog.pipes[branch.to_u64()].clone(), dot, vars)
+                    if r.failed { return tmpl_fail(r.kind, r.msg) }
+                    if tmpl_tv_truthy(a, r.value) {
+                        let e = tmpl_render_nodes(mut a, prog, branch + 1i64, next, dot, vars, depth, mut out)
+                        if e.failed { return e }
+                        deciding = false
+                    } else if prog.kinds[next.to_u64()] == TN_END {
+                        deciding = false
+                    } else {
+                        branch = next
+                    }
+                }
+            }
+            index = prog.closes[index.to_u64()] + 1i64
+        } else if kind == TN_WITH {
+            let pipe = prog.pipes[index.to_u64()].clone()
+            let r = tmpl_eval_pipe(mut a, prog.source, pipe, dot, vars)
+            if r.failed { return tmpl_fail(r.kind, r.msg) }
+            let value = r.value
+            let next = prog.links[index.to_u64()]
+            if tmpl_tv_truthy(a, value) {
+                let scope = vars.clone()
+                if pipe.decl.len() == 1u64 { scope = tmpl_tvars_set(vars, pipe.decl[0], value) }
+                let e = tmpl_render_nodes(mut a, prog, index + 1i64, next, value, scope, depth, mut out)
+                if e.failed { return e }
+            } else if prog.kinds[next.to_u64()] == TN_ELSE {
+                let e = tmpl_render_nodes(mut a, prog, next + 1i64, prog.links[next.to_u64()], dot, vars, depth, mut out)
+                if e.failed { return e }
+            }
+            index = prog.closes[index.to_u64()] + 1i64
+        } else if kind == TN_RANGE {
+            let e = tmpl_render_range(mut a, prog, index, dot, vars, depth, mut out)
+            if e.failed { return e }
+            index = prog.closes[index.to_u64()] + 1i64
+        } else if kind == TN_TEMPLATE {
+            if depth >= TMPL_MAX_DEPTH {
+                let msg = "template calls nest deeper than "
+                msg.push_i64(TMPL_MAX_DEPTH)
+                msg.push(" levels")
+                return tmpl_render_err(prog.source, prog.positions[index.to_u64()].to_u64(), msg)
+            }
+            let pipe = prog.pipes[index.to_u64()].clone()
+            let data: u32 = tmpl_tv_null(mut a)
+            if pipe.cmds.len() > 0u64 {
+                let r = tmpl_eval_pipe(mut a, prog.source, pipe, dot, vars)
+                if r.failed { return tmpl_fail(r.kind, r.msg) }
+                data = r.value
+            }
+            let dnode = tmpl_tv_def_find(prog, prog.texts[index.to_u64()].clone())
+            let scope = tmpl_tvars_set(tmpl_tvars_new(), "$", data)
+            let e = tmpl_render_nodes(mut a, prog, dnode + 1i64, prog.links[dnode.to_u64()], data, scope, depth + 1i64, mut out)
+            if e.failed { return e }
+            index = index + 1i64
+        } else if kind == TN_DEFINE {
+            index = prog.closes[index.to_u64()] + 1i64
+        } else {
+            index = index + 1i64
+        }
+    }
+    tmpl_ok()
+}
+
+fn tmpl_render_range(mut a: TVals, prog: TProg, index: i64, dot: u32, vars: TVars, depth: i64, mut out: str) -> TErr {
+    let pipe = prog.pipes[index.to_u64()].clone()
+    let r = tmpl_eval_pipe(mut a, prog.source, pipe, dot, vars)
+    if r.failed { return tmpl_fail(r.kind, r.msg) }
+    let value = r.value
+    let next = prog.links[index.to_u64()]
+    let keys: Vec<u32> = Vec.new()
+    let items: Vec<u32> = Vec.new()
+    let k = a.kinds[value.to_u64()]
+    if k == TV_NULL {
+        // empty
+    } else if k == TV_LIST {
+        let n = a.lens[value.to_u64()]
+        let base = a.offs[value.to_u64()].to_u64()
+        let i: u32 = 0u32
+        while i < n {
+            keys.push(tmpl_tv_int(mut a, i.to_i64()))
+            items.push(a.elems[base + i.to_u64()])
+            i = i + 1u32
+        }
+    } else if k == TV_MAP {
+        let n = a.lens[value.to_u64()]
+        let base = a.offs[value.to_u64()].to_u64()
+        let ks: Vec<str> = Vec.new()
+        let khs: Vec<u32> = Vec.new()
+        let vs: Vec<u32> = Vec.new()
+        let i: u32 = 0u32
+        while i < n {
+            let kh = a.elems[base + (i.to_u64() * 2u64)]
+            let vh = a.elems[base + (i.to_u64() * 2u64) + 1u64]
+            if a.kinds[kh.to_u64()] == TV_STR { ks.push(a.strs[kh.to_u64()].clone()) } else { ks.push("".clone()) }
+            khs.push(kh)
+            vs.push(vh)
+            i = i + 1u32
+        }
+        let count = ks.len()
+        let s: u64 = 1u64
+        while s < count {
+            let key = ks[s].clone()
+            let kh = khs[s]
+            let vh = vs[s]
+            let j = s
+            while j > 0u64 && xa_str_gt(ks[j - 1u64].clone(), key.clone()) {
+                ks[j] = ks[j - 1u64].clone()
+                khs[j] = khs[j - 1u64]
+                vs[j] = vs[j - 1u64]
+                j = j - 1u64
+            }
+            ks[j] = key
+            khs[j] = kh
+            vs[j] = vh
+            s = s + 1u64
+        }
+        i = 0u32
+        while i < n {
+            keys.push(khs[i.to_u64()])
+            items.push(vs[i.to_u64()])
+            i = i + 1u32
+        }
+    } else {
+        let msg = "cannot range over "
+        msg.push(tmpl_tv_type_label(a, value))
+        return tmpl_render_err(prog.source, prog.positions[index.to_u64()].to_u64(), msg)
+    }
+    if items.len() == 0u64 {
+        if prog.kinds[next.to_u64()] == TN_ELSE {
+            return tmpl_render_nodes(mut a, prog, next + 1i64, prog.links[next.to_u64()], dot, vars, depth, mut out)
+        }
+        return tmpl_ok()
+    }
+    let pos: u64 = 0u64
+    while pos < items.len() {
+        let item = items[pos]
+        let scope = vars.clone()
+        if pipe.decl.len() == 1u64 {
+            scope = tmpl_tvars_set(vars, pipe.decl[0], item)
+        } else if pipe.decl.len() == 2u64 {
+            let first = tmpl_tvars_set(vars, pipe.decl[0], keys[pos])
+            scope = tmpl_tvars_set(first, pipe.decl[1], item)
+        }
+        let e = tmpl_render_nodes(mut a, prog, index + 1i64, next, item, scope, depth, mut out)
+        if e.failed { return e }
+        pos = pos + 1u64
+    }
+    tmpl_ok()
+}
+
+// ---------------------------------------------------------------------------
+// Lexer and parser
+// ---------------------------------------------------------------------------
+
+struct TTok {
+    kind: u8,
+    text: str,
+    num: i64,
+    pos: i64,
+}
+
+struct TAction {
+    failed: bool,
+    kind: str,
+    msg: str,
+    toks: Vec<TTok>,
+    close: i64,
+    trim_right: bool,
+}
+
+fn ta_err(e: TErr) -> TAction {
+    TAction { failed: true, kind: e.kind.clone(), msg: e.msg.clone(), toks: Vec.new(), close: 0i64, trim_right: false }
+}
+
+struct TLit {
+    failed: bool,
+    kind: str,
+    msg: str,
+    text: str,
+    next: u64,
+}
+
+struct TArgOut {
+    failed: bool,
+    kind: str,
+    msg: str,
+    arg: TArg,
+}
+
+fn ta_arg_err(e: TErr) -> TArgOut {
+    TArgOut { failed: true, kind: e.kind.clone(), msg: e.msg.clone(), arg: TArg { kind: 0u8, text: "", fields: Vec.new(), num: 0i64, pos: 0i64 } }
+}
+
+struct TPipeOut {
+    failed: bool,
+    kind: str,
+    msg: str,
+    pipe: TPipe,
+}
+
+fn tpipe_err(e: TErr) -> TPipeOut {
+    TPipeOut { failed: true, kind: e.kind.clone(), msg: e.msg.clone(), pipe: tmpl_empty_pipe(0i64) }
+}
+
+fn tmpl_split_dots(text: str, from: u64) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    let n = text.len()
+    let start = from
+    let i = from
+    while i < n {
+        if std.text.byte(text, i) == 46u8 {
+            out.push(tmpl_slice(text, start, i))
+            start = i + 1u64
+        }
+        i = i + 1u64
+    }
+    out.push(tmpl_slice(text, start, n))
+    out
+}
+
+fn tmpl_lex_string(source: str, open: u64) -> TLit {
+    let n = source.len()
+    let out = ""
+    let segment = open + 1u64
+    let index = open + 1u64
+    while index < n {
+        let byte = std.text.byte(source, index)
+        if byte == 34u8 {
+            let part = tmpl_slice(source, segment, index)
+            out.push(part)
+            return TLit { failed: false, kind: "", msg: "", text: out, next: index + 1u64 }
+        }
+        if byte == 10u8 {
+            let e = tmpl_syntax(source, open, "unterminated string literal")
+            return TLit { failed: true, kind: e.kind.clone(), msg: e.msg.clone(), text: "", next: 0u64 }
+        }
+        if byte == 92u8 {
+            let part = tmpl_slice(source, segment, index)
+            out.push(part)
+            let escaped = tmpl_byte_at(source, index + 1u64)
+            if escaped == 92i64 { out.push("\\") }
+            else if escaped == 34i64 { out.push("\"") }
+            else if escaped == 110i64 { out.push("\n") }
+            else if escaped == 116i64 { out.push("\t") }
+            else if escaped == 114i64 { out.push("\r") }
+            else {
+                let e = tmpl_syntax(source, index, "unknown escape in string literal")
+                return TLit { failed: true, kind: e.kind.clone(), msg: e.msg.clone(), text: "", next: 0u64 }
+            }
+            index = index + 2u64
+            segment = index
+        } else {
+            index = index + 1u64
+        }
+    }
+    let e2 = tmpl_syntax(source, open, "unterminated string literal")
+    TLit { failed: true, kind: e2.kind.clone(), msg: e2.msg.clone(), text: "", next: 0u64 }
+}
+
+fn tmpl_lex_action(source: str, open: u64, start: u64) -> TAction {
+    let n = source.len()
+    let toks: Vec<TTok> = Vec.new()
+    let index = start
+    while index < n {
+        let byte = tmpl_byte_at(source, index)
+        if tmpl_is_space(byte) {
+            if tmpl_byte_at(source, index + 1u64) == 45i64 && tmpl_byte_at(source, index + 2u64) == 125i64 && tmpl_byte_at(source, index + 3u64) == 125i64 {
+                return TAction { failed: false, kind: "", msg: "", toks: toks, close: (index + 4u64).to_i64(), trim_right: true }
+            }
+            index = index + 1u64
+        } else if byte == 125i64 && tmpl_byte_at(source, index + 1u64) == 125i64 {
+            return TAction { failed: false, kind: "", msg: "", toks: toks, close: (index + 2u64).to_i64(), trim_right: false }
+        } else if byte == 46i64 || byte == 36i64 {
+            let end = index + 1u64
+            if byte == 36i64 {
+                while end < n && tmpl_is_ident(tmpl_byte_at(source, end)) { end = end + 1u64 }
+            } else {
+                end = index
+            }
+            let lone_dot = false
+            let stopped = false
+            while !stopped && end < n && tmpl_byte_at(source, end) == 46i64 {
+                let segment_end = end + 1u64
+                while segment_end < n && tmpl_is_ident(tmpl_byte_at(source, segment_end)) { segment_end = segment_end + 1u64 }
+                if segment_end == end + 1u64 {
+                    if byte == 46i64 && end == index {
+                        lone_dot = true
+                        stopped = true
+                    } else {
+                        let e = tmpl_syntax(source, end, "expected a field name after `.`")
+                        return ta_err(e)
+                    }
+                }
+                end = segment_end
+            }
+            let _ = lone_dot
+            let kind = if byte == 46i64 { TTOK_FIELD } else { TTOK_VAR }
+            let text = tmpl_slice(source, index, end)
+            toks.push(TTok { kind: kind, text: text, num: 0i64, pos: index.to_i64() })
+            index = end
+        } else if byte == 34i64 {
+            let lit = tmpl_lex_string(source, index)
+            if lit.failed {
+                return TAction { failed: true, kind: lit.kind.clone(), msg: lit.msg.clone(), toks: Vec.new(), close: 0i64, trim_right: false }
+            }
+            toks.push(TTok { kind: TTOK_STR, text: lit.text.clone(), num: 0i64, pos: index.to_i64() })
+            index = lit.next
+        } else if byte == 96i64 {
+            let close = tmpl_find(source, "`", index + 1u64)
+            if close < 0i64 {
+                let e = tmpl_syntax(source, index, "unterminated raw string literal")
+                return ta_err(e)
+            }
+            let end = close.to_u64()
+            toks.push(TTok { kind: TTOK_STR, text: tmpl_slice(source, index + 1u64, end), num: 0i64, pos: index.to_i64() })
+            index = end + 1u64
+        } else if tmpl_is_digit(byte) || (byte == 45i64 && tmpl_is_digit(tmpl_byte_at(source, index + 1u64))) {
+            let end = index + 1u64
+            while end < n && tmpl_is_digit(tmpl_byte_at(source, end)) { end = end + 1u64 }
+            let digits = tmpl_slice(source, index, end)
+            let negative = byte == 45i64
+            let dstart = if negative { index + 1u64 } else { index }
+            let over = false
+            let acc: i64 = 0i64
+            let di = dstart
+            while di < end {
+                let d = std.text.byte(source, di)
+                if acc > 922337203685477580i64 { over = true }
+                acc = acc * 10i64 + (d - 48u8).to_i64()
+                di = di + 1u64
+            }
+            if over {
+                let msg = "invalid number `"
+                msg.push(digits.clone())
+                msg.push("`")
+                let e = tmpl_syntax(source, index, msg)
+                return ta_err(e)
+            }
+            let number = if negative { 0i64 - acc } else { acc }
+            toks.push(TTok { kind: TTOK_INT, text: digits, num: number, pos: index.to_i64() })
+            index = end
+        } else if tmpl_is_ident(byte) {
+            let end = index + 1u64
+            while end < n && tmpl_is_ident(tmpl_byte_at(source, end)) { end = end + 1u64 }
+            toks.push(TTok { kind: TTOK_IDENT, text: tmpl_slice(source, index, end), num: 0i64, pos: index.to_i64() })
+            index = end
+        } else if byte == 124i64 {
+            toks.push(TTok { kind: TTOK_PIPE, text: "|", num: 0i64, pos: index.to_i64() })
+            index = index + 1u64
+        } else if byte == 44i64 {
+            toks.push(TTok { kind: TTOK_COMMA, text: ",", num: 0i64, pos: index.to_i64() })
+            index = index + 1u64
+        } else if byte == 58i64 && tmpl_byte_at(source, index + 1u64) == 61i64 {
+            toks.push(TTok { kind: TTOK_ASSIGN, text: ":=", num: 0i64, pos: index.to_i64() })
+            index = index + 2u64
+        } else if byte == 40i64 || byte == 41i64 {
+            let e = tmpl_syntax(source, index, "parentheses are not supported")
+            return ta_err(e)
+        } else {
+            let msg = "unexpected character `"
+            msg.push(tmpl_slice(source, index, index + 1u64))
+            msg.push("` in action")
+            let e = tmpl_syntax(source, index, msg)
+            return ta_err(e)
+        }
+    }
+    let e2 = tmpl_syntax(source, open, "unclosed action; expected `}}`")
+    ta_err(e2)
+}
+
+fn tmpl_function_arity(name: str) -> i64 {
+    if name == "len" || name == "upper" || name == "lower" || name == "trim" || name == "quote" || name == "json" || name == "not" { return 1i64 }
+    if name == "default" || name == "join" || name == "eq" || name == "ne" || name == "and" || name == "or" { return 2i64 }
+    -1i64
+}
+
+fn tmpl_arg_from_tok(source: str, token: TTok) -> TArgOut {
+    if token.kind == TTOK_FIELD {
+        let fields: Vec<str> = if token.text == "." { Vec.new() } else {
+            let rest = tmpl_slice(token.text, 1u64, token.text.len())
+            tmpl_split_dots(rest, 0u64)
+        }
+        return TArgOut { failed: false, kind: "", msg: "", arg: TArg { kind: TARG_FIELD, text: "", fields: fields, num: 0i64, pos: token.pos } }
+    }
+    if token.kind == TTOK_VAR {
+        let parts = tmpl_split_dots(token.text, 0u64)
+        let key = if parts.len() > 0u64 { parts[0].clone() } else { token.text.clone() }
+        let fields: Vec<str> = Vec.new()
+        let i: u64 = 1u64
+        while i < parts.len() { fields.push(parts[i].clone()); i = i + 1u64 }
+        return TArgOut { failed: false, kind: "", msg: "", arg: TArg { kind: TARG_VAR, text: key, fields: fields, num: 0i64, pos: token.pos } }
+    }
+    if token.kind == TTOK_STR {
+        return TArgOut { failed: false, kind: "", msg: "", arg: TArg { kind: TARG_STR, text: token.text.clone(), fields: Vec.new(), num: 0i64, pos: token.pos } }
+    }
+    if token.kind == TTOK_INT {
+        return TArgOut { failed: false, kind: "", msg: "", arg: TArg { kind: TARG_INT, text: "", fields: Vec.new(), num: token.num, pos: token.pos } }
+    }
+    if token.kind == TTOK_IDENT {
+        if token.text == "true" { return TArgOut { failed: false, kind: "", msg: "", arg: TArg { kind: TARG_BOOL, text: "", fields: Vec.new(), num: 1i64, pos: token.pos } } }
+        if token.text == "false" { return TArgOut { failed: false, kind: "", msg: "", arg: TArg { kind: TARG_BOOL, text: "", fields: Vec.new(), num: 0i64, pos: token.pos } } }
+        if token.text == "null" { return TArgOut { failed: false, kind: "", msg: "", arg: TArg { kind: TARG_NULL, text: "", fields: Vec.new(), num: 0i64, pos: token.pos } } }
+        if tmpl_function_arity(token.text) < 0i64 {
+            let msg = "unknown function `"
+            msg.push(token.text.clone())
+            msg.push("`")
+            return ta_arg_err(tmpl_syntax(source, token.pos.to_u64(), msg))
+        }
+        return TArgOut { failed: false, kind: "", msg: "", arg: TArg { kind: TARG_FUNC, text: token.text.clone(), fields: Vec.new(), num: 0i64, pos: token.pos } }
+    }
+    let msg = "unexpected `"
+    msg.push(token.text.clone())
+    msg.push("`")
+    ta_arg_err(tmpl_syntax(source, token.pos.to_u64(), msg))
+}
+
+fn tmpl_parse_pipe(source: str, toks: Vec<TTok>, start: u64, allow_decl: bool, owner: str, pos: u64) -> TPipeOut {
+    let count = toks.len()
+    let index = start
+    let decl: Vec<str> = Vec.new()
+    let has_assign = false
+    let scan = start
+    while scan < count {
+        if toks[scan].kind == TTOK_ASSIGN { has_assign = true }
+        scan = scan + 1u64
+    }
+    if has_assign {
+        if !allow_decl {
+            return tpipe_err(tmpl_syntax(source, pos, "variables can only be declared by `range` and `with`"))
+        }
+        let expect_name = true
+        let done = false
+        while !done {
+            if index >= count {
+                return tpipe_err(tmpl_syntax(source, pos, "malformed variable declaration"))
+            }
+            let token = toks[index].clone()
+            if expect_name {
+                if token.kind != TTOK_VAR || token.text == "$" || tmpl_find(token.text, ".", 0u64) >= 0i64 {
+                    return tpipe_err(tmpl_syntax(source, token.pos.to_u64(), "expected a variable name such as `$$item`"))
+                }
+                decl.push(token.text.clone())
+                expect_name = false
+            } else if token.kind == TTOK_COMMA && decl.len() == 1u64 {
+                expect_name = true
+            } else if token.kind == TTOK_ASSIGN {
+                done = true
+            } else {
+                return tpipe_err(tmpl_syntax(source, token.pos.to_u64(), "malformed variable declaration"))
+            }
+            index = index + 1u64
+        }
+        if decl.len() == 2u64 && owner != "range" {
+            return tpipe_err(tmpl_syntax(source, pos, "only `range` declares two variables"))
+        }
+    }
+    let cmds: Vec<TCmd> = Vec.new()
+    let args: Vec<TArg> = Vec.new()
+    let cmd_pos: i64 = if index < count { toks[index].pos } else { pos.to_i64() }
+    let cur_cmd_pos = cmd_pos
+    while index < count {
+        let token = toks[index].clone()
+        if token.kind == TTOK_PIPE {
+            if args.len() == 0u64 {
+                return tpipe_err(tmpl_syntax(source, token.pos.to_u64(), "missing command before `|`"))
+            }
+            cmds.push(TCmd { args: args.clone(), pos: cur_cmd_pos })
+            args = Vec.new()
+            cur_cmd_pos = if index + 1u64 < count { toks[index + 1u64].pos } else { token.pos }
+        } else {
+            let ao = tmpl_arg_from_tok(source, token)
+            if ao.failed { return tpipe_err(tmpl_fail(ao.kind, ao.msg)) }
+            args.push(ao.arg.clone())
+        }
+        index = index + 1u64
+    }
+    if args.len() == 0u64 {
+        if cmds.len() == 0u64 {
+            let msg = "missing value for `"
+            msg.push(owner.clone())
+            msg.push("`")
+            return tpipe_err(tmpl_syntax(source, pos, msg))
+        }
+        return tpipe_err(tmpl_syntax(source, cur_cmd_pos.to_u64(), "missing command after `|`"))
+    }
+    cmds.push(TCmd { args: args, pos: cur_cmd_pos })
+    let stage: u64 = 0u64
+    while stage < cmds.len() {
+        let cmd = cmds[stage].clone()
+        let head = cmd.args[0].clone()
+        if head.kind == TARG_FUNC {
+            let supplied = cmd.args.len() - 1u64 + (if stage > 0u64 { 1u64 } else { 0u64 })
+            let wanted = tmpl_function_arity(head.text)
+            if supplied.to_i64() != wanted {
+                let msg = "`"
+                msg.push(head.text.clone())
+                msg.push("` takes ")
+                msg.push_i64(wanted)
+                msg.push(" argument(s), found ")
+                msg.push_i64(supplied.to_i64())
+                return tpipe_err(tmpl_syntax(source, head.pos.to_u64(), msg))
+            }
+            let extra: u64 = 1u64
+            while extra < cmd.args.len() {
+                if cmd.args[extra].kind == TARG_FUNC {
+                    let msg2 = "function `"
+                    msg2.push(cmd.args[extra].text.clone())
+                    msg2.push("` cannot be an argument")
+                    return tpipe_err(tmpl_syntax(source, cmd.args[extra].pos.to_u64(), msg2))
+                }
+                extra = extra + 1u64
+            }
+        } else if cmd.args.len() > 1u64 {
+            return tpipe_err(tmpl_syntax(source, cmd.args[1u64].pos.to_u64(), "only functions take arguments"))
+        } else if stage > 0u64 {
+            return tpipe_err(tmpl_syntax(source, head.pos.to_u64(), "only functions can receive a piped value"))
+        }
+        stage = stage + 1u64
+    }
+    TPipeOut { failed: false, kind: "", msg: "", pipe: TPipe { decl: decl, cmds: cmds, pos: pos.to_i64() } }
+}
+
+struct TProg {
+    source: str,
+    kinds: Vec<u8>,
+    texts: Vec<str>,
+    pipes: Vec<TPipe>,
+    links: Vec<i64>,
+    closes: Vec<i64>,
+    positions: Vec<i64>,
+    def_keys: Vec<str>,
+    def_vals: Vec<i64>,
+}
+
+fn tmpl_tv_def_find(prog: TProg, name: str) -> i64 {
+    let n = prog.def_keys.len()
+    let i: u64 = 0u64
+    while i < n {
+        if prog.def_keys[i] == name { return prog.def_vals[i] }
+        i = i + 1u64
+    }
+    -1i64
+}
+
+struct TProgOut {
+    failed: bool,
+    kind: str,
+    msg: str,
+    prog: TProg,
+}
+
+fn tprog_empty() -> TProg {
+    TProg {
+        source: "",
+        kinds: Vec.new(),
+        texts: Vec.new(),
+        pipes: Vec.new(),
+        links: Vec.new(),
+        closes: Vec.new(),
+        positions: Vec.new(),
+        def_keys: Vec.new(),
+        def_vals: Vec.new(),
+    }
+}
+
+fn tprog_err(e: TErr) -> TProgOut {
+    TProgOut { failed: true, kind: e.kind.clone(), msg: e.msg.clone(), prog: tprog_empty() }
+}
+
+fn tmpl_node_kind_name(kind: u8) -> str {
+    if kind == TN_IF { return "if" }
+    if kind == TN_RANGE { return "range" }
+    if kind == TN_WITH { return "with" }
+    "define"
+}
+
+fn tmpl_parse_template(source: str) -> TProgOut {
+    let n = source.len()
+    let kinds: Vec<u8> = Vec.new()
+    let texts: Vec<str> = Vec.new()
+    let pipes: Vec<TPipe> = Vec.new()
+    let links: Vec<i64> = Vec.new()
+    let closes: Vec<i64> = Vec.new()
+    let positions: Vec<i64> = Vec.new()
+    let def_keys: Vec<str> = Vec.new()
+    let def_vals: Vec<i64> = Vec.new()
+    let openers: Vec<u32> = Vec.new()
+    let branches: Vec<u32> = Vec.new()
+    let calls: Vec<u32> = Vec.new()
+    let pos: u64 = 0u64
+    let trim_next = false
+    let finished = false
+    while !finished {
+        let found = tmpl_find(source, "{{", pos)
+        let text_end: u64 = if found < 0i64 { n } else { found.to_u64() }
+        let text = tmpl_slice(source, pos, text_end)
+        let show_text = if trim_next { tmpl_trim_start(text) } else { text.clone() }
+        let open: u64 = if found < 0i64 { n } else { found.to_u64() }
+        if found < 0i64 { finished = true }
+        let start = open + 2u64
+        let show_text2 = show_text.clone()
+        if !finished && tmpl_byte_at(source, start) == 45i64 && tmpl_is_space(tmpl_byte_at(source, start + 1u64)) {
+            show_text2 = tmpl_trim_end(show_text)
+            start = start + 2u64
+        }
+        if show_text2.len() > 0u64 {
+            kinds.push(TN_TEXT)
+            texts.push(show_text2.clone())
+            pipes.push(tmpl_empty_pipe(pos.to_i64()))
+            links.push(-1i64)
+            closes.push(-1i64)
+            positions.push(pos.to_i64())
+        }
+        if !finished {
+            let body = start
+            while body < n && tmpl_is_space(tmpl_byte_at(source, body)) { body = body + 1u64 }
+            if tmpl_byte_at(source, body) == 47i64 && tmpl_byte_at(source, body + 1u64) == 42i64 {
+                let comment_end = tmpl_find(source, "*/", body + 2u64)
+                if comment_end < 0i64 {
+                    return tprog_err(tmpl_syntax(source, open, "unclosed comment; expected `*/}}`"))
+                }
+                let after = comment_end.to_u64() + 2u64
+                let after2 = after
+                while after2 < n && tmpl_is_space(tmpl_byte_at(source, after2)) { after2 = after2 + 1u64 }
+                trim_next = false
+                let after3 = after2
+                if tmpl_byte_at(source, after3) == 45i64 && tmpl_byte_at(source, after3 + 1u64) == 125i64 && tmpl_is_space(tmpl_byte_at(source, after3 - 1u64)) {
+                    trim_next = true
+                    after3 = after3 + 1u64
+                }
+                if tmpl_byte_at(source, after3) != 125i64 || tmpl_byte_at(source, after3 + 1u64) != 125i64 {
+                    return tprog_err(tmpl_syntax(source, open, "comment must end with `*/}}`"))
+                }
+                pos = after3 + 2u64
+            } else {
+                let action = tmpl_lex_action(source, open, start)
+                if action.failed { return tprog_err(tmpl_fail(action.kind, action.msg)) }
+                pos = action.close.to_u64()
+                trim_next = action.trim_right
+                let toks = action.toks.clone()
+                if toks.len() == 0u64 {
+                    return tprog_err(tmpl_syntax(source, open, "empty action"))
+                }
+                let keyword = if toks[0].kind == TTOK_IDENT { toks[0].text.clone() } else { "".clone() }
+                let index = kinds.len().to_u32()
+                if keyword == "if" || keyword == "range" || keyword == "with" {
+                    let pout = tmpl_parse_pipe(source, toks.clone(), 1u64, keyword != "if", keyword.clone(), open)
+                    if pout.failed { return tprog_err(tmpl_fail(pout.kind, pout.msg)) }
+                    let kind: u8 = if keyword == "if" { TN_IF } else if keyword == "range" { TN_RANGE } else { TN_WITH }
+                    kinds.push(kind)
+                    texts.push("")
+                    pipes.push(pout.pipe.clone())
+                    links.push(-1i64)
+                    closes.push(-1i64)
+                    positions.push(open.to_i64())
+                    openers.push(index)
+                    branches.push(index)
+                } else if keyword == "else" {
+                    if branches.len() == 0u64 {
+                        return tprog_err(tmpl_syntax(source, open, "unexpected `{{else}}`"))
+                    }
+                    let latest = branches[branches.len() - 1u64]
+                    let owner = kinds[openers[openers.len() - 1u64].to_u64()]
+                    if kinds[latest.to_u64()] == TN_ELSE {
+                        return tprog_err(tmpl_syntax(source, open, "`{{else}}` after the final `{{else}}`"))
+                    }
+                    if owner == TN_DEFINE {
+                        return tprog_err(tmpl_syntax(source, open, "unexpected `{{else}}` in `define`"))
+                    }
+                    let kind = TN_ELSE
+                    let pipe = tmpl_empty_pipe(open.to_i64())
+                    if toks.len() > 1u64 {
+                        if toks[1u64].kind == TTOK_IDENT && toks[1u64].text == "if" && owner == TN_IF {
+                            kind = TN_ELIF
+                            let pout = tmpl_parse_pipe(source, toks.clone(), 2u64, false, "else if", open)
+                            if pout.failed { return tprog_err(tmpl_fail(pout.kind, pout.msg)) }
+                            pipe = pout.pipe.clone()
+                        } else {
+                            return tprog_err(tmpl_syntax(source, toks[1u64].pos.to_u64(), "unexpected tokens after `else`"))
+                        }
+                    }
+                    links[latest.to_u64()] = index.to_i64()
+                    kinds.push(kind)
+                    texts.push("")
+                    pipes.push(pipe)
+                    links.push(-1i64)
+                    closes.push(-1i64)
+                    positions.push(open.to_i64())
+                    branches[branches.len() - 1u64] = index
+                } else if keyword == "end" {
+                    if openers.len() == 0u64 {
+                        return tprog_err(tmpl_syntax(source, open, "unexpected `{{end}}`"))
+                    }
+                    if toks.len() > 1u64 {
+                        return tprog_err(tmpl_syntax(source, toks[1u64].pos.to_u64(), "unexpected tokens after `end`"))
+                    }
+                    let opener = openers[openers.len() - 1u64]
+                    links[branches[branches.len() - 1u64].to_u64()] = index.to_i64()
+                    let node = opener
+                    while node != index {
+                        closes[node.to_u64()] = index.to_i64()
+                        node = links[node.to_u64()].to_u32()
+                    }
+                    kinds.push(TN_END)
+                    texts.push("")
+                    pipes.push(tmpl_empty_pipe(open.to_i64()))
+                    links.push(-1i64)
+                    closes.push(index.to_i64())
+                    positions.push(open.to_i64())
+                    openers.truncate(openers.len() - 1u64)
+                    branches.truncate(branches.len() - 1u64)
+                } else if keyword == "define" {
+                    if openers.len() > 0u64 {
+                        return tprog_err(tmpl_syntax(source, open, "`define` must appear at the top level"))
+                    }
+                    if toks.len() != 2u64 || toks[1u64].kind != TTOK_STR {
+                        return tprog_err(tmpl_syntax(source, open, "`define` takes one quoted template name"))
+                    }
+                    let name = toks[1u64].text.clone()
+                    let dup = false
+                    let di: u64 = 0u64
+                    while di < def_keys.len() {
+                        if def_keys[di] == name { dup = true }
+                        di = di + 1u64
+                    }
+                    if dup {
+                        let msg = "template `"
+                        msg.push(name.clone())
+                        msg.push("` is already defined")
+                        return tprog_err(tmpl_syntax(source, toks[1u64].pos.to_u64(), msg))
+                    }
+                    def_keys.push(name.clone())
+                    def_vals.push(index.to_i64())
+                    kinds.push(TN_DEFINE)
+                    texts.push(name)
+                    pipes.push(tmpl_empty_pipe(open.to_i64()))
+                    links.push(-1i64)
+                    closes.push(-1i64)
+                    positions.push(open.to_i64())
+                    openers.push(index)
+                    branches.push(index)
+                } else if keyword == "template" {
+                    if toks.len() < 2u64 || toks[1u64].kind != TTOK_STR {
+                        return tprog_err(tmpl_syntax(source, open, "`template` takes a quoted template name"))
+                    }
+                    let pipe = tmpl_empty_pipe(open.to_i64())
+                    if toks.len() > 2u64 {
+                        let pout = tmpl_parse_pipe(source, toks.clone(), 2u64, false, "template", open)
+                        if pout.failed { return tprog_err(tmpl_fail(pout.kind, pout.msg)) }
+                        pipe = pout.pipe
+                    }
+                    kinds.push(TN_TEMPLATE)
+                    texts.push(toks[1u64].text.clone())
+                    pipes.push(pipe)
+                    links.push(-1i64)
+                    closes.push(-1i64)
+                    positions.push(toks[1u64].pos)
+                    calls.push(index)
+                } else {
+                    let pout = tmpl_parse_pipe(source, toks.clone(), 0u64, false, "action", open)
+                    if pout.failed { return tprog_err(tmpl_fail(pout.kind, pout.msg)) }
+                    kinds.push(TN_EMIT)
+                    texts.push("")
+                    pipes.push(pout.pipe)
+                    links.push(-1i64)
+                    closes.push(-1i64)
+                    positions.push(open.to_i64())
+                }
+            }
+        }
+    }
+    if openers.len() > 0u64 {
+        let opener = openers[openers.len() - 1u64]
+        let msg = "unclosed `{{"
+        msg.push(tmpl_node_kind_name(kinds[opener.to_u64()]))
+        msg.push("}}`; expected `{{end}}`")
+        return tprog_err(tmpl_syntax(source, positions[opener.to_u64()].to_u64(), msg))
+    }
+    let ci: u64 = 0u64
+    while ci < calls.len() {
+        let call = calls[ci]
+        let name = texts[call.to_u64()].clone()
+        let found = false
+        let di: u64 = 0u64
+        while di < def_keys.len() {
+            if def_keys[di] == name { found = true }
+            di = di + 1u64
+        }
+        if !found {
+            let msg = "no template named `"
+            msg.push(name)
+            msg.push("`")
+            return tprog_err(tmpl_syntax(source, positions[call.to_u64()].to_u64(), msg))
+        }
+        ci = ci + 1u64
+    }
+    TProgOut {
+        failed: false,
+        kind: "",
+        msg: "",
+        prog: TProg {
+            source: source.clone(),
+            kinds: kinds,
+            texts: texts,
+            pipes: pipes,
+            links: links,
+            closes: closes,
+            positions: positions,
+            def_keys: def_keys,
+            def_vals: def_vals,
+        },
+    }
+}
+
+fn tmpl_render_host(mut m: Machine, source_in: str, data_h: u32) -> u32 {
+    let source = source_in.clone()
+    let a = tmpl_tvals_new()
+    let data = tmpl_tv_from_store(mut a, m, data_h)
+    let pout = tmpl_parse_template(source)
+    if pout.failed {
+        return m.store.x12a_make_err_kind(HOST_ERR_FAMILY, pout.msg.clone(), pout.kind.clone())
+    }
+    let prog = pout.prog.clone()
+    let vars = tmpl_tvars_set(tmpl_tvars_new(), "$", data)
+    let out = ""
+    let e = tmpl_render_nodes(mut a, prog, 0i64, prog.kinds.len().to_i64(), data, vars, 0i64, mut out)
+    if e.failed {
+        return m.store.x12a_make_err_kind(HOST_ERR_FAMILY, e.msg.clone(), e.kind.clone())
+    }
+    let oh = m.store.new_str(out)
+    let rr = m.store.new_result_ok(oh)
+    let _ = m.store.destroy(oh)
+    rr
+}
