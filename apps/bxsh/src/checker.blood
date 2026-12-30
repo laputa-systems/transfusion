@@ -103,7 +103,7 @@ struct Checker {
     defer_depth: u32,
     ctx_scope_depth: u32,
     defer_loop_base: Vec<u32>,
-    without_depth: u32,
+    without_excluded: u32,
     type_params: Vec<u32>,
     type_arg_ty: Vec<u32>,
     type_inst_depth: u32,
@@ -121,6 +121,9 @@ struct Checker {
     param_scan: bool,
     param_cand: Vec<u32>,
     param_cand_state: Vec<u8>,
+    par_map_bases: Vec<u32>,
+    par_map_env_bases: Vec<u32>,
+    env_scope_count: u32,
 }
 
 fn checker_new() -> Checker {
@@ -172,7 +175,7 @@ fn checker_new() -> Checker {
         defer_depth: 0u32,
         ctx_scope_depth: 0u32,
         defer_loop_base: Vec.new(),
-        without_depth: 0u32,
+        without_excluded: 0u32,
         type_params: Vec.new(),
         type_arg_ty: Vec.new(),
         type_inst_depth: 0u32,
@@ -190,6 +193,9 @@ fn checker_new() -> Checker {
         param_scan: false,
         param_cand: Vec.new(),
         param_cand_state: Vec.new(),
+        par_map_bases: Vec.new(),
+        par_map_env_bases: Vec.new(),
+        env_scope_count: 0u32,
     }
 }
 
@@ -473,6 +479,18 @@ fn expr_has_placeholder(p: Program, node: u32) -> bool {
     false
 }
 
+fn checker_has_nested_fn(p: Program, node: u32, depth: u32) -> bool {
+    if node == NONE || depth > 64u32 { return false }
+    if p.ast_kind[node.to_u64()] == NK_FN { return true }
+    let n = p.child_count(node)
+    let i: u32 = 0u32
+    while i < n {
+        if checker_has_nested_fn(p, p.child(node, i), depth + 1u32) { return true }
+        i = i + 1u32
+    }
+    false
+}
+
 fn Checker.stage_callable(mut c: Checker, mut p: Program, node: u32, arg: u32, lhs_ty: u32, want_params: u32, want_bool: bool, allow_named_fn: bool, statement_cb: bool) -> u32 {
     let val = p.child(arg, 0u32)
     let vk = p.ast_kind[val.to_u64()]
@@ -489,6 +507,10 @@ fn Checker.stage_callable(mut c: Checker, mut p: Program, node: u32, arg: u32, l
     let saved_impl = c.implicit_ty
     c.implicit_ty = elem_ty
     if vk == NK_BLOCK {
+        if !allow_named_fn && checker_has_nested_fn(p, val, 0u32) {
+            let nmsg = "a `par-map` callback cannot declare a nested proc that writes its caller's environment"
+            c.stage_diag(mut p, node, "check.par-map-captured-write", nmsg)
+        }
         let bp = block_param_count(p, val)
         if bp > want_params {
             let bmsg: view str = if want_params == 1u32 { "stream stage blocks accept at most one parameter" } else { "fold/reduce blocks accept at most two parameters (accumulator, item)" }
@@ -537,10 +559,19 @@ fn Checker.stage_callable(mut c: Checker, mut p: Program, node: u32, arg: u32, l
             return fret
         }
         let ff_caps = fn_explicit_caps(p, ff)
-        let ff_cap_mask = ff_caps & 2147483647u32
-        let ff_pure = (p.fn_flags[ff.to_u64()] & FN_PURE) != 0u8 || (ff_cap_mask == 0u32 && ((ff_caps & 2147483648u32) != 0u32 || (fn_decl_node(p, ff) != NONE && fn_header_has_empty_caps(p, fn_decl_node(p, ff), p.fn_body[ff.to_u64()]))))
-        if !ff_pure {
-            c.stage_diag(mut p, node, "check.type-mismatch", "stream stage callable must be pure")
+        let ff_mask = ff_caps & 2147483647u32
+        if ff_mask != 0u32 && !c.cur_is_script && c.cur_fn != NONE {
+            let cur_node = fn_decl_node(p, c.cur_fn)
+            let cur_caps = fn_explicit_caps(p, c.cur_fn)
+            let cur_pure = (p.fn_flags[c.cur_fn.to_u64()] & FN_PURE) != 0u8
+            let cur_explicit = (cur_caps & 2147483648u32) != 0u32 || (cur_node != NONE && fn_header_has_empty_caps(p, cur_node, p.fn_body[c.cur_fn.to_u64()]))
+            if cur_pure || cur_explicit {
+                let allowed = if cur_pure { 0u32 } else { cur_caps & 2147483647u32 }
+                if !effects_cover_mask(allowed, ff_mask) {
+                    let emsg = "declared effect bound does not cover used effects"
+                    c.stage_diag(mut p, node, "check.effect-violation", emsg)
+                }
+            }
         }
         if statement_cb {
             let ut0 = p.ty_unit()
@@ -829,13 +860,22 @@ fn Checker.check_stage(mut c: Checker, mut p: Program, stage: u32, sname: u32, l
                 let arg = p.child(stage, 1u32 + ai)
                 let aname = p.ast_a[arg.to_u64()]
                 let val = p.child(arg, 0u32)
-                if aname == 0u32 {
+                if val != NONE && p.ast_kind[val.to_u64()] == NK_SPREAD {
+                    let _ = c.expr(mut p, val, NONE)
+                } else if aname == 0u32 || p.str_is(aname, "block") {
                     mut_count = mut_count + 1u32
-                    let rty = c.stage_callable(mut p, stage, arg, lhs_ty, 1u32, predicate_bool, name != "par-map", name == "each" || name == "tee")
-                    if rty != NONE { cb_ret = rty }
-                } else if p.str_is(aname, "block") {
-                    mut_count = mut_count + 1u32
-                    let rty = c.stage_callable(mut p, stage, arg, lhs_ty, 1u32, predicate_bool, name != "par-map", name == "each" || name == "tee")
+                    let is_par = name == "par-map"
+                    if is_par {
+                        c.par_map_bases.push(c.loc_count)
+                        c.par_map_env_bases.push(c.env_scope_count)
+                    }
+                    let rty = c.stage_callable(mut p, stage, arg, lhs_ty, 1u32, predicate_bool, !is_par, name == "each" || name == "tee")
+                    if is_par {
+                        let pn = c.par_map_bases.len()
+                        if pn > 0u64 { c.par_map_bases.truncate(pn - 1u64) }
+                        let en = c.par_map_env_bases.len()
+                        if en > 0u64 { c.par_map_env_bases.truncate(en - 1u64) }
+                    }
                     if rty != NONE { cb_ret = rty }
                 } else {
                     let _ = c.expr(mut p, val, NONE)
@@ -849,6 +889,18 @@ fn Checker.check_stage(mut c: Checker, mut p: Program, stage: u32, sname: u32, l
             c.stage_diag(mut p, stage, "check.named-arg", "stream stage requires a callable")
         }
         let _ = mut_has_callable
+        if name == "sort-by" && p.ast_kind[stage.to_u64()] == NK_CALL {
+            let si: u32 = 0u32
+            while si < argc {
+                let sarg = p.child(stage, 1u32 + si)
+                let san = p.ast_a[sarg.to_u64()]
+                let sval = p.child(sarg, 0u32)
+                if san != 0u32 && !p.str_is(san, "block") && !p.str_is(san, "desc") && (sval == NONE || p.ast_kind[sval.to_u64()] != NK_SPREAD) {
+                    c.stage_diag(mut p, sarg, "check.named-arg", "unknown named parameter for sort-by")
+                }
+                si = si + 1u32
+            }
+        }
         if name == "sort-by" && cb_ret != NONE && !ty_kind_is(p, cb_ret, TY_ERROR) {
             if !sort_key_ok(p, cb_ret) {
                 c.stage_diag(mut p, stage, "check.stream-sort", "SortKey does not support this type")
@@ -5013,6 +5065,24 @@ fn pattern_string_fits(p: Program, subject: u32, lit: u32) -> bool {
     ty_eq(p, t, lit) || ty_kind_is(p, t, TY_PATH)
 }
 
+fn Checker.pattern_test_bindings(mut c: Checker, mut p: Program, pat: u32, root: bool) {
+    if pat == NONE { return }
+    let k = p.ast_kind[pat.to_u64()]
+    if k != NK_PAT && k != NK_PATFIELD { return }
+    if k == NK_PAT && p.ast_a[pat.to_u64()] == PK_BIND && !root {
+        let msg = "pattern tests cannot bind names; use `_` or a non-binding pattern"
+        p.diag("check.pattern-test-binding", msg, p.ast_span[pat.to_u64()], msg)
+        c.errs = c.errs + 1u64
+        return
+    }
+    let n = p.child_count(pat)
+    let i: u32 = 0u32
+    while i < n {
+        c.pattern_test_bindings(mut p, p.child(pat, i), false)
+        i = i + 1u32
+    }
+}
+
 // Resolve a pattern against the scrutinee type and bind its variables.
 fn Checker.pattern(mut c: Checker, mut p: Program, pat: u32, ty: u32) {
     if pat == NONE { return }
@@ -5043,6 +5113,18 @@ fn Checker.pattern(mut c: Checker, mut p: Program, pat: u32, ty: u32) {
                 return
             }
         }
+        if nlen > 0u64 && std.text.byte(ntext, 0u64) >= 65u8 && std.text.byte(ntext, 0u64) <= 90u8 {
+            let msg = "`"
+            msg.push(ntext)
+            msg.push("` would bind a new name that matches anything; write `is ")
+            msg.push(ntext)
+            msg.push("` for an error facet, `Family.")
+            msg.push(ntext)
+            msg.push("` for a variant, or a lowercase name to bind")
+            p.diag("check.pattern-capitalized-binding", msg, p.ast_span[pat.to_u64()], msg)
+            c.errs = c.errs + 1u64
+            return
+        }
         let slot = c.push_local(mut p, name_id, ty)
         p.ast_aux[pat.to_u64()] = slot
         return
@@ -5052,6 +5134,10 @@ fn Checker.pattern(mut c: Checker, mut p: Program, pat: u32, ty: u32) {
         let inner = if ty_kind_is(p, ty, TY_RESULT) { p.ty_a[ty.to_u64()] } else { p.ty_error() }
         if p.child_count(pat) > 0u32 {
             c.pattern(mut p, p.child(pat, 0u32), inner)
+        } else if ty_kind_is(p, ty, TY_RESULT) && !ty_kind_is(p, inner, TY_UNIT) {
+            let msg = "constructor pattern needs an argument for this Result type"
+            p.diag("check.pattern-arity", msg, p.ast_span[pat.to_u64()], msg)
+            c.errs = c.errs + 1u64
         }
         return
     }
@@ -5413,6 +5499,14 @@ fn Checker.print_item(mut c: Checker, mut p: Program, item: u32) {
     let k = p.ast_kind[item.to_u64()]
     if k == NK_WORD {
         let id = p.ast_a[item.to_u64()]
+        if (p.ast_flags[item.to_u64()] & 1u8) != 0u8 {
+            let msg = "field access and indexing in print require `$$`; use `$$ident.field` or `$${expr}`"
+            let help = "use `$$` shorthand -> $$"
+            help.push(p.text(id))
+            p.diag_with_help("check.bare-print-ident", msg, p.ast_span[item.to_u64()], msg, help)
+            c.errs = c.errs + 1u64
+            return
+        }
         if c.lookup(p, id) != NONE || find_const_fn(p, c.cur_mod, id) != NONE {
             let msg = "bare identifiers in print are ambiguous; use `$$ident` to dereference or `\"text\"` for a literal"
             let help = "use `$$` shorthand -> $$"
@@ -5681,8 +5775,34 @@ fn Checker.std_set(mut c: Checker, mut p: Program, call: u32, selector: u32, rty
     rty
 }
 
+fn Checker.par_map_captured_target(mut c: Checker, mut p: Program, lhs: u32) {
+    let pn = c.par_map_bases.len()
+    if pn == 0u64 { return }
+    let base = c.par_map_bases[pn - 1u64]
+    let root = lhs
+    let guard: u32 = 0u32
+    while guard < 64u32 && root != NONE && (p.ast_kind[root.to_u64()] == NK_DOT || p.ast_kind[root.to_u64()] == NK_INDEX) {
+        root = p.child(root, 0u32)
+        guard = guard + 1u32
+    }
+    if root == NONE || p.ast_kind[root.to_u64()] != NK_IDENT { return }
+    let name = p.ast_a[root.to_u64()]
+    let slot = c.lookup(p, name)
+    if slot != NONE && slot >= base { return }
+    if slot == NONE {
+        let limit: u32 = if c.cur_is_script { c.cur_top_decl } else { c.cur_fn_decl }
+        if p.find_top_let(c.cur_mod, name, limit) == NONE { return }
+    }
+    let vm = "a `par-map` callback cannot assign to `"
+    vm.push(p.text(name))
+    vm.push("`, which is declared outside it: each worker runs on its own copy, so the write would be lost")
+    p.diag("check.par-map-captured-write", vm, p.ast_span[lhs.to_u64()], vm)
+    c.errs = c.errs + 1u64
+}
+
 fn Checker.assign_lhs_target(mut c: Checker, mut p: Program, node: u32, lhs: u32, rhs: u32) -> u32 {
     let lk = p.ast_kind[lhs.to_u64()]
+    c.par_map_captured_target(mut p, lhs)
     if lk == NK_INDEX {
         let tt = c.expr(mut p, p.child(lhs, 0u32), NONE)
         let idx = p.child(lhs, 1u32)
@@ -5836,6 +5956,12 @@ fn Checker.assign_stmt(mut c: Checker, mut p: Program, node: u32) -> u32 {
         return p.ty_unit()
     }
     if lk == NK_ENV {
+        let pen = c.par_map_env_bases.len()
+        if pen > 0u64 && c.par_map_env_bases[pen - 1u64] == c.env_scope_count {
+            let pemsg = "a par-map callback cannot write its caller's environment"
+            p.diag("check.par-map-captured-write", pemsg, p.ast_span[node.to_u64()], pemsg)
+            c.errs = c.errs + 1u64
+        }
         if op != SYM_EQ.to_u32() {
             let msg = "environment assignment requires `=`"
             p.diag("check.assign-type", msg, p.ast_span[node.to_u64()], msg)
@@ -5855,6 +5981,14 @@ fn Checker.assign_stmt(mut c: Checker, mut p: Program, node: u32) -> u32 {
         let limit: u32 = if c.cur_is_script { c.cur_top_decl } else { c.cur_fn_decl }
         let tl = p.find_top_let(c.cur_mod, name, limit)
         if tl != NONE {
+            let pn_tl = c.par_map_bases.len()
+            if pn_tl > 0u64 {
+                let vmt = "a `par-map` callback cannot assign to `"
+                vmt.push(p.text(name))
+                vmt.push("`, which is declared outside it: each worker runs on its own copy, so the write would be lost")
+                p.diag("check.par-map-captured-write", vmt, p.ast_span[lhs.to_u64()], vmt)
+                c.errs = c.errs + 1u64
+            }
             if p.top_let_mutable[tl.to_u64()] == 0u8 {
                 let m0 = "cannot assign to `"
                 m0.push(p.text(name))
@@ -5925,6 +6059,14 @@ fn Checker.assign_stmt(mut c: Checker, mut p: Program, node: u32) -> u32 {
         let _ = c.expr(mut p, rhs, NONE)
         p.set_ty(node, p.ty_unit())
         return p.ty_unit()
+    }
+    let pn_loc = c.par_map_bases.len()
+    if pn_loc > 0u64 && slot < c.par_map_bases[pn_loc - 1u64] {
+        let vml = "a `par-map` callback cannot assign to `"
+        vml.push(p.text(name))
+        vml.push("`, which is declared outside it: each worker runs on its own copy, so the write would be lost")
+        p.diag("check.par-map-captured-write", vml, p.ast_span[lhs.to_u64()], vml)
+        c.errs = c.errs + 1u64
     }
     c.assigned_names.push(name)
     let lty = c.loc_ty[slot.to_u64()]
@@ -6103,9 +6245,8 @@ fn Checker.for_stmt(mut c: Checker, mut p: Program, node: u32) -> u32 {
     let item = c.iter_item_ty(mut p, it)
     let vty: u32 = if item == NONE { p.ty_error() } else { item }
     if item == NONE {
-        let msg = "cannot iterate over "
-        msg.push(p.ty_name(it))
-        p.diag("check.for-source", msg, p.ast_span[iter_node.to_u64()], msg)
+        let msg = "`for` iterates over List, Stream, Map, Str, or Bytes values"
+        p.diag("check.for-iterator", msg, p.ast_span[iter_node.to_u64()], msg)
         c.errs = c.errs + 1u64
     }
     let saved = c.save_locals()
@@ -6116,6 +6257,7 @@ fn Checker.for_stmt(mut c: Checker, mut p: Program, node: u32) -> u32 {
         c.pattern(mut p, index_pat, it0)
     }
     c.pattern(mut p, pat, vty)
+    c.value_block_params(mut p, body)
     let it_ty = p.ty_int()
     let idx_slot = c.push_local(mut p, 0u32, it_ty)
     let src_slot = c.push_local(mut p, 0u32, it)
@@ -6145,6 +6287,58 @@ fn Checker.guard_stmt(mut c: Checker, mut p: Program, node: u32) -> u32 {
         let saved_impl = c.implicit_ty
         if ty_kind_is(p, st, TY_RESULT) {
             c.implicit_ty = p.ty_b[st.to_u64()]
+            let hp = p.child_count(else_block)
+            let hi: u32 = 0u32
+            let first_name = ""
+            while hi < hp {
+                let hn = p.child(else_block, hi)
+                if p.ast_kind[hn.to_u64()] == NK_PARAM {
+                    let pname = p.ast_a[hn.to_u64()]
+                    if hi > 0u32 {
+                        let hm = "an error handler accepts at most one parameter"
+                        p.diag("check.handler-block-params", hm, p.ast_span[hn.to_u64()], hm)
+                        c.errs = c.errs + 1u64
+                    }
+                    let ptext = p.text(pname).to_owned()
+                    if first_name.len() == 0u64 { first_name = ptext.clone() }
+                    if hi > 0u32 && pname != 0u32 && xs_eq(first_name.clone(), ptext) {
+                        let dm = "duplicate name in scope"
+                        p.diag("check.duplicate-name", dm, p.ast_span[hn.to_u64()], dm)
+                        c.errs = c.errs + 1u64
+                    }
+                    if pname != 0u32 && !p.str_is(pname, "_") && p.has_std_module(ptext) {
+                        let sm = "binding `"
+                        sm.push(ptext)
+                        sm.push("` shadows standard module `")
+                        sm.push(ptext)
+                        sm.push("`")
+                        p.diag("check.standard-module-shadow", sm, p.ast_span[hn.to_u64()], sm)
+                        c.errs = c.errs + 1u64
+                    }
+                    if pname != 0u32 && !p.str_is(pname, "_") {
+                        let bc = p.child_count(else_block)
+                        let bi: u32 = 0u32
+                        while bi < bc {
+                            let bs = p.child(else_block, bi)
+                            if p.ast_kind[bs.to_u64()] == NK_ASSIGN && p.child_count(bs) > 0u32 {
+                                let bl = p.child(bs, 0u32)
+                                if p.ast_kind[bl.to_u64()] == NK_IDENT {
+                                    let ltext = p.text(p.ast_a[bl.to_u64()]).to_owned()
+                                    if ltext.len() == ptext.len() && xs_eq(ltext, ptext) {
+                                        let am = "cannot assign to `"
+                                        am.push(ptext)
+                                        am.push("`: it is not a `var`; declare with `var` to allow reassignment")
+                                        p.diag("check.assign-let", am, p.ast_span[bl.to_u64()], am)
+                                        c.errs = c.errs + 1u64
+                                    }
+                                }
+                            }
+                            bi = bi + 1u32
+                        }
+                    }
+                }
+                hi = hi + 1u32
+            }
         } else if ty_kind_is(p, st, TY_OPTION) {
             let np = p.child_count(else_block)
             let pi: u32 = 0u32
@@ -6621,11 +6815,14 @@ fn Checker.scope_expr(mut c: Checker, mut p: Program, node: u32, expected: u32) 
         }
     }
     let without_scope = kind == 3u32
-    if without_scope { c.without_depth = c.without_depth + 1u32 }
+    let saved_without = c.without_excluded
+    if without_scope { c.without_excluded = c.without_excluded | p.ast_b[node.to_u64()] }
     let bty: u32 = p.ty_unit()
     let unit_exp: u32 = if ty_kind_is(p, expected, TY_UNIT) || (ty_kind_is(p, expected, TY_RESULT) && ty_kind_is(p, p.ty_a[expected.to_u64()], TY_UNIT)) { p.ty_unit() } else { NONE }
     let saved_tail = c.unit_tail
     let saved_ctx_depth = c.ctx_scope_depth
+    let saved_env_count = c.env_scope_count
+    if kind == 0u32 { c.env_scope_count = c.env_scope_count + 1u32 }
     if kind == 0u32 || kind == 1u32 || kind == 4u32 { c.ctx_scope_depth = c.ctx_scope_depth + 1u32 }
     if n > 0u32 {
         if unit_exp != NONE { c.unit_tail = true }
@@ -6633,7 +6830,8 @@ fn Checker.scope_expr(mut c: Checker, mut p: Program, node: u32, expected: u32) 
         c.unit_tail = saved_tail
     }
     c.ctx_scope_depth = saved_ctx_depth
-    if without_scope { c.without_depth = c.without_depth - 1u32 }
+    c.env_scope_count = saved_env_count
+    c.without_excluded = saved_without
     let ty: u32 = bty
     if kind == 0u32 || kind == 1u32 || kind == 2u32 || kind == 4u32 {
         if ty_kind_is(p, expected, TY_RESULT) && ty_kind_is(p, bty, TY_RESULT) && ty_ctx_ok(p, p.ty_a[bty.to_u64()], p.ty_a[expected.to_u64()]) && ty_err_compat(p, p.ty_b[bty.to_u64()], p.ty_b[expected.to_u64()]) {
@@ -6861,6 +7059,11 @@ fn Checker.stmt(mut c: Checker, mut p: Program, node: u32) {
         let span = p.ast_span[node.to_u64()]
         let cn = p.child_count(node)
         let body = if cn > 0u32 { p.child(node, cn - 1u32) } else { NONE }
+        if (p.ast_flags[node.to_u64()] & 1u8) != 0u8 {
+            let msg = "signal hooks are not exported"
+            p.diag("check.signal-hook", msg, span, msg)
+            c.errs = c.errs + 1u64
+        }
         if !c.cur_is_script || c.depth != 0u32 {
             let msg = "signal hooks are allowed only at the entry script top level"
             p.diag("check.signal-hook", msg, span, msg)
@@ -7071,6 +7274,24 @@ fn Checker.stmt(mut c: Checker, mut p: Program, node: u32) {
     }
     if k == NK_EXPRSTMT {
         let e = p.child(node, 0u32)
+        if p.ast_kind[e.to_u64()] == NK_DOT && p.child_count(e) > 0u32 {
+            let recv = p.child(e, 0u32)
+            if p.ast_kind[recv.to_u64()] == NK_IDENT {
+                let rname = p.ast_a[recv.to_u64()]
+                if c.name_is_unbound(p, rname) && find_fn_in(p, c.cur_mod, rname) != NONE {
+                    let msg = "unresolved proc command `"
+                    msg.push(p.text(rname))
+                    msg.push(".")
+                    msg.push(p.text(p.ast_a[e.to_u64()]))
+                    msg.push("`")
+                    p.diag_with_help("check.unresolved-proc-command", msg, p.ast_span[e.to_u64()], "unresolved proc command", "XSH never looks up commands on PATH implicitly; run an external program with `run COMMAND ...`")
+                    c.errs = c.errs + 1u64
+                    let et = p.ty_error()
+                    p.set_ty(node, et)
+                    return
+                }
+            }
+        }
         let saved_abort = c.abort_stmt
         c.abort_stmt = p.ast_kind[e.to_u64()] == NK_CALL
         let ty = c.expr(mut p, e, NONE)
@@ -7145,6 +7366,7 @@ fn Checker.stmt(mut c: Checker, mut p: Program, node: u32) {
         }
         if p.child_count(node) > 0u32 {
             let body = p.child(node, 0u32)
+            c.value_block_params(mut p, body)
             c.defer_depth = c.defer_depth + 1u32
             c.defer_loop_base.push(c.loop_depth)
             let fact_save = c.fact_key.len()
@@ -8401,6 +8623,19 @@ fn Checker.record_lit_clauses(mut c: Checker, mut p: Program, node: u32, n: u32)
 fn Checker.record_lit_expr(mut c: Checker, mut p: Program, node: u32, expected: u32) -> u32 {
     let n = p.child_count(node)
     let exp0: u32 = if ty_kind_is(p, expected, TY_RESULT) || ty_kind_is(p, expected, TY_OPTION) { p.ty_a[expected.to_u64()] } else { expected }
+    if ty_kind_is(p, exp0, TY_RECORD) {
+        let rorec = p.ty_a[exp0.to_u64()]
+        if p.rec_module[rorec.to_u64()] == NONE {
+            let ron = p.text(p.rec_name[rorec.to_u64()])
+            if ron == "NetJob" || ron == "ProcessHandle" || ron == "Status" {
+                let romsg = "`"
+                romsg.push(ron)
+                romsg.push("` is a runtime-only type and cannot be constructed with a record literal")
+                p.diag("check.runtime-only", romsg, p.ast_span[node.to_u64()], romsg)
+                c.errs = c.errs + 1u64
+            }
+        }
+    }
     let expected_map = ty_kind_is(p, exp0, TY_MAP)
     let computed_map = record_has_computed_key(p, node)
     let is_comp = p.ast_flags[node.to_u64()] == 2u8
@@ -8873,8 +9108,8 @@ fn Checker.collect_expr(mut c: Checker, mut p: Program, node: u32, expected: u32
 fn Checker.run_expr(mut c: Checker, mut p: Program, node: u32, expected: u32) -> u32 {
     let code = p.ast_a[node.to_u64()]
     let n = p.child_count(node)
-    if c.without_depth > 0u32 {
-        let msg = "command effect is not permitted in this without scope"
+    if (c.without_excluded & 2u32) != 0u32 {
+        let msg = "`run` requires the `process` effect"
         p.diag("check.effect-violation", msg, p.ast_span[node.to_u64()], msg)
         c.errs = c.errs + 1u64
     }
@@ -9118,9 +9353,25 @@ fn Checker.expr(mut c: Checker, mut p: Program, node: u32, expected: u32) -> u32
             if pat != NONE {
                 let saved = c.save_locals()
                 let pty: u32 = if ty_kind_is(p, st, TY_OPTION) { p.ty_a[st.to_u64()] } else { st }
+                c.pattern_test_bindings(mut p, pat, true)
                 if p.ast_kind[pat.to_u64()] == NK_PAT && p.ast_a[pat.to_u64()] == PK_BIND {
                     let name = p.ast_b[pat.to_u64()]
-                    if !p.str_is(name, "null") && !is_builtin_facet_name(p, name) && find_variant_in_module(p, c.cur_mod, name) == NONE {
+                    if !p.str_is(name, "null") && is_builtin_facet_name(p, name) && find_variant_in_module(p, c.cur_mod, name) == NONE {
+                        let tn = p.node(NK_TYPE, 0u32, TYK_NAMED, name, 0u32, 0u32)
+                        p.set_span(tn, p.ast_span[pat.to_u64()])
+                        let dmark = p.diag_len()
+                        let ut = c.resolve_type_ref(mut p, tn)
+                        p.diag_truncate(dmark)
+                        if ut != NONE && !ty_kind_is(p, ut, TY_ERROR) {
+                            let amsg = "ambiguous pattern test name; use a qualified type, facet, or constructor"
+                            p.diag("check.pattern-test-ambiguous", amsg, p.ast_span[pat.to_u64()], amsg)
+                            c.errs = c.errs + 1u64
+                        }
+                        p.ast_a[pat.to_u64()] = PK_IS
+                        p.ast_b[pat.to_u64()] = 0u32
+                        p.ast_aux2[pat.to_u64()] = 0u32
+                        p.push_child(pat, tn)
+                    } else if !p.str_is(name, "null") && !is_builtin_facet_name(p, name) && find_variant_in_module(p, c.cur_mod, name) == NONE {
                         let tn = p.node(NK_TYPE, 0u32, TYK_NAMED, name, 0u32, 0u32)
                         p.set_span(tn, p.ast_span[pat.to_u64()])
                         let t = c.resolve_type_ref(mut p, tn)
@@ -10491,6 +10742,9 @@ fn std_module_result(mut p: Program, modname: view str, member: view str) -> u32
             return p.ty_result(ty_collection(mut p, "Stream", p.ty_record(ent_rec)), er)
         }
     }
+    if modname == "template" {
+        if member == "render" { return p.ty_result(st, er) }
+    }
     if modname == "net" {
         if member == "request" { return p.ty_result(record_ty(mut p, "NetResponse"), er) }
         if member == "request_many" { return p.ty_result(p.ty_list(p.ty_result(record_ty(mut p, "NetResponse"), er)), er) }
@@ -11114,6 +11368,9 @@ fn std_module_arg_type(mut p: Program, modname: view str, member: view str, argn
         } else if member == "decompress_bytes" && index == 1u32 {
             return std_family_ty(mut p, "archive.Compression")
         }
+    }
+    if modname == "template" && member == "render" {
+        if (argname != 0u32 && p.str_is(argname, "source")) || (argname == 0u32 && index == 0u32) { return p.ty_str() }
     }
     if modname == "cli" {
         if member == "tokens" {
@@ -13023,6 +13280,22 @@ fn Checker.collect_assert_facts(mut c: Checker, mut p: Program, block: u32) {
     }
 }
 
+fn Checker.value_block_params(mut c: Checker, mut p: Program, block: u32) {
+    if block == NONE || p.ast_kind[block.to_u64()] != NK_BLOCK { return }
+    let n = p.child_count(block)
+    let i: u32 = 0u32
+    while i < n {
+        let ch = p.child(block, i)
+        if p.ast_kind[ch.to_u64()] == NK_PARAM {
+            let msg = "this block does not receive parameters"
+            p.diag("check.block-params", msg, p.ast_span[ch.to_u64()], msg)
+            c.errs = c.errs + 1u64
+            return
+        }
+        i = i + 1u32
+    }
+}
+
 fn Checker.if_expr(mut c: Checker, mut p: Program, node: u32, expected: u32) -> u32 {
     let k = p.ast_kind[node.to_u64()]
     if k == NK_IF {
@@ -13033,6 +13306,7 @@ fn Checker.if_expr(mut c: Checker, mut p: Program, node: u32, expected: u32) -> 
         let if_saved = c.save_locals()
         let nmark = c.narrow_mark()
         c.narrow_condition(mut p, cond, true)
+        c.value_block_params(mut p, p.child(node, 1u32))
         let tt = c.block(mut p, p.child(node, 1u32), expected)
         c.restore_narrow(nmark)
         c.restore_locals(if_saved)
@@ -13042,6 +13316,7 @@ fn Checker.if_expr(mut c: Checker, mut p: Program, node: u32, expected: u32) -> 
         c.narrow_condition(mut p, cond, false)
         let else_node = p.child(node, 2u32)
         let et: u32 = if else_node == NONE { p.ty_unit() } else if p.ast_kind[else_node.to_u64()] == NK_BLOCK {
+            c.value_block_params(mut p, else_node)
             c.block(mut p, else_node, expected)
         } else {
             c.expr(mut p, else_node, expected)
@@ -14347,7 +14622,7 @@ fn Checker.check_one_fn(mut c: Checker, mut p: Program, f: u32) {
     c.stage_blocks = 0u32
     c.stage_collect_base.clear()
     c.loop_depth = 0u32
-    c.without_depth = 0u32
+    c.without_excluded = 0u32
     c.loc_count = 0u32
     c.loc_name.clear()
     c.loc_ty.clear()
@@ -14593,28 +14868,61 @@ fn effect_cap_bit(p: Program, name_id: u32) -> u32 {
     0u32
 }
 
-fn pure_effect_module_api(modname: view str, member: view str) -> bool {
-    if modname == "time" {
-        return !(member == "millis" || member == "seconds" || member == "duration_compact")
-    }
-    if modname == "process" {
-        return !(member == "command_argv" || member == "argv_words" || member == "signals")
-    }
-    if modname == "system" {
-        return member == "hostname" || member == "uname" || member == "os_release" || member == "memory" || member == "execution_units" || member == "locale_numeric_info" || member == "locale_time_info"
-    }
-    if modname == "user" || modname == "group" {
-        return true
-    }
-    false
-}
-
 fn effect_module_bit(modname: view str, member: view str) -> u32 {
+    // Reference API-to-effect table (MODULE_CALL_ROWS in
+    // xsh-ref/src/syntax/effects/table.rs), first matching row wins.
+    if modname == "fs" || modname == "sqlite" || modname == "archive" || modname == "compression" || modname == "fat" || modname == "diff" || modname == "elf" || modname == "patch" || modname == "user" || modname == "group" || modname == "module" { return 1u32 }
+    if modname == "bytes" {
+        if member == "resize" || member == "read_at" || member == "write_at" || member == "zero_at" || member == "copy" || member == "copy_file" { return 1u32 }
+        return 0u32
+    }
+    if modname == "io" { return 8u32 }
+    if modname == "tui" {
+        if member == "read_secret" { return 8u32 }
+        return 0u32
+    }
+    if modname == "net" && member == "validate_root_bundle" { return 0u32 }
+    if modname == "net" || modname == "dns" { return 64u32 }
+    if modname == "env" || modname == "random" { return 4u32 }
+    if modname == "error" { return 16u32 }
     if modname == "time" {
         if member == "millis" || member == "seconds" || member == "duration_compact" { return 0u32 }
         return 32u32
     }
+    if modname == "system" {
+        if member == "parse_long_double" || member == "format_long_double" || member == "long_double_precision" { return 0u32 }
+        return 4u32
+    }
+    if modname == "applet" { return 2u32 }
+    if modname == "process" && member == "signals" { return 0u32 }
+    if (modname == "process" || modname == "unix" || modname == "linux") && (member == "command_argv" || member == "argv_words") { return 0u32 }
+    if modname == "linux" {
+        if member == "sample" { return 1u32 }
+        if member == "socket" || member == "connect" || member == "bind" || member == "listen" || member == "accept" || member == "sendto" || member == "recvfrom" || member == "link_up" || member == "link_down" || member == "set_ipv4_address" || member == "flush_ipv4_addresses" || member == "add_default_ipv4_route" || member == "del_default_ipv4_route" { return 66u32 }
+    }
+    if modname == "unix" {
+        if member == "connect_stream" || member == "read_fd" || member == "write_fd" || member == "notify_ready" || member == "poll_fds" { return 66u32 }
+    }
+    if modname == "process" || modname == "unix" || modname == "linux" { return 2u32 }
+    if modname == "codec" {
+        if member == "read" || member == "read_as" || member == "read_all" || member == "write" { return 1u32 }
+        return 0u32
+    }
+    if modname == "json" || modname == "yaml" || modname == "toml" || modname == "ini" || modname == "csv" {
+        if member == "read" || member == "write" { return 1u32 }
+        return 0u32
+    }
+    if modname == "mime" {
+        if member == "lookup_ext" || member == "lookup_path" { return 1u32 }
+        return 0u32
+    }
+    if modname == "path" && member == "resolve" { return 1u32 }
+    if modname == "hash" && member == "verify_file" { return 1u32 }
     0u32
+}
+
+fn pure_effect_module_api(modname: view str, member: view str) -> bool {
+    return effect_module_bit(modname, member) != 0u32
 }
 
 // Whether the checker resolved the receiver of a `recv.member` node to a
@@ -14663,31 +14971,141 @@ fn effect_method_bit(p: Program, recv_ty: u32, member: view str) -> u32 {
     return 0u32
 }
 
+fn effect_callable_name(p: Program, ty: u32) -> str {
+    if ty != NONE && ty.to_u64() < p.ty_kind.len() {
+        if ty_kind_is(p, ty, TY_RECORD) {
+            let rec = p.ty_a[ty.to_u64()]
+            let rn = p.text(p.rec_name[rec.to_u64()])
+            if rn == "Pure" { return "Pure" }
+            if rn == "Proc" { return "Proc" }
+        }
+        if ty_kind_is(p, ty, TY_CALLABLE) {
+            let sig = p.ty_a[ty.to_u64()]
+            if sig.to_u64() < p.sig_pure.len() && p.sig_pure[sig.to_u64()] != 0u8 { return "Pure" }
+        }
+    }
+    return "Proc"
+}
+
+fn effect_effect_name(bit: u32) -> str {
+    if bit == 1u32 { return "fs" }
+    if bit == 2u32 { return "process" }
+    if bit == 4u32 { return "env" }
+    if bit == 8u32 { return "io" }
+    if bit == 16u32 { return "error" }
+    if bit == 32u32 { return "time" }
+    if bit == 64u32 { return "net" }
+    return ""
+}
+
+fn effect_emit_one(mut p: Program, bit: u32, kind: u32, name: view str, span: u32) {
+    let e = effect_effect_name(bit)
+    let msg = ""
+    if kind == 3u32 {
+        msg.push("effect `")
+        msg.push(e)
+        msg.push("` required by `")
+        msg.push(name)
+        msg.push("` is not in caller's declared effects")
+    } else if kind == 2u32 {
+        msg.push(name)
+        msg.push(" requires the `")
+        msg.push(e)
+        msg.push("` effect")
+    } else if kind == 1u32 {
+        msg.push("method `")
+        msg.push(name)
+        msg.push("` requires the `")
+        msg.push(e)
+        msg.push("` effect")
+    } else {
+        msg.push("`")
+        msg.push(name)
+        msg.push("` requires the `")
+        msg.push(e)
+        msg.push("` effect")
+    }
+    p.diag("check.effect-violation", msg, span, msg)
+}
+
+fn effect_pure_message(kind: u32) -> str {
+    if kind == 1u32 { return "effectful method is not allowed in pure functions" }
+    if kind == 3u32 { return "effectful proc is not allowed in pure functions" }
+    if kind == 4u32 { return "effectful callable value is not allowed in pure functions" }
+    if kind == 2u32 { return "effectful operation is not allowed in pure functions" }
+    return "effectful module API is not allowed in pure functions"
+}
+
+fn effect_report_bit(mut p: Program, req: u32, bit: u32, allowed: u32, excluded: u32, span: u32, kind: u32, name: view str) {
+    if (req & bit) == 0u32 { return }
+    if (req & 1073741824u32) != 0u32 { return }
+    if (excluded & bit) != 0u32 {
+        effect_emit_one(mut p, bit, kind, name, span)
+        return
+    }
+    if !effects_cover_mask(allowed, bit) {
+        effect_emit_one(mut p, bit, kind, name, span)
+    }
+}
+
+fn effect_check(mut p: Program, req: u32, allowed: u32, report: bool, pure_fn: bool, excluded: u32, span: u32, kind: u32, name: view str) {
+    if req == 0u32 { return }
+    if pure_fn {
+        if report {
+            let pm = effect_pure_message(kind)
+            p.diag("check.pure-effect", pm, span, pm)
+        }
+        return
+    }
+    if !report { return }
+    effect_report_bit(mut p, req, 1u32, allowed, excluded, span, kind, name)
+    effect_report_bit(mut p, req, 64u32, allowed, excluded, span, kind, name)
+    effect_report_bit(mut p, req, 2u32, allowed, excluded, span, kind, name)
+    effect_report_bit(mut p, req, 4u32, allowed, excluded, span, kind, name)
+    effect_report_bit(mut p, req, 32u32, allowed, excluded, span, kind, name)
+    effect_report_bit(mut p, req, 16u32, allowed, excluded, span, kind, name)
+    effect_report_bit(mut p, req, 8u32, allowed, excluded, span, kind, name)
+}
+
 fn scan_effect_node(p: Program, node: u32, mod_id: u32, depth: u32) -> u32 {
-    if node == NONE || depth > 12u32 { return 0u32 }
+    let _ = mod_id
+    if node == NONE || depth > 48u32 { return 0u32 }
     let k = p.ast_kind[node.to_u64()]
     let total = 0u32
     if k == NK_DOT {
         total = total | effect_dot_module_bit(p, node, NONE)
     }
+    if k == NK_RUN {
+        total = total | 2u32
+    }
+    if k == NK_QUESTION {
+        if (p.ast_flags[node.to_u64()] & 4u8) == 0u8 { total = total | 16u32 }
+    }
+    if k == NK_ASSERT || k == NK_FAIL {
+        total = total | 16u32
+    }
     if k == NK_CALL {
+        let ck = p.ast_aux[node.to_u64()]
         let callee = p.child(node, 0u32)
-        if callee != NONE && p.ast_kind[callee.to_u64()] == NK_DOT {
+        if ck == CK_CALL_FN {
+            let f = p.ast_aux2[node.to_u64()]
+            if f != NONE && f.to_u64() < p.fn_caps.len() {
+                total = total | p.fn_caps[f.to_u64()]
+            }
+        } else if ck == CK_CALL_FNVAL {
+            total = total | 1073741824u32
+        } else if callee != NONE && p.ast_kind[callee.to_u64()] == NK_DOT {
             let mbit = effect_dot_module_bit(p, callee, node)
-            total = total | mbit
-            if mbit == 0u32 {
-                let mrecv = p.child(callee, 0u32)
-                if mrecv != NONE {
-                    total = total | effect_method_bit(p, p.ast_ty[mrecv.to_u64()], p.text(p.ast_a[callee.to_u64()]))
+            if mbit != 0u32 {
+                total = total | mbit
+            } else {
+                let rcv = p.child(callee, 0u32)
+                if rcv != NONE {
+                    total = total | effect_method_bit(p, p.ast_ty[rcv.to_u64()], p.text(p.ast_a[callee.to_u64()]))
                 }
             }
-        }
-        if callee != NONE && p.ast_kind[callee.to_u64()] == NK_IDENT {
-            let nid = p.ast_a[callee.to_u64()]
-            let f = find_fn_in(p, mod_id, nid)
-            if f != NONE && p.fn_module[f.to_u64()] == mod_id {
-                total = total | scan_effect_node(p, p.fn_body[f.to_u64()], mod_id, depth + 1u32)
-            } else if f == NONE && p.ast_aux2[callee.to_u64()] == 1u32 && !ty_kind_is(p, p.ast_ty[callee.to_u64()], TY_FN) && !ty_kind_is(p, p.ast_ty[callee.to_u64()], TY_CALLABLE) {
+        } else if callee != NONE && p.ast_kind[callee.to_u64()] == NK_IDENT {
+            if p.ast_aux2[callee.to_u64()] == 1u32 && !ty_kind_is(p, p.ast_ty[callee.to_u64()], TY_FN) && !ty_kind_is(p, p.ast_ty[callee.to_u64()], TY_CALLABLE) {
                 total = total | 8u32
             }
         }
@@ -14697,8 +15115,6 @@ fn scan_effect_node(p: Program, node: u32, mod_id: u32, depth: u32) -> u32 {
     while i < n {
         let ch = p.child(node, i)
         if k == NK_CALL && i == 0u32 && p.ast_kind[ch.to_u64()] == NK_DOT {
-            // The callee was classified above; scan only its receiver so a
-            // resolved call is not re-read as a bare member expression.
             total = total | scan_effect_node(p, p.child(ch, 0u32), mod_id, depth + 1u32)
         } else {
             total = total | scan_effect_node(p, ch, mod_id, depth + 1u32)
@@ -14708,53 +15124,484 @@ fn scan_effect_node(p: Program, node: u32, mod_id: u32, depth: u32) -> u32 {
     total
 }
 
+fn effect_callee_check(mut p: Program, f: u32, caller_f: u32, allowed: u32, report: bool, pure_fn: bool, in_try: u32, child_excluded: u32, span: u32) -> u32 {
+    if f == NONE || f.to_u64() >= p.fn_name.len() { return 0u32 }
+    let req0 = p.fn_caps[f.to_u64()]
+    let req = if in_try > 0u32 { req0 & 4294967279u32 } else { req0 }
+    let cname = p.text(p.fn_name[f.to_u64()]).to_owned()
+    let callee_pure = (p.fn_flags[f.to_u64()] & FN_PURE) != 0u8
+    if pure_fn && !callee_pure {
+        if report {
+            let pm = "effectful proc is not allowed in pure functions"
+            p.diag("check.pure-effect", pm, span, pm)
+        }
+        return req
+    }
+    if req != 0u32 {
+        effect_check(mut p, req, allowed, report, pure_fn && !callee_pure, child_excluded, span, 3u32, cname)
+        if report && !pure_fn && caller_f != NONE && caller_f.to_u64() < p.fn_name.len() {
+            let miss = 0u32
+            if (req & 1u32) != 0u32 && ((child_excluded & 1u32) != 0u32 || !effects_cover_mask(allowed, 1u32)) { miss = miss | 1u32 }
+            if (req & 64u32) != 0u32 && ((child_excluded & 64u32) != 0u32 || !effects_cover_mask(allowed, 64u32)) { miss = miss | 64u32 }
+            if (req & 2u32) != 0u32 && ((child_excluded & 2u32) != 0u32 || !effects_cover_mask(allowed, 2u32)) { miss = miss | 2u32 }
+            if (req & 4u32) != 0u32 && ((child_excluded & 4u32) != 0u32 || !effects_cover_mask(allowed, 4u32)) { miss = miss | 4u32 }
+            if (req & 32u32) != 0u32 && ((child_excluded & 32u32) != 0u32 || !effects_cover_mask(allowed, 32u32)) { miss = miss | 32u32 }
+            if (req & 16u32) != 0u32 && ((child_excluded & 16u32) != 0u32 || !effects_cover_mask(allowed, 16u32)) { miss = miss | 16u32 }
+            if (req & 8u32) != 0u32 && ((child_excluded & 8u32) != 0u32 || !effects_cover_mask(allowed, 8u32)) { miss = miss | 8u32 }
+            if miss != 0u32 {
+                let bit = 1u32
+                if (miss & 1u32) != 0u32 { bit = 1u32 }
+                else if (miss & 64u32) != 0u32 { bit = 64u32 }
+                else if (miss & 2u32) != 0u32 { bit = 2u32 }
+                else if (miss & 4u32) != 0u32 { bit = 4u32 }
+                else if (miss & 32u32) != 0u32 { bit = 32u32 }
+                else if (miss & 16u32) != 0u32 { bit = 16u32 }
+                else { bit = 8u32 }
+                let chain = p.text(p.fn_name[caller_f.to_u64()]).to_owned()
+                chain.push(" -> ")
+                chain.push(cname)
+                let sub = effect_source_chain(p, f, bit, 0u32)
+                if sub.len() > 0u64 {
+                    chain.push(" -> ")
+                    chain.push(sub)
+                }
+                let note = "note: call chain: "
+                note.push(chain)
+                effect_add_chain_note(mut p, note)
+            }
+        }
+    }
+    return req
+}
+
+fn effect_walk(mut p: Program, node: u32, caller_f: u32, allowed: u32, report: bool, pure_fn: bool, in_try: u32, excluded: u32, is_stmt: bool, depth: u32) -> u32 {
+    if node == NONE || depth > 64u32 { return 0u32 }
+    let k = p.ast_kind[node.to_u64()]
+    let span = p.ast_span[node.to_u64()]
+    let total = 0u32
+    let child_excluded = excluded
+    let child_try = in_try
+    if k == NK_SCOPE && p.ast_a[node.to_u64()] == 3u32 {
+        child_excluded = excluded | p.ast_b[node.to_u64()]
+    }
+    if k == NK_TRY {
+        child_try = in_try + 1u32
+    }
+    if k == NK_RUN {
+        total = total | 2u32
+        effect_check(mut p, 2u32, allowed, report, pure_fn, child_excluded, span, 2u32, "`run`")
+        if is_stmt && in_try == 0u32 {
+            total = total | 16u32
+            effect_check(mut p, 16u32, allowed, report, pure_fn, child_excluded, span, 2u32, "statement failure propagation")
+        }
+    }
+    if k == NK_EXIT {
+        total = total | 2u32
+        effect_check(mut p, 2u32, allowed, report, pure_fn, child_excluded, span, 2u32, "`exit`")
+    }
+    if k == NK_GLOB {
+        total = total | 1u32
+        if pure_fn {
+            if report {
+                let gm = "glob expansion is not allowed in pure functions"
+                p.diag("check.pure-effect", gm, span, gm)
+            }
+        } else {
+            effect_check(mut p, 1u32, allowed, report, false, child_excluded, span, 2u32, "glob expansion")
+        }
+    }
+    if k == NK_QUESTION {
+        if (p.ast_flags[node.to_u64()] & 4u8) == 0u8 && in_try == 0u32 {
+            total = total | 16u32
+            if !pure_fn {
+                effect_check(mut p, 16u32, allowed, report, false, child_excluded, span, 2u32, "`?`")
+            }
+        }
+    }
+    if k == NK_ASSERT || k == NK_FAIL {
+        if in_try == 0u32 {
+            total = total | 16u32
+            if !pure_fn {
+                effect_check(mut p, 16u32, allowed, report, false, child_excluded, span, 2u32, "statement failure propagation")
+            }
+        }
+    }
+    if k == NK_DOT {
+        let mbit0 = effect_dot_module_bit(p, node, NONE)
+        let mbit = if in_try > 0u32 { mbit0 & 4294967279u32 } else { mbit0 }
+        if mbit != 0u32 {
+            total = total | mbit
+            let rcv = p.child(node, 0u32)
+            let mname = ""
+            if rcv != NONE && p.ast_kind[rcv.to_u64()] == NK_IDENT {
+                mname.push(p.text(p.ast_a[rcv.to_u64()]))
+                mname.push(".")
+            }
+            mname.push(p.text(p.ast_a[node.to_u64()]))
+            effect_check(mut p, mbit, allowed, report, pure_fn, child_excluded, span, 0u32, mname)
+        }
+    }
+    if k == NK_CALL {
+        let ck = p.ast_aux[node.to_u64()]
+        let callee = p.child(node, 0u32)
+        if ck == CK_CALL_FN {
+            let f = p.ast_aux2[node.to_u64()]
+            total = total | effect_callee_check(mut p, f, caller_f, allowed, report, pure_fn, in_try, child_excluded, span)
+        } else if ck == CK_CALL_FNVAL {
+            let dff = NONE
+            let mut_sig = NONE
+            if callee != NONE {
+                let cty0 = p.ast_ty[callee.to_u64()]
+                if ty_kind_is(p, cty0, TY_FN) { dff = p.ty_b[cty0.to_u64()] }
+                else if ty_kind_is(p, cty0, TY_CALLABLE) { mut_sig = p.ty_a[cty0.to_u64()] }
+            }
+            if dff == NONE && mut_sig == NONE && callee != NONE && p.ast_kind[callee.to_u64()] == NK_DOT {
+                let rcv0 = p.child(callee, 0u32)
+                if rcv0 != NONE && p.str_is(p.ast_a[callee.to_u64()], "call") {
+                    let cty0 = p.ast_ty[rcv0.to_u64()]
+                    if ty_kind_is(p, cty0, TY_FN) { dff = p.ty_b[cty0.to_u64()] }
+                    else if ty_kind_is(p, cty0, TY_CALLABLE) { mut_sig = p.ty_a[cty0.to_u64()] }
+                }
+            }
+            if dff == NONE && mut_sig == NONE {
+                let asig = p.ast_aux2[node.to_u64()]
+                if asig != NONE && asig != 0u32 && (asig - 1u32).to_u64() < p.sig_pure.len() {
+                    mut_sig = asig - 1u32
+                }
+            }
+            if dff == NONE && mut_sig == NONE && callee != NONE && p.ast_kind[callee.to_u64()] == NK_DOT {
+                let rcv1 = p.child(callee, 0u32)
+                if rcv1 != NONE && ty_kind_is(p, p.ast_ty[rcv1.to_u64()], TY_RECORD) {
+                    let rec1 = p.ty_a[p.ast_ty[rcv1.to_u64()].to_u64()]
+                    let fidx1 = find_record_field(p, rec1, p.ast_a[callee.to_u64()])
+                    if fidx1 != NONE {
+                        let fty1 = p.rec_field_type[(p.rec_field_start[rec1.to_u64()] + fidx1).to_u64()]
+                        if ty_kind_is(p, fty1, TY_FN) { dff = p.ty_b[fty1.to_u64()] }
+                        else if ty_kind_is(p, fty1, TY_CALLABLE) { mut_sig = p.ty_a[fty1.to_u64()] }
+                    }
+                }
+            }
+            if dff != NONE && dff.to_u64() < p.fn_name.len() {
+                total = total | effect_callee_check(mut p, dff, caller_f, allowed, report, pure_fn, in_try, child_excluded, span)
+            } else if mut_sig != NONE && mut_sig.to_u64() < p.sig_pure.len() {
+                let req0 = p.sig_effects[mut_sig.to_u64()]
+                let req = if in_try > 0u32 { req0 & 4294967279u32 } else { req0 }
+                total = total | req
+                let spure = p.sig_pure[mut_sig.to_u64()] != 0u8
+                if pure_fn && !spure {
+                    if report {
+                        let pm = "effectful callable value is not allowed in pure functions"
+                        p.diag("check.pure-effect", pm, span, pm)
+                    }
+                } else if req != 0u32 {
+                    effect_check(mut p, req, allowed, report, pure_fn && !spure, child_excluded, span, 4u32, "callable")
+                }
+            } else {
+                total = total | 1073741824u32
+                let rname = "Proc"
+                if callee != NONE && p.ast_kind[callee.to_u64()] == NK_DOT {
+                    let rcv = p.child(callee, 0u32)
+                    if rcv != NONE { rname = effect_callable_name(p, p.ast_ty[rcv.to_u64()]) }
+                }
+                effect_check(mut p, 1073741824u32, allowed, report, pure_fn, child_excluded, span, 4u32, rname)
+            }
+        } else if callee != NONE && p.ast_kind[callee.to_u64()] == NK_DOT {
+            let mbit0 = effect_dot_module_bit(p, callee, node)
+            let mbit = if in_try > 0u32 { mbit0 & 4294967279u32 } else { mbit0 }
+            if mbit != 0u32 {
+                total = total | mbit
+                let rcv = p.child(callee, 0u32)
+                let mname = ""
+                if rcv != NONE && p.ast_kind[rcv.to_u64()] == NK_IDENT {
+                    mname.push(p.text(p.ast_a[rcv.to_u64()]))
+                    mname.push(".")
+                }
+                mname.push(p.text(p.ast_a[callee.to_u64()]))
+                effect_check(mut p, mbit, allowed, report, pure_fn, child_excluded, span, 0u32, mname)
+            } else {
+                let rcv = p.child(callee, 0u32)
+                if rcv != NONE {
+                    let member = p.text(p.ast_a[callee.to_u64()]).to_owned()
+                    let mtd0 = effect_method_bit(p, p.ast_ty[rcv.to_u64()], member)
+                    let mtd = if in_try > 0u32 { mtd0 & 4294967279u32 } else { mtd0 }
+                    if mtd != 0u32 {
+                        total = total | mtd
+                        effect_check(mut p, mtd, allowed, report, pure_fn, child_excluded, span, 1u32, member)
+                    }
+                }
+            }
+        } else if callee != NONE && p.ast_kind[callee.to_u64()] == NK_IDENT {
+            if p.ast_aux2[callee.to_u64()] == 1u32 && !ty_kind_is(p, p.ast_ty[callee.to_u64()], TY_FN) && !ty_kind_is(p, p.ast_ty[callee.to_u64()], TY_CALLABLE) {
+                total = total | 8u32
+                effect_check(mut p, 8u32, allowed, report, pure_fn, child_excluded, span, 4u32, "call")
+            }
+        }
+    }
+    let n = p.child_count(node)
+    let i: u32 = 0u32
+    while i < n {
+        let ch = p.child(node, i)
+        let ch_stmt = k == NK_EXPRSTMT && i == 0u32
+        if k == NK_EXPRSTMT && i == 0u32 {
+            total = total | effect_walk(mut p, ch, caller_f, allowed, report, pure_fn, child_try, child_excluded, true, depth + 1u32)
+        } else if k == NK_CALL && i == 0u32 && p.ast_kind[ch.to_u64()] == NK_DOT {
+            total = total | effect_walk(mut p, p.child(ch, 0u32), caller_f, allowed, report, pure_fn, child_try, child_excluded, false, depth + 1u32)
+        } else {
+            total = total | effect_walk(mut p, ch, caller_f, allowed, report, pure_fn, child_try, child_excluded, ch_stmt, depth + 1u32)
+        }
+        i = i + 1u32
+    }
+    total
+}
+
+fn effect_unknown_chain_node(p: Program, node: u32, depth: u32) -> str {
+    if node == NONE || depth > 48u32 { return "" }
+    let k = p.ast_kind[node.to_u64()]
+    if k == NK_CALL {
+        let ck = p.ast_aux[node.to_u64()]
+        let callee = p.child(node, 0u32)
+        if ck == CK_CALL_FN {
+            let f = p.ast_aux2[node.to_u64()]
+            if f != NONE && f.to_u64() < p.fn_name.len() && (p.fn_caps[f.to_u64()] & 1073741824u32) != 0u32 {
+                let sub = effect_unknown_chain(p, f, depth + 1u32)
+                if sub.len() == 0u64 { return p.text(p.fn_name[f.to_u64()]).to_owned() }
+                let out = p.text(p.fn_name[f.to_u64()]).to_owned()
+                out.push(" -> ")
+                out.push(sub)
+                return out
+            }
+        } else if ck == CK_CALL_FNVAL {
+            let rn = "Proc"
+            if callee != NONE && p.ast_kind[callee.to_u64()] == NK_DOT {
+                let rcv = p.child(callee, 0u32)
+                if rcv != NONE { rn = effect_callable_name(p, p.ast_ty[rcv.to_u64()]) }
+            }
+            let out = rn
+            out.push(".call")
+            return out
+        }
+    }
+    let n = p.child_count(node)
+    let i: u32 = 0u32
+    while i < n {
+        let sub = effect_unknown_chain_node(p, p.child(node, i), depth + 1u32)
+        if sub.len() > 0u64 { return sub }
+        i = i + 1u32
+    }
+    ""
+}
+
+fn effect_unknown_chain(p: Program, fid: u32, depth: u32) -> str {
+    if depth > 8u32 { return "" }
+    if fid == NONE || fid.to_u64() >= p.fn_name.len() { return "" }
+    return effect_unknown_chain_node(p, p.fn_body[fid.to_u64()], 0u32)
+}
+
+fn effect_fn_explicit_bound(p: Program, fid: u32) -> bool {
+    if fid == NONE || fid.to_u64() >= p.fn_name.len() { return false }
+    let node = effect_decl_node(p, fid)
+    if node == NONE { return false }
+    if p.ast_kind[node.to_u64()] == NK_SIGNAL_HOOK { return true }
+    let ec = fn_explicit_caps(p, fid)
+    if (ec & 2147483648u32) != 0u32 { return true }
+    return fn_header_has_empty_caps(p, node, p.fn_body[fid.to_u64()])
+}
+
+fn effect_find_callee_for_bit(p: Program, node: u32, bit: u32, depth: u32) -> u32 {
+    if node == NONE || depth > 48u32 { return NONE }
+    if p.ast_kind[node.to_u64()] == NK_CALL && p.ast_aux[node.to_u64()] == CK_CALL_FN {
+        let f = p.ast_aux2[node.to_u64()]
+        if f != NONE && f.to_u64() < p.fn_caps.len() && (p.fn_caps[f.to_u64()] & bit) != 0u32 { return f }
+    }
+    let n = p.child_count(node)
+    let i: u32 = 0u32
+    while i < n {
+        let r = effect_find_callee_for_bit(p, p.child(node, i), bit, depth + 1u32)
+        if r != NONE { return r }
+        i = i + 1u32
+    }
+    NONE
+}
+
+fn effect_source_chain(p: Program, fid: u32, bit: u32, depth: u32) -> str {
+    if depth > 6u32 { return "" }
+    if fid == NONE || fid.to_u64() >= p.fn_name.len() { return "" }
+    if effect_fn_explicit_bound(p, fid) { return "" }
+    let f2 = effect_find_callee_for_bit(p, p.fn_body[fid.to_u64()], bit, 0u32)
+    if f2 == NONE || f2 == fid { return "" }
+    let nm = p.text(p.fn_name[f2.to_u64()]).to_owned()
+    if effect_fn_explicit_bound(p, f2) { return nm }
+    let sub = effect_source_chain(p, f2, bit, depth + 1u32)
+    if sub.len() == 0u64 { return nm }
+    let out = nm
+    out.push(" -> ")
+    out.push(sub)
+    return out
+}
+
+fn effect_add_chain_note(mut p: Program, note: view str) {
+    if p.diag_message.len() == 0u64 { return }
+    let li = p.diag_message.len() - 1u64
+    let base = p.text(p.diag_message[li]).to_owned()
+    base.push("\n")
+    base.push(note)
+    p.diag_message[li] = p.add_str(base)
+}
+
+fn effect_node_caps(p: Program, node: u32) -> u32 {
+    let n = p.child_count(node)
+    let i: u32 = 0u32
+    let mask = 0u32
+    while i < n {
+        let ch = p.child(node, i)
+        if p.ast_kind[ch.to_u64()] == NK_CAP {
+            mask = mask | effect_cap_bit(p, p.ast_a[ch.to_u64()])
+        }
+        i = i + 1u32
+    }
+    mask
+}
+
+fn effect_hook_control_scan(mut p: Program, node: u32, depth: u32) {
+    if node == NONE || depth > 48u32 { return }
+    let k = p.ast_kind[node.to_u64()]
+    if k == NK_RETURN {
+        let msg = "`return` is not allowed in signal hooks"
+        p.diag("check.signal-hook", msg, p.ast_span[node.to_u64()], msg)
+    } else if k == NK_BREAK {
+        let msg = "`break` is not allowed in signal hooks"
+        p.diag("check.signal-hook", msg, p.ast_span[node.to_u64()], msg)
+    } else if k == NK_CONTINUE {
+        let msg = "`continue` is not allowed in signal hooks"
+        p.diag("check.signal-hook", msg, p.ast_span[node.to_u64()], msg)
+    }
+    let n = p.child_count(node)
+    let i: u32 = 0u32
+    while i < n {
+        effect_hook_control_scan(mut p, p.child(node, i), depth + 1u32)
+        i = i + 1u32
+    }
+}
+
+fn effect_hook_check_body(mut p: Program, node: u32, body: u32) {
+    effect_hook_control_scan(mut p, body, 0u32)
+    let n = p.child_count(body)
+    if n == 0u32 { return }
+    let tail = p.child(body, n - 1u32)
+    if p.ast_kind[tail.to_u64()] != NK_EXPRSTMT || p.child_count(tail) == 0u32 { return }
+    let e = p.child(tail, 0u32)
+    let ty = p.ast_ty[e.to_u64()]
+    let ok_tail = ty_kind_is(p, ty, TY_UNIT) || ty_kind_is(p, ty, TY_STATUS) || ty_kind_is(p, ty, TY_ERROR) || ty_kind_is(p, ty, TY_ANY) || ty_kind_is(p, ty, TY_INFER) || (ty_kind_is(p, ty, TY_RESULT) && ty_kind_is(p, p.ty_a[ty.to_u64()], TY_UNIT))
+    if !ok_tail {
+        let msg = "signal hook body must produce Unit, Status, or Result[Unit]"
+        p.diag("check.signal-hook", msg, p.ast_span[body.to_u64()], msg)
+    }
+    let _ = node
+}
+
+fn effect_decl_node(p: Program, fid: u32) -> u32 {
+    let mod_id = p.fn_module[fid.to_u64()]
+    if mod_id == NONE || mod_id.to_u64() >= p.mod_root.len() { return NONE }
+    let root = p.mod_root[mod_id.to_u64()]
+    if root == NONE { return NONE }
+    let decl = p.fn_top_decl[fid.to_u64()]
+    if decl == NONE || decl >= p.child_count(root) { return NONE }
+    let node = p.child(root, decl)
+    let k = p.ast_kind[node.to_u64()]
+    let fname = p.text(p.fn_name[fid.to_u64()])
+    if k == NK_FN && fname == p.text(p.ast_a[node.to_u64()]) { return node }
+    if k == NK_SIGNAL_HOOK && p.ast_aux2[node.to_u64()] == fid + 1u32 { return node }
+    NONE
+}
+
 fn Checker.check_effect_bounds(mut c: Checker, mut p: Program) {
     let fcount = p.fn_name.len()
     let f: u64 = 0u64
     while f < fcount {
         let fi = f.to_u32()
-        let mod_id = p.fn_module[fi.to_u64()]
-        if mod_id != NONE && mod_id.to_u64() < p.mod_root.len() {
-            let root = p.mod_root[mod_id.to_u64()]
-            let decl = p.fn_top_decl[fi.to_u64()]
-            if root != NONE && decl < p.child_count(root) {
-                let fn_node = p.child(root, decl)
-                let fname = p.text(p.fn_name[fi.to_u64()])
+        let node = effect_decl_node(p, fi)
+        let caps0 = 0u32
+        let flags = p.fn_flags[fi.to_u64()]
+        if node != NONE && (flags & FN_PURE) == 0u8 {
+            if p.ast_kind[node.to_u64()] == NK_SIGNAL_HOOK {
+                caps0 = effect_node_caps(p, node)
+            } else {
+                let ec = fn_explicit_caps(p, fi)
+                if (ec & 2147483648u32) != 0u32 { caps0 = ec & 2147483647u32 }
+            }
+        }
+        p.fn_caps[fi.to_u64()] = caps0
+        f = f + 1u64
+    }
+    // Inference fixed point for procs without an explicit effect clause.
+    let round: u32 = 0u32
+    while round < 8u32 {
+        let changed = false
+        let f1: u64 = 0u64
+        while f1 < fcount {
+            let fi = f1.to_u32()
+            let node = effect_decl_node(p, fi)
+            if node != NONE && p.ast_kind[node.to_u64()] == NK_FN && (p.fn_flags[fi.to_u64()] & FN_PURE) == 0u8 {
+                let ec = fn_explicit_caps(p, fi)
                 let body = p.fn_body[fi.to_u64()]
-                let decl_kind = p.ast_kind[fn_node.to_u64()]
-                let is_fn_decl = decl_kind == NK_FN && fname == p.text(p.ast_a[fn_node.to_u64()])
-                // Signal hooks become synthetic functions; their effect bound is
-                // checked here, after the hook body has been checked, so the
-                // scan sees the resolved names of local bindings.
-                let is_signal_hook = decl_kind == NK_SIGNAL_HOOK
-                let block_body = body != NONE && p.ast_kind[body.to_u64()] == NK_BLOCK
-                if (is_fn_decl || is_signal_hook) && block_body {
-                    let allowed = 0u32
-                    let has_cap = false
-                    let cn = p.child_count(fn_node)
-                    let ci: u32 = 0u32
-                    while ci < cn {
-                        let ch = p.child(fn_node, ci)
-                        if p.ast_kind[ch.to_u64()] == NK_CAP {
-                            has_cap = true
-                            allowed = allowed | effect_cap_bit(p, p.ast_a[ch.to_u64()])
-                        }
-                        ci = ci + 1u32
+                if (ec & 2147483648u32) == 0u32 && !fn_header_has_empty_caps(p, node, body) && body != NONE && p.ast_kind[body.to_u64()] == NK_BLOCK {
+                    let used = effect_walk(mut p, body, fi, 0u32, false, false, 0u32, 0u32, false, 0u32)
+                    if used != p.fn_caps[fi.to_u64()] {
+                        p.fn_caps[fi.to_u64()] = used
+                        changed = true
                     }
-                    let explicit = is_signal_hook || has_cap || fn_header_has_empty_caps(p, fn_node, body)
-                    if explicit {
-                        let used = scan_effect_node(p, body, mod_id, 0u32)
-                        if !effects_cover_mask(allowed, used) {
-                            let span = p.ast_span[body.to_u64()]
-                            let msg = "declared effect bound does not cover used effects"
-                            p.diag("check.effect-violation", msg, span, msg)
-                            c.errs = c.errs + 1u64
+                }
+            }
+            f1 = f1 + 1u64
+        }
+        if !changed { break }
+        round = round + 1u32
+    }
+    // Bounds and pure-effect diagnostics.
+    let f2: u64 = 0u64
+    while f2 < fcount {
+        let fi = f2.to_u32()
+        let node = effect_decl_node(p, fi)
+        if node != NONE {
+            let body = p.fn_body[fi.to_u64()]
+            let block_body = body != NONE && p.ast_kind[body.to_u64()] == NK_BLOCK
+            if block_body {
+                let flags = p.fn_flags[fi.to_u64()]
+                let pure_fn = (flags & FN_PURE) != 0u8
+                let allowed = 0u32
+                let explicit = false
+                if p.ast_kind[node.to_u64()] == NK_SIGNAL_HOOK {
+                    allowed = effect_node_caps(p, node)
+                    explicit = true
+                    effect_hook_check_body(mut p, node, body)
+                } else {
+                    let ec = fn_explicit_caps(p, fi)
+                    if (ec & 2147483648u32) != 0u32 {
+                        allowed = ec & 2147483647u32
+                        explicit = true
+                    } else if fn_header_has_empty_caps(p, node, body) {
+                        explicit = true
+                    }
+                }
+                if explicit || pure_fn {
+                    let used = effect_walk(mut p, body, fi, allowed, true, pure_fn, 0u32, 0u32, false, 0u32)
+                    if explicit && !pure_fn && (used & 1073741824u32) != 0u32 {
+                        let fname = p.text(p.fn_name[fi.to_u64()]).to_owned()
+                        let chain = effect_unknown_chain(p, fi, 0u32)
+                        let msg = "proc `"
+                        msg.push(fname)
+                        msg.push("` has an unknown effect summary: ")
+                        msg.push(fname)
+                        if chain.len() > 0u64 {
+                            msg.push(" -> ")
+                            msg.push(chain)
                         }
+                        p.diag("check.effect-violation", msg, p.ast_span[body.to_u64()], msg)
                     }
                 }
             }
         }
-        f = f + 1u64
+        f2 = f2 + 1u64
     }
 }
 
@@ -14814,7 +15661,7 @@ fn Checker.resolve_defaults(mut c: Checker, mut p: Program) {
                 c.stage_blocks = 0u32
     c.stage_collect_base.clear()
                 c.loop_depth = 0u32
-                c.without_depth = 0u32
+                c.without_excluded = 0u32
                 c.implicit_ty = NONE
                 c.any_call_depth = 0u32
                 c.infer_mode = false

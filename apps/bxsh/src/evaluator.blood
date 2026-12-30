@@ -492,6 +492,9 @@ pub struct Machine {
     trace_count: u64,
     trace_dropped: u64,
     trace_stages: Vec<str>,
+    stage_err_names: Vec<str>,
+    stage_err_items: Vec<u64>,
+    stage_err_wrapped: bool,
 }
 
 
@@ -597,6 +600,9 @@ fn machine_new(limits: Limits) -> Machine {
         trace_count: 0u64,
         trace_dropped: 0u64,
         trace_stages: Vec.new(),
+        stage_err_names: Vec.new(),
+        stage_err_items: Vec.new(),
+        stage_err_wrapped: false,
     }
 }
 
@@ -870,6 +876,24 @@ fn Machine.trace_stage_exit_code(mut m: Machine, code: u32, v0: u32) {
 
 fn Machine.trace_stage_op(mut m: Machine, p: Program, ia: u32, ib: u32, inst: u32, start: u32, vals: Vec<u32>) {
     let nm = p.text(ib).to_owned()
+    if ia == 2u32 {
+        let r0b = p.ir_arg_at(inst, 0u32)
+        let hb = vals[(r0b - start).to_u64()]
+        let idx: u64 = if hb != 0u32 && m.store.kind(hb) == VK_INT && m.store.int(hb) >= 0i64 { m.store.int(hb).to_u64() } else { 0u64 }
+        let sn = m.stage_err_items.len()
+        if sn > 0u64 { m.stage_err_items[sn - 1u64] = idx }
+        return
+    }
+    let err_name: str = if nm == "flat-map" { "map".clone() } else { nm.clone() }
+    if ia == 0u32 && (nm == "map" || nm == "par-map" || nm == "flat-map") {
+        m.stage_err_names.push(err_name)
+        m.stage_err_items.push(0u64)
+    } else if ia != 0u32 && (nm == "map" || nm == "par-map" || nm == "flat-map") {
+        let en = m.stage_err_names.len()
+        if en > 0u64 { m.stage_err_names.truncate(en - 1u64) }
+        let ei = m.stage_err_items.len()
+        if ei > 0u64 { m.stage_err_items.truncate(ei - 1u64) }
+    }
     let argc1 = p.ir_arg_count(inst)
     let cnt: u64 = if argc1 >= 1u32 {
         let cr = p.ir_arg_at(inst, 0u32)
@@ -1879,7 +1903,33 @@ fn Machine.take_stdin_count(mut m: Machine, max: u64) -> Vec<u8> {
 fn Machine.set_status(mut m: Machine, code: u8, msg: str) {
     if m.code == 0u8 {
         m.code = code
-        m.message = msg.clone()
+        if code == EVAL_TRAP && !m.stage_err_wrapped && m.stage_err_names.len() > 0u64 {
+            let n = m.stage_err_names.len()
+            let sn = m.stage_err_names[n - 1u64]
+            let si = m.stage_err_items[n - 1u64]
+            let wrapped = "stream stage `"
+            wrapped.push(sn)
+            wrapped.push("` item ")
+            wrapped.push_u64(si)
+            wrapped.push(" failed: ")
+            wrapped.push(msg)
+            m.stage_err_wrapped = true
+            if m.trace_on {
+                if m.trace_count < m.trace_limit || m.trace_limit == 0u64 {
+                    let extra = " stage=b\""
+                    extra.push(sn)
+                    extra.push("\" item_index=")
+                    extra.push_u64(si)
+                    extra.push(" error={kind:b\"runtime\" message:b\"")
+                    extra.push(msg)
+                    extra.push("\"}")
+                    m.trace_emit("stream.item.error", sn, "", "", extra)
+                }
+            }
+            m.message = wrapped
+        } else {
+            m.message = msg.clone()
+        }
         m.err_prog = m.cur_prog
         m.err_span = m.cur_span
     }
@@ -4170,6 +4220,12 @@ fn xa_json_encode_into(m: Machine, h: u32, mut out: str, pretty: bool, depth: u3
     let k = m.store.kind(h)
     if k == VK_INT {
         out.push_i64(m.store.int(h))
+        return true
+    }
+    if k == VK_FLOAT {
+        let fv = m.store.float(h)
+        if !std.f64.is_finite(fv) { return false }
+        out.push(xa_f64_display(fv))
         return true
     }
     if k == VK_BOOL {
@@ -10754,6 +10810,28 @@ fn Machine.call_module_core(mut m: Machine, p: Program, modname: view str, membe
             if host_fs_write(path, out, 420u32) == 0i64 { return xa_ok_unit(mut m) }
             return xa_err(mut m, "json.write failed")
         }
+        if member == "write_lines" {
+            let ph = xa_arg(p, names, vals, 0u64, "path")
+            let vh = xa_arg(p, names, vals, 1u64, "values")
+            let eh = xa_arg(p, names, vals, 2u64, "ensure_ascii")
+            let ensure = eh != 0u32 && m.store.kind(eh) == VK_BOOL && m.store.flag_bool(eh)
+            if vh == 0u32 || m.store.kind(vh) != VK_LIST {
+                return m.store.x12a_make_err_kind(HOST_ERR_FAMILY, "JSON encoding does not support this value", "CodecError.UnsupportedValue")
+            }
+            let out = ""
+            let n = m.store.list_len(vh)
+            let i: u32 = 0u32
+            while i < n {
+                if !xa_json_encode_into(m, m.store.list_at(vh, i), mut out, false, 0u32, ensure, false) {
+                    return m.store.x12a_make_err_kind(HOST_ERR_FAMILY, "JSON encoding does not support this value", "CodecError.UnsupportedValue")
+                }
+                out.push("\n")
+                i = i + 1u32
+            }
+            let path = m.abs_path(xa_text_of(m, ph))
+            if host_fs_write(path, out, 420u32) == 0i64 { return xa_ok_unit(mut m) }
+            return xa_err(mut m, "json.write_lines failed")
+        }
     }
     if modname == "shlex" {
         if member == "quote" {
@@ -12267,6 +12345,12 @@ fn Machine.call_module_core(mut m: Machine, p: Program, modname: view str, membe
             if okw == 0i64 { return xa_ok_unit(mut m) }
             return m.host_result_err("write failed", "fs-write", -1i64)
         }
+    }
+    if modname == "template" && member == "render" {
+        let sh = xa_arg(p, names, vals, 0u64, "source")
+        let dh = xa_arg(p, names, vals, 1u64, "data")
+        let source = xa_text_of(m, sh)
+        return tmpl_render_host(mut m, source, dh)
     }
     let msg = "unsupported module call "
     msg.push(modname)
@@ -13978,7 +14062,7 @@ fn Machine.call_method_core(mut m: Machine, p: Program, member: view str, recv: 
         if member == "glob" {
             let ph = xa_arg(p, names, vals, 0u64, "pattern")
             let pattern = xa_text_of(m, ph)
-            return m.store.x12a_glob(path, pattern)
+            return m.store.x12a_glob(path, pattern, "")
         }
         if member == "dirname" { return m.store.new_path(x12a_path_parent_str(path)) }
         if member == "write_atomic" {
@@ -25923,6 +26007,13 @@ fn Machine.eval_fn_host(mut m: Machine, p: Program, prog: u32, fn_id: u32, argv:
             if conv.stopped { ret = conv.h; stopped = true; break }
             vals[ri] = conv.h
             seq[ri] = m.steps
+            if m.hook_armed_mask != 0u8 && !m.hook_running {
+                if m.xa_service_signals(p) {
+                    if conv.h != 0u32 { let _ = m.store.destroy(conv.h) }
+                    vals[ri] = 0u32
+                    break
+                }
+            }
             inst = inst + 1u32
         } else if op == OP_SPAWN || op == OP_SPAWN_RUN {
             let a0 = p.ir_arg_at(inst, 0u32)
@@ -28279,7 +28370,8 @@ fn x12a_nested_error_report(mut m: Machine, p: Program, err: str) -> str {
     let lp: Program = if m.err_prog != 0u32 && m.err_prog <= m.store.dyn_prog_count() { m.store.dyn_prog(m.err_prog) } else { p.clone() }
     let diag = ""
     if m.code == EVAL_TRAP && m.unwind == 0u32 {
-        if m0 == "integer overflow" { diag = xa_runtime_diag(lp, "integer overflow", sp0) }
+        if std.text.starts_with(m0, "stream stage `") { diag = xa_runtime_diag(lp, m0, sp0) }
+        else if m0 == "integer overflow" { diag = xa_runtime_diag(lp, "integer overflow", sp0) }
         else if m0 == "division error" { diag = xa_runtime_diag(lp, "division by zero", sp0) }
         else if m0 == "index-out-of-range" { diag = xa_runtime_diag(lp, "list index", sp0) }
         else if std.text.starts_with(m0, "map-missing") { diag = xa_runtime_diag(lp, "map has no key", sp0) }
@@ -28331,6 +28423,15 @@ fn x12a_nested_error_report(mut m: Machine, p: Program, err: str) -> str {
         out.push("err: integer-overflow: integer overflow")
     } else if msg == "division by zero" {
         out.push("err: division-by-zero: division by zero")
+    } else if std.text.starts_with(msg, "stream stage `") && std.text.ends_with(msg, ": division by zero") {
+        out.push("err: division-by-zero: ")
+        out.push(msg)
+    } else if std.text.starts_with(msg, "stream stage `") && std.text.ends_with(msg, ": integer overflow") {
+        out.push("err: integer-overflow: ")
+        out.push(msg)
+    } else if std.text.starts_with(msg, "stream stage `") && std.text.ends_with(msg, ": list index") {
+        out.push("err: index-out-of-range: ")
+        out.push(msg)
     } else if msg == "index-out-of-range" {
         out.push("err: index-out-of-range: list index")
     } else if std.text.starts_with(msg, "parse-int") {
@@ -28629,7 +28730,8 @@ fn xa_nested_load_use_items(mut p: Program, roots: Vec<str>, root: u32, importer
     }
 }
 
-fn trace_finish_nested(mut m: Machine, status: i64, out: str, err: str, trace_file: str) -> NestedRun needs { std.sys.Fs } {
+fn trace_finish_nested(mut m: Machine, status: i64, out: str, err: str, trace_file: str) -> NestedRun needs { std.sys.Fs, std.os.Libc } {
+    m.xa_hook_teardown()
     let eo = err.clone()
     if m.trace_on {
         m.trace_stage_close_all(0u64)
@@ -28698,6 +28800,9 @@ fn x12a_run_nested_plain(source: str, args: Vec<str>, env_keys: Vec<str>, env_va
     }
     let m = machine_new(default_limits())
     m.main_prog = p.clone()
+    if !m.xa_hook_setup(p) {
+        return NestedRun { status: 4, stdout: "", stderr: "bxsh.unsupported: signal watcher setup failed\n" }
+    }
     m.xacli_set_command_name(p)
     m.script_operand = script_path.clone()
     m.nested_eval = true
@@ -28822,6 +28927,9 @@ fn x12a_run_nested_traced(source: str, args: Vec<str>, env_keys: Vec<str>, env_v
     }
     let m = machine_new(default_limits())
     m.main_prog = p.clone()
+    if !m.xa_hook_setup(p) {
+        return NestedRun { status: 4, stdout: "", stderr: "bxsh.unsupported: signal watcher setup failed\n" }
+    }
     m.xacli_set_command_name(p)
     m.script_operand = script_path.clone()
     m.nested_eval = true
