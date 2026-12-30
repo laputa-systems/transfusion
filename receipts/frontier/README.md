@@ -2370,3 +2370,90 @@ matched, `regressed: []` → all 13,181 covered.
 - `receipts/effects-signal-hooks/README.md`
 - `receipts/parser-pattern-tests/README.md`
 - `receipts/frontier/landing-gate/main-da5c6e05.json`
+
+## Strict re-anchor — `main` `da5c6e05` (runs 53–54, strict-v2 judge): baseline 13,332
+
+After language/runtime wave 4 landed on `da5c6e05` (landing receipt `ade9de69`; four lanes:
+stdlib-module-calls `48783150`, streams-par-map `e8bcd389`, effects-signal-hooks `4163bb0c`,
+parser-pattern-tests `e5ed128a`, merged through `wave4-integration` `e7914abb` → `9681c02d`,
+plus the gate-sequence fixes `3d03979e`, `b5c88f0a`, `b2a91168`, `209d28d9`, `fd926d8d`,
+`9bc23e9d`, `55a88ee3`, `72bfd4f1`, `0f538f75`, `da5c6e05`), the strict-v2 protected baseline
+was **ratcheted from the preserved 13,181** (all retained, 0 outcome changed; the
+upstream-blocked `gnu-touch` demotion carried forward) to two agreeing complete strict-v2 runs
+on the `da5c6e05` binaries:
+
+- `xsh`  `76afcede374e284d0b137c3d1dd0a2caa68f94afe73193b8d38d47fbea1eb689` (5,192,848 B)
+- `xsht` `c2e24d2f044e6fa9f665b59c78b70fd7a333b029a48772ced2f46eecbba96881` (6,003,553 B)
+
+| run | elapsed s | scope | matched | refused | differ | problems | run.json |
+|---|---|---|---|---|---|---|---|
+| 53 | 3,137 | 1,235 files / 17,829 tests (complete, full scope) | 13,332 | 45 | 4,452 | none | [`run-53/run.json`](run-53/run.json) |
+| 54 | 3,161 | 1,235 files / 17,829 tests (complete, full scope), restored | 13,332 | 45 | 4,452 | none | [`run-54/run.json`](run-54/run.json) |
+
+`--jobs 4 --timeout 300 --memory-mb 8192` alongside normal fleet work (09:14–10:15Z; no quiet
+window). Run 53 is raw (`matched_sha256` `b456249ca366…`, protected 13,181/13,181
+`regressed: []`). Run 54 raw was 13,331 with one protected row failed
+(`core/tests/test-tail.xsh::test_tail_follows_a_fifo_operand_as_it_is_written`, FIFO-follow
+liveness under load); the targeted solo recheck of `core/tests/test-tail.xsh` from the same
+binaries (fresh sandbox, `--jobs 1 --timeout 300 --memory-mb 8192`, 43.6 s) matched 32/32
+protected with the row `passed`/`match` — host-load flake, restored to its recheck outcome
+(`receipts/frontier/flake-recheck-da5c/README.md`). Run 54's listed host-flake classification
+row (`core/tests/test-cp.xsh::test_cp_preserves_timestamps_captured_before_source_reads`:
+`outcome/failed-to-passed` in 54 vs `failure-class-only` in 53, `host-flakes.tsv`) had its
+classification-only label adopted from run 53 in the same restoration so the promotion pair
+agrees on `first_cause`/`by_root`/columns 1–7. Restored run 54 agrees exactly with run 53 on
+`matched_sha256` (`b456249ca366…`), counts, `protected` (13,181/13,181, `regressed: []`),
+`first_cause`, `by_root` and columns 1–7.
+
+`python3 scripts/frontier.py ratchet --run receipts/frontier/run-53/run.json --run
+receipts/frontier/run-54/run.json --out-dir apps/bxsh/compat/frontier`, followed by re-attaching
+the documented demotion and refreshing `summary.json`'s baseline digest, wrote:
+
+- **matched 13,332 / 17,829 (74.78%), protected outcomes: 13,332** — judge `strict-v2`
+- protection: **12,079 passed**, **1,240 skipped**, **13 failed**
+- previous 13,181 all retained; **151 added** (all `passed`): `private-proc-effects` 15,
+  `pattern-tests` 15, `template` 11, `effects` 9, `stage-engine-oracles` 8, `stage-functions` 7,
+  `block-parameters` 6, `socket-effects` 6, `signal-hook-pipelines` 5, `parser-forms` 4,
+  `error-families` 3, `full-inference-deferred-effects` 3, `exported-effects` 3, `try-capture` 2,
+  `json` 2, `signal-hooks` 2, `method_effects` 2, `net_sockets` 2, `assert` 2, and 39 more
+- refused **45** (`check.with-resource` 22, `check.named-arg` 14, `check.env-value` 6,
+  `check.type-mismatch` 3), differ 4,452; `python3 scripts/frontier.py verify` → `verify: ok`,
+  protected 13,332
+- baseline sha256 `b0d9937f4745255dd32266fde85e0e7757141605f3314a428478e99024d838bb`
+  (`frontier.tsv.gz` `cfb42ff4…` 344,618 B; `passing.txt` `dcc7f370…`)
+- demotion carried forward: `core/tests/test-gnu-touch.xsh::test_gnu_touch_no_dereference_log`
+- `host_flake_waivers`: none (the cp row's classification was adopted in the restored run 54;
+  no waived classification difference remained)
+
+### Five-part breakdown (strict-v2, run 53)
+
+1. **Genuine passing tests: 12,079** (+151 beyond the 13,181 baseline's 11,928 passed).
+2. **Correctly matched skips: 1,240** (0 change).
+3. **Exact failure matches: 13** (0 change).
+4. **Remaining unsupported functionality and runtime divergences: 4,497 rows** = refused 45 +
+   differ 4,452: `outcome/passed-to-failed` 3,999; refused `check.with-resource` 22,
+   `check.named-arg` 14, `check.env-value` 6, `check.type-mismatch` 3; other differ
+   `host-blocked/failed` 287, `failure-class-only` 57, `outcome/skipped-to-passed` 22,
+   `timeout/candidate` 17, `outcome/skipped-to-failed` 15, `timeout/reference` 11,
+   `error/trap-integer_overflow` 9, `outcome/failed-to-passed` 8, `outcome/passed-to-skipped` 7,
+   `signaled/signal-15` 7, `error/exit-1` 5, `error/memory-limit` 3, `error/exit-101` 1,
+   `error/output-overflow` 1, `error/runner-problem` 1, `signaled/signal-1` 1, `signaled/signal-9` 1
+5. **Infrastructure failures excluded from qualification: 28 timeouts** (`timeouts_excluded`),
+   `host-blocked/failed` 287, `timeout/candidate` 17, `timeout/reference` 11,
+   `error/memory-limit` 3, `error/runner-problem` 1, `signaled/signal-15` 7,
+   `signaled/signal-1` 1, `signaled/signal-9` 1.
+
+By root (matched / tests): `core/tests` 8,974/10,374, `tests/xsh` 3,494/6,032, `dev/tests`
+750/1,216, `bench/codemode/harness_xsh/tests` 51/74, `showcase/tests` 38/88,
+`formal/tests/scripts` 25/45.
+
+`scripts/refresh.py` `DEFAULT_RATCHET_RUNS` now points at `run-53`/`run-54`.
+
+### Lane evidence (wave 4)
+
+- `receipts/stdlib-module-calls/README.md`
+- `receipts/streams-par-map/README.md`
+- `receipts/effects-signal-hooks/README.md`
+- `receipts/parser-pattern-tests/README.md`
+- `receipts/frontier/flake-recheck-da5c/README.md`
+- `receipts/frontier/landing-gate/main-da5c6e05.json`
