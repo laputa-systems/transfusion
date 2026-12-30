@@ -358,6 +358,9 @@ struct XaStreamFrame {
     range_descending: bool,
     saved_env: Vec<u32>,
     saved_cwd: Vec<str>,
+    aux_handle: u32,
+    err_base: u64,
+    par_origin: u32,
 }
 
 struct XaPull {
@@ -444,6 +447,12 @@ pub struct Machine {
     env_overlay_vals: Vec<str>,
     stdin_active: bool,
     stdin_data: Vec<u8>,
+    columns_width: i64,
+    guard_streams: Vec<u32>,
+    par_bases: Vec<u64>,
+    err_call_fn: u32,
+    err_call_span: u32,
+    err_call_prog: u32,
     stdin_pos: u64,
     proc_pids: Vec<i64>,
     proc_live: Vec<u8>,
@@ -587,6 +596,12 @@ fn machine_new(limits: Limits) -> Machine {
         env_overlay_vals: Vec.new(),
         stdin_active: false,
         stdin_data: Vec.new(),
+        columns_width: 0i64,
+        guard_streams: Vec.new(),
+        par_bases: Vec.new(),
+        err_call_fn: NONE_U32,
+        err_call_span: NONE_U32,
+        err_call_prog: 0u32,
         stdin_pos: 0u64,
         proc_pids: Vec.new(),
         proc_live: Vec.new(),
@@ -954,6 +969,30 @@ fn Machine.trace_stage_exit_code(mut m: Machine, code: u32, v0: u32) {
 
 fn Machine.trace_stage_op(mut m: Machine, p: Program, ia: u32, ib: u32, inst: u32, start: u32, vals: Vec<u32>) {
     let nm = p.text(ib).to_owned()
+    if ia == 5u32 || ia == 6u32 {
+        let r0j = p.ir_arg_at(inst, 0u32)
+        let hbj = vals[(r0j - start).to_u64()]
+        let idxj: u64 = if hbj != 0u32 && m.store.kind(hbj) == VK_INT && m.store.int(hbj) >= 0i64 { m.store.int(hbj).to_u64() } else { 0u64 }
+        let extra = " stage=b\""
+        extra.push(nm)
+        extra.push("\" item_index=")
+        extra.push_u64(idxj)
+        m.trace_emit(if ia == 5u32 { "parallel.job.start" } else { "parallel.job.end" }, nm, "", "", extra)
+        return
+    }
+    if ia == 3u32 {
+        let err_name: str = if nm == "flat-map" { "map".clone() } else { nm.clone() }
+        m.stage_err_names.push(err_name)
+        m.stage_err_items.push(0u64)
+        return
+    }
+    if ia == 4u32 {
+        let en0 = m.stage_err_names.len()
+        if en0 > 0u64 { m.stage_err_names.truncate(en0 - 1u64) }
+        let ei0 = m.stage_err_items.len()
+        if ei0 > 0u64 { m.stage_err_items.truncate(ei0 - 1u64) }
+        return
+    }
     if ia == 2u32 {
         let r0b = p.ir_arg_at(inst, 0u32)
         let hb = vals[(r0b - start).to_u64()]
@@ -1120,6 +1159,9 @@ fn Machine.stream_new_frame(mut m: Machine, fn_id: u32, argv: Vec<u32>, cancel_t
         range_descending: false,
         saved_env: Vec.new(),
         saved_cwd: Vec.new(),
+        aux_handle: 0u32,
+        err_base: 0u64,
+        par_origin: 0u32,
     })
     fid
 }
@@ -1150,6 +1192,9 @@ fn Machine.new_eager_stream(mut m: Machine, list_h: u32) -> u32 {
         range_descending: false,
         saved_env: Vec.new(),
         saved_cwd: Vec.new(),
+        aux_handle: 0u32,
+        err_base: 0u64,
+        par_origin: 0u32,
     })
     m.store.new_stream(fid)
 }
@@ -1203,6 +1248,9 @@ fn Machine.new_range_stream(mut m: Machine, start: i64, end: i64) -> u32 {
         range_descending: descending,
         saved_env: Vec.new(),
         saved_cwd: Vec.new(),
+        aux_handle: 0u32,
+        err_base: 0u64,
+        par_origin: 0u32,
     })
     m.store.new_stream(fid)
 }
@@ -1283,6 +1331,15 @@ fn Machine.release_stream_frame(mut m: Machine, fid: u32) {
         m.stream_frames[idx].deleg_handle = 0u32
         let _ = m.store.destroy(dh)
     }
+    if m.stream_frames[idx].aux_handle != 0u32 {
+        let ah = m.stream_frames[idx].aux_handle
+        m.stream_frames[idx].aux_handle = 0u32
+        let _ = m.store.destroy(ah)
+    }
+    let eb = m.stream_frames[idx].err_base
+    m.stream_frames[idx].err_base = 0u64
+    if m.stage_err_names.len() > eb { m.stage_err_names.truncate(eb) }
+    if m.stage_err_items.len() > eb { m.stage_err_items.truncate(eb) }
     m.stream_frames[idx].deleg_active = false
     m.stream_frames[idx].deleg_mode = 0u8
     m.stream_frames[idx].deleg_idx = 0u32
@@ -1321,6 +1378,12 @@ fn Machine.stream_pull_core(mut m: Machine, p: Program, stream_h: u32) -> XaPull
     if m.stream_frames[fni].failed {
         m.stream_frames[fni].failed = false
         m.stream_frames[fni].finished = true
+        if m.stream_frames[fni].deleg_mode == 6u8 {
+            let up = m.stream_frames[fni].deleg_handle
+            if up != 0u32 { m.cancel_error_core(p, up) }
+            let aux = m.stream_frames[fni].aux_handle
+            if aux != 0u32 { m.cancel_error_core(p, aux) }
+        }
         let eh = m.stream_frames[fni].error
         m.stream_frames[fni].error = 0u32
         m.release_stream_frame(fid)
@@ -1382,11 +1445,26 @@ fn Machine.stream_pull_core(mut m: Machine, p: Program, stream_h: u32) -> XaPull
     let rv = m.eval_fn(p, m.cur_prog, frame_fn, empty)
     if rv != 0u32 { let _ = m.store.destroy(rv) }
     if m.code != 0u8 {
+        if m.stream_frames[fni].deleg_mode == 6u8 {
+            let up = m.stream_frames[fni].deleg_handle
+            if up != 0u32 { m.cancel_error_core(p, up) }
+            let aux = m.stream_frames[fni].aux_handle
+            if aux != 0u32 { m.cancel_error_core(p, aux) }
+            m.stream_frames[fni].finished = true
+            m.stream_frames[fni].cancelled = true
+            m.release_stream_frame(fid)
+        }
         return XaPull { ok: false, done: false, failed: false, value: 0u32, err: 0u32 }
     }
     if m.stream_failed_sig {
         m.stream_failed_sig = false
         m.stream_frames[fni].finished = true
+        if m.stream_frames[fni].deleg_mode == 6u8 {
+            let up = m.stream_frames[fni].deleg_handle
+            if up != 0u32 { m.cancel_error_core(p, up) }
+            let aux = m.stream_frames[fni].aux_handle
+            if aux != 0u32 { m.cancel_error_core(p, aux) }
+        }
         let eh = m.stream_frames[fni].error
         m.stream_frames[fni].error = 0u32
         m.release_stream_frame(fid)
@@ -1417,6 +1495,12 @@ fn Machine.stream_pull_host(mut m: Machine, p: Program, stream_h: u32) -> XaPull
     if m.stream_frames[fni].failed {
         m.stream_frames[fni].failed = false
         m.stream_frames[fni].finished = true
+        if m.stream_frames[fni].deleg_mode == 6u8 {
+            let up = m.stream_frames[fni].deleg_handle
+            if up != 0u32 { m.cancel_error_host(p, up) }
+            let aux = m.stream_frames[fni].aux_handle
+            if aux != 0u32 { m.cancel_error_host(p, aux) }
+        }
         let eh = m.stream_frames[fni].error
         m.stream_frames[fni].error = 0u32
         m.release_stream_frame(fid)
@@ -1478,11 +1562,26 @@ fn Machine.stream_pull_host(mut m: Machine, p: Program, stream_h: u32) -> XaPull
     let rv = m.eval_fn_host(p, m.cur_prog, frame_fn, empty)
     if rv != 0u32 { let _ = m.store.destroy(rv) }
     if m.code != 0u8 {
+        if m.stream_frames[fni].deleg_mode == 6u8 {
+            let up = m.stream_frames[fni].deleg_handle
+            if up != 0u32 { m.cancel_error_host(p, up) }
+            let aux = m.stream_frames[fni].aux_handle
+            if aux != 0u32 { m.cancel_error_host(p, aux) }
+            m.stream_frames[fni].finished = true
+            m.stream_frames[fni].cancelled = true
+            m.release_stream_frame(fid)
+        }
         return XaPull { ok: false, done: false, failed: false, value: 0u32, err: 0u32 }
     }
     if m.stream_failed_sig {
         m.stream_failed_sig = false
         m.stream_frames[fni].finished = true
+        if m.stream_frames[fni].deleg_mode == 6u8 {
+            let up = m.stream_frames[fni].deleg_handle
+            if up != 0u32 { m.cancel_error_host(p, up) }
+            let aux = m.stream_frames[fni].aux_handle
+            if aux != 0u32 { m.cancel_error_host(p, aux) }
+        }
         let eh = m.stream_frames[fni].error
         m.stream_frames[fni].error = 0u32
         m.release_stream_frame(fid)
@@ -1665,12 +1764,88 @@ fn Machine.stream_save_ctx(mut m: Machine, env_entry: u64, cwd_entry: u64, csu: 
     m.stream_frames[csu].saved_cwd = cwds
 }
 
+fn Machine.cancel_error_core(mut m: Machine, p: Program, handle: u32) needs { std.sys.Fs, std.sys.Stdio, std.os.Libc, XaFsSys } {
+    if handle == 0u32 { return }
+    let sc = m.code
+    let smsg = m.message.clone()
+    let sep = m.err_prog
+    let ses = m.err_span
+    let sunw = m.unwind
+    let sre = m.raise_eh
+    let sr = m.raising
+    let sw = m.stage_err_wrapped
+    let ssf = m.stream_failed_sig
+    let ssp = m.stream_paused
+    m.code = 0u8
+    m.unwind = 0u32
+    m.raise_eh = 0u32
+    m.raising = false
+    m.stream_failed_sig = false
+    m.stream_paused = false
+    m.stream_cancel_core(p, handle)
+    if m.unwind != 0u32 { let _ = m.store.destroy(m.unwind) }
+    if m.raise_eh != 0u32 { let _ = m.store.destroy(m.raise_eh) }
+    m.code = sc
+    m.message = smsg
+    m.err_prog = sep
+    m.err_span = ses
+    m.unwind = sunw
+    m.raise_eh = sre
+    m.raising = sr
+    m.stage_err_wrapped = sw
+    m.stream_failed_sig = ssf
+    m.stream_paused = ssp
+}
+
+fn Machine.cancel_error_host(mut m: Machine, p: Program, handle: u32) needs { XaExecSys, std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, std.os.Libc, XaFsSys } {
+    if handle == 0u32 { return }
+    let sc = m.code
+    let smsg = m.message.clone()
+    let sep = m.err_prog
+    let ses = m.err_span
+    let sunw = m.unwind
+    let sre = m.raise_eh
+    let sr = m.raising
+    let sw = m.stage_err_wrapped
+    let ssf = m.stream_failed_sig
+    let ssp = m.stream_paused
+    m.code = 0u8
+    m.unwind = 0u32
+    m.raise_eh = 0u32
+    m.raising = false
+    m.stream_failed_sig = false
+    m.stream_paused = false
+    m.stream_cancel_host(p, handle)
+    if m.unwind != 0u32 { let _ = m.store.destroy(m.unwind) }
+    if m.raise_eh != 0u32 { let _ = m.store.destroy(m.raise_eh) }
+    m.code = sc
+    m.message = smsg
+    m.err_prog = sep
+    m.err_span = ses
+    m.unwind = sunw
+    m.raise_eh = sre
+    m.raising = sr
+    m.stage_err_wrapped = sw
+    m.stream_failed_sig = ssf
+    m.stream_paused = ssp
+}
+
 fn Machine.stream_cancel_core(mut m: Machine, p: Program, stream_h: u32) needs { std.sys.Fs, std.sys.Stdio, std.os.Libc, XaFsSys, XaNetSys } {
     if stream_h == 0u32 || m.store.kind(stream_h) != VK_STREAM { return }
     let fid = m.store.stream_frame(stream_h)
     if fid.to_u64() >= m.stream_frames.len() { return }
     let fni = fid.to_u64()
     if m.stream_frames[fni].finished || m.stream_frames[fni].cancelled { return }
+    if m.stream_frames[fni].deleg_mode == 6u8 {
+        m.stream_frames[fni].finished = true
+        m.stream_frames[fni].cancelled = true
+        let up = m.stream_frames[fni].deleg_handle
+        if up != 0u32 { m.stream_cancel_core(p, up) }
+        let aux = m.stream_frames[fni].aux_handle
+        if aux != 0u32 { m.stream_cancel_core(p, aux) }
+        m.release_stream_frame(fid)
+        return
+    }
     if !m.stream_frames[fni].started {
         m.stream_frames[fni].finished = true
         m.release_stream_frame(fid)
@@ -1729,6 +1904,16 @@ fn Machine.stream_cancel_host(mut m: Machine, p: Program, stream_h: u32) needs {
     if fid.to_u64() >= m.stream_frames.len() { return }
     let fni = fid.to_u64()
     if m.stream_frames[fni].finished || m.stream_frames[fni].cancelled { return }
+    if m.stream_frames[fni].deleg_mode == 6u8 {
+        m.stream_frames[fni].finished = true
+        m.stream_frames[fni].cancelled = true
+        let up = m.stream_frames[fni].deleg_handle
+        if up != 0u32 { m.stream_cancel_host(p, up) }
+        let aux = m.stream_frames[fni].aux_handle
+        if aux != 0u32 { m.stream_cancel_host(p, aux) }
+        m.release_stream_frame(fid)
+        return
+    }
     if !m.stream_frames[fni].started {
         m.stream_frames[fni].finished = true
         m.release_stream_frame(fid)
@@ -2006,6 +2191,13 @@ fn Machine.set_status(mut m: Machine, code: u8, msg: str) {
                     extra.push(msg)
                     extra.push("\"}")
                     m.trace_emit("stream.item.error", sn, "", "", extra)
+                    if sn == "par-map" {
+                        let pextra = " stage=b\""
+                        pextra.push(sn)
+                        pextra.push("\" item_index=")
+                        pextra.push_u64(si)
+                        m.trace_emit("parallel.job.end", sn, "", "", pextra)
+                    }
                 }
             }
             m.message = wrapped
@@ -11828,30 +12020,54 @@ fn xa_walk_ext_ok(m: Machine, ename: str, exts_h: u32) -> bool {
     false
 }
 
-fn xa_walk_add(mut m: Machine, mut out: Vec<u32>, name: str, kind_s: str, path: str) {
-    let k1 = m.store.new_str("name")
-    let v1 = m.store.new_str(name)
-    let k2 = m.store.new_str("kind")
-    let v2 = m.store.new_str(kind_s)
-    let k3 = m.store.new_str("path")
-    let v3 = m.store.new_path(path)
-    let mm0 = m.store.new_map()
-    let mm1 = m.store.new_map_with(mm0, -1i64, k1, v1)
-    let _ = m.store.destroy(mm0)
-    let mm2 = m.store.new_map_with(mm1, -1i64, k2, v2)
-    let _ = m.store.destroy(mm1)
-    let mm3 = m.store.new_map_with(mm2, -1i64, k3, v3)
-    let _ = m.store.destroy(mm2)
-    let _ = m.store.destroy(k1)
-    let _ = m.store.destroy(v1)
-    let _ = m.store.destroy(k2)
-    let _ = m.store.destroy(v2)
-    let _ = m.store.destroy(k3)
-    let _ = m.store.destroy(v3)
-    out.push(mm3)
+fn xa_walk_add(mut m: Machine, mut out: Vec<u32>, name: str, kind_s: str, path: str) needs { std.os.Libc } {
+    let sr = xa_read_stat(path, true)
+    let mut_size: i64 = 0i64
+    let mut_mode: i64 = 0i64
+    let mut_uid: i64 = 0i64
+    let mut_gid: i64 = 0i64
+    let mut_blocks: i64 = 0i64
+    let mut_atime: i64 = 0i64
+    let mut_mtime: i64 = 0i64
+    let mut_kind = kind_s.clone()
+    if sr.ok {
+        let mode = std.sys.stat_mode(sr.st)
+        mut_mode = mode.to_i64()
+        mut_kind = xa_stat_kind(mut_mode)
+        mut_size = std.sys.stat_size(sr.st)
+        mut_uid = std.sys.stat_uid(sr.st).to_i64()
+        mut_gid = std.sys.stat_gid(sr.st).to_i64()
+        mut_blocks = std.sys.stat_blocks(sr.st)
+        mut_atime = std.sys.stat_atime(sr.st).sec
+        mut_mtime = std.sys.stat_mtime(sr.st).sec
+    }
+    let low = mut_mode & 511i64
+    let rec = m.store.new_map()
+    let mut_rec = xa_put_int(mut m, rec, "accessed", mut_atime)
+    mut_rec = xa_put_int(mut m, mut_rec, "blocks_512", mut_blocks)
+    mut_rec = xa_put_bool(mut m, mut_rec, "executable", (low & 73i64) != 0i64)
+    mut_rec = xa_put_str(mut m, mut_rec, "ext", x12a_path_ext_str(name))
+    mut_rec = xa_put_int(mut m, mut_rec, "gid", mut_gid)
+    mut_rec = xa_put_bool(mut m, mut_rec, "group_executable", (low & 8i64) != 0i64)
+    mut_rec = xa_put_str(mut m, mut_rec, "kind", mut_kind.clone())
+    mut_rec = xa_put_int(mut m, mut_rec, "mode", mut_mode)
+    mut_rec = xa_put_int(mut m, mut_rec, "modified", mut_mtime)
+    mut_rec = xa_put_str(mut m, mut_rec, "name", name.clone())
+    mut_rec = xa_put_bool(mut m, mut_rec, "other_executable", (low & 1i64) != 0i64)
+    mut_rec = xa_put_bool(mut m, mut_rec, "owner_executable", (low & 64i64) != 0i64)
+    let ph_w = m.store.new_path(path.clone())
+    mut_rec = xa_map_put_keep(mut m, mut_rec, "path", ph_w)
+    let _ = m.store.destroy(ph_w)
+    mut_rec = xa_put_bool(mut m, mut_rec, "setgid", (mut_mode & 1024i64) != 0i64)
+    mut_rec = xa_put_bool(mut m, mut_rec, "setuid", (mut_mode & 2048i64) != 0i64)
+    mut_rec = xa_put_int(mut m, mut_rec, "size", mut_size)
+    mut_rec = xa_put_bool(mut m, mut_rec, "sticky", (mut_mode & 512i64) != 0i64)
+    mut_rec = xa_put_int(mut m, mut_rec, "uid", mut_uid)
+    mut_rec = xa_put_bool(mut m, mut_rec, "world_writable", (low & 2i64) != 0i64)
+    out.push(mut_rec)
 }
 
-fn xa_walk_rec(mut m: Machine, base: str, want_hidden: bool, emit_mode: i64, exts_h: u32, mut out: Vec<u32>) -> XaWalkRun needs { std.sys.Fs } {
+fn xa_walk_rec(mut m: Machine, base: str, want_hidden: bool, emit_mode: i64, exts_h: u32, mut out: Vec<u32>) -> XaWalkRun needs { std.sys.Fs, std.os.Libc } {
     let entries: std.Vec<std.sys.DirEntry> = try { std.sys.Fs.list(base)? } catch { std.sys.IoError { kind, .. } => { return XaWalkRun { ok: false, code: xa_io_errno(kind) } } }
     let n = entries.len()
     let i: u64 = 0u64
@@ -14673,6 +14889,13 @@ fn Machine.env_path_active(mut m: Machine) -> Vec<str> needs { std.sys.Env } {
 }
 
 fn Machine.env_path_call(mut m: Machine, p: Program, member: view str, names: Vec<u32>, vals: Vec<u32>) -> u32 needs { std.sys.Env } {
+    if m.par_bases.len() > 0u64 {
+        let pn0 = m.par_bases.len()
+        if m.env_stack.len() <= m.par_bases[pn0 - 1u64] {
+            m.set_status(EVAL_TRAP, "par-map-captured-write: workers cannot write the process environment")
+            return 0u32
+        }
+    }
     let parts = m.env_path_active()
     if member == "pop" {
         if parts.len() == 0u64 {
@@ -15619,6 +15842,9 @@ fn Machine.call_method_core(mut m: Machine, p: Program, member: view str, recv: 
             range_descending: false,
             saved_env: Vec.new(),
             saved_cwd: Vec.new(),
+            aux_handle: 0u32,
+            err_base: 0u64,
+            par_origin: m.par_bases.len().to_u32(),
         })
         return m.store.new_stream(fid)
     }
@@ -15658,6 +15884,10 @@ fn Machine.call_method_core(mut m: Machine, p: Program, member: view str, recv: 
             return 0u32
         }
         let fni = fid.to_u64()
+        if m.par_bases.len() > m.stream_frames[fni].par_origin.to_u64() {
+            m.set_status(EVAL_TRAP, "par-map-captured-write: cannot push to a queue from a worker")
+            return 0u32
+        }
         let qs = m.stream_frames[fni].queue_state
         if qs == 0u8 {
             m.set_status(EVAL_TRAP, "stream-push: only a queue from `List.to_queue()` accepts pushed items")
@@ -16308,6 +16538,7 @@ fn Machine.call_method_core(mut m: Machine, p: Program, member: view str, recv: 
             if okd { return xa_ok_unit(mut m) }
             return xa_err(mut m, "symlink failed")
         }
+        if member == "bytes_lines" { return m.xa_path_bytes_lines_result(path) }
         if member == "read_lines" {
             let txt = ""
             let okr: bool = try { txt = std.sys.Fs.read_text(path)?; true } catch { std.sys.IoError { kind, .. } => { return m.host_result_err(x12a_io_err_message(kind, path), "fs-read", xa_io_errno(kind)) }, std.Malformed { .. } => false }
@@ -19356,7 +19587,19 @@ fn Machine.xa_path_lines_result(mut m: Machine, path: str) -> u32 needs { std.sy
     let lh = m.store.x12a_list_of_strs(parts)
     let rr = m.store.new_result_ok(lh)
     let _ = m.store.destroy(lh)
-    rr
+    m.wrap_result_list_stream(rr)
+}
+
+fn Machine.xa_path_bytes_lines_result(mut m: Machine, path: str) -> u32 needs { std.sys.Fs } {
+    let data: Vec<u8> = Vec.new()
+    let okr: bool = try { data = std.sys.Fs.read_os(std.path.OsPath.from_str(path))?; true } catch {
+        std.sys.IoError { kind, .. } => { return m.host_result_err(x12a_io_err_message(kind, path), "fs-read", xa_io_errno(kind)) },
+    }
+    if !okr { return m.host_result_err("bytes_lines failed", "fs-read", -1i64) }
+    let lh = m.store.x12a_list_of_byte_lines(data.view_of())
+    let rr = m.store.new_result_ok(lh)
+    let _ = m.store.destroy(lh)
+    m.wrap_result_list_stream(rr)
 }
 
 fn xa_cfg_default() -> XaRunCfg {
@@ -23113,6 +23356,31 @@ fn Machine.compound_value(mut m: Machine, sym: u32, oldh: u32, rh: u32) -> u32 {
         while j < n2 { items.push(m.store.list_at(rh, j)); j = j + 1u32 }
         return m.store.new_list(items)
     }
+    if lk == VK_MAP && rk == VK_MAP && sym == SYM_PLUSEQ.to_u32() {
+        let acc = m.store.alias(oldh)
+        let n = m.store.map_len(rh)
+        let i: u32 = 0u32
+        while i < n {
+            let kh = m.store.map_key(rh, i)
+            let vh = m.store.map_val(rh, i)
+            let slot = m.map_find(acc, kh)
+            if slot < 0i64 {
+                let nm = m.store.new_map_with(acc, -1i64, kh, vh)
+                let _ = m.store.destroy(acc)
+                acc = nm
+            } else {
+                let cur = m.store.map_val(acc, slot.to_u32())
+                let comb = m.compound_value(SYM_PLUSEQ.to_u32(), cur, vh)
+                if m.code != 0u8 { let _ = m.store.destroy(acc); return 0u32 }
+                let nm = m.store.new_map_with(acc, slot, kh, comb)
+                let _ = m.store.destroy(comb)
+                let _ = m.store.destroy(acc)
+                acc = nm
+            }
+            i = i + 1u32
+        }
+        return acc
+    }
     m.set_status(EVAL_TRAP, "compound assignment on incompatible values")
     0u32
 }
@@ -23182,13 +23450,51 @@ fn xa_cmp_handles(m: Machine, a: u32, b: u32) -> i32 {
     if ak == VK_MAP {
         let na = m.store.map_len(a)
         let nb = m.store.map_len(b)
+        let ka: Vec<u32> = Vec.new()
+        let kb: Vec<u32> = Vec.new()
+        let ia: u32 = 0u32
+        while ia < na { ka.push(m.store.map_key(a, ia)); ia = ia + 1u32 }
+        let ib: u32 = 0u32
+        while ib < nb { kb.push(m.store.map_key(b, ib)); ib = ib + 1u32 }
+        let sa: u32 = 1u32
+        while sa < na {
+            let cur = ka[sa.to_u64()]
+            let mut_j = sa
+            while mut_j > 0u32 {
+                let prev = ka[(mut_j - 1u32).to_u64()]
+                let c = xa_cmp_handles(m, prev, cur)
+                if c == 9 { return 9 }
+                if c <= 0i32 { break }
+                ka[mut_j.to_u64()] = prev
+                mut_j = mut_j - 1u32
+            }
+            ka[mut_j.to_u64()] = cur
+            sa = sa + 1u32
+        }
+        let sb: u32 = 1u32
+        while sb < nb {
+            let cur = kb[sb.to_u64()]
+            let mut_j = sb
+            while mut_j > 0u32 {
+                let prev = kb[(mut_j - 1u32).to_u64()]
+                let c = xa_cmp_handles(m, prev, cur)
+                if c == 9 { return 9 }
+                if c <= 0i32 { break }
+                kb[mut_j.to_u64()] = prev
+                mut_j = mut_j - 1u32
+            }
+            kb[mut_j.to_u64()] = cur
+            sb = sb + 1u32
+        }
         let lim = if na < nb { na } else { nb }
         let i: u32 = 0u32
         while i < lim {
-            let ck = xa_cmp_handles(m, m.store.map_key(a, i), m.store.map_key(b, i))
+            let ck = xa_cmp_handles(m, ka[i.to_u64()], kb[i.to_u64()])
             if ck == 9 { return 9 }
             if ck != 0 { return ck }
-            let cv = xa_cmp_handles(m, m.store.map_val(a, i), m.store.map_val(b, i))
+            let va = xa_map_get(m, a, m.store.text(ka[i.to_u64()]))
+            let vb = xa_map_get(m, b, m.store.text(kb[i.to_u64()]))
+            let cv = xa_cmp_handles(m, va, vb)
             if cv == 9 { return 9 }
             if cv != 0 { return cv }
             i = i + 1u32
@@ -23488,6 +23794,295 @@ fn Machine.emit_stdout(mut m: Machine, text: str) -> bool needs { std.sys.Stdio 
     true
 }
 
+fn xa_char_len(text: str) -> u64 {
+    let n: u64 = 0u64
+    let i: u64 = 0u64
+    let len = text.len()
+    while i < len {
+        if (std.text.byte(text, i) & 192u8) != 128u8 { n = n + 1u64 }
+        i = i + 1u64
+    }
+    n
+}
+
+fn xa_chunk_chars(text: str, width: u64) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    if width == 0u64 { out.push("".clone()); return out }
+    let len = text.len()
+    if len == 0u64 { out.push("".clone()); return out }
+    let starts: Vec<u64> = Vec.new()
+    let i: u64 = 0u64
+    while i < len {
+        if (std.text.byte(text, i) & 192u8) != 128u8 { starts.push(i) }
+        i = i + 1u64
+    }
+    let total = starts.len()
+    let at: u64 = 0u64
+    while at < total {
+        let end_i = if at + width > total { total } else { at + width }
+        let sb = starts[at]
+        let eb = if end_i < total { starts[end_i] } else { len }
+        let piece: view str = text[sb..eb]
+        out.push(piece.to_owned())
+        at = end_i
+    }
+    out
+}
+
+fn xa_pad_cell(text: str, width: u64, right: bool) -> str {
+    let clen = xa_char_len(text)
+    let pad: u64 = if clen < width { width - clen } else { 0u64 }
+    let out = " "
+    if right && clen <= width {
+        let k: u64 = 0u64
+        while k < pad { out.push(" "); k = k + 1u64 }
+        out.push(text.clone())
+    } else {
+        out.push(text.clone())
+        let k: u64 = 0u64
+        while k < pad { out.push(" "); k = k + 1u64 }
+    }
+    out.push(" ")
+    out
+}
+
+fn xa_repeat_dash(count: u64) -> str {
+    let out = ""
+    let k: u64 = 0u64
+    while k < count { out.push("─"); k = k + 1u64 }
+    out
+}
+
+fn xa_table_border(mut out: str, left: str, mid: str, right: str, widths: Vec<u64>) {
+    out.push(left)
+    let i: u64 = 0u64
+    while i < widths.len() {
+        if i > 0u64 { out.push(mid) }
+        out.push(xa_repeat_dash(widths[i] + 2u64))
+        i = i + 1u64
+    }
+    out.push(right)
+    out.push("\n")
+}
+
+fn xa_table_sanitize(text: str) -> str {
+    let out = ""
+    let len = text.len()
+    let i: u64 = 0u64
+    while i < len {
+        let b = std.text.byte(text, i)
+        let j = i + 1u64
+        while j < len && (std.text.byte(text, j) & 192u8) == 128u8 { j = j + 1u64 }
+        if b == 10u8 { out.push("\\n") }
+        else if b == 13u8 { out.push("\\r") }
+        else if b == 9u8 { out.push("\\t") }
+        else if b < 32u8 || b == 127u8 { out.push("?") }
+        else {
+            let piece: view str = text[i..j]
+            out.push(piece.to_owned())
+        }
+        i = j
+    }
+    out
+}
+
+fn xa_table_value_text(m: Machine, v: u32) -> str {
+    if v == 0u32 { return "".clone() }
+    let k = m.store.kind(v)
+    if k == VK_BOOL { return if m.store.flag_bool(v) { "true".clone() } else { "false".clone() } }
+    if k == VK_INT && m.store.is_duration(v) {
+        let out = ""
+        out.push_i64(m.store.int(v))
+        out.push("ms")
+        return out
+    }
+    if k == VK_INT { return m.display_value(v) }
+    if k == VK_STR || k == VK_PATH { return m.display_value(v) }
+    if k == VK_FLOAT { return m.display_value(v) }
+    "".clone()
+}
+
+fn Machine.table_print_op(mut m: Machine, rows_h: u32, cols_h: u32) -> u32 needs { std.sys.Stdio } {
+    if rows_h == 0u32 || m.store.kind(rows_h) != VK_LIST {
+        m.set_status(EVAL_TRAP, "table.print stage expects a list")
+        return 0u32
+    }
+    let n = m.store.list_len(rows_h)
+    let cols: Vec<str> = Vec.new()
+    if cols_h != 0u32 && m.store.kind(cols_h) == VK_LIST {
+        let cn = m.store.list_len(cols_h)
+        let ci: u32 = 0u32
+        while ci < cn {
+            let ch = m.store.list_at(cols_h, ci)
+            if m.store.kind(ch) == VK_STR { cols.push(m.store.text(ch).to_owned()) }
+            ci = ci + 1u32
+        }
+    }
+    if cols.len() == 0u64 && n > 0u32 {
+        let ri0: u32 = 0u32
+        while ri0 < n {
+            let row0 = m.store.list_at(rows_h, ri0)
+            if m.store.kind(row0) == VK_MAP {
+                let kn = m.store.map_len(row0)
+                let ki: u32 = 0u32
+                while ki < kn {
+                    let kh = m.store.map_key(row0, ki)
+                    if m.store.kind(kh) == VK_STR {
+                        let name = m.store.text(kh).to_owned()
+                        let seen = false
+                        let si: u64 = 0u64
+                        while si < cols.len() {
+                            if cols[si] == name { seen = true }
+                            si = si + 1u64
+                        }
+                        if !seen {
+                            let next: Vec<str> = Vec.new()
+                            let placed = false
+                            let at: u64 = 0u64
+                            while at < cols.len() {
+                                if !placed && xa_str_gt(name, cols[at]) { next.push(name.clone()); placed = true }
+                                next.push(cols[at].clone())
+                                at = at + 1u64
+                            }
+                            if !placed { next.push(name.clone()) }
+                            cols.truncate(0u64)
+                            let ai: u64 = 0u64
+                            while ai < next.len() { cols.push(next[ai].clone()); ai = ai + 1u64 }
+                        }
+                    }
+                    ki = ki + 1u32
+                }
+            }
+            ri0 = ri0 + 1u32
+        }
+    }
+    let ncol = cols.len()
+    let mut_rows: Vec<Vec<str>> = Vec.new()
+    let first_right: Vec<u8> = Vec.new()
+    let ri: u32 = 0u32
+    while ri < n {
+        let row = m.store.list_at(rows_h, ri)
+        let cells: Vec<str> = Vec.new()
+        let c: u64 = 0u64
+        while c < ncol {
+            let txt = ""
+            if m.store.kind(row) == VK_MAP {
+                let slot = xa_map_get(m, row, cols[c])
+                if slot != 0u32 {
+                    txt = xa_table_value_text(m, slot)
+                    if ri == 0u32 {
+                        let vk = m.store.kind(slot)
+                        first_right.push(if vk == VK_INT || vk == VK_FLOAT { 1u8 } else { 0u8 })
+                    }
+                } else if ri == 0u32 { first_right.push(0u8) }
+            } else if ri == 0u32 { first_right.push(0u8) }
+            cells.push(xa_table_sanitize(txt))
+            c = c + 1u64
+        }
+        mut_rows.push(cells)
+        ri = ri + 1u32
+    }
+    let widths: Vec<u64> = Vec.new()
+    let mut_c: u64 = 0u64
+    while mut_c < ncol {
+        let w = xa_char_len(cols[mut_c])
+        let r: u64 = 0u64
+        while r < mut_rows.len() {
+            let cell = mut_rows[r][mut_c]
+            let cl = xa_char_len(cell)
+            if cl > w { w = cl }
+            r = r + 1u64
+        }
+        let capped = if w > 80u64 { 80u64 } else { w }
+        widths.push(capped)
+        mut_c = mut_c + 1u64
+    }
+    let mut_target: i64 = if m.columns_width >= 20i64 { m.columns_width } else { 120i64 }
+    let cov = m.env_overlay_lookup("COLUMNS")
+    if cov.found && cov.value.len() > 0u64 {
+        let cpr = xa_parse_i64(cov.value)
+        if cpr.ok && cpr.value >= 20i64 { mut_target = cpr.value }
+    }
+    let target = mut_target
+    let min_table: i64 = (ncol * 3u64 + 1u64).to_i64()
+    let target_w: i64 = if target < min_table { min_table } else { target }
+    let guard: u64 = 0u64
+    while (ncol * 3u64 + 1u64).to_i64() + {
+        let mut_sum0: i64 = 0i64
+        let si0: u64 = 0u64
+        while si0 < ncol { mut_sum0 = mut_sum0 + widths[si0].to_i64(); si0 = si0 + 1u64 }
+        mut_sum0
+    } > target_w && guard < 1000000u64 {
+        let pick: i64 = -1i64
+        let best: u64 = 0u64
+        let ci1: u64 = 0u64
+        while ci1 < ncol {
+            if widths[ci1] > best { pick = ci1.to_i64(); best = widths[ci1] }
+            ci1 = ci1 + 1u64
+        }
+        if pick < 0i64 { break }
+        widths[pick.to_u64()] = widths[pick.to_u64()] - 1u64
+        guard = guard + 1u64
+    }
+    let out = ""
+    xa_table_border(mut out, "┌", "┬", "┐", widths)
+    {
+        let hdr: Vec<str> = Vec.new()
+        let hc: u64 = 0u64
+        while hc < ncol {
+            let cs = xa_chunk_chars(xa_table_sanitize(cols[hc]), widths[hc])
+            hdr.push(if cs.len() > 0u64 { cs[0].clone() } else { "".clone() })
+            hc = hc + 1u64
+        }
+        out.push("│")
+        let hi: u64 = 0u64
+        while hi < ncol {
+            let right = first_right.len() > hi && first_right[hi] != 0u8
+            let hcell = xa_pad_cell(hdr[hi], widths[hi], right)
+            out.push(hcell)
+            out.push("│")
+            hi = hi + 1u64
+        }
+        out.push("\n")
+    }
+    xa_table_border(mut out, "├", "┼", "┤", widths)
+    let r3: u64 = 0u64
+    while r3 < mut_rows.len() {
+        let rowcells = mut_rows[r3]
+        let chunks: Vec<Vec<str>> = Vec.new()
+        let maxlines: u64 = 1u64
+        let cc: u64 = 0u64
+        while cc < ncol {
+            let cs = xa_chunk_chars(rowcells[cc], widths[cc])
+            if cs.len() > maxlines { maxlines = cs.len() }
+            chunks.push(cs)
+            cc = cc + 1u64
+        }
+        let ln: u64 = 0u64
+        while ln < maxlines {
+            out.push("│")
+            let cc2: u64 = 0u64
+            while cc2 < ncol {
+                let piece = if ln < chunks[cc2].len() { chunks[cc2][ln].clone() } else { "".clone() }
+                let right = first_right.len() > cc2 && first_right[cc2] != 0u8
+                let pcell = xa_pad_cell(piece, widths[cc2], right)
+                out.push(pcell)
+                out.push("│")
+                cc2 = cc2 + 1u64
+            }
+            out.push("\n")
+            ln = ln + 1u64
+        }
+        if r3 + 1u64 < mut_rows.len() {
+            xa_table_border(mut out, "├", "┼", "┤", widths)
+        }
+        r3 = r3 + 1u64
+    }
+    xa_table_border(mut out, "└", "┴", "┘", widths)
+    let _ = m.emit_stdout(out)
+    0u32
+}
+
 fn Machine.list_stage_op(mut m: Machine, code: u32, v0: u32, v1: u32, v2: u32, argc: u32) -> u32 needs { std.sys.Stdio } {
     if code == STAGE_TEXT_LINES {
         if m.store.kind(v0) != VK_STR {
@@ -23508,8 +24103,25 @@ fn Machine.list_stage_op(mut m: Machine, code: u32, v0: u32, v1: u32, v2: u32, a
         while i < parts.len() {
             let line = std.text.trim(parts[i])
             if line.len() > 0u64 {
-                let h = m.store.x12a_json_value(line.clone())
-                vals.push(h)
+                let rh = m.store.x12a_json_value(line.clone())
+                if m.store.kind(rh) == VK_RESULT && m.store.result_tag(rh) == 0u32 {
+                    let vh = m.store.result_payload(rh)
+                    vals.push(m.store.alias(vh))
+                    let _ = m.store.destroy(rh)
+                } else {
+                    let eh = m.store.result_payload(rh)
+                    let emsg = m.unwind_message_of(eh)
+                    let _ = m.store.destroy(rh)
+                    let jj: u64 = 0u64
+                    while jj < vals.len() {
+                        let _ = m.store.destroy(vals[jj])
+                        jj = jj + 1u64
+                    }
+                    let cmsg = "CodecError.Syntax: "
+                    cmsg.push(emsg)
+                    m.set_status(EVAL_TRAP, cmsg)
+                    return 0u32
+                }
             }
             i = i + 1u64
         }
@@ -23552,58 +24164,8 @@ fn Machine.list_stage_op(mut m: Machine, code: u32, v0: u32, v1: u32, v2: u32, a
         return out
     }
     if code == STAGE_TABLE_PRINT {
-        if m.store.kind(v0) != VK_LIST {
-            m.set_status(EVAL_TRAP, "table.print stage expects a list")
-            return 0u32
-        }
-        let n = m.store.list_len(v0)
-        let cols: Vec<str> = Vec.new()
-        if argc >= 2u32 && m.store.kind(v1) == VK_LIST {
-            let cn = m.store.list_len(v1)
-            let ci: u32 = 0u32
-            while ci < cn {
-                let ch = m.store.list_at(v1, ci)
-                if m.store.kind(ch) == VK_STR { cols.push(m.store.text(ch).to_owned()) }
-                ci = ci + 1u32
-            }
-        }
-        if cols.len() == 0u64 && n > 0u32 {
-            let row0 = m.store.list_at(v0, 0u32)
-            if m.store.kind(row0) == VK_MAP {
-                let kn = m.store.map_len(row0)
-                let ki: u32 = 0u32
-                while ki < kn {
-                    let kh = m.store.map_key(row0, ki)
-                    if m.store.kind(kh) == VK_STR { cols.push(m.store.text(kh).to_owned()) }
-                    ki = ki + 1u32
-                }
-            }
-        }
-        let out = ""
-        let c: u64 = 0u64
-        while c < cols.len() {
-            if c > 0u64 { out.push("\t") }
-            out.push(cols[c])
-            c = c + 1u64
-        }
-        out.push("\n")
-        let ri: u32 = 0u32
-        while ri < n {
-            let row = m.store.list_at(v0, ri)
-            let c2: u64 = 0u64
-            while c2 < cols.len() {
-                if c2 > 0u64 { out.push("\t") }
-                if m.store.kind(row) == VK_MAP {
-                    let slot = xa_map_get(m, row, cols[c2])
-                    if slot != 0u32 { out.push(m.display_value(slot)) }
-                }
-                c2 = c2 + 1u64
-            }
-            out.push("\n")
-            ri = ri + 1u32
-        }
-        let _ = m.emit_stdout(out)
-        return 0u32
+        let colsh: u32 = if argc >= 2u32 { v1 } else { 0u32 }
+        return m.table_print_op(v0, colsh)
     }
     if m.store.kind(v0) != VK_LIST {
         m.set_status(EVAL_TRAP, "stream stage expects a List")
@@ -23761,7 +24323,7 @@ fn Machine.list_stage_op(mut m: Machine, code: u32, v0: u32, v1: u32, v2: u32, a
         let mut_state = state
         let k: u32 = n
         while k > 1u32 {
-            mut_state = mut_state * 6364136223846793005u64 + 1442695040888963407u64
+            mut_state = mut_state.wrapping_mul(6364136223846793005u64).wrapping_add(1442695040888963407u64)
             let j = (mut_state >> 33u64) % k.to_u64()
             let tmpv = order[(k - 1u32).to_u64()]
             order[(k - 1u32).to_u64()] = order[j]
@@ -24153,6 +24715,482 @@ fn Machine.call_spread_host(mut m: Machine, p: Program, ch: u32, inst: u32, star
     h
 }
 
+fn Machine.stage_guard_push_op(mut m: Machine, gh: u32) {
+    m.guard_streams.push(if gh == 0u32 { 0u32 } else { m.store.alias(gh) })
+}
+
+fn Machine.stage_guard_pop_op(mut m: Machine, guard_entry: u64) {
+    let gl = m.guard_streams.len()
+    if gl > guard_entry {
+        let gh = m.guard_streams[gl - 1u64]
+        m.guard_streams.truncate(gl - 1u64)
+        if gh != 0u32 { let _ = m.store.destroy(gh) }
+    }
+}
+
+fn Machine.stage_guard_unwind_op(mut m: Machine, p: Program, guard_entry: u64) needs { std.sys.Fs, std.sys.Stdio, std.os.Libc, XaFsSys } {
+    while m.guard_streams.len() > guard_entry {
+        let gl = m.guard_streams.len()
+        let gh = m.guard_streams[gl - 1u64]
+        m.guard_streams.truncate(gl - 1u64)
+        if gh != 0u32 {
+            m.cancel_error_core(p, gh)
+            let _ = m.store.destroy(gh)
+        }
+    }
+}
+
+fn Machine.par_bases_enter(mut m: Machine) {
+    m.par_bases.push(m.env_stack.len())
+}
+
+fn Machine.par_bases_exit(mut m: Machine) {
+    let pn = m.par_bases.len()
+    if pn > 0u64 { m.par_bases.truncate(pn - 1u64) }
+}
+
+fn Machine.par_bases_unwind(mut m: Machine, par_entry: u64) {
+    while m.par_bases.len() > par_entry {
+        let pn = m.par_bases.len()
+        m.par_bases.truncate(pn - 1u64)
+    }
+}
+
+
+fn Machine.stage_guard_unwind_host_op(mut m: Machine, p: Program, guard_entry: u64) needs { XaExecSys, std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, std.os.Libc, XaFsSys } {
+    while m.guard_streams.len() > guard_entry {
+        let gl = m.guard_streams.len()
+        let gh = m.guard_streams[gl - 1u64]
+        m.guard_streams.truncate(gl - 1u64)
+        if gh != 0u32 {
+            m.cancel_error_host(p, gh)
+            let _ = m.store.destroy(gh)
+        }
+    }
+}
+
+fn Machine.par_guard_top_let(mut m: Machine) -> bool {
+    if m.par_bases.len() == 0u64 { return false }
+    m.set_status(EVAL_TRAP, "par-map-captured-write: workers cannot write top-level bindings")
+    true
+}
+
+fn Machine.par_guard_env(mut m: Machine) -> bool {
+    if m.par_bases.len() == 0u64 { return false }
+    if m.env_stack.len() > m.par_bases[m.par_bases.len() - 1u64] { return false }
+    m.set_status(EVAL_TRAP, "par-map-captured-write: workers cannot write the process environment")
+    true
+}
+
+fn Machine.par_guard_container(mut m: Machine) -> bool {
+    if m.par_bases.len() == 0u64 { return false }
+    m.set_status(EVAL_TRAP, "par-map-captured-write: workers cannot write captured containers")
+    true
+}
+
+fn Machine.note_call_error(mut m: Machine, callee: u32, prog: u32, h: u32, call_span0: u32) {
+    if h != 0u32 && m.store.kind(h) == VK_RESULT && m.store.result_tag(h) == 1u32 {
+        m.err_call_fn = callee
+        m.err_call_span = call_span0
+        m.err_call_prog = prog
+    }
+}
+
+fn Machine.fail_error_value(mut m: Machine, mh: u32) -> u32 {
+    let mkind = m.store.kind(mh)
+    if mkind != VK_STR && mkind != VK_VARIANT {
+        m.set_status(EVAL_TRAP, "fail message is not a Str")
+        return 0u32
+    }
+    if mkind == VK_VARIANT { return m.store.alias(mh) }
+    m.store.x12a_make_err_value(HOST_ERR_FAMILY, m.store.text(mh).to_owned(), "validation")
+}
+
+fn Machine.fail_result_value(mut m: Machine, mh: u32) -> u32 {
+    let eh = m.fail_error_value(mh)
+    if m.code != 0u8 { return 0u32 }
+    let is_var = m.store.kind(mh) == VK_VARIANT
+    let fam = if is_var { m.store.variant_family(mh) } else { HOST_ERR_FAMILY }
+    let vid = if is_var { m.store.variant_id(mh) } else { 0u32 }
+    let rh = m.store.new_result_err(fam, vid, eh)
+    if eh != 0u32 { let _ = m.store.destroy(eh) }
+    rh
+}
+
+fn Machine.vec_snapshot_u32(mut m: Machine, src: Vec<u32>) -> Vec<u32> {
+    let out: Vec<u32> = Vec.new()
+    let i: u64 = 0u64
+    while i < src.len() {
+        out.push(src[i])
+        i = i + 1u64
+    }
+    out
+}
+
+fn Machine.vec_snapshot_u64(mut m: Machine, src: Vec<u64>) -> Vec<u64> {
+    let out: Vec<u64> = Vec.new()
+    let i: u64 = 0u64
+    while i < src.len() {
+        out.push(src[i])
+        i = i + 1u64
+    }
+    out
+}
+
+fn Machine.fail_suspend_stream(mut m: Machine, cur_stream: u32, eh: u32, inst: u32, locals: Vec<u32>, vals: Vec<u32>, seq: Vec<u64>, env_entry: u64, scope_entry: u64) -> bool {
+    if cur_stream == 4294967295u32 { return false }
+    let csu = cur_stream.to_u64()
+    if m.stream_frames[csu].deleg_mode != 6u8 { return false }
+    m.stream_frames[csu].failed = true
+    m.stream_frames[csu].error = eh
+    m.stream_failed_sig = true
+    m.stream_frames[csu].locals = m.vec_snapshot_u32(locals)
+    m.stream_frames[csu].vals = m.vec_snapshot_u32(vals)
+    m.stream_frames[csu].seq = m.vec_snapshot_u64(seq)
+    m.stream_frames[csu].inst = inst
+    m.stream_save_ctx(env_entry, scope_entry, csu)
+    true
+}
+
+fn Machine.stream_suspend_fail(mut m: Machine, cur_stream: u32, eh: u32, inst: u32, locals: Vec<u32>, vals: Vec<u32>, seq: Vec<u64>, env_entry: u64, scope_entry: u64) -> bool {
+    if cur_stream == 4294967295u32 { return false }
+    let csu = cur_stream.to_u64()
+    m.stream_frames[csu].failed = true
+    m.stream_frames[csu].error = eh
+    m.stream_failed_sig = true
+    m.stream_frames[csu].locals = m.vec_snapshot_u32(locals)
+    m.stream_frames[csu].vals = m.vec_snapshot_u32(vals)
+    m.stream_frames[csu].seq = m.vec_snapshot_u64(seq)
+    m.stream_frames[csu].inst = inst
+    m.stream_save_ctx(env_entry, scope_entry, csu)
+    true
+}
+
+fn Machine.map_reduce_dyn_op(mut m: Machine, p: Program, inst: u32, start: u32, vals: Vec<u32>) -> u32 {
+    let v0 = vals[(p.ir_arg_at(inst, 0u32) - start).to_u64()]
+    let v1 = vals[(p.ir_arg_at(inst, 1u32) - start).to_u64()]
+    let v2 = vals[(p.ir_arg_at(inst, 2u32) - start).to_u64()]
+    let mh = vals[(p.ir_arg_at(inst, 3u32) - start).to_u64()]
+    let mode: u32 = if mh != 0u32 && m.store.kind(mh) == VK_INT && m.store.int(mh) > 0i64 { m.store.int(mh).to_u32() } else { 1u32 }
+    m.map_reduce_op(v0, v1, v2, mode)
+}
+
+fn Machine.make_stage_stream(mut m: Machine, fn_id: u32, locals: Vec<u32>, len: u32, icv: u32, src_h: u32) -> u32 {
+    let snap: Vec<u32> = Vec.new()
+    let sli: u64 = 0u64
+    while sli < locals.len() {
+        let h = locals[sli]
+        snap.push(if h == 0u32 { 0u32 } else { m.store.alias(h) })
+        sli = sli + 1u64
+    }
+    let fvals: Vec<u32> = Vec.new()
+    let fseq: Vec<u64> = Vec.new()
+    let fri: u64 = 0u64
+    while fri < len.to_u64() { fvals.push(0u32); fseq.push(0u64); fri = fri + 1u64 }
+    let nfid = m.stream_frames.len().to_u32()
+    let up_h: u32 = if src_h != 0u32 && m.store.kind(src_h) == VK_STREAM { m.store.alias(src_h) } else { 0u32 }
+    m.stream_frames.push(XaStreamFrame {
+        fn_id: fn_id,
+        args: Vec.new(),
+        locals: snap,
+        vals: fvals,
+        seq: fseq,
+        inst: icv,
+        started: true,
+        finished: false,
+        failed: false,
+        cancelled: false,
+        error: 0u32,
+        yield_val: 0u32,
+        deleg_mode: 6u8,
+        deleg_handle: up_h,
+        deleg_idx: 0u32,
+        deleg_active: false,
+        queue_state: 0u8,
+        cancel_target: NONE_U32,
+        range_next: 0i64,
+        range_remaining: 0u64,
+        range_descending: false,
+        saved_env: Vec.new(),
+        saved_cwd: Vec.new(),
+        aux_handle: 0u32,
+        err_base: m.stage_err_names.len(),
+        par_origin: 0u32,
+    })
+    m.store.new_stream(nfid)
+}
+
+fn Machine.std_method_apply(mut m: Machine, sel: u32, argc: u32, r0: u32, r1: u32, r2: u32, ex: StdExtra) -> u32 needs { std.sys.Fs, std.sys.Stdio, std.os.Libc, XaFsSys } {
+            let k0 = m.store.kind(r0)
+            let h: u32 = 0u32
+            let bad = false
+            if ex.handled {
+                if ex.unsupported {
+                    m.set_status(EVAL_UNSUPPORTED, "host service env is not available")
+                    return 0u32
+                }
+                if !ex.ok { bad = true } else { h = ex.h }
+            } else if sel == SM_SPLIT {
+                if k0 != VK_STR || m.store.kind(r1) != VK_STR {
+                    bad = true
+                } else {
+                    let text = m.store.text(r0).to_owned()
+                    let sep = m.store.text(r1).to_owned()
+                    let has_max = argc >= 3u32 && r2 != 0u32 && m.store.kind(r2) == VK_INT
+                    let maxsplit = if has_max { m.store.int(r2) } else { -1i64 }
+                    let parts = x12a_str_split_max(text, sep, has_max, maxsplit)
+                    h = m.store.x12a_list_of_strs(parts)
+                }
+            } else if sel == SM_FIELDS {
+                if k0 != VK_STR {
+                    bad = true
+                } else {
+                    let text = m.store.text(r0).to_owned()
+                    let has_delim = false
+                    let delim = ""
+                    if argc >= 2u32 {
+                        if m.store.kind(r1) != VK_STR { bad = true } else {
+                            has_delim = true
+                            delim = m.store.text(r1).to_owned()
+                        }
+                    }
+                    if !bad {
+                        let parts = if !has_delim || delim.len() == 0u64 {
+                            x12a_unicode_ws_parts(text)
+                        } else {
+                            x12a_fields_parts(text, delim, has_delim)
+                        }
+                        h = m.store.x12a_list_of_strs(parts)
+                    }
+                }
+            } else if sel == SM_LINES {
+                if k0 == VK_PATH {
+                    let pth = if m.store.path_is_raw(r0) { m.store.raw_path_display(r0) } else { m.store.text(r0).to_owned() }
+                    h = m.xa_path_lines_result(pth)
+                } else if k0 != VK_STR && k0 != VK_BYTES { bad = true } else if k0 == VK_BYTES {
+                    let data = m.store.byte_owned(r0)
+                    h = m.store.x12a_list_of_byte_lines(data.view_of())
+                } else {
+                    let text = m.store.text(r0).to_owned()
+                    let parts = x12a_lines_parts(text)
+                    h = m.store.x12a_list_of_strs(parts)
+                }
+            } else if sel == SM_JOIN {
+                if k0 != VK_LIST { bad = true } else {
+                    let sep = ""
+                    if argc >= 2u32 {
+                        if m.store.kind(r1) != VK_STR { bad = true } else { sep = m.store.text(r1).to_owned() }
+                    }
+                    if !bad { h = m.store.x12a_list_join(r0, sep) }
+                }
+            } else if sel == SM_REPLACE {
+                if k0 != VK_STR || m.store.kind(r1) != VK_STR || m.store.kind(r2) != VK_STR {
+                    bad = true
+                } else {
+                    let text = m.store.text(r0).to_owned()
+                    let from = m.store.text(r1).to_owned()
+                    let with = m.store.text(r2).to_owned()
+                    h = m.store.x12a_str_replace(text, from, with)
+                }
+            } else if sel == SM_FIND {
+                if k0 != VK_STR || m.store.kind(r1) != VK_STR {
+                    bad = true
+                } else {
+                    let text = m.store.text(r0).to_owned()
+                    let needle = m.store.text(r1).to_owned()
+                    let start_i: i64 = 0
+                    if argc >= 3u32 {
+                        if m.store.kind(r2) != VK_INT { bad = true } else { start_i = m.store.int(r2) }
+                    }
+                    if !bad {
+                        let pos = x12a_str_find(text, needle, start_i)
+                        if pos < 0 {
+                            h = m.store.new_option_none()
+                        } else {
+                            let ih = m.store.new_int(pos)
+                            h = m.store.new_option_some(ih)
+                            let _ = m.store.destroy(ih)
+                        }
+                    }
+                }
+            } else if sel == SM_STARTS_WITH || sel == SM_ENDS_WITH {
+                if k0 != VK_STR || m.store.kind(r1) != VK_STR {
+                    bad = true
+                } else {
+                    let text = m.store.text(r0).to_owned()
+                    let aff = m.store.text(r1).to_owned()
+                    let res: bool = if sel == SM_STARTS_WITH { std.text.starts_with(text, aff) } else { std.text.ends_with(text, aff) }
+                    h = m.store.new_bool(res)
+                }
+            } else if sel == SM_BYTE_LEN {
+                if k0 == VK_BYTES {
+                    h = m.store.new_int(m.store.byte_len(r0).to_i64())
+                } else if k0 != VK_STR && k0 != VK_PATH { bad = true } else {
+                    h = m.store.new_int(m.store.text(r0).len().to_i64())
+                }
+            } else if sel == SM_COUNT_CHARS {
+                if k0 != VK_STR { bad = true } else {
+                    let text = m.store.text(r0).to_owned()
+                    h = m.store.new_int(std.text.char_count(text).to_i64())
+                }
+            } else if sel == SM_BYTE_SLICE {
+                if k0 != VK_STR || m.store.kind(r1) != VK_INT {
+                    bad = true
+                } else {
+                    let text = m.store.text(r0).to_owned()
+                    let off = m.store.int(r1)
+                    let has_len = false
+                    let len_v: i64 = 0
+                    if argc >= 3u32 {
+                        if m.store.kind(r2) != VK_INT { bad = true } else { has_len = true; len_v = m.store.int(r2) }
+                    }
+                    if !bad { h = m.store.x12a_byte_slice(text, off, has_len, len_v) }
+                }
+            } else if sel == SM_BYTE_AT {
+                if k0 != VK_STR || m.store.kind(r1) != VK_INT {
+                    bad = true
+                } else {
+                    let idx = m.store.int(r1)
+                    let n = m.store.text(r0).len().to_i64()
+                    if idx < 0 || idx >= n {
+                        h = m.store.new_option_none()
+                    } else {
+                        let b = std.text.byte(m.store.text(r0), idx.to_u64())
+                        let ih = m.store.new_int(b.to_i64())
+                        h = m.store.new_option_some(ih)
+                        let _ = m.store.destroy(ih)
+                    }
+                }
+            } else if sel == SM_IS_EMPTY {
+                if k0 == VK_BYTES { h = m.store.new_bool(m.store.byte_len(r0) == 0u64) }
+                else if k0 != VK_STR { bad = true } else { h = m.store.new_bool(m.store.text(r0).len() == 0u64) }
+            } else if sel == SM_LOWER || sel == SM_UPPER {
+                if k0 != VK_STR { bad = true } else {
+                    let text = m.store.text(r0).to_owned()
+                    h = if sel == SM_LOWER { m.store.x12a_lower(text) } else { m.store.x12a_upper(text) }
+                }
+            } else if sel == SM_PARSE_INT {
+                if k0 != VK_STR { bad = true } else {
+                    let text = m.store.text(r0).to_owned()
+                    let pr = x12a_parse_int_exact(text.clone())
+                    if pr.ok {
+                        let ih = m.store.new_int(pr.value)
+                        h = m.store.new_result_ok(ih)
+                        let _ = m.store.destroy(ih)
+                    } else {
+                        let msg = "invalid integer `"
+                        msg.push(text)
+                        msg.push("`")
+                        h = m.store.x12a_make_err_kind(HOST_ERR_FAMILY, msg, "parse-int")
+                    }
+                }
+            } else if sel == SM_MATCHES {
+                if k0 != VK_REGEX || m.store.kind(r1) != VK_STR { bad = true } else {
+                    let pattern = m.store.text(r0).to_owned()
+                    let text = m.store.text(r1).to_owned()
+                    let res = m.store.x12a_regex_matches(pattern, text)
+                    h = m.store.new_bool(res)
+                }
+            } else if sel == SM_CAPTURES {
+                if k0 != VK_REGEX || m.store.kind(r1) != VK_STR { bad = true } else {
+                    let pattern = m.store.text(r0).to_owned()
+                    let text = m.store.text(r1).to_owned()
+                    h = m.store.x12a_regex_captures(pattern, text)
+                }
+            } else if sel == SM_LIST_LEN {
+                if k0 != VK_LIST { bad = true } else { h = m.store.new_int(m.store.list_len(r0).to_i64()) }
+            } else if sel == SM_LIST_IS_EMPTY {
+                if k0 != VK_LIST { bad = true } else { h = m.store.new_bool(m.store.list_len(r0) == 0u32) }
+            } else if sel == SM_MAP_LEN {
+                if k0 != VK_MAP { bad = true } else { h = m.store.new_int(m.store.map_len(r0).to_i64()) }
+            } else if sel == SM_MAP_IS_EMPTY {
+                if k0 != VK_MAP { bad = true } else { h = m.store.new_bool(m.store.map_len(r0) == 0u32) }
+            } else if sel == SM_KEYS || sel == SM_VALUES {
+                if k0 != VK_MAP { bad = true } else { h = m.xa_map_sorted_list(r0, sel == SM_KEYS) }
+            } else if sel == SM_LIST_GET {
+                if k0 != VK_LIST || m.store.kind(r1) != VK_INT { bad = true } else {
+                    let idx = m.store.int(r1)
+                    let n = m.store.list_len(r0).to_i64()
+                    if idx < 0 || idx >= n {
+                        h = m.store.x12a_int_result_err(HOST_ERR_FAMILY, "index-out-of-range")
+                    } else {
+                        let eh = m.store.list_at(r0, idx.to_u32())
+                        h = m.store.new_result_ok(eh)
+                    }
+                }
+            } else if sel == SM_PATH_PARENT {
+                if k0 != VK_PATH && k0 != VK_STR { bad = true } else {
+                    let ptext = m.store.text(r0).to_owned()
+                    let pp = x12a_path_parent_rust(ptext)
+                    h = m.store.new_path(pp)
+                }
+            } else if sel == SM_PATH_MKDIR {
+                if k0 != VK_PATH && k0 != VK_STR { bad = true } else {
+                    let ptext = m.store.text(r0).to_owned()
+                    let emsg = "mkdir failed".clone()
+                    let ecode: i64 = -1
+                    let okd: bool = try { std.sys.Fs.make_dir_all(ptext)?; true } catch { std.sys.IoError { kind, .. } => { emsg = x12a_io_err_message(kind, ptext); ecode = xa_io_errno(kind); false } }
+                    if okd {
+                        let rh0 = m.store.new_result_ok(0u32)
+                        h = rh0
+                    } else {
+                        h = m.host_result_err(emsg, "fs-mkdir", ecode)
+                    }
+                }
+            } else if sel == SM_EXTEND {
+                if k0 != VK_LIST || m.store.kind(r1) != VK_LIST { bad = true } else {
+                    h = m.store.x12a_list_concat(r0, r1)
+                }
+            } else if sel == SM_EXITED_WITH {
+                if k0 != VK_MAP || m.store.kind(r1) != VK_INT { bad = true } else {
+                    let cslot = x12a_map_lookup(m.store, r0, "code")
+                    let sslot = x12a_map_lookup(m.store, r0, "signal")
+                    let code: i64 = if cslot >= 0 && m.store.kind(m.store.map_val(r0, cslot.to_u32())) == VK_INT { m.store.int(m.store.map_val(r0, cslot.to_u32())) } else { -1i64 }
+                    let sig: i64 = if sslot >= 0 && m.store.kind(m.store.map_val(r0, sslot.to_u32())) == VK_INT { m.store.int(m.store.map_val(r0, sslot.to_u32())) } else { -1i64 }
+                    let want = m.store.int(r1)
+                    if code >= 0i64 { h = m.store.new_bool(code == want) } else if sig >= 0i64 { h = m.store.new_bool(sig == want) } else { h = m.store.new_bool(false) }
+                }
+            } else if sel == SM_STATUS_EXITED || sel == SM_STATUS_SIGNALED {
+                if k0 != VK_MAP { bad = true } else {
+                    let key = if sel == SM_STATUS_EXITED { "code" } else { "signal" }
+                    let slot = x12a_map_lookup(m.store, r0, key)
+                    if slot < 0 { bad = true } else {
+                        let ch = m.store.map_val(r0, slot.to_u32())
+                        if m.store.kind(ch) != VK_INT { bad = true } else {
+                            let v = m.store.int(ch)
+                            h = m.store.new_bool(if sel == SM_STATUS_EXITED { v >= 0 } else { v >= 0 })
+                        }
+                    }
+                }
+            } else if sel == SM_DISPLAY {
+                let vk = m.store.kind(r0)
+                if vk == VK_PATH && m.store.path_is_raw(r0) {
+                    h = m.store.new_str(m.store.raw_path_display(r0))
+                } else if vk == VK_STR || vk == VK_PATH {
+                    let text = m.store.text(r0).to_owned()
+                    h = m.store.new_str(text)
+                } else { bad = true }
+            } else if sel == SM_ITER_LEN {
+                if k0 != VK_LIST && k0 != VK_MAP && k0 != VK_STR && k0 != VK_BYTES { bad = true } else {
+                    h = m.store.new_int(x12a_iter_len(m.store, r0))
+                }
+            } else if sel == SM_ITER_AT {
+                if (k0 != VK_LIST && k0 != VK_MAP && k0 != VK_STR && k0 != VK_BYTES) || m.store.kind(r1) != VK_INT { bad = true } else {
+                    let idx = m.store.int(r1)
+                    if idx < 0 { bad = true } else {
+                        h = m.store.x12a_iter_at(r0, idx.to_u32())
+                    }
+                }
+            } else {
+                bad = true
+            }
+            if bad {
+                m.set_status(EVAL_TRAP, "standard method failed")
+                return 0u32
+            }
+            h
+}
+
 fn Machine.eval_fn(mut m: Machine, p: Program, prog: u32, fn_id: u32, argv: Vec<u32>) -> u32 needs { std.sys.Fs, std.sys.Stdio, std.os.Libc, XaFsSys, XaNetSys } {
     if m.depth >= m.max_depth {
         m.record_depth_overflow(p)
@@ -24174,6 +25212,8 @@ fn Machine.eval_fn(mut m: Machine, p: Program, prog: u32, fn_id: u32, argv: Vec<
     let end = start + len
     let nlocals = p.fn_loc_len[fi].to_u64()
     let nregs = len.to_u64()
+    let guard_entry = m.guard_streams.len()
+    let par_entry = m.par_bases.len()
 
     let resume_id = m.resume_frame
     if resume_id != 4294967295u32 { m.resume_frame = 4294967295u32 }
@@ -24583,6 +25623,7 @@ fn Machine.eval_fn(mut m: Machine, p: Program, prog: u32, fn_id: u32, argv: Vec<
             seq[ri] = m.steps
             inst = inst + 1u32
         } else if op == OP_SET_TOP_LET {
+            if m.par_guard_top_let() { break }
             let tidx = ia.to_u64()
             while m.root_lets.len() <= tidx { m.root_lets.push(0u32) }
             let vh = vals[(ib - start).to_u64()]
@@ -24728,9 +25769,11 @@ fn Machine.eval_fn(mut m: Machine, p: Program, prog: u32, fn_id: u32, argv: Vec<
                 seq[ri] = m.steps
                 inst = inst + 1u32
             } else {
+            let call_span0 = m.cur_span
             if m.trace_on { m.trace_fn_enter(p, callee) }
             let h = m.eval_fn(p, prog, callee, argv)
             if m.trace_on { m.trace_fn_exit(p, callee) }
+            m.note_call_error(callee, prog, h, call_span0)
             if m.exited { break }
             if m.within_expired_here() { continue }
             if m.code != 0u8 { break }
@@ -24914,7 +25957,7 @@ fn Machine.eval_fn(mut m: Machine, p: Program, prog: u32, fn_id: u32, argv: Vec<
                 m.set_status(EVAL_TRAP, "write payload is not a Str")
                 break
             }
-            let path = m.store.text(ph).to_owned()
+            let path = m.abs_path(m.store.text(ph).to_owned())
             if ia != 0u32 && m.store.kind(mh) != VK_INT {
                 m.set_status(EVAL_TRAP, "write mode is not an Int")
                 break
@@ -24969,7 +26012,7 @@ fn Machine.eval_fn(mut m: Machine, p: Program, prog: u32, fn_id: u32, argv: Vec<
                 m.set_status(EVAL_TRAP, "read receiver is not a Path")
                 break
             }
-            let path = m.store.text(ph).to_owned()
+            let path = m.abs_path(m.store.text(ph).to_owned())
             let text = ""
             let errmsg = ""
             let rcode: i64 = -1
@@ -25686,6 +26729,7 @@ fn Machine.eval_fn(mut m: Machine, p: Program, prog: u32, fn_id: u32, argv: Vec<
             seq[ri] = m.steps
             inst = inst + 1u32
         } else if op == OP_ENV_SET {
+            if m.par_guard_env() { break }
             let a0 = p.ir_arg_at(inst, 0u32)
             let vh = vals[(a0 - start).to_u64()]
             let name = p.text(ia).to_owned()
@@ -25776,20 +26820,20 @@ fn Machine.eval_fn(mut m: Machine, p: Program, prog: u32, fn_id: u32, argv: Vec<
         } else if op == OP_FAIL {
             let a0 = p.ir_arg_at(inst, 0u32)
             let mh = vals[(a0 - start).to_u64()]
-            if m.store.kind(mh) != VK_STR {
-                m.set_status(EVAL_TRAP, "fail message is not a Str")
-                break
-            }
-            let msg = m.store.text(mh).to_owned()
             if ia == 1u32 {
-                let eh = m.store.x12a_make_err_value(HOST_ERR_FAMILY, msg, "validation")
-                let rh = m.store.new_result_err(HOST_ERR_FAMILY, 0u32, eh)
-                let _ = m.store.destroy(eh)
+                let rh = m.fail_result_value(mh)
+                if m.code != 0u8 { break }
                 vals[ri] = rh
                 seq[ri] = m.steps
                 inst = inst + 1u32
             } else {
-                let eh = m.store.x12a_make_err_value(HOST_ERR_FAMILY, msg, "validation")
+                let eh = m.fail_error_value(mh)
+                if m.code != 0u8 { break }
+                if m.fail_suspend_stream(cur_stream, eh, inst, locals, vals, seq, env_entry, scope_entry) {
+                    suspended = true
+                    stopped = true
+                    break
+                }
                 if m.try_targets.len() > 0u64 {
                     let t = m.throw_error(eh)
                     let _ = m.store.destroy(eh)
@@ -25811,274 +26855,9 @@ fn Machine.eval_fn(mut m: Machine, p: Program, prog: u32, fn_id: u32, argv: Vec<
             let r0 = vals[(p.ir_arg_at(inst, 0u32) - start).to_u64()]
             let r1: u32 = if argc >= 2u32 { vals[(p.ir_arg_at(inst, 1u32) - start).to_u64()] } else { 0u32 }
             let r2: u32 = if argc >= 3u32 { vals[(p.ir_arg_at(inst, 2u32) - start).to_u64()] } else { 0u32 }
-            let k0 = m.store.kind(r0)
-            let h: u32 = 0u32
-            let bad = false
             let ex = m.x12a_std_extra(p, sel, r0, r1, r2, argc)
-            if ex.handled {
-                if ex.unsupported {
-                    m.set_status(EVAL_UNSUPPORTED, "host service env is not available")
-                    break
-                }
-                if !ex.ok { bad = true } else { h = ex.h }
-            } else if sel == SM_SPLIT {
-                if k0 != VK_STR || m.store.kind(r1) != VK_STR {
-                    bad = true
-                } else {
-                    let text = m.store.text(r0).to_owned()
-                    let sep = m.store.text(r1).to_owned()
-                    let has_max = argc >= 3u32 && r2 != 0u32 && m.store.kind(r2) == VK_INT
-                    let maxsplit = if has_max { m.store.int(r2) } else { -1i64 }
-                    let parts = x12a_str_split_max(text, sep, has_max, maxsplit)
-                    h = m.store.x12a_list_of_strs(parts)
-                }
-            } else if sel == SM_FIELDS {
-                if k0 != VK_STR {
-                    bad = true
-                } else {
-                    let text = m.store.text(r0).to_owned()
-                    let has_delim = false
-                    let delim = ""
-                    if argc >= 2u32 {
-                        if m.store.kind(r1) != VK_STR { bad = true } else {
-                            has_delim = true
-                            delim = m.store.text(r1).to_owned()
-                        }
-                    }
-                    if !bad {
-                        let parts = if !has_delim || delim.len() == 0u64 {
-                            x12a_unicode_ws_parts(text)
-                        } else {
-                            x12a_fields_parts(text, delim, has_delim)
-                        }
-                        h = m.store.x12a_list_of_strs(parts)
-                    }
-                }
-            } else if sel == SM_LINES {
-                if k0 == VK_PATH {
-                    let pth = if m.store.path_is_raw(r0) { m.store.raw_path_display(r0) } else { m.store.text(r0).to_owned() }
-                    h = m.xa_path_lines_result(pth)
-                } else if k0 != VK_STR && k0 != VK_BYTES { bad = true } else if k0 == VK_BYTES {
-                    let data = m.store.byte_owned(r0)
-                    h = m.store.x12a_list_of_byte_lines(data.view_of())
-                } else {
-                    let text = m.store.text(r0).to_owned()
-                    let parts = x12a_lines_parts(text)
-                    h = m.store.x12a_list_of_strs(parts)
-                }
-            } else if sel == SM_JOIN {
-                if k0 != VK_LIST { bad = true } else {
-                    let sep = ""
-                    if argc >= 2u32 {
-                        if m.store.kind(r1) != VK_STR { bad = true } else { sep = m.store.text(r1).to_owned() }
-                    }
-                    if !bad { h = m.store.x12a_list_join(r0, sep) }
-                }
-            } else if sel == SM_REPLACE {
-                if k0 != VK_STR || m.store.kind(r1) != VK_STR || m.store.kind(r2) != VK_STR {
-                    bad = true
-                } else {
-                    let text = m.store.text(r0).to_owned()
-                    let from = m.store.text(r1).to_owned()
-                    let with = m.store.text(r2).to_owned()
-                    h = m.store.x12a_str_replace(text, from, with)
-                }
-            } else if sel == SM_FIND {
-                if k0 != VK_STR || m.store.kind(r1) != VK_STR {
-                    bad = true
-                } else {
-                    let text = m.store.text(r0).to_owned()
-                    let needle = m.store.text(r1).to_owned()
-                    let start_i: i64 = 0
-                    if argc >= 3u32 {
-                        if m.store.kind(r2) != VK_INT { bad = true } else { start_i = m.store.int(r2) }
-                    }
-                    if !bad {
-                        let pos = x12a_str_find(text, needle, start_i)
-                        if pos < 0 {
-                            h = m.store.new_option_none()
-                        } else {
-                            let ih = m.store.new_int(pos)
-                            h = m.store.new_option_some(ih)
-                            let _ = m.store.destroy(ih)
-                        }
-                    }
-                }
-            } else if sel == SM_STARTS_WITH || sel == SM_ENDS_WITH {
-                if k0 != VK_STR || m.store.kind(r1) != VK_STR {
-                    bad = true
-                } else {
-                    let text = m.store.text(r0).to_owned()
-                    let aff = m.store.text(r1).to_owned()
-                    let res: bool = if sel == SM_STARTS_WITH { std.text.starts_with(text, aff) } else { std.text.ends_with(text, aff) }
-                    h = m.store.new_bool(res)
-                }
-            } else if sel == SM_BYTE_LEN {
-                if k0 == VK_BYTES {
-                    h = m.store.new_int(m.store.byte_len(r0).to_i64())
-                } else if k0 != VK_STR && k0 != VK_PATH { bad = true } else {
-                    h = m.store.new_int(m.store.text(r0).len().to_i64())
-                }
-            } else if sel == SM_COUNT_CHARS {
-                if k0 != VK_STR { bad = true } else {
-                    let text = m.store.text(r0).to_owned()
-                    h = m.store.new_int(std.text.char_count(text).to_i64())
-                }
-            } else if sel == SM_BYTE_SLICE {
-                if k0 != VK_STR || m.store.kind(r1) != VK_INT {
-                    bad = true
-                } else {
-                    let text = m.store.text(r0).to_owned()
-                    let off = m.store.int(r1)
-                    let has_len = false
-                    let len_v: i64 = 0
-                    if argc >= 3u32 {
-                        if m.store.kind(r2) != VK_INT { bad = true } else { has_len = true; len_v = m.store.int(r2) }
-                    }
-                    if !bad { h = m.store.x12a_byte_slice(text, off, has_len, len_v) }
-                }
-            } else if sel == SM_BYTE_AT {
-                if k0 != VK_STR || m.store.kind(r1) != VK_INT {
-                    bad = true
-                } else {
-                    let idx = m.store.int(r1)
-                    let n = m.store.text(r0).len().to_i64()
-                    if idx < 0 || idx >= n {
-                        h = m.store.new_option_none()
-                    } else {
-                        let b = std.text.byte(m.store.text(r0), idx.to_u64())
-                        let ih = m.store.new_int(b.to_i64())
-                        h = m.store.new_option_some(ih)
-                        let _ = m.store.destroy(ih)
-                    }
-                }
-            } else if sel == SM_IS_EMPTY {
-                if k0 == VK_BYTES { h = m.store.new_bool(m.store.byte_len(r0) == 0u64) }
-                else if k0 != VK_STR { bad = true } else { h = m.store.new_bool(m.store.text(r0).len() == 0u64) }
-            } else if sel == SM_LOWER || sel == SM_UPPER {
-                if k0 != VK_STR { bad = true } else {
-                    let text = m.store.text(r0).to_owned()
-                    h = if sel == SM_LOWER { m.store.x12a_lower(text) } else { m.store.x12a_upper(text) }
-                }
-            } else if sel == SM_PARSE_INT {
-                if k0 != VK_STR { bad = true } else {
-                    let text = m.store.text(r0).to_owned()
-                    let pr = x12a_parse_int_exact(text.clone())
-                    if pr.ok {
-                        let ih = m.store.new_int(pr.value)
-                        h = m.store.new_result_ok(ih)
-                        let _ = m.store.destroy(ih)
-                    } else {
-                        let msg = "invalid integer `"
-                        msg.push(text)
-                        msg.push("`")
-                        h = m.store.x12a_make_err_kind(HOST_ERR_FAMILY, msg, "parse-int")
-                    }
-                }
-            } else if sel == SM_MATCHES {
-                if k0 != VK_REGEX || m.store.kind(r1) != VK_STR { bad = true } else {
-                    let pattern = m.store.text(r0).to_owned()
-                    let text = m.store.text(r1).to_owned()
-                    let res = m.store.x12a_regex_matches(pattern, text)
-                    h = m.store.new_bool(res)
-                }
-            } else if sel == SM_CAPTURES {
-                if k0 != VK_REGEX || m.store.kind(r1) != VK_STR { bad = true } else {
-                    let pattern = m.store.text(r0).to_owned()
-                    let text = m.store.text(r1).to_owned()
-                    h = m.store.x12a_regex_captures(pattern, text)
-                }
-            } else if sel == SM_LIST_LEN {
-                if k0 != VK_LIST { bad = true } else { h = m.store.new_int(m.store.list_len(r0).to_i64()) }
-            } else if sel == SM_LIST_IS_EMPTY {
-                if k0 != VK_LIST { bad = true } else { h = m.store.new_bool(m.store.list_len(r0) == 0u32) }
-            } else if sel == SM_MAP_LEN {
-                if k0 != VK_MAP { bad = true } else { h = m.store.new_int(m.store.map_len(r0).to_i64()) }
-            } else if sel == SM_MAP_IS_EMPTY {
-                if k0 != VK_MAP { bad = true } else { h = m.store.new_bool(m.store.map_len(r0) == 0u32) }
-            } else if sel == SM_KEYS || sel == SM_VALUES {
-                if k0 != VK_MAP { bad = true } else { h = m.xa_map_sorted_list(r0, sel == SM_KEYS) }
-            } else if sel == SM_LIST_GET {
-                if k0 != VK_LIST || m.store.kind(r1) != VK_INT { bad = true } else {
-                    let idx = m.store.int(r1)
-                    let n = m.store.list_len(r0).to_i64()
-                    if idx < 0 || idx >= n {
-                        h = m.store.x12a_int_result_err(HOST_ERR_FAMILY, "index-out-of-range")
-                    } else {
-                        let eh = m.store.list_at(r0, idx.to_u32())
-                        h = m.store.new_result_ok(eh)
-                    }
-                }
-            } else if sel == SM_PATH_PARENT {
-                if k0 != VK_PATH && k0 != VK_STR { bad = true } else {
-                    let ptext = m.store.text(r0).to_owned()
-                    let pp = x12a_path_parent_rust(ptext)
-                    h = m.store.new_path(pp)
-                }
-            } else if sel == SM_PATH_MKDIR {
-                if k0 != VK_PATH && k0 != VK_STR { bad = true } else {
-                    let ptext = m.store.text(r0).to_owned()
-                    let emsg = "mkdir failed".clone()
-                    let ecode: i64 = -1
-                    let okd: bool = try { std.sys.Fs.make_dir_all(ptext)?; true } catch { std.sys.IoError { kind, .. } => { emsg = x12a_io_err_message(kind, ptext); ecode = xa_io_errno(kind); false } }
-                    if okd {
-                        let rh0 = m.store.new_result_ok(0u32)
-                        h = rh0
-                    } else {
-                        h = m.host_result_err(emsg, "fs-mkdir", ecode)
-                    }
-                }
-            } else if sel == SM_EXTEND {
-                if k0 != VK_LIST || m.store.kind(r1) != VK_LIST { bad = true } else {
-                    h = m.store.x12a_list_concat(r0, r1)
-                }
-            } else if sel == SM_EXITED_WITH {
-                if k0 != VK_MAP || m.store.kind(r1) != VK_INT { bad = true } else {
-                    let cslot = x12a_map_lookup(m.store, r0, "code")
-                    let sslot = x12a_map_lookup(m.store, r0, "signal")
-                    let code: i64 = if cslot >= 0 && m.store.kind(m.store.map_val(r0, cslot.to_u32())) == VK_INT { m.store.int(m.store.map_val(r0, cslot.to_u32())) } else { -1i64 }
-                    let sig: i64 = if sslot >= 0 && m.store.kind(m.store.map_val(r0, sslot.to_u32())) == VK_INT { m.store.int(m.store.map_val(r0, sslot.to_u32())) } else { -1i64 }
-                    let want = m.store.int(r1)
-                    if code >= 0i64 { h = m.store.new_bool(code == want) } else if sig >= 0i64 { h = m.store.new_bool(sig == want) } else { h = m.store.new_bool(false) }
-                }
-            } else if sel == SM_STATUS_EXITED || sel == SM_STATUS_SIGNALED {
-                if k0 != VK_MAP { bad = true } else {
-                    let key = if sel == SM_STATUS_EXITED { "code" } else { "signal" }
-                    let slot = x12a_map_lookup(m.store, r0, key)
-                    if slot < 0 { bad = true } else {
-                        let ch = m.store.map_val(r0, slot.to_u32())
-                        if m.store.kind(ch) != VK_INT { bad = true } else {
-                            let v = m.store.int(ch)
-                            h = m.store.new_bool(if sel == SM_STATUS_EXITED { v >= 0 } else { v >= 0 })
-                        }
-                    }
-                }
-            } else if sel == SM_DISPLAY {
-                let vk = m.store.kind(r0)
-                if vk == VK_PATH && m.store.path_is_raw(r0) {
-                    h = m.store.new_str(m.store.raw_path_display(r0))
-                } else if vk == VK_STR || vk == VK_PATH {
-                    let text = m.store.text(r0).to_owned()
-                    h = m.store.new_str(text)
-                } else { bad = true }
-            } else if sel == SM_ITER_LEN {
-                if k0 != VK_LIST && k0 != VK_MAP && k0 != VK_STR && k0 != VK_BYTES { bad = true } else {
-                    h = m.store.new_int(x12a_iter_len(m.store, r0))
-                }
-            } else if sel == SM_ITER_AT {
-                if (k0 != VK_LIST && k0 != VK_MAP && k0 != VK_STR && k0 != VK_BYTES) || m.store.kind(r1) != VK_INT { bad = true } else {
-                    let idx = m.store.int(r1)
-                    if idx < 0 { bad = true } else {
-                        h = m.store.x12a_iter_at(r0, idx.to_u32())
-                    }
-                }
-            } else {
-                bad = true
-            }
-            if bad {
-                m.set_status(EVAL_TRAP, "standard method failed")
-                break
-            }
+            let h = m.std_method_apply(sel, argc, r0, r1, r2, ex)
+            if m.code != 0u8 { break }
             vals[ri] = h
             seq[ri] = m.steps
             inst = inst + 1u32
@@ -26452,6 +27231,12 @@ fn Machine.eval_fn(mut m: Machine, p: Program, prog: u32, fn_id: u32, argv: Vec<
             vals[ri] = 0u32
             seq[ri] = m.steps
             inst = inst + 1u32
+        } else if op == OP_MAP_REDUCE_DYN {
+            let h = m.map_reduce_dyn_op(p, inst, start, vals)
+            if m.code != 0u8 { break }
+            vals[ri] = h
+            seq[ri] = m.steps
+            inst = inst + 1u32
         } else if op == OP_TRY_PUSH {
             if iv < 0 {
                 m.set_status(EVAL_UNSUPPORTED, "negative jump target")
@@ -26517,6 +27302,7 @@ fn Machine.eval_fn(mut m: Machine, p: Program, prog: u32, fn_id: u32, argv: Vec<
             seq[ri] = m.steps
             inst = inst + 1u32
         } else if op == OP_AT_SET {
+            if m.par_guard_container() { break }
             let a0 = p.ir_arg_at(inst, 0u32)
             let a1 = p.ir_arg_at(inst, 1u32)
             let a2 = p.ir_arg_at(inst, 2u32)
@@ -26775,6 +27561,51 @@ fn Machine.eval_fn(mut m: Machine, p: Program, prog: u32, fn_id: u32, argv: Vec<
             }
             seq[ri] = m.steps
             inst = inst + 1u32
+        } else if op == OP_STREAM_GUARD_PUSH {
+            m.stage_guard_push_op(vals[(p.ir_arg_at(inst, 0u32) - start).to_u64()])
+            vals[ri] = 0u32
+            seq[ri] = m.steps
+            inst = inst + 1u32
+        } else if op == OP_STREAM_GUARD_POP {
+            m.stage_guard_pop_op(guard_entry)
+            vals[ri] = 0u32
+            seq[ri] = m.steps
+            inst = inst + 1u32
+        } else if op == OP_PAR_MAP_ENTER {
+            m.par_bases_enter()
+            vals[ri] = 0u32
+            seq[ri] = m.steps
+            inst = inst + 1u32
+        } else if op == OP_PAR_MAP_EXIT {
+            m.par_bases_exit()
+            vals[ri] = 0u32
+            seq[ri] = m.steps
+            inst = inst + 1u32
+        } else if op == OP_STREAM_IS_QUEUE {
+            let a0 = p.ir_arg_at(inst, 0u32)
+            let sh = vals[(a0 - start).to_u64()]
+            let mut_isq = false
+            if sh != 0u32 && m.store.kind(sh) == VK_STREAM {
+                let qf = m.store.stream_frame(sh)
+                if qf.to_u64() < m.stream_frames.len() && m.stream_frames[qf.to_u64()].deleg_mode == 4u8 { mut_isq = true }
+            }
+            vals[ri] = m.store.new_bool(mut_isq)
+            seq[ri] = m.steps
+            inst = inst + 1u32
+        } else if op == OP_STREAM_EAGER {
+            let a0 = p.ir_arg_at(inst, 0u32)
+            let lh = vals[(a0 - start).to_u64()]
+            if lh == 0u32 || m.store.kind(lh) != VK_LIST {
+                m.set_status(EVAL_TRAP, "stream_eager expects a List")
+                break
+            }
+            vals[ri] = m.new_eager_stream(lh)
+            seq[ri] = m.steps
+            inst = inst + 1u32
+        } else if op == OP_MAKE_STAGE {
+            vals[ri] = m.make_stage_stream(fn_id, locals, len, icv, vals[(p.ir_arg_at(inst, 0u32) - start).to_u64()])
+            seq[ri] = m.steps
+            inst = inst + 1u32
         } else if op == OP_STREAM_NEXT {
             let a0 = p.ir_arg_at(inst, 0u32)
             let sh = vals[(a0 - start).to_u64()]
@@ -26796,6 +27627,11 @@ fn Machine.eval_fn(mut m: Machine, p: Program, prog: u32, fn_id: u32, argv: Vec<
                     if t == NONE { break }
                     inst = t
                     continue
+                }
+                if m.stream_suspend_fail(cur_stream, eh, inst, locals, vals, seq, env_entry, scope_entry) {
+                    suspended = true
+                    stopped = true
+                    break
                 }
                 let fr = p.fn_ret[fi]
                 let erty: u32 = if ty_kind_is(p, fr, TY_RESULT) { p.ty_b[fr.to_u64()] } else { 4294967295u32 }
@@ -26928,6 +27764,8 @@ fn Machine.eval_fn(mut m: Machine, p: Program, prog: u32, fn_id: u32, argv: Vec<
             lj = lj + 1u64
         }
     }
+    m.par_bases_unwind(par_entry)
+    m.stage_guard_unwind_op(p, guard_entry)
     m.release_dead_streams()
     let csn = m.call_stack.len()
     if csn > 0u64 { m.call_stack.truncate(csn - 1u64) }
@@ -26960,6 +27798,8 @@ fn Machine.eval_fn_host(mut m: Machine, p: Program, prog: u32, fn_id: u32, argv:
     let end = start + len
     let nlocals = p.fn_loc_len[fi].to_u64()
     let nregs = len.to_u64()
+    let guard_entry = m.guard_streams.len()
+    let par_entry = m.par_bases.len()
 
     let resume_id = m.resume_frame
     if resume_id != 4294967295u32 { m.resume_frame = 4294967295u32 }
@@ -27378,6 +28218,7 @@ fn Machine.eval_fn_host(mut m: Machine, p: Program, prog: u32, fn_id: u32, argv:
             seq[ri] = m.steps
             inst = inst + 1u32
         } else if op == OP_SET_TOP_LET {
+            if m.par_guard_top_let() { break }
             let tidx = ia.to_u64()
             while m.root_lets.len() <= tidx { m.root_lets.push(0u32) }
             let vh = vals[(ib - start).to_u64()]
@@ -27523,9 +28364,11 @@ fn Machine.eval_fn_host(mut m: Machine, p: Program, prog: u32, fn_id: u32, argv:
                 seq[ri] = m.steps
                 inst = inst + 1u32
             } else {
+            let call_span0 = m.cur_span
             if m.trace_on { m.trace_fn_enter(p, callee) }
             let h = m.eval_fn_host(p, prog, callee, argv)
             if m.trace_on { m.trace_fn_exit(p, callee) }
+            m.note_call_error(callee, prog, h, call_span0)
             if m.exited { break }
             if m.within_expired_here() { continue }
             if m.code != 0u8 { break }
@@ -27709,7 +28552,7 @@ fn Machine.eval_fn_host(mut m: Machine, p: Program, prog: u32, fn_id: u32, argv:
                 m.set_status(EVAL_TRAP, "write payload is not a Str")
                 break
             }
-            let path = m.store.text(ph).to_owned()
+            let path = m.abs_path(m.store.text(ph).to_owned())
             if ia != 0u32 && m.store.kind(mh) != VK_INT {
                 m.set_status(EVAL_TRAP, "write mode is not an Int")
                 break
@@ -27764,7 +28607,7 @@ fn Machine.eval_fn_host(mut m: Machine, p: Program, prog: u32, fn_id: u32, argv:
                 m.set_status(EVAL_TRAP, "read receiver is not a Path")
                 break
             }
-            let path = m.store.text(ph).to_owned()
+            let path = m.abs_path(m.store.text(ph).to_owned())
             let text = ""
             let errmsg = ""
             let rcode: i64 = -1
@@ -28485,6 +29328,7 @@ fn Machine.eval_fn_host(mut m: Machine, p: Program, prog: u32, fn_id: u32, argv:
             seq[ri] = m.steps
             inst = inst + 1u32
         } else if op == OP_ENV_SET {
+            if m.par_guard_env() { break }
             let a0 = p.ir_arg_at(inst, 0u32)
             let vh = vals[(a0 - start).to_u64()]
             let name = p.text(ia).to_owned()
@@ -28866,20 +29710,20 @@ fn Machine.eval_fn_host(mut m: Machine, p: Program, prog: u32, fn_id: u32, argv:
         } else if op == OP_FAIL {
             let a0 = p.ir_arg_at(inst, 0u32)
             let mh = vals[(a0 - start).to_u64()]
-            if m.store.kind(mh) != VK_STR {
-                m.set_status(EVAL_TRAP, "fail message is not a Str")
-                break
-            }
-            let msg = m.store.text(mh).to_owned()
             if ia == 1u32 {
-                let eh = m.store.x12a_make_err_value(HOST_ERR_FAMILY, msg, "validation")
-                let rh = m.store.new_result_err(HOST_ERR_FAMILY, 0u32, eh)
-                let _ = m.store.destroy(eh)
+                let rh = m.fail_result_value(mh)
+                if m.code != 0u8 { break }
                 vals[ri] = rh
                 seq[ri] = m.steps
                 inst = inst + 1u32
             } else {
-                let eh = m.store.x12a_make_err_value(HOST_ERR_FAMILY, msg, "validation")
+                let eh = m.fail_error_value(mh)
+                if m.code != 0u8 { break }
+                if m.fail_suspend_stream(cur_stream, eh, inst, locals, vals, seq, env_entry, scope_entry) {
+                    suspended = true
+                    stopped = true
+                    break
+                }
                 if m.try_targets.len() > 0u64 {
                     let t = m.throw_error(eh)
                     let _ = m.store.destroy(eh)
@@ -28901,278 +29745,13 @@ fn Machine.eval_fn_host(mut m: Machine, p: Program, prog: u32, fn_id: u32, argv:
             let r0 = vals[(p.ir_arg_at(inst, 0u32) - start).to_u64()]
             let r1: u32 = if argc >= 2u32 { vals[(p.ir_arg_at(inst, 1u32) - start).to_u64()] } else { 0u32 }
             let r2: u32 = if argc >= 3u32 { vals[(p.ir_arg_at(inst, 2u32) - start).to_u64()] } else { 0u32 }
-            let k0 = m.store.kind(r0)
-            let h: u32 = 0u32
-            let bad = false
             let ex = if sel == XH_ENV_GET || sel == XH_ENV_E || sel == XH_ENV_PATH || sel == XH_ENV_PATH_LIST || sel == XH_ENV_PATHLIST {
                 m.x12a_host_env(p, sel, r0, r1, r2, argc)
             } else {
                 m.x12a_std_extra(p, sel, r0, r1, r2, argc)
             }
-            if ex.handled {
-                if ex.unsupported {
-                    m.set_status(EVAL_UNSUPPORTED, "host service env is not available")
-                    break
-                }
-                if !ex.ok { bad = true } else { h = ex.h }
-            } else if sel == SM_SPLIT {
-                if k0 != VK_STR || m.store.kind(r1) != VK_STR {
-                    bad = true
-                } else {
-                    let text = m.store.text(r0).to_owned()
-                    let sep = m.store.text(r1).to_owned()
-                    let has_max = argc >= 3u32 && r2 != 0u32 && m.store.kind(r2) == VK_INT
-                    let maxsplit = if has_max { m.store.int(r2) } else { -1i64 }
-                    let parts = x12a_str_split_max(text, sep, has_max, maxsplit)
-                    h = m.store.x12a_list_of_strs(parts)
-                }
-            } else if sel == SM_FIELDS {
-                if k0 != VK_STR {
-                    bad = true
-                } else {
-                    let text = m.store.text(r0).to_owned()
-                    let has_delim = false
-                    let delim = ""
-                    if argc >= 2u32 {
-                        if m.store.kind(r1) != VK_STR { bad = true } else {
-                            has_delim = true
-                            delim = m.store.text(r1).to_owned()
-                        }
-                    }
-                    if !bad {
-                        let parts = if !has_delim || delim.len() == 0u64 {
-                            x12a_unicode_ws_parts(text)
-                        } else {
-                            x12a_fields_parts(text, delim, has_delim)
-                        }
-                        h = m.store.x12a_list_of_strs(parts)
-                    }
-                }
-            } else if sel == SM_LINES {
-                if k0 == VK_PATH {
-                    let pth = if m.store.path_is_raw(r0) { m.store.raw_path_display(r0) } else { m.store.text(r0).to_owned() }
-                    h = m.xa_path_lines_result(pth)
-                } else if k0 != VK_STR && k0 != VK_BYTES { bad = true } else if k0 == VK_BYTES {
-                    let data = m.store.byte_owned(r0)
-                    h = m.store.x12a_list_of_byte_lines(data.view_of())
-                } else {
-                    let text = m.store.text(r0).to_owned()
-                    let parts = x12a_lines_parts(text)
-                    h = m.store.x12a_list_of_strs(parts)
-                }
-            } else if sel == SM_JOIN {
-                if k0 != VK_LIST { bad = true } else {
-                    let sep = ""
-                    if argc >= 2u32 {
-                        if m.store.kind(r1) != VK_STR { bad = true } else { sep = m.store.text(r1).to_owned() }
-                    }
-                    if !bad { h = m.store.x12a_list_join(r0, sep) }
-                }
-            } else if sel == SM_REPLACE {
-                if k0 != VK_STR || m.store.kind(r1) != VK_STR || m.store.kind(r2) != VK_STR {
-                    bad = true
-                } else {
-                    let text = m.store.text(r0).to_owned()
-                    let from = m.store.text(r1).to_owned()
-                    let with = m.store.text(r2).to_owned()
-                    h = m.store.x12a_str_replace(text, from, with)
-                }
-            } else if sel == SM_FIND {
-                if k0 != VK_STR || m.store.kind(r1) != VK_STR {
-                    bad = true
-                } else {
-                    let text = m.store.text(r0).to_owned()
-                    let needle = m.store.text(r1).to_owned()
-                    let start_i: i64 = 0
-                    if argc >= 3u32 {
-                        if m.store.kind(r2) != VK_INT { bad = true } else { start_i = m.store.int(r2) }
-                    }
-                    if !bad {
-                        let pos = x12a_str_find(text, needle, start_i)
-                        if pos < 0 {
-                            h = m.store.new_option_none()
-                        } else {
-                            let ih = m.store.new_int(pos)
-                            h = m.store.new_option_some(ih)
-                            let _ = m.store.destroy(ih)
-                        }
-                    }
-                }
-            } else if sel == SM_STARTS_WITH || sel == SM_ENDS_WITH {
-                if k0 != VK_STR || m.store.kind(r1) != VK_STR {
-                    bad = true
-                } else {
-                    let text = m.store.text(r0).to_owned()
-                    let aff = m.store.text(r1).to_owned()
-                    let res: bool = if sel == SM_STARTS_WITH { std.text.starts_with(text, aff) } else { std.text.ends_with(text, aff) }
-                    h = m.store.new_bool(res)
-                }
-            } else if sel == SM_BYTE_LEN {
-                if k0 == VK_BYTES {
-                    h = m.store.new_int(m.store.byte_len(r0).to_i64())
-                } else if k0 != VK_STR && k0 != VK_PATH { bad = true } else {
-                    h = m.store.new_int(m.store.text(r0).len().to_i64())
-                }
-            } else if sel == SM_COUNT_CHARS {
-                if k0 != VK_STR { bad = true } else {
-                    let text = m.store.text(r0).to_owned()
-                    h = m.store.new_int(std.text.char_count(text).to_i64())
-                }
-            } else if sel == SM_BYTE_SLICE {
-                if k0 != VK_STR || m.store.kind(r1) != VK_INT {
-                    bad = true
-                } else {
-                    let text = m.store.text(r0).to_owned()
-                    let off = m.store.int(r1)
-                    let has_len = false
-                    let len_v: i64 = 0
-                    if argc >= 3u32 {
-                        if m.store.kind(r2) != VK_INT { bad = true } else { has_len = true; len_v = m.store.int(r2) }
-                    }
-                    if !bad { h = m.store.x12a_byte_slice(text, off, has_len, len_v) }
-                }
-            } else if sel == SM_BYTE_AT {
-                if k0 != VK_STR || m.store.kind(r1) != VK_INT {
-                    bad = true
-                } else {
-                    let idx = m.store.int(r1)
-                    let n = m.store.text(r0).len().to_i64()
-                    if idx < 0 || idx >= n {
-                        h = m.store.new_option_none()
-                    } else {
-                        let b = std.text.byte(m.store.text(r0), idx.to_u64())
-                        let ih = m.store.new_int(b.to_i64())
-                        h = m.store.new_option_some(ih)
-                        let _ = m.store.destroy(ih)
-                    }
-                }
-            } else if sel == SM_IS_EMPTY {
-                if k0 == VK_BYTES { h = m.store.new_bool(m.store.byte_len(r0) == 0u64) }
-                else if k0 != VK_STR { bad = true } else { h = m.store.new_bool(m.store.text(r0).len() == 0u64) }
-            } else if sel == SM_LOWER || sel == SM_UPPER {
-                if k0 != VK_STR { bad = true } else {
-                    let text = m.store.text(r0).to_owned()
-                    h = if sel == SM_LOWER { m.store.x12a_lower(text) } else { m.store.x12a_upper(text) }
-                }
-            } else if sel == SM_PARSE_INT {
-                if k0 != VK_STR { bad = true } else {
-                    let text = m.store.text(r0).to_owned()
-                    let pr = x12a_parse_int_exact(text.clone())
-                    if pr.ok {
-                        let ih = m.store.new_int(pr.value)
-                        h = m.store.new_result_ok(ih)
-                        let _ = m.store.destroy(ih)
-                    } else {
-                        let msg = "invalid integer `"
-                        msg.push(text)
-                        msg.push("`")
-                        h = m.store.x12a_make_err_kind(HOST_ERR_FAMILY, msg, "parse-int")
-                    }
-                }
-            } else if sel == SM_MATCHES {
-                if k0 != VK_REGEX || m.store.kind(r1) != VK_STR { bad = true } else {
-                    let pattern = m.store.text(r0).to_owned()
-                    let text = m.store.text(r1).to_owned()
-                    let res = m.store.x12a_regex_matches(pattern, text)
-                    h = m.store.new_bool(res)
-                }
-            } else if sel == SM_CAPTURES {
-                if k0 != VK_REGEX || m.store.kind(r1) != VK_STR { bad = true } else {
-                    let pattern = m.store.text(r0).to_owned()
-                    let text = m.store.text(r1).to_owned()
-                    h = m.store.x12a_regex_captures(pattern, text)
-                }
-            } else if sel == SM_LIST_LEN {
-                if k0 != VK_LIST { bad = true } else { h = m.store.new_int(m.store.list_len(r0).to_i64()) }
-            } else if sel == SM_LIST_IS_EMPTY {
-                if k0 != VK_LIST { bad = true } else { h = m.store.new_bool(m.store.list_len(r0) == 0u32) }
-            } else if sel == SM_MAP_LEN {
-                if k0 != VK_MAP { bad = true } else { h = m.store.new_int(m.store.map_len(r0).to_i64()) }
-            } else if sel == SM_MAP_IS_EMPTY {
-                if k0 != VK_MAP { bad = true } else { h = m.store.new_bool(m.store.map_len(r0) == 0u32) }
-            } else if sel == SM_KEYS || sel == SM_VALUES {
-                if k0 != VK_MAP { bad = true } else { h = m.xa_map_sorted_list(r0, sel == SM_KEYS) }
-            } else if sel == SM_LIST_GET {
-                if k0 != VK_LIST || m.store.kind(r1) != VK_INT { bad = true } else {
-                    let idx = m.store.int(r1)
-                    let n = m.store.list_len(r0).to_i64()
-                    if idx < 0 || idx >= n {
-                        h = m.store.x12a_int_result_err(HOST_ERR_FAMILY, "index-out-of-range")
-                    } else {
-                        let eh = m.store.list_at(r0, idx.to_u32())
-                        h = m.store.new_result_ok(eh)
-                    }
-                }
-            } else if sel == SM_PATH_PARENT {
-                if k0 != VK_PATH && k0 != VK_STR { bad = true } else {
-                    let ptext = m.store.text(r0).to_owned()
-                    let pp = x12a_path_parent_rust(ptext)
-                    h = m.store.new_path(pp)
-                }
-            } else if sel == SM_PATH_MKDIR {
-                if k0 != VK_PATH && k0 != VK_STR { bad = true } else {
-                    let ptext = m.store.text(r0).to_owned()
-                    let emsg = "mkdir failed".clone()
-                    let ecode: i64 = -1
-                    let okd: bool = try { std.sys.Fs.make_dir_all(ptext)?; true } catch { std.sys.IoError { kind, .. } => { emsg = x12a_io_err_message(kind, ptext); ecode = xa_io_errno(kind); false } }
-                    if okd {
-                        let rh0 = m.store.new_result_ok(0u32)
-                        h = rh0
-                    } else {
-                        h = m.host_result_err(emsg, "fs-mkdir", ecode)
-                    }
-                }
-            } else if sel == SM_EXTEND {
-                if k0 != VK_LIST || m.store.kind(r1) != VK_LIST { bad = true } else {
-                    h = m.store.x12a_list_concat(r0, r1)
-                }
-            } else if sel == SM_EXITED_WITH {
-                if k0 != VK_MAP || m.store.kind(r1) != VK_INT { bad = true } else {
-                    let cslot = x12a_map_lookup(m.store, r0, "code")
-                    let sslot = x12a_map_lookup(m.store, r0, "signal")
-                    let code: i64 = if cslot >= 0 && m.store.kind(m.store.map_val(r0, cslot.to_u32())) == VK_INT { m.store.int(m.store.map_val(r0, cslot.to_u32())) } else { -1i64 }
-                    let sig: i64 = if sslot >= 0 && m.store.kind(m.store.map_val(r0, sslot.to_u32())) == VK_INT { m.store.int(m.store.map_val(r0, sslot.to_u32())) } else { -1i64 }
-                    let want = m.store.int(r1)
-                    if code >= 0i64 { h = m.store.new_bool(code == want) } else if sig >= 0i64 { h = m.store.new_bool(sig == want) } else { h = m.store.new_bool(false) }
-                }
-            } else if sel == SM_STATUS_EXITED || sel == SM_STATUS_SIGNALED {
-                if k0 != VK_MAP { bad = true } else {
-                    let key = if sel == SM_STATUS_EXITED { "code" } else { "signal" }
-                    let slot = x12a_map_lookup(m.store, r0, key)
-                    if slot < 0 { bad = true } else {
-                        let ch = m.store.map_val(r0, slot.to_u32())
-                        if m.store.kind(ch) != VK_INT { bad = true } else {
-                            let v = m.store.int(ch)
-                            h = m.store.new_bool(if sel == SM_STATUS_EXITED { v >= 0 } else { v >= 0 })
-                        }
-                    }
-                }
-            } else if sel == SM_DISPLAY {
-                let vk = m.store.kind(r0)
-                if vk == VK_PATH && m.store.path_is_raw(r0) {
-                    h = m.store.new_str(m.store.raw_path_display(r0))
-                } else if vk == VK_STR || vk == VK_PATH {
-                    let text = m.store.text(r0).to_owned()
-                    h = m.store.new_str(text)
-                } else { bad = true }
-            } else if sel == SM_ITER_LEN {
-                if k0 != VK_LIST && k0 != VK_MAP && k0 != VK_STR && k0 != VK_BYTES { bad = true } else {
-                    h = m.store.new_int(x12a_iter_len(m.store, r0))
-                }
-            } else if sel == SM_ITER_AT {
-                if (k0 != VK_LIST && k0 != VK_MAP && k0 != VK_STR && k0 != VK_BYTES) || m.store.kind(r1) != VK_INT { bad = true } else {
-                    let idx = m.store.int(r1)
-                    if idx < 0 { bad = true } else {
-                        h = m.store.x12a_iter_at(r0, idx.to_u32())
-                    }
-                }
-            } else {
-                bad = true
-            }
-            if bad {
-                m.set_status(EVAL_TRAP, "standard method failed")
-                break
-            }
+            let h = m.std_method_apply(sel, argc, r0, r1, r2, ex)
+            if m.code != 0u8 { break }
             vals[ri] = h
             seq[ri] = m.steps
             inst = inst + 1u32
@@ -29574,6 +30153,12 @@ fn Machine.eval_fn_host(mut m: Machine, p: Program, prog: u32, fn_id: u32, argv:
             vals[ri] = 0u32
             seq[ri] = m.steps
             inst = inst + 1u32
+        } else if op == OP_MAP_REDUCE_DYN {
+            let h = m.map_reduce_dyn_op(p, inst, start, vals)
+            if m.code != 0u8 { break }
+            vals[ri] = h
+            seq[ri] = m.steps
+            inst = inst + 1u32
         } else if op == OP_TRY_PUSH {
             if iv < 0 {
                 m.set_status(EVAL_UNSUPPORTED, "negative jump target")
@@ -29639,6 +30224,7 @@ fn Machine.eval_fn_host(mut m: Machine, p: Program, prog: u32, fn_id: u32, argv:
             seq[ri] = m.steps
             inst = inst + 1u32
         } else if op == OP_AT_SET {
+            if m.par_guard_container() { break }
             let a0 = p.ir_arg_at(inst, 0u32)
             let a1 = p.ir_arg_at(inst, 1u32)
             let a2 = p.ir_arg_at(inst, 2u32)
@@ -29965,6 +30551,51 @@ fn Machine.eval_fn_host(mut m: Machine, p: Program, prog: u32, fn_id: u32, argv:
             }
             seq[ri] = m.steps
             inst = inst + 1u32
+        } else if op == OP_STREAM_GUARD_PUSH {
+            m.stage_guard_push_op(vals[(p.ir_arg_at(inst, 0u32) - start).to_u64()])
+            vals[ri] = 0u32
+            seq[ri] = m.steps
+            inst = inst + 1u32
+        } else if op == OP_STREAM_GUARD_POP {
+            m.stage_guard_pop_op(guard_entry)
+            vals[ri] = 0u32
+            seq[ri] = m.steps
+            inst = inst + 1u32
+        } else if op == OP_PAR_MAP_ENTER {
+            m.par_bases_enter()
+            vals[ri] = 0u32
+            seq[ri] = m.steps
+            inst = inst + 1u32
+        } else if op == OP_PAR_MAP_EXIT {
+            m.par_bases_exit()
+            vals[ri] = 0u32
+            seq[ri] = m.steps
+            inst = inst + 1u32
+        } else if op == OP_STREAM_IS_QUEUE {
+            let a0 = p.ir_arg_at(inst, 0u32)
+            let sh = vals[(a0 - start).to_u64()]
+            let mut_isq = false
+            if sh != 0u32 && m.store.kind(sh) == VK_STREAM {
+                let qf = m.store.stream_frame(sh)
+                if qf.to_u64() < m.stream_frames.len() && m.stream_frames[qf.to_u64()].deleg_mode == 4u8 { mut_isq = true }
+            }
+            vals[ri] = m.store.new_bool(mut_isq)
+            seq[ri] = m.steps
+            inst = inst + 1u32
+        } else if op == OP_STREAM_EAGER {
+            let a0 = p.ir_arg_at(inst, 0u32)
+            let lh = vals[(a0 - start).to_u64()]
+            if lh == 0u32 || m.store.kind(lh) != VK_LIST {
+                m.set_status(EVAL_TRAP, "stream_eager expects a List")
+                break
+            }
+            vals[ri] = m.new_eager_stream(lh)
+            seq[ri] = m.steps
+            inst = inst + 1u32
+        } else if op == OP_MAKE_STAGE {
+            vals[ri] = m.make_stage_stream(fn_id, locals, len, icv, vals[(p.ir_arg_at(inst, 0u32) - start).to_u64()])
+            seq[ri] = m.steps
+            inst = inst + 1u32
         } else if op == OP_STREAM_NEXT {
             let a0 = p.ir_arg_at(inst, 0u32)
             let sh = vals[(a0 - start).to_u64()]
@@ -29986,6 +30617,11 @@ fn Machine.eval_fn_host(mut m: Machine, p: Program, prog: u32, fn_id: u32, argv:
                     if t == NONE { break }
                     inst = t
                     continue
+                }
+                if m.stream_suspend_fail(cur_stream, eh, inst, locals, vals, seq, env_entry, scope_entry) {
+                    suspended = true
+                    stopped = true
+                    break
                 }
                 let fr = p.fn_ret[fi]
                 let erty: u32 = if ty_kind_is(p, fr, TY_RESULT) { p.ty_b[fr.to_u64()] } else { 4294967295u32 }
@@ -30118,6 +30754,8 @@ fn Machine.eval_fn_host(mut m: Machine, p: Program, prog: u32, fn_id: u32, argv:
             lj = lj + 1u64
         }
     }
+    m.par_bases_unwind(par_entry)
+    m.stage_guard_unwind_host_op(p, guard_entry)
     m.release_dead_streams()
     let csn = m.call_stack.len()
     if csn > 0u64 { m.call_stack.truncate(csn - 1u64) }
@@ -30738,6 +31376,11 @@ fn eval_program_run_host_bytes(mut p: Program, limits: Limits, args: Vec<Vec<u8>
         return invalid_ir_outcome()
     }
     let m = machine_new(limits)
+    let colsenv = std.sys.Env.var("COLUMNS") ?? ""
+    if colsenv.len() > 0u64 {
+        let pr = xa_parse_i64(colsenv)
+        if pr.ok && pr.value >= 20i64 { m.columns_width = pr.value }
+    }
     m.main_prog = p.clone()
     if !m.xa_hook_setup(p) { return xa_hook_open_failure() }
     defer m.xa_hook_teardown()
@@ -30825,6 +31468,11 @@ fn eval_program_run_host(mut p: Program, limits: Limits, args: Vec<str>, wall_of
         return invalid_ir_outcome()
     }
     let m = machine_new(limits)
+    let colsenv = std.sys.Env.var("COLUMNS") ?? ""
+    if colsenv.len() > 0u64 {
+        let pr = xa_parse_i64(colsenv)
+        if pr.ok && pr.value >= 20i64 { m.columns_width = pr.value }
+    }
     m.main_prog = p.clone()
     if trace_raw || trace_fmt.len() > 0u64 {
         m.trace_on = true
@@ -31370,6 +32018,28 @@ fn x12a_nested_error_report(mut m: Machine, p: Program, err: str) -> str {
     if mut_trace.len() > 0u64 {
         out.push("\n")
         out.push(mut_trace)
+    if m.code == EVAL_TRAP && m.unwind != 0u32 && m.err_call_fn != NONE_U32 && m.err_call_fn.to_u64() < p.fn_name.len() {
+        let spc = m.err_call_span
+        if spc != NONE_U32 && spc.to_u64() < p.span_file.len() {
+            let cfile = p.span_file[spc.to_u64()]
+            if cfile.to_u64() < p.file_names.len() && cfile.to_u64() < p.file_texts.len() {
+                out.push("\ncall path:\n  1. ")
+                if (p.fn_flags[m.err_call_fn.to_u64()] & FN_PURE) != 0u8 { out.push("pure ") } else { out.push("proc ") }
+                out.push(p.text(p.fn_name[m.err_call_fn.to_u64()]))
+                out.push(" at ")
+                out.push(xa_prog_display_file(p, cfile))
+                out.push(":")
+                let ca = p.pos_of(cfile, p.span_start[spc.to_u64()])
+                let cb = p.pos_of(cfile, p.span_end[spc.to_u64()])
+                out.push_u64(ca.line.to_u64())
+                out.push(":")
+                out.push_u64(ca.col.to_u64())
+                out.push("-")
+                out.push_u64(cb.line.to_u64())
+                out.push(":")
+                out.push_u64(cb.col.to_u64())
+            }
+        }
     }
     out.push("\n")
     out
@@ -32225,6 +32895,11 @@ pub fn eval_fn_entry_test(mut p: Program, fn_id: u32, limits: Limits, wall_offse
         }
     }
     let m = machine_new(limits)
+    let colsenv = std.sys.Env.var("COLUMNS") ?? ""
+    if colsenv.len() > 0u64 {
+        let pr = xa_parse_i64(colsenv)
+        if pr.ok && pr.value >= 20i64 { m.columns_width = pr.value }
+    }
     m.main_prog = p.clone()
     m.xacli_set_command_name(p)
     m.script_operand = p.entry_operand.clone()
