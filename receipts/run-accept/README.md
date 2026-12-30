@@ -73,8 +73,10 @@ Remaining diff: `tests/xsh/run-accept-cross-feature.xsh::test_accept_typed_cause
 ## Verification
 
 - Build: `scripts/bootstrap-chain.sh dev-apps-build` with the pinned
-  `SDKROOT`, `TRANSFUSION_DEV_STORE=<MAIN>/.work/cache/devbuild`; verified
-  dev-store HIT identity `23bbda29cabbb774133e1eae8dc5eb7200ef6efbce6c4a430de88f5794247ca0`.
+  `SDKROOT` and the shared cache (`<MAIN>/.work/cache`); verified dev-store
+  HIT identity `dd5c0ab1ba84e23943ae3323edfe9991658a4e2bc33ff580f9c5d4e5b4c4a3b5`
+  (sealed from the pinned stage4 and std-store artifacts whose digests match
+  the locks, after SDK 27.3 shifted the identity hash).
 - Targeted frontier: see table above; `protected.regressed == []`,
   `problems == []`.
 - Apps check / `test bxsh` / oracles: see `Verification results` below.
@@ -98,17 +100,69 @@ Remaining diff: `tests/xsh/run-accept-cross-feature.xsh::test_accept_typed_cause
 
 ### Verification results
 
-- Targeted frontier (`gate-final`, `--jobs 1`, 107 reference tests in scope):
+- Targeted frontier (`gate-final3`, `--jobs 1`, 107 reference tests in scope):
   `counts.matched=106`, `counts.differ=1`, `problems=[]`; protected in scope
   46/46 matched with `regressed=[]`. Per file: `run.xsh` 67/67,
   `run-accept.xsh` 13/13, `run-accept-cross-feature.xsh` 6/7,
   `run-accept-stream-capture.xsh` 20/20 (19 passed + 1 skipped).
-- Apps check (`stage4 --db .work/chain/db-run-accept-check --json check` from
-  `.work/chain/apps-ws` with the pinned dev-store stage4 and std-store copy):
-  `ok=true`, `diagnostics=0` (packages `bxsh, bxsht, compress, formats,
-  unicode, xz`).
+  (`gate-final` and `gate-final2` recorded the same 106/107 counts before the
+  follow-up diagnostic/typing batch; `gate-final3` is the final tree.)
+- Apps check (`stage4 --db db-run-accept-check2 --json check` from
+  `.work/chain/apps-ws` with the pinned dev-store stage4 and the per-worktree
+  std-store copy, `BLOOD_OBJ_CACHE=0`): `ok=true`, `diagnostics=0` (packages
+  `bxsh, bxsht, compress, formats, unicode, xz`).
+- `test bxsh` (`stage4 --db db-run-accept-test2 --json test bxsh`, fresh DB,
+  `BLOOD_NO_VERDICT_CACHE=1`, `BLOOD_OBJ_CACHE=0`): `ok=true`, picked 456,
+  executed 456, **passed 456**, failed 0, skipped 0, rc 0.
 - Oracles (`scripts/oracle.py verify`, candidate dir `.work/chain/out`):
   s1 7/7 match, x12a 2/2 match, argv 12/12 match, `problems=[]` for all three
   (`ov-s1.json`, `ov-x12a.json`, `ov-argv.json`).
-- `test bxsh`: PENDING during receipt edit; final result recorded in the lane
-  result message (see commit for the exact run).
+
+### Follow-up batch (after the first commit `6aec26e6`)
+
+- `checker.blood`:
+  - `check.unresolved-proc-command` is now decided by statement position:
+    an unresolved identifier that heads a statement is reported as
+    `unresolved proc command` unless the word is a reserved/keyword word
+    (`when`, `ctx`, `env`, `cd`, ...) or the token before it on the same line
+    is a reserved word (so `let x = f() when missing` and `ctx 7 { ... }`
+    stay `check.unresolved-name`).
+  - `run` effect rules match the reference: `--accept` requires the `error`
+    effect on every form (including status forms); `run`/`run.status` timeouts
+    and redirections require `error`; a plain `run` statement requires
+    `error` for statement failure propagation; capture forms keep their own
+    propagation rules.
+  - `count { |row| ... }` stage callbacks are typed with the input element
+    type (previously `Any`), so `rows |> count { |row| row.len() }` checks.
+  - `reduce-by` returns `Map[Str, Value]` derived from the callback record's
+    `value` field instead of `Any`.
+  - Standard-library result types added so reference-clean programs do not
+    trip `check.dynamic-boundary`: `system.parse_long_double`,
+    `system.format_long_double`, `system.locale_numeric_info`,
+    `system.locale_time_info` (new builtin records
+    `SystemLongDoubleParse`, `SystemLongDoubleFormat`,
+    `SystemLocaleNumericInfo`, `SystemLocaleTimeInfo`), `linux.meminfo`
+    (`LinuxMeminfo`), `linux.disk_usage` (`List[LinuxDiskUsage]`),
+    `linux.is_mountpoint`, and `TestCall.args` is `Map[Str, Any]`.
+  - Variant pattern-field lowering (`lower.blood`) maps a destructured field
+    name to its declared field index (`OP_VARIANT_FIELD`) so pattern-bound
+    `message` keeps the base text while field access `.message` appends the
+    variant context suffix.
+- `evaluator.blood`:
+  - Pipeline `Status` exit/signal selection uses the first non-ok segment
+    (falling back to the last segment when all are ok), matching the
+    reference for `run.status a | run b` (e.g. exit 4 then exit 0 reports 4).
+  - `Outcome.report` carries the rendered traceback for CLI stderr while
+    `Outcome.message` keeps the raw error text for embedded runners/tests.
+  - `OP_STD_METHOD` evaluation moved into `Machine.eval_std_method` so the
+    recursive `eval_fn` frame stays small enough for the depth-128 guard in
+    the unoptimized test binary (same mitigation shape as the earlier
+    `env_scope_push` extraction noted in `receipts/context-scopes`).
+- `parser.blood`: `parser_reserved_word` is public for the checker's
+  statement-position rule.
+- Tests: `tests/runtime_regex_tests.blood` negative controls that used an
+  unchecked `Any` regex receiver now expect `check.dynamic-boundary`
+  (reference semantics; previously runtime traps); `tests/status_kind_tests.blood`
+  escapes shell `$` inside nested sources as `\$`; new
+  `tests/run_accept_semantics_tests.blood` locks the accept-policy literals,
+  `Stream` typing, status-form timeout effect and callable-alias defaults.
