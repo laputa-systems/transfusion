@@ -42,6 +42,8 @@ struct Lower {
     stream_cancel_nodes: Vec<u32>,
     stream_cancel_marks: Vec<u64>,
     with_scopes: Vec<WithScope>,
+    job_scopes: Vec<Vec<u32>>,
+    job_loop_marks: Vec<u64>,
     ctx_scope_flags: Vec<u32>,
     ctx_scope_loop_depth: Vec<u64>,
     with_scope_records: Vec<WithScope>,
@@ -210,6 +212,99 @@ fn Lower.emit_release_call(mut lw: Lower, mut p: Program, regs: Vec<u32>, span: 
         j = j + 1u64
     }
     inst
+}
+
+fn ty_contains_netjob(p: Program, ty: u32, depth: u32) -> bool {
+    if ty == NONE || depth > 8u32 { return false }
+    let i = ty.to_u64()
+    if i >= p.ty_kind.len() { return false }
+    let k = p.ty_kind[i]
+    if k == TY_INFER || k == TY_ANY || k == TY_ERROR { return false }
+    if k == TY_RESULT || k == TY_OPTION || k == TY_LIST {
+        return ty_contains_netjob(p, p.ty_a[i], depth + 1u32)
+    }
+    if k == TY_MAP {
+        return ty_contains_netjob(p, p.ty_a[i], depth + 1u32) || ty_contains_netjob(p, p.ty_b[i], depth + 1u32)
+    }
+    if k == TY_RECORD {
+        let rec = p.ty_a[i]
+        if rec.to_u64() < p.rec_name.len() && p.rec_module[rec.to_u64()] == NONE {
+            let rn = p.rec_name[rec.to_u64()]
+            if p.str_is(rn, "NetJob") || p.str_is(rn, "TcpListener") || p.str_is(rn, "TcpConnection") || p.str_is(rn, "UdpSocket") {
+                return true
+            }
+        }
+        let n = p.rec_field_len[rec.to_u64()]
+        let base = p.rec_field_start[rec.to_u64()]
+        let fi: u32 = 0u32
+        while fi < n {
+            if ty_contains_netjob(p, p.rec_field_type[(base + fi).to_u64()], depth + 1u32) { return true }
+            fi = fi + 1u32
+        }
+    }
+    false
+}
+
+fn Lower.emit_job_cleanup(mut lw: Lower, mut p: Program, slots: Vec<u32>, keep_reg: u32, span: u32) {
+    let n = slots.len()
+    if n == 0u64 { return }
+    let uty = p.ty_unit()
+    let erty = p.ty_error()
+    let rty = p.ty_result(uty, erty)
+    let mod_sid = p.add_str("resource")
+    let member_sid = p.add_str("job_cleanup")
+    let anyt = p.ty_any()
+    let nregs: Vec<u32> = Vec.new()
+    let vregs: Vec<u32> = Vec.new()
+    let nmk = lw.int_const(mut p, 0, span)
+    let keep: u32 = if keep_reg != NONE { keep_reg } else { lw.unit_const(mut p, span) }
+    nregs.push(nmk)
+    vregs.push(keep)
+    let i: u64 = 0u64
+    while i < n {
+        let nm = lw.int_const(mut p, 0, span)
+        let gr = lw.emit(mut p, OP_GET_LOCAL, anyt, slots[i], 0u32, 0u32, 0, span)
+        nregs.push(nm)
+        vregs.push(gr)
+        i = i + 1u64
+    }
+    let inst = lw.emit(mut p, OP_CALL_MODULE, rty, mod_sid, member_sid, 0u32, 0, span)
+    let j: u64 = 0u64
+    while j < nregs.len() {
+        p.ir_arg(inst, nregs[j])
+        p.ir_arg(inst, vregs[j])
+        j = j + 1u64
+    }
+}
+
+fn Lower.emit_job_release_scope(mut lw: Lower, mut p: Program, idx: u64, keep_reg: u32, span: u32) {
+    let slots: Vec<u32> = Vec.new()
+    let sc = lw.job_scopes[idx]
+    let i: u64 = 0u64
+    while i < sc.len() {
+        slots.push(sc[i])
+        i = i + 1u64
+    }
+    lw.emit_job_cleanup(mut p, slots, keep_reg, span)
+}
+
+fn Lower.emit_job_releases_all(mut lw: Lower, mut p: Program, keep_reg: u32, span: u32) {
+    let n = lw.job_scopes.len()
+    let i: u64 = 0u64
+    while i < n {
+        let idx = n - 1u64 - i
+        lw.emit_job_release_scope(mut p, idx, keep_reg, span)
+        i = i + 1u64
+    }
+}
+
+fn Lower.emit_job_releases_loop(mut lw: Lower, mut p: Program, mark: u64, keep_reg: u32, span: u32) {
+    let n = lw.job_scopes.len()
+    let mut_i = n
+    while mut_i > mark {
+        mut_i = mut_i - 1u64
+        lw.emit_job_release_scope(mut p, mut_i, keep_reg, span)
+    }
 }
 
 fn Lower.emit_release_scope(mut lw: Lower, mut p: Program, idx: u64, span: u32) -> u32 {
@@ -453,6 +548,7 @@ fn Lower.emit_full_cleanup_error(mut lw: Lower, mut p: Program, list: Vec<u32>, 
 
 fn Lower.emit_return_value(mut lw: Lower, mut p: Program, r: u32, rty: u32, span: u32) {
     let uty = p.ty_unit()
+    lw.emit_job_releases_all(mut p, r, span)
     if lw.defers.len() == 0u64 && lw.with_scopes.len() == 0u64 {
         // No cleanup is active: return directly so hot pure calls do not pay
         // for an unused cleanup slot and failure propagation on every return.
@@ -507,6 +603,7 @@ fn Lower.emit_exit_cleanup(mut lw: Lower, mut p: Program, status_reg: u32, span:
     let z = lw.int_const(mut p, 0, span)
     let nz = lw.emit(mut p, OP_NE, bt, status_reg, z, 0u32, 0, span)
     let _ = lw.emit(mut p, OP_SET_LOCAL, uty, flag_slot, nz, 0u32, 0, span)
+    lw.emit_job_releases_all(mut p, NONE, span)
     lw.emit_cleanup_actions(mut p, list, false, fail_slot, flag_slot, NONE, span)
     lw.emit_with_releases_normal(mut p, fail_slot, flag_slot, span)
     let cur = lw.emit(mut p, OP_GET_LOCAL, res_ty, fail_slot, 0u32, 0u32, 0, span)
@@ -1414,6 +1511,7 @@ fn Lower.block(mut lw: Lower, mut p: Program, block: u32) -> u32 {
     let n = p.child_count(block)
     let span = p.ast_span[block.to_u64()]
     let dmark = lw.defers.len()
+    lw.job_scopes.push(Vec.new())
     let wrap = block != lw.fn_body_node && block != lw.defer_hold_node && Lower.block_has_direct_defer(p, block)
     let old_count = lw.defer_count_slot
     let count_slot: u32 = NONE
@@ -1515,6 +1613,20 @@ fn Lower.block(mut lw: Lower, mut p: Program, block: u32) -> u32 {
         let fail_slot = lw.emit_cleanup_normal(mut p, list, true, span)
         lw.emit_propagate_failure(mut p, fail_slot, 0u64, span)
         lw.defers.truncate(dmark)
+    }
+    let jn = lw.job_scopes.len()
+    if jn > 0u64 {
+        let slots: Vec<u32> = Vec.new()
+        let jsc = lw.job_scopes[jn - 1u64]
+        let ji: u64 = 0u64
+        while ji < jsc.len() {
+            slots.push(jsc[ji])
+            ji = ji + 1u64
+        }
+        lw.job_scopes.truncate(jn - 1u64)
+        if slots.len() > 0u64 && !lw.failed {
+            lw.emit_job_cleanup(mut p, slots, last, span)
+        }
     }
     last
 }
@@ -1877,6 +1989,12 @@ fn Lower.stmt(mut lw: Lower, mut p: Program, node: u32) {
             return
         }
         let _ = lw.emit(mut p, OP_SET_LOCAL, ty, slot, r, 0u32, 0, span)
+        if k == NK_LET && slot != NONE && ty_contains_netjob(p, ty, 0u32) {
+            let jn = lw.job_scopes.len()
+            if jn > 0u64 {
+                lw.job_scopes[jn - 1u64].push(slot)
+            }
+        }
         return
     }
     if k == NK_DEFER {
@@ -2028,6 +2146,7 @@ fn Lower.stmt(mut lw: Lower, mut p: Program, node: u32) {
         }
         if lw.atom_tmp.len() > 0u64 {
             let low_mark = lw.atom_defer_mark[0u64]
+            lw.emit_job_releases_all(mut p, r, span)
             lw.atom_cleanup_leave(mut p, true, span)
             lw.emit_defers_below(mut p, low_mark)
             lw.emit_ctx_pops(mut p, 0u64, span)
@@ -2097,6 +2216,10 @@ fn Lower.stmt(mut lw: Lower, mut p: Program, node: u32) {
                 lw.emit_propagate_failure(mut p, wfs, 0u64, span)
             }
         }
+        if lw.job_loop_marks.len() > 0u64 {
+            let jlm = lw.job_loop_marks[lw.job_loop_marks.len() - 1u64]
+            lw.emit_job_releases_loop(mut p, jlm, NONE, span)
+        }
         if lw.atom_tmp.len() > 0u64 { lw.atom_cleanup_leave(mut p, false, span) }
         lw.emit_loop_scope_pops(mut p, span)
         let uty = p.ty_unit()
@@ -2137,6 +2260,10 @@ fn Lower.stmt(mut lw: Lower, mut p: Program, node: u32) {
                 lw.emit_with_releases_loop_normal(mut p, wlm, wfs, wflag, span)
                 lw.emit_propagate_failure(mut p, wfs, 0u64, span)
             }
+        }
+        if lw.job_loop_marks.len() > 0u64 {
+            let jlm = lw.job_loop_marks[lw.job_loop_marks.len() - 1u64]
+            lw.emit_job_releases_loop(mut p, jlm, vr, span)
         }
         if lw.atom_tmp.len() > 0u64 { lw.atom_cleanup_leave(mut p, false, span) }
         lw.emit_loop_scope_pops(mut p, span)
@@ -2220,9 +2347,11 @@ fn Lower.while_stmt(mut lw: Lower, mut p: Program, node: u32, want_value: bool) 
     lw.continue_marks.push(lw.continues.len())
     lw.defer_loop_marks.push(lw.defers.len())
     lw.with_loop_marks.push(lw.with_scopes.len())
+    lw.job_loop_marks.push(lw.job_scopes.len())
     lw.loop_try_marks.push(lw.try_depth)
     let _ = lw.block(mut p, body)
     lw.loop_try_marks.truncate(lw.loop_try_marks.len() - 1u64)
+    lw.job_loop_marks.truncate(lw.job_loop_marks.len() - 1u64)
     lw.with_loop_marks.truncate(lw.with_loop_marks.len() - 1u64)
     lw.defer_loop_marks.truncate(lw.defer_loop_marks.len() - 1u64)
     let cmark = lw.continue_marks[lw.continue_marks.len() - 1u64]
@@ -2505,8 +2634,10 @@ fn Lower.for_stmt_stream(mut lw: Lower, mut p: Program, node: u32, pat: u32, ind
     lw.bind_pattern(mut p, pat, item, span)
     lw.defer_loop_marks.push(lw.defers.len())
     lw.with_loop_marks.push(lw.with_scopes.len())
+    lw.job_loop_marks.push(lw.job_scopes.len())
     let _ = lw.block(mut p, body);
     lw.loop_try_marks.truncate(lw.loop_try_marks.len() - 1u64)
+    lw.job_loop_marks.truncate(lw.job_loop_marks.len() - 1u64)
     lw.with_loop_marks.truncate(lw.with_loop_marks.len() - 1u64)
     lw.defer_loop_marks.truncate(lw.defer_loop_marks.len() - 1u64)
     let cont_l = p.ir_count()
@@ -2593,8 +2724,10 @@ fn Lower.for_stmt(mut lw: Lower, mut p: Program, node: u32) {
     lw.bind_pattern(mut p, pat, item, span)
     lw.defer_loop_marks.push(lw.defers.len())
     lw.with_loop_marks.push(lw.with_scopes.len())
+    lw.job_loop_marks.push(lw.job_scopes.len())
     let _ = lw.block(mut p, body);
     lw.loop_try_marks.truncate(lw.loop_try_marks.len() - 1u64)
+    lw.job_loop_marks.truncate(lw.job_loop_marks.len() - 1u64)
     lw.with_loop_marks.truncate(lw.with_loop_marks.len() - 1u64)
     lw.defer_loop_marks.truncate(lw.defer_loop_marks.len() - 1u64)
     let cont_l = p.ir_count()
@@ -6991,6 +7124,7 @@ fn Lower.scope_statement_block(mut lw: Lower, mut p: Program, block: u32) -> u32
     let span = p.ast_span[block.to_u64()]
     let n = p.child_count(block)
     let dmark = lw.defers.len()
+    lw.job_scopes.push(Vec.new())
     let i: u32 = 0u32
     while i < n && !lw.failed {
         let st = p.child(block, i)
@@ -7019,6 +7153,20 @@ fn Lower.scope_statement_block(mut lw: Lower, mut p: Program, block: u32) -> u32
         }
         if !tail_term { lw.emit_defers_from(mut p, dmark, span) }
         lw.defers.truncate(dmark)
+    }
+    let jn = lw.job_scopes.len()
+    if jn > 0u64 {
+        let slots: Vec<u32> = Vec.new()
+        let jsc = lw.job_scopes[jn - 1u64]
+        let ji: u64 = 0u64
+        while ji < jsc.len() {
+            slots.push(jsc[ji])
+            ji = ji + 1u64
+        }
+        lw.job_scopes.truncate(jn - 1u64)
+        if slots.len() > 0u64 && !lw.failed {
+            lw.emit_job_cleanup(mut p, slots, NONE, span)
+        }
     }
     lw.unit_const(mut p, span)
 }
@@ -7912,7 +8060,7 @@ fn lower_cli_defaults(mut p: Program) {
 
 pub fn lower_program(mut p: Program) -> bool {
     lower_cli_defaults(mut p)
-    let lw = Lower { cur_mod: 0u32, cur_fn: 0u32, breaks: Vec.new(), break_vals: Vec.new(), break_marks: Vec.new(), continues: Vec.new(), continue_marks: Vec.new(), collect_slots: Vec.new(), atom_tmp: Vec.new(), atom_defer_mark: Vec.new(), atom_loop_depth: Vec.new(), defers: Vec.new(), defer_loop_marks: Vec.new(), fn_body_node: NONE, defer_hold_node: NONE, defer_count_slot: NONE, last_block_defers: Vec.new(), stream_cancel_slot: NONE, stream_cancel_nodes: Vec.new(), stream_cancel_marks: Vec.new(), with_scopes: Vec.new(), ctx_scope_flags: Vec.new(), ctx_scope_loop_depth: Vec.new(), with_scope_records: Vec.new(), with_loop_marks: Vec.new(), try_depth: 0u64, loop_try_marks: Vec.new(), failed: false, ph_active: false, ph_reg: 0u32, hole_active: false, hole_reg: 0u32, recv_override_node: 0u32, recv_override_reg: NONE, safe_skip_node: NONE, ty_override_node: NONE, ty_override_ty: NONE }
+    let lw = Lower { cur_mod: 0u32, cur_fn: 0u32, breaks: Vec.new(), break_vals: Vec.new(), break_marks: Vec.new(), continues: Vec.new(), continue_marks: Vec.new(), collect_slots: Vec.new(), atom_tmp: Vec.new(), atom_defer_mark: Vec.new(), atom_loop_depth: Vec.new(), defers: Vec.new(), defer_loop_marks: Vec.new(), fn_body_node: NONE, defer_hold_node: NONE, defer_count_slot: NONE, last_block_defers: Vec.new(), stream_cancel_slot: NONE, stream_cancel_nodes: Vec.new(), stream_cancel_marks: Vec.new(), with_scopes: Vec.new(), job_scopes: Vec.new(), job_loop_marks: Vec.new(), ctx_scope_flags: Vec.new(), ctx_scope_loop_depth: Vec.new(), with_scope_records: Vec.new(), with_loop_marks: Vec.new(), try_depth: 0u64, loop_try_marks: Vec.new(), failed: false, ph_active: false, ph_reg: 0u32, hole_active: false, hole_reg: 0u32, recv_override_node: 0u32, recv_override_reg: NONE, safe_skip_node: NONE, ty_override_node: NONE, ty_override_ty: NONE }
     let fcount = p.fn_name.len()
     let f: u64 = 0
     while f < fcount && !lw.failed {
@@ -7935,6 +8083,8 @@ pub fn lower_program(mut p: Program) -> bool {
         lw.stream_cancel_nodes.clear()
         lw.stream_cancel_marks.clear()
         lw.with_scopes.clear()
+        lw.job_scopes.clear()
+        lw.job_loop_marks.clear()
         lw.with_scope_records.clear()
         lw.with_loop_marks.clear()
         let start = p.ir_count()
