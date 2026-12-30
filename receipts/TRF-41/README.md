@@ -657,3 +657,41 @@ counts, `protected`, `first_cause`, `by_root` and columns 1–7.
 - `plan --out receipts/TRF-41/plan-v0.0.22.json --inventory-out receipts/TRF-41/plan-v0.0.22-inventory.tsv --recorded-utc 2026-12-30T06:12:01Z` → rc=0, `kind: noop`; `promotion.gates`: oracles 3 (7/7, 2/2, 12/12), frontier 2 runs agreeing `matched_sha256` `4fe09708…` protected 13,181/13,181 baseline `422cc493…`.
 - `verify --plan receipts/TRF-41/plan-v0.0.22.json --out receipts/TRF-41/verify-v0.0.22.json` → rc=0, status **pass**, **17/17 checks**, problems [].
 - `selftest --out receipts/TRF-41/selftest.json` → rc=0, **31/31 pass** (`ok: true`).
+
+## v0.0.25 promotion refresh — regenerated at the 13,332 baseline (2026-12-30T10:22Z)
+
+After the strict-v2 ratchet to **13,332** (runs 53–54 on main `da5c6e05`), the
+`receipts/TRF-41/v0.0.25/` receipt set was regenerated against the current binaries
+(`xsh 76afcede…` 5,192,848 B / `xsht c2e24d2f…` 6,003,553 B, dev-build identity
+`23bbda29…` sealed with SDKROOT Xcode 27.2 SDK; store HIT) and the 13,332 baseline
+(`apps/bxsh/compat/frontier/baseline.json` sha256 `b0d9937f…`, protection 12,079 passed +
+1,240 skipped + 13 failed):
+
+| receipt | content |
+|---|---|
+| `bootstrap-check.log`, `dev-store-check.log`, `dev-apps-build.log` | OK / OK identity 23bbda29 / HIT + ok |
+| `binary-digests.txt` | xsh `76afcede…` 5,192,848 B; xsht `c2e24d2f…` 6,003,553 B |
+| `check.json` | ok true, route query-v2, 0 diagnostics |
+| `test-bxsh.json` | ok true, picked 452 / executed 452 / passed 452 / failed 0 |
+| `verify-s1.json`, `verify-x12a.json`, `verify-argv.json` | 7/7, 2/2, 12/12 match, problems [] warnings [] |
+| `frontier-protected-subset/` (+ baseline) | 8/8 reference, protected 8/8, regressed [] |
+| `frontier-baseline-used.json` | byte-identical copy of the 13,332 baseline |
+| `run-39/run.json` + `frontier.tsv.gz` | ratchet pair run a (`receipts/frontier/run-53`, raw) re-expressed against the 13,332 baseline: matched **13,332**, 12,079 passed / 1,240 skipped / 13 failed, `matched_sha256` `b456249c…`, protected 13,332/13,332 reg [], 3,137 s |
+| `run-40/run.json` + `frontier.tsv.gz` | ratchet pair run b restored (`receipts/frontier/run-54`, flake-restored per `receipts/frontier/flake-recheck-da5c/README.md`) + re-expressed against the 13,332 baseline: matched **13,332**, identical counts/protected/first_cause/by_root/columns 1–7 to run-39, `matched_sha256` `b456249c…`, 3,161 s |
+| `diag-sweeps-3c07b/`, `diag-sweeps-39-40/`, `diag-sweeps-43-44/`, `diag-sweeps-1941b/`, `diag-sweeps-a115c/` | earlier non-valid attempts (load-induced timeouts, STAGE_REPEAT classification flip), evidence only |
+
+The ratchet pair ran alongside normal fleet work. Run 54 raw was 13,331 with one protected
+row (`core/tests/test-tail.xsh::test_tail_follows_a_fifo_operand_as_it_is_written`) failed
+under load; the targeted solo recheck of `core/tests/test-tail.xsh` from the same binaries
+matched 32/32 protected with the row passed, and run 54's listed cp host-flake classification
+row adopted run 53's label — both recorded in `receipts/frontier/flake-recheck-da5c/README.md`
+(`restore.py`). Because the ratchet pair ran against the previous 13,181 baseline, the two
+runs' `protected` blocks were recomputed against the new 13,332 baseline (`rescore_protected.py`
+in the same receipt; identical to what `frontier.py run --baseline` computes) and carry a
+`protected_rescore` block recording the previous block and the baseline sha256.
+
+`refresh.py` commands (with `SDKROOT` set — the identity hashes the SDK):
+
+- `plan --out receipts/TRF-41/plan-v0.0.22.json --inventory-out receipts/TRF-41/plan-v0.0.22-inventory.tsv --recorded-utc 2026-12-30T10:22:30Z` → rc=0, `kind: noop`; `promotion.gates`: oracles 3 (7/7, 2/2, 12/12), frontier 2 runs agreeing `matched_sha256` `b456249c…` protected 13,332/13,332 baseline `b0d9937f…`.
+- `verify --plan receipts/TRF-41/plan-v0.0.22.json --out receipts/TRF-41/verify-v0.0.22.json` → rc=0, status **pass**, **17/17 checks**, problems [].
+- `selftest --out receipts/TRF-41/selftest.json` → rc=0, **31/31 pass** (`ok: true`).

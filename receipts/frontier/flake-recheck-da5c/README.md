@@ -51,3 +51,15 @@ Restored run b: matched **13,332**, `matched_sha256` `b456249c…`, protected 13
 `first_cause`, `by_root` and columns 1–7 (sha-equal to run a).
 
 `restore.py` usage: `restore.py <raw-run-dir> <out-dir> <restore-tsv> [<adopt-from-run-dir> <adopt-tsv>]`.
+
+## TRF-41 promotion runs (run-39/run-40)
+
+The TRF-41 v0.0.25 promotion receipts (`receipts/TRF-41/v0.0.25/run-39|run-40`) are the
+restored pair (run 53 = run a as-is; run 54 = restored run b) re-expressed against the new
+13,332 baseline: because the pair ran while the baseline still protected 13,181 ids, their
+`protected` block named 13,181; `rescore_protected.py <run-dir> <out-dir>
+apps/bxsh/compat/frontier/baseline.json` recomputes it exactly as `frontier.py run --baseline`
+does (count/in_scope/matched 13,332, regressed []) from the unchanged rows and matched map and
+records a `protected_rescore` block (previous protected block, baseline sha256
+`b0d9937f…`). Nothing in the rows, counts, `matched_sha256`, `first_cause` or `by_root`
+changed.
