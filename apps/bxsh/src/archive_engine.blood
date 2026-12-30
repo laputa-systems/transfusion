@@ -1,0 +1,2189 @@
+namespace bxsh
+
+// Archive container engine for the XSH `archive` standard module.
+// Behaviour mirrors crates/xsh-archive: format codecs, bounded budgets,
+// root-confined extraction with staged publication, and error facets.
+
+pub const ARCH_FMT_TAR: i64 = 0i64;
+pub const ARCH_FMT_ZIP: i64 = 1i64;
+pub const ARCH_FMT_CPIO: i64 = 2i64;
+
+pub const ARCH_COMP_AUTO: i64 = 0i64;
+pub const ARCH_COMP_PLAIN: i64 = 1i64;
+pub const ARCH_COMP_GZIP: i64 = 2i64;
+pub const ARCH_COMP_BZIP2: i64 = 3i64;
+pub const ARCH_COMP_XZ: i64 = 4i64;
+pub const ARCH_COMP_LZMA: i64 = 5i64;
+pub const ARCH_COMP_ZSTD: i64 = 6i64;
+
+pub const ARCH_COLLISION_REFUSE: i64 = 0i64;
+pub const ARCH_COLLISION_REPLACE: i64 = 1i64;
+
+pub const ARCH_LINKS_REFUSE: i64 = 0i64;
+pub const ARCH_LINKS_CONTAINED: i64 = 1i64;
+pub const ARCH_LINKS_VERBATIM: i64 = 2i64;
+
+pub const ARCH_SPECIAL_REFUSE: i64 = 0i64;
+pub const ARCH_SPECIAL_CREATE: i64 = 1i64;
+
+pub const ARCH_MODES_PLAIN: i64 = 0i64;
+pub const ARCH_MODES_EXACT: i64 = 1i64;
+
+pub const ARCH_OWNERSHIP_IGNORE: i64 = 0i64;
+pub const ARCH_OWNERSHIP_APPLY: i64 = 1i64;
+
+pub const ARCH_KIND_FILE: i64 = 0i64;
+pub const ARCH_KIND_DIRECTORY: i64 = 1i64;
+pub const ARCH_KIND_SYMLINK: i64 = 2i64;
+pub const ARCH_KIND_HARDLINK: i64 = 3i64;
+pub const ARCH_KIND_FIFO: i64 = 4i64;
+pub const ARCH_KIND_CHAR_DEVICE: i64 = 5i64;
+pub const ARCH_KIND_BLOCK_DEVICE: i64 = 6i64;
+pub const ARCH_KIND_OTHER: i64 = 7i64;
+
+pub const ARCH_LIMIT_OUTPUT: i64 = 274877906944i64;
+pub const ARCH_LIMIT_ENTRY: i64 = 68719476736i64;
+pub const ARCH_LIMIT_ENTRIES: i64 = 4194304i64;
+pub const ARCH_DEFAULT_MEMORY_LIMIT: i64 = 268435456i64;
+
+enum ArchErrorKind {
+    Open,
+    Io,
+    Corrupt,
+    Truncated,
+    Unsupported,
+    NeedsSeek,
+    Unsafe,
+    Collision,
+    Limit,
+    Canceled,
+    Options,
+}
+
+pub fn arch_error_kind_name(kind: ArchErrorKind) -> str {
+    match kind {
+        ArchErrorKind.Open => "Open".clone(),
+        ArchErrorKind.Io => "Io".clone(),
+        ArchErrorKind.Corrupt => "Corrupt".clone(),
+        ArchErrorKind.Truncated => "Truncated".clone(),
+        ArchErrorKind.Unsupported => "Unsupported".clone(),
+        ArchErrorKind.NeedsSeek => "NeedsSeek".clone(),
+        ArchErrorKind.Unsafe => "Unsafe".clone(),
+        ArchErrorKind.Collision => "Collision".clone(),
+        ArchErrorKind.Limit => "Limit".clone(),
+        ArchErrorKind.Canceled => "Canceled".clone(),
+        ArchErrorKind.Options => "Options".clone(),
+    }
+}
+
+enum ArchError {
+    Failed {
+        kind: ArchErrorKind,
+        msg: str,
+        entry: str,
+        has_entry: bool,
+        offset: i64,
+        has_offset: bool,
+        errno: i64,
+    }
+}
+
+pub fn arch_error(kind: ArchErrorKind, msg: str) -> ArchError {
+    ArchError.Failed { kind: kind.clone(), msg: msg.clone(), entry: "", has_entry: false, offset: 0i64, has_offset: false, errno: -1i64 }
+}
+
+pub fn arch_error_entry(kind: ArchErrorKind, msg: str, entry: str) -> ArchError {
+    ArchError.Failed { kind: kind.clone(), msg: msg.clone(), entry: entry.clone(), has_entry: true, offset: 0i64, has_offset: false, errno: -1i64 }
+}
+
+fn arch_error_offset(kind: ArchErrorKind, msg: str, offset: i64) -> ArchError {
+    ArchError.Failed { kind: kind.clone(), msg: msg.clone(), entry: "", has_entry: false, offset: offset, has_offset: true, errno: -1i64 }
+}
+
+pub fn arch_error_io_code(open_kind: bool, code: i64, what: str, entry: str) -> ArchError {
+    let msg = what.clone()
+    msg.push(": ")
+    msg.push(xa_oserr_text(code))
+    let vk = if open_kind { ArchErrorKind.Open } else { ArchErrorKind.Io }
+    let has_entry = entry.len() > 0u64
+    ArchError.Failed { kind: vk, msg: msg, entry: entry.clone(), has_entry: has_entry, offset: 0i64, has_offset: false, errno: code }
+}
+
+fn arch_error_io(open_kind: bool, kind: std.sys.IoKind, what: str, entry: str) -> ArchError {
+    let code = xa_io_errno(kind)
+    arch_error_io_code(open_kind, code, what, entry)
+}
+
+struct ArchEntry {
+    name: str,
+    kind: i64,
+    size: i64,
+    mode: i64,
+    modified: i64,
+    uid: i64,
+    gid: i64,
+    link: str,
+    has_link: bool,
+    dev_major: i64,
+    dev_minor: i64,
+    has_device: bool,
+    data: Vec<u8>,
+}
+
+fn arch_entry_new(name: str, kind: i64) -> ArchEntry {
+    ArchEntry {
+        name: name.clone(),
+        kind: kind,
+        size: 0i64,
+        mode: -1i64,
+        modified: -1i64,
+        uid: -1i64,
+        gid: -1i64,
+        link: "",
+        has_link: false,
+        dev_major: -1i64,
+        dev_minor: -1i64,
+        has_device: false,
+        data: Vec.new<u8>(),
+    }
+}
+
+fn arch_join(a: str, b: str) -> str {
+    if a.len() == 0u64 { return b.clone() }
+    if b.len() == 0u64 { return a.clone() }
+    let out = a.clone()
+    if std.text.byte(out, out.len() - 1u64) != 47u8 { out.push("/") }
+    out.push(b)
+    out
+}
+
+fn arch_path_dir_of(path: str) -> str {
+    let n = path.len()
+    let i = n
+    while i > 0u64 {
+        i = i - 1u64
+        if std.text.byte(path, i) == 47u8 {
+            if i == 0u64 { return "/".clone() }
+            let v: view str = path[0u64..i]
+            return v.to_owned()
+        }
+    }
+    ".".clone()
+}
+
+pub fn arch_path_base_of(path: str) -> str {
+    let n = path.len()
+    let mut_end = n
+    while mut_end > 1u64 && std.text.byte(path, mut_end - 1u64) == 47u8 { mut_end = mut_end - 1u64 }
+    let i = mut_end
+    while i > 0u64 {
+        if std.text.byte(path, i - 1u64) == 47u8 {
+            let v: view str = path[i..mut_end]
+            return v.to_owned()
+        }
+        i = i - 1u64
+    }
+    let v2: view str = path[0u64..mut_end]
+    v2.to_owned()
+}
+
+pub fn arch_norm_components(name: str) -> Vec<str> fails { ArchError } {
+    let out: Vec<str> = Vec.new()
+    if name.len() == 0u64 { return out }
+    if std.text.byte(name, 0u64) == 47u8 {
+        fail arch_error_entry(ArchErrorKind.Unsafe, "member name is absolute", name)
+    }
+    let parts = std.text.split(name, "/")
+    let i: u64 = 0u64
+    while i < parts.len() {
+        let part = parts[i].clone()
+        if part.len() > 0u64 && part != "." {
+            if part == ".." {
+                fail arch_error_entry(ArchErrorKind.Unsafe, "member name contains `..`", name)
+            }
+            let j: u64 = 0u64
+            while j < part.len() {
+                if std.text.byte(part, j) == 0u8 {
+                    fail arch_error_entry(ArchErrorKind.Unsafe, "member name contains a NUL byte", name)
+                }
+                j = j + 1u64
+            }
+            out.push(part)
+        }
+        i = i + 1u64
+    }
+    out
+}
+
+fn arch_join_components(parts: Vec<str>) -> str {
+    let out = ""
+    let i: u64 = 0u64
+    while i < parts.len() {
+        if i > 0u64 { out.push("/") }
+        out.push(parts[i])
+        i = i + 1u64
+    }
+    out
+}
+
+fn arch_components_prefix(entry: Vec<str>, filter: Vec<str>) -> bool {
+    if filter.len() > entry.len() { return false }
+    let i: u64 = 0u64
+    while i < filter.len() {
+        if entry[i] != filter[i] { return false }
+        i = i + 1u64
+    }
+    true
+}
+
+fn arch_selected(entry_parts: Vec<str>, filters: Vec<Vec<str>>) -> bool {
+    if filters.len() == 0u64 { return true }
+    let i: u64 = 0u64
+    while i < filters.len() {
+        if arch_components_prefix(entry_parts.clone(), filters[i].clone()) { return true }
+        i = i + 1u64
+    }
+    false
+}
+
+fn arch_suffix_codec(name: str) -> i64 {
+    if std.text.ends_with(name, ".gz") || std.text.ends_with(name, ".tgz") { return ARCH_COMP_GZIP }
+    if std.text.ends_with(name, ".bz2") || std.text.ends_with(name, ".tbz") || std.text.ends_with(name, ".tbz2") { return ARCH_COMP_BZIP2 }
+    if std.text.ends_with(name, ".xz") || std.text.ends_with(name, ".txz") { return ARCH_COMP_XZ }
+    if std.text.ends_with(name, ".lzma") || std.text.ends_with(name, ".tlz") { return ARCH_COMP_LZMA }
+    if std.text.ends_with(name, ".zst") || std.text.ends_with(name, ".tzst") { return ARCH_COMP_ZSTD }
+    0i64
+}
+
+fn arch_magic_codec(data: [u8]) -> i64 {
+    if data.len >= 2u64 && data[0] == 0x1fu8 && data[1] == 0x8bu8 { return ARCH_COMP_GZIP }
+    if data.len >= 3u64 && data[0] == 66u8 && data[1] == 90u8 && data[2] == 104u8 { return ARCH_COMP_BZIP2 }
+    if data.len >= 6u64 && data[0] == 253u8 && data[1] == 55u8 && data[2] == 122u8 && data[3] == 88u8 && data[4] == 90u8 && data[5] == 0u8 { return ARCH_COMP_XZ }
+    if data.len >= 4u64 && data[0] == 0x28u8 && data[1] == 0xb5u8 && data[2] == 0x2fu8 && data[3] == 0xfdu8 { return ARCH_COMP_ZSTD }
+    if data.len >= 4u64 && data[0] >= 0x50u8 && data[0] <= 0x5fu8 && data[1] == 0x2au8 && data[2] == 0x4du8 && data[3] == 0x18u8 { return ARCH_COMP_ZSTD }
+    0i64
+}
+
+fn arch_codec_from_compression(comp: i64) -> i64 {
+    if comp == ARCH_COMP_GZIP { return ARCH_COMP_GZIP }
+    if comp == ARCH_COMP_BZIP2 { return ARCH_COMP_BZIP2 }
+    if comp == ARCH_COMP_XZ { return ARCH_COMP_XZ }
+    if comp == ARCH_COMP_LZMA { return ARCH_COMP_LZMA }
+    if comp == ARCH_COMP_ZSTD { return ARCH_COMP_ZSTD }
+    0i64
+}
+
+pub fn arch_resolve_read_codec(comp: i64, data: [u8], name: str, has_name: bool) -> i64 {
+    if comp == ARCH_COMP_PLAIN { return 0i64 }
+    if comp != ARCH_COMP_AUTO { return arch_codec_from_compression(comp) }
+    let magic = arch_magic_codec(data)
+    if magic != 0i64 { return magic }
+    if has_name {
+        let codec = arch_suffix_codec(name)
+        if codec != 0i64 { return codec }
+    }
+    0i64
+}
+
+pub fn arch_resolve_write_codec(comp: i64, name: str) -> i64 {
+    if comp == ARCH_COMP_PLAIN { return 0i64 }
+    if comp != ARCH_COMP_AUTO { return arch_codec_from_compression(comp) }
+    arch_suffix_codec(name)
+}
+
+fn arch_codec_name(codec: i64) -> str {
+    if codec == ARCH_COMP_GZIP { return "gzip".clone() }
+    if codec == ARCH_COMP_BZIP2 { return "bzip2".clone() }
+    if codec == ARCH_COMP_XZ { return "xz".clone() }
+    if codec == ARCH_COMP_LZMA { return "lzma".clone() }
+    if codec == ARCH_COMP_ZSTD { return "zstd".clone() }
+    "plain".clone()
+}
+
+pub fn arch_check_level(codec: i64, level: i64) fails { ArchError } {
+    let low = 0i64
+    let high = 9i64
+    if codec == ARCH_COMP_BZIP2 {
+        low = 1i64
+        high = 9i64
+    } else if codec == ARCH_COMP_ZSTD {
+        low = -131072i64
+        high = 22i64
+    }
+    if level < low || level > high {
+        let msg = arch_codec_name(codec)
+        msg.push(" level must be between ")
+        msg.push_i64(low)
+        msg.push(" and ")
+        msg.push_i64(high)
+        fail arch_error(ArchErrorKind.Options, msg)
+    }
+}
+
+fn arch_codec_error(err: compress.Error, what: str) -> ArchError {
+    match err {
+        compress.Error.Truncated => return arch_error(ArchErrorKind.Truncated, "compressed stream ended"),
+        compress.Error.OutputTooLarge => return arch_error(ArchErrorKind.Limit, "decoded output exceeds its limit"),
+        compress.Error.ChecksumMismatch => return arch_error(ArchErrorKind.Corrupt, "compressed stream checksum mismatch"),
+        compress.Error.Unsupported => return arch_error(ArchErrorKind.Unsupported, what),
+        _ => return arch_error(ArchErrorKind.Corrupt, "corrupt compressed data"),
+    }
+}
+
+pub fn arch_decode_stream(codec: i64, input: [u8], max_out: u64) -> Vec<u8> fails { ArchError } {
+    if codec == ARCH_COMP_GZIP {
+        let out: Vec<u8> = try { compress.gzip_decode(input, max_out)? } catch {
+            err => fail arch_codec_error(err, "unsupported compression"),
+        }
+        return out
+    }
+    if codec == ARCH_COMP_BZIP2 {
+        let out: Vec<u8> = try { compress.bzip2_decode(input, max_out)? } catch {
+            err => fail arch_codec_error(err, "unsupported compression"),
+        }
+        return out
+    }
+    if codec == ARCH_COMP_XZ {
+        let out: Vec<u8> = try { compress.xz_decode(input, max_out)? } catch {
+            err => fail arch_codec_error(err, "unsupported compression"),
+        }
+        return out
+    }
+    if codec == ARCH_COMP_LZMA {
+        let out: Vec<u8> = try { compress.lzma_decode(input, max_out)? } catch {
+            err => fail arch_codec_error(err, "unsupported compression"),
+        }
+        return out
+    }
+    if codec == ARCH_COMP_ZSTD {
+        let out: Vec<u8> = try { compress.zstd_decode(input, max_out)? } catch {
+            err => fail arch_codec_error(err, "unsupported compression"),
+        }
+        return out
+    }
+    fail arch_error(ArchErrorKind.Unsupported, "unsupported compression".clone())
+}
+
+pub fn arch_encode_stream(codec: i64, input: [u8], level: i64) -> Vec<u8> {
+    if codec == ARCH_COMP_GZIP {
+        let empty: Vec<u8> = Vec.new()
+        return compress.gzip_encode(input, level, empty.view_of(), 0u32, false)
+    }
+    if codec == ARCH_COMP_BZIP2 {
+        return compress.bzip2_encode(input, level.to_u8())
+    }
+    if codec == ARCH_COMP_XZ { return compress.xz_encode(input) }
+    if codec == ARCH_COMP_LZMA { return compress.lzma_encode(input) }
+    if codec == ARCH_COMP_ZSTD { return compress.zstd_encode(input) }
+    let out: Vec<u8> = Vec.new()
+    out.push_bytes(input)
+    out
+}
+
+fn arch_check_limits(entries: Vec<ArchEntry>, raw_len: i64, max_output: i64, max_entry: i64, max_entries: i64) fails { ArchError } {
+    if max_output >= 0 && raw_len > max_output {
+        let msg = "decoded output exceeds "
+        msg.push_i64(max_output)
+        msg.push(" bytes")
+        fail arch_error(ArchErrorKind.Limit, msg)
+    }
+    if max_entries >= 0 && entries.len().to_i64() > max_entries {
+        let msg = "archive has more than "
+        msg.push_i64(max_entries)
+        msg.push(" entries")
+        fail arch_error(ArchErrorKind.Limit, msg)
+    }
+    if max_entry >= 0 {
+        let i: u64 = 0u64
+        while i < entries.len() {
+            let sz = entries[i].size
+            if sz > max_entry {
+                let msg = "entry declares "
+                msg.push_i64(sz)
+                msg.push(" bytes, over the ")
+                msg.push_i64(max_entry)
+                msg.push(" byte entry limit")
+                fail arch_error(ArchErrorKind.Limit, msg)
+            }
+            i = i + 1u64
+        }
+    }
+}
+
+fn arch_parse_tar_num(block: [u8], at: u64, width: u64) -> i64 {
+    let start = at
+    let end = at + width
+    let mut_start = start
+    while mut_start < end && (block[mut_start] == 32u8 || block[mut_start] == 0u8) { mut_start = mut_start + 1u64 }
+    if mut_start < end && block[mut_start] >= 128u8 {
+        // base-256 big-endian
+        let v: i64 = 0i64
+        let i = mut_start + 1u64
+        while i < end {
+            v = (v << 8i64) | block[i].to_i64()
+            i = i + 1u64
+        }
+        return v
+    }
+    let v: i64 = 0i64
+    let i = mut_start
+    while i < end {
+        let b = block[i]
+        if b < 48u8 || b > 55u8 { break }
+        v = v * 8i64 + (b - 48u8).to_i64()
+        i = i + 1u64
+    }
+    v
+}
+
+fn arch_pad512(size: i64) -> i64 {
+    let rem = size % 512i64
+    if rem == 0i64 { 0i64 } else { 512i64 - rem }
+}
+
+fn arch_tar_checksum_ok(block: [u8]) -> bool {
+    let stored = arch_parse_tar_num(block, 148u64, 8u64)
+    let sum: i64 = 0i64
+    let i: u64 = 0u64
+    while i < 512u64 {
+        if i < 148u64 || i >= 156u64 { sum = sum + block[i].to_i64() }
+        i = i + 1u64
+    }
+    let computed = sum + 256i64
+    stored == computed
+}
+
+fn arch_tar_until_nul(bytes: [u8]) -> str {
+    let end = bytes.len
+    let i: u64 = 0u64
+    while i < bytes.len {
+        if bytes[i] == 0u8 { end = i; break }
+        i = i + 1u64
+    }
+    std.text.from_utf8_lossy(bytes[0u64..end])
+}
+
+fn arch_tar_field_str(block: [u8], start: u64, width: u64) -> str {
+    let end = start + width
+    let i = start
+    while i < end && block[i] != 0u8 { i = i + 1u64 }
+    std.text.from_utf8_lossy(block[start..i])
+}
+
+struct ArchPax {
+    has_path: bool,
+    path: str,
+    has_link: bool,
+    link: str,
+    has_size: bool,
+    size: i64,
+    has_uid: bool,
+    uid: i64,
+    has_gid: bool,
+    gid: i64,
+    has_mtime: bool,
+    mtime: i64,
+    sparse: bool,
+}
+
+fn arch_pax_new() -> ArchPax {
+    ArchPax { has_path: false, path: "", has_link: false, link: "", has_size: false, size: 0i64, has_uid: false, uid: 0i64, has_gid: false, gid: 0i64, has_mtime: false, mtime: 0i64, sparse: false }
+}
+
+fn arch_parse_u64_str(text: str) -> i64 fails { ArchError } {
+    if text.len() == 0u64 { fail arch_error(ArchErrorKind.Corrupt, "pax number is not a number") }
+    let v: i64 = 0i64
+    let i: u64 = 0u64
+    while i < text.len() {
+        let b = std.text.byte(text, i)
+        if b < 48u8 || b > 57u8 { fail arch_error(ArchErrorKind.Corrupt, "pax number is not a number") }
+        v = v * 10i64 + (b - 48u8).to_i64()
+        i = i + 1u64
+    }
+    v
+}
+
+fn arch_parse_pax(body: [u8], mut pax: ArchPax) fails { ArchError } {
+    let at: u64 = 0u64
+    while at < body.len {
+        // length decimal followed by space
+        let len_start = at
+        while at < body.len && body[at] >= 48u8 && body[at] <= 57u8 { at = at + 1u64 }
+        if at == len_start || at >= body.len || body[at] != 32u8 {
+            fail arch_error(ArchErrorKind.Corrupt, "pax header is malformed")
+        }
+        let len_text = std.text.from_utf8_lossy(body[len_start..at])
+        let rec_len = arch_parse_u64_str(len_text)?
+        if rec_len <= 0i64 || at.to_i64() + rec_len > body.len.to_i64() {
+            fail arch_error(ArchErrorKind.Corrupt, "pax header is malformed")
+        }
+        let rec_end = len_start + rec_len.to_u64()
+        at = at + 1u64
+        let key_start = at
+        while at + 1u64 < rec_end && body[at] != 61u8 { at = at + 1u64 }
+        if at >= rec_end { fail arch_error(ArchErrorKind.Corrupt, "pax header is malformed") }
+        let key = std.text.from_utf8_lossy(body[key_start..at])
+        at = at + 1u64
+        let val_end = if rec_end > 0u64 && rec_end - 1u64 >= at { rec_end - 1u64 } else { at }
+        let val_bytes = body[at..val_end]
+        let val = std.text.from_utf8_lossy(val_bytes)
+        if key == "path" { pax.has_path = true; pax.path = val }
+        else if key == "linkpath" { pax.has_link = true; pax.link = val }
+        else if key == "size" { pax.has_size = true; pax.size = arch_parse_u64_str(val)? }
+        else if key == "uid" { pax.has_uid = true; pax.uid = arch_parse_u64_str(val)? }
+        else if key == "gid" { pax.has_gid = true; pax.gid = arch_parse_u64_str(val)? }
+        else if key == "mtime" {
+            let dot: i64 = -1i64
+            let di: u64 = 0u64
+            while di < val.len() {
+                if std.text.byte(val, di) == 46u8 { dot = di.to_i64(); break }
+                di = di + 1u64
+            }
+            let whole = if dot >= 0i64 {
+                let n = dot.to_u64()
+                let v: view str = val[0u64..n]
+                v.to_owned()
+            } else { val.clone() }
+            pax.has_mtime = true
+            pax.mtime = arch_parse_u64_str(whole)?
+        } else if std.text.starts_with(key, "GNU.sparse.") {
+            pax.sparse = true
+        }
+        at = rec_end
+    }
+}
+
+pub fn arch_parse_tar(data: [u8]) -> Vec<ArchEntry> fails { ArchError } {
+    let entries: Vec<ArchEntry> = Vec.new()
+    let mut_pos: u64 = 0u64
+    let ended = false
+    while !ended {
+        let mut_long_name = false
+        let long_name = ""
+        let mut_long_link = false
+        let long_link = ""
+        let mut_pax = false
+        let pax = arch_pax_new()
+        let mut_meta = false
+        let meta = arch_entry_new("", 0i64)
+        while !mut_meta {
+            if mut_pos >= data.len {
+                fail arch_error_offset(ArchErrorKind.Truncated, "archive has no end-of-archive blocks", mut_pos.to_i64())
+            }
+            if mut_pos + 512u64 > data.len {
+                fail arch_error_offset(ArchErrorKind.Truncated, "archive ended inside a header", mut_pos.to_i64())
+            }
+            let block = data[mut_pos..mut_pos + 512u64]
+            let mut_zero = true
+            let zi: u64 = 0u64
+            while zi < 512u64 {
+                if block[zi] != 0u8 { mut_zero = false; break }
+                zi = zi + 1u64
+            }
+            if mut_zero {
+                if mut_long_name || mut_long_link || mut_pax {
+                    fail arch_error(ArchErrorKind.Corrupt, "extension header has no member to describe")
+                }
+                let rest = mut_pos + 512u64
+                let k = rest
+                while k < data.len {
+                    if data[k] != 0u8 {
+                        fail arch_error_offset(ArchErrorKind.Corrupt, "data follows the end-of-archive blocks", rest.to_i64())
+                    }
+                    k = k + 1u64
+                }
+                ended = true
+                mut_meta = true
+                break
+            }
+            let header_offset = mut_pos
+            if !arch_tar_checksum_ok(block) {
+                fail arch_error_offset(ArchErrorKind.Corrupt, "header checksum mismatch", header_offset.to_i64())
+            }
+            let flag = block[156]
+            let size = arch_parse_tar_num(block, 124u64, 12u64)
+            if size < 0i64 {
+                fail arch_error_offset(ArchErrorKind.Corrupt, "entry size is not a number", header_offset.to_i64())
+            }
+            let body_start = mut_pos + 512u64
+            if flag == 76u8 || flag == 75u8 || flag == 120u8 || flag == 103u8 {
+                if size > 1048576i64 {
+                    let what = if flag == 76u8 { "a GNU long name" } else if flag == 75u8 { "a GNU long link" } else if flag == 120u8 { "a pax header" } else { "a pax global header" }
+                    let msg = what.clone()
+                    msg.push(" declares ")
+                    msg.push_i64(size)
+                    msg.push(" bytes, over the 1048576 byte header limit")
+                    fail arch_error(ArchErrorKind.Limit, msg)
+                }
+                let body_end = body_start + size.to_u64()
+                if body_end > data.len {
+                    fail arch_error_offset(ArchErrorKind.Truncated, "archive ended inside a header extension", mut_pos.to_i64())
+                }
+                let body = data[body_start..body_end]
+                let next = body_end + arch_pad512(size).to_u64()
+                if next > data.len {
+                    fail arch_error_offset(ArchErrorKind.Truncated, "archive ended inside a header extension", mut_pos.to_i64())
+                }
+                if flag == 76u8 {
+                    if mut_long_name { fail arch_error(ArchErrorKind.Corrupt, "two long names describe one member") }
+                    long_name = arch_tar_until_nul(body)
+                    mut_long_name = true
+                } else if flag == 75u8 {
+                    if mut_long_link { fail arch_error(ArchErrorKind.Corrupt, "two long links describe one member") }
+                    long_link = arch_tar_until_nul(body)
+                    mut_long_link = true
+                } else if flag == 120u8 {
+                    if mut_pax { fail arch_error(ArchErrorKind.Corrupt, "two pax headers describe one member") }
+                    arch_parse_pax(body, mut pax)?
+                    mut_pax = true
+                }
+                mut_pos = next
+                continue
+            }
+            // Real member.
+            let header_name = arch_tar_field_str(block, 0u64, 100u64)
+            let mut_prefix = arch_tar_field_str(block, 345u64, 155u64)
+            // Only ustar headers carry a prefix; GNU old headers may put arbitrary bytes there.
+            let is_ustar = block[257] == 117u8 && block[258] == 115u8 && block[259] == 116u8 && block[260] == 97u8 && block[261] == 114u8
+            if !is_ustar { mut_prefix = "".clone() }
+            let mut_name = header_name
+            if mut_prefix.len() > 0u64 {
+                let pfx = mut_prefix.clone()
+                pfx.push("/")
+                pfx.push(mut_name)
+                mut_name = pfx
+            }
+            if mut_pax && pax.has_path { mut_name = pax.path.clone() }
+            if !mut_pax && mut_long_name { mut_name = long_name.clone() }
+            if mut_pax && pax.has_path { mut_name = pax.path.clone() }
+            else if mut_long_name { mut_name = long_name.clone() }
+            if mut_name.len() == 0u64 {
+                fail arch_error_offset(ArchErrorKind.Corrupt, "member has an empty name", header_offset.to_i64())
+            }
+            let mut_kind = ARCH_KIND_OTHER
+            if mut_pax && pax.sparse {
+                mut_kind = ARCH_KIND_OTHER
+            } else if flag == 53u8 || flag == 68u8 {
+                mut_kind = ARCH_KIND_DIRECTORY
+            } else if flag == 48u8 || flag == 0u8 || flag == 55u8 {
+                if std.text.ends_with(mut_name, "/") { mut_kind = ARCH_KIND_DIRECTORY } else { mut_kind = ARCH_KIND_FILE }
+            } else if flag == 50u8 {
+                mut_kind = ARCH_KIND_SYMLINK
+            } else if flag == 49u8 {
+                mut_kind = ARCH_KIND_HARDLINK
+            } else if flag == 54u8 {
+                mut_kind = ARCH_KIND_FIFO
+            } else if flag == 51u8 {
+                mut_kind = ARCH_KIND_CHAR_DEVICE
+            } else if flag == 52u8 {
+                mut_kind = ARCH_KIND_BLOCK_DEVICE
+            }
+            let mut_size = size
+            if mut_pax && pax.has_size { mut_size = pax.size }
+            let mut_entry = arch_entry_new(mut_name, mut_kind)
+            mut_entry.size = mut_size
+            mut_entry.mode = arch_parse_tar_num(block, 100u64, 8u64)
+            if mut_pax && pax.has_uid { mut_entry.uid = pax.uid } else { mut_entry.uid = arch_parse_tar_num(block, 108u64, 8u64) }
+            if mut_pax && pax.has_gid { mut_entry.gid = pax.gid } else { mut_entry.gid = arch_parse_tar_num(block, 116u64, 8u64) }
+            if mut_pax && pax.has_mtime { mut_entry.modified = pax.mtime } else { mut_entry.modified = arch_parse_tar_num(block, 136u64, 12u64) }
+            if mut_kind == ARCH_KIND_SYMLINK || mut_kind == ARCH_KIND_HARDLINK {
+                let target = if mut_pax && pax.has_link { pax.link.clone() } else if mut_long_link { long_link.clone() } else { arch_tar_field_str(block, 157u64, 100u64) }
+                mut_entry.link = target
+                mut_entry.has_link = true
+            }
+            if mut_kind == ARCH_KIND_CHAR_DEVICE || mut_kind == ARCH_KIND_BLOCK_DEVICE {
+                mut_entry.dev_major = arch_parse_tar_num(block, 329u64, 8u64)
+                mut_entry.dev_minor = arch_parse_tar_num(block, 337u64, 8u64)
+                mut_entry.has_device = true
+            }
+            let body_end = body_start + mut_size.to_u64()
+            if body_end > data.len {
+                fail arch_error_offset(ArchErrorKind.Truncated, "archive ended inside an entry body", mut_pos.to_i64())
+            }
+            let next = body_end + arch_pad512(mut_size).to_u64()
+            if next > data.len {
+                fail arch_error_offset(ArchErrorKind.Truncated, "archive ended inside an entry body", mut_pos.to_i64())
+            }
+            if mut_kind == ARCH_KIND_FILE {
+                mut_entry.data.push_bytes(data[body_start..body_end])
+            }
+            mut_pos = next
+            entries.push(mut_entry)
+            mut_meta = true
+        }
+    }
+    entries
+}
+
+fn arch_write_tar_num(mut h: Vec<u8>, at: u64, width: u64, value: i64) {
+    let digits = width - 1u64
+    let mut_v = value
+    let i = width - 1u64
+    while i > 0u64 {
+        i = i - 1u64
+        let d = (mut_v % 8i64).to_u8()
+        h[at + i] = 48u8 + d
+        mut_v = mut_v / 8i64
+        if i > digits { break }
+    }
+    h[at + width - 1u64] = 0u8
+}
+
+fn arch_tar_put(mut h: Vec<u8>, at: u64, text: str, width: u64) {
+    let i: u64 = 0u64
+    while i < text.len() && i < width {
+        h[at + i] = std.text.byte(text, i)
+        i = i + 1u64
+    }
+}
+
+fn arch_tar_header(name: str, kind_char: str, mode: i64, size: i64, link: str, dev_major: i64, dev_minor: i64) -> Vec<u8> {
+    let h: Vec<u8> = Vec.filled<u8>(512u64, 0u8)
+    arch_tar_put(mut h, 0u64, name, 100u64)
+    arch_write_tar_num(mut h, 100u64, 8u64, mode)
+    arch_write_tar_num(mut h, 108u64, 8u64, 0i64)
+    arch_write_tar_num(mut h, 116u64, 8u64, 0i64)
+    arch_write_tar_num(mut h, 124u64, 12u64, size)
+    arch_write_tar_num(mut h, 136u64, 12u64, 0i64)
+    let sp: u64 = 148u64
+    let si: u64 = 0u64
+    while si < 8u64 { h[sp + si] = 32u8; si = si + 1u64 }
+    arch_tar_put(mut h, 156u64, kind_char, 1u64)
+    arch_tar_put(mut h, 157u64, link, 100u64)
+    arch_tar_put(mut h, 257u64, "ustar", 5u64)
+    h[262] = 0u8
+    arch_tar_put(mut h, 263u64, "00", 2u64)
+    if dev_major >= 0i64 { arch_write_tar_num(mut h, 329u64, 8u64, dev_major) }
+    if dev_minor >= 0i64 { arch_write_tar_num(mut h, 337u64, 8u64, dev_minor) }
+    let sum: i64 = 0i64
+    let i: u64 = 0u64
+    while i < 512u64 { sum = sum + h[i].to_i64(); i = i + 1u64 }
+    arch_write_tar_num(mut h, 148u64, 8u64, sum)
+    h
+}
+
+fn arch_tar_push_long(mut out: Vec<u8>, kind_char: str, text: str) {
+    let name = "././@LongLink"
+    let h = arch_tar_header(name, kind_char, 420i64, text.len().to_i64() + 1i64, "", -1i64, -1i64)
+    out.push_bytes(h.view_of())
+    let b: [u8] = text
+    out.push_bytes(b)
+    out.push(0u8)
+    let pad = arch_pad512(text.len().to_i64() + 1i64)
+    let i: u64 = 0u64
+    while i < pad.to_u64() { out.push(0u8); i = i + 1u64 }
+}
+
+fn arch_head_str(s: str, max_len: u64) -> str {
+    let out = ""
+    let i: u64 = 0u64
+    while i < s.len() && i < max_len {
+        std.text.push_byte(mut out, std.text.byte(s, i))
+        i = i + 1u64
+    }
+    out
+}
+
+fn arch_tar_append_entry(mut out: Vec<u8>, entry: ArchEntry) {
+    let name = entry.name.clone()
+    let mut_name = name.clone()
+    if name.len() > 0u64 && std.text.byte(name, 0u64) == 47u8 || name.len() >= 100u64 {
+        arch_tar_push_long(mut out, "L".clone(), name.clone())
+        mut_name = arch_head_str(name.clone(), 100u64)
+    }
+    let mut_link = entry.link.clone()
+    if entry.has_link && mut_link.len() >= 100u64 {
+        arch_tar_push_long(mut out, "K".clone(), mut_link.clone())
+        mut_link = arch_head_str(mut_link.clone(), 100u64)
+    }
+    let kind_char = if entry.kind == ARCH_KIND_DIRECTORY { "5".clone() } else if entry.kind == ARCH_KIND_SYMLINK { "2".clone() } else if entry.kind == ARCH_KIND_HARDLINK { "1".clone() } else if entry.kind == ARCH_KIND_FIFO { "6".clone() } else if entry.kind == ARCH_KIND_CHAR_DEVICE { "3".clone() } else if entry.kind == ARCH_KIND_BLOCK_DEVICE { "4".clone() } else { "0".clone() }
+    let mode = if entry.mode >= 0i64 { entry.mode & 4095i64 } else { if entry.kind == ARCH_KIND_DIRECTORY { 493i64 } else if entry.kind == ARCH_KIND_SYMLINK { 511i64 } else { 420i64 } }
+    let size = if entry.kind == ARCH_KIND_FILE { entry.size } else { 0i64 }
+    let empty = "".clone()
+    let link_field = if entry.kind == ARCH_KIND_SYMLINK || entry.kind == ARCH_KIND_HARDLINK { mut_link } else { empty }
+    let dm = if entry.has_device { entry.dev_major } else { -1i64 }
+    let dn = if entry.has_device { entry.dev_minor } else { -1i64 }
+    let h = arch_tar_header(mut_name, kind_char, mode, size, link_field, dm, dn)
+    out.push_bytes(h.view_of())
+    if entry.kind == ARCH_KIND_FILE {
+        let data_len = entry.data.len()
+        out.push_bytes(entry.data.view_of())
+        let pad = arch_pad512(data_len.to_i64())
+        let i: u64 = 0u64
+        while i < pad.to_u64() { out.push(0u8); i = i + 1u64 }
+    }
+}
+
+fn arch_cpio_kind_bits(kind: i64) -> i64 {
+    if kind == ARCH_KIND_FILE { return 32768i64 }
+    if kind == ARCH_KIND_DIRECTORY { return 16384i64 }
+    if kind == ARCH_KIND_SYMLINK { return 40960i64 }
+    if kind == ARCH_KIND_FIFO { return 4096i64 }
+    if kind == ARCH_KIND_CHAR_DEVICE { return 8192i64 }
+    if kind == ARCH_KIND_BLOCK_DEVICE { return 24576i64 }
+    0i64
+}
+
+fn arch_hex8(v: i64) -> str {
+    let digits = "0123456789abcdef"
+    let out = ""
+    let shift = 28i64
+    while shift >= 0i64 {
+        let nib = ((v >> shift) & 15i64).to_u64()
+        std.text.push_byte(mut out, std.text.byte(digits, nib))
+        shift = shift - 4i64
+    }
+    out
+}
+
+fn arch_push_text(mut out: Vec<u8>, s: str) {
+    let i: u64 = 0u64
+    while i < s.len() {
+        out.push(std.text.byte(s, i))
+        i = i + 1u64
+    }
+}
+
+fn arch_cpio_header(inode: i64, mode: i64, uid: i64, gid: i64, mtime: i64, size: i64, rdev_major: i64, rdev_minor: i64, name: str) -> Vec<u8> {
+    let out: Vec<u8> = Vec.new()
+    arch_push_text(mut out, "070701".clone())
+    arch_push_text(mut out, arch_hex8(inode))
+    arch_push_text(mut out, arch_hex8(mode))
+    arch_push_text(mut out, arch_hex8(uid))
+    arch_push_text(mut out, arch_hex8(gid))
+    arch_push_text(mut out, arch_hex8(1i64))
+    arch_push_text(mut out, arch_hex8(mtime))
+    arch_push_text(mut out, arch_hex8(size))
+    arch_push_text(mut out, arch_hex8(0i64))
+    arch_push_text(mut out, arch_hex8(0i64))
+    arch_push_text(mut out, arch_hex8(rdev_major))
+    arch_push_text(mut out, arch_hex8(rdev_minor))
+    arch_push_text(mut out, arch_hex8(name.len().to_i64() + 1i64))
+    arch_push_text(mut out, arch_hex8(0i64))
+    arch_push_text(mut out, name)
+    out.push(0u8)
+    let total = out.len()
+    let pad = (4u64 - total % 4u64) % 4u64
+    let i: u64 = 0u64
+    while i < pad { out.push(0u8); i = i + 1u64 }
+    out
+}
+
+fn arch_cpio_append(mut out: Vec<u8>, inode: i64, entry: ArchEntry) {
+    let size = if entry.kind == ARCH_KIND_FILE { entry.size } else if entry.kind == ARCH_KIND_SYMLINK { entry.link.len().to_i64() } else if entry.kind == ARCH_KIND_HARDLINK { 0i64 } else { 0i64 }
+    let mode_bits = arch_cpio_kind_bits(entry.kind)
+    let mode = if entry.mode >= 0i64 { mode_bits | (entry.mode & 4095i64) } else { mode_bits | (if entry.kind == ARCH_KIND_DIRECTORY { 493i64 } else if entry.kind == ARCH_KIND_SYMLINK { 511i64 } else { 420i64 }) }
+    let dm = if entry.has_device { entry.dev_major } else { 0i64 }
+    let dn = if entry.has_device { entry.dev_minor } else { 0i64 }
+    let h = arch_cpio_header(inode, mode, 0i64, 0i64, 0i64, size, dm, dn, entry.name.clone())
+    out.push_bytes(h.view_of())
+    if entry.kind == ARCH_KIND_FILE {
+        out.push_bytes(entry.data.view_of())
+    } else if entry.kind == ARCH_KIND_SYMLINK {
+        arch_push_text(mut out, entry.link.clone())
+    }
+    let pad = (4i64 - size % 4i64) % 4i64
+    let i: u64 = 0u64
+    while i < pad.to_u64() { out.push(0u8); i = i + 1u64 }
+}
+
+fn arch_hex_field(header: [u8], start: u64) -> i64 fails { ArchError } {
+    let v = 0i64
+    let i: u64 = 0u64
+    while i < 8u64 {
+        let b = header[start + i]
+        let d = 0i64
+        if b >= 48u8 && b <= 57u8 { d = (b - 48u8).to_i64() }
+        else if b >= 97u8 && b <= 102u8 { d = (b - 97u8).to_i64() + 10i64 }
+        else if b >= 65u8 && b <= 70u8 { d = (b - 65u8).to_i64() + 10i64 }
+        else { fail arch_error(ArchErrorKind.Corrupt, "cpio header field is not hexadecimal") }
+        v = (v << 4i64) | d
+        i = i + 1u64
+    }
+    v
+}
+
+fn arch_cpio_kind_of(mode: i64) -> i64 {
+    let bits = mode & 0o170000i64
+    if bits == 0o100000i64 { return ARCH_KIND_FILE }
+    if bits == 0o040000i64 { return ARCH_KIND_DIRECTORY }
+    if bits == 0o120000i64 { return ARCH_KIND_SYMLINK }
+    if bits == 0o020000i64 { return ARCH_KIND_CHAR_DEVICE }
+    if bits == 0o060000i64 { return ARCH_KIND_BLOCK_DEVICE }
+    if bits == 0o010000i64 { return ARCH_KIND_FIFO }
+    ARCH_KIND_OTHER
+}
+
+pub fn arch_parse_cpio(data: [u8]) -> Vec<ArchEntry> fails { ArchError } {
+    let entries: Vec<ArchEntry> = Vec.new()
+    let mut_pos: u64 = 0u64
+    let ended = false
+    while !ended {
+        if mut_pos >= data.len {
+            fail arch_error_offset(ArchErrorKind.Truncated, "cpio archive has no trailer", mut_pos.to_i64())
+        }
+        if mut_pos + 110u64 > data.len {
+            fail arch_error_offset(ArchErrorKind.Truncated, "cpio archive ended inside a header", mut_pos.to_i64())
+        }
+        let offset = mut_pos
+        let header = data[mut_pos..mut_pos + 110u64]
+        let mut_checked = false
+        if header[0] == 48u8 && header[1] == 55u8 && header[2] == 48u8 && header[3] == 55u8 && header[4] == 48u8 && header[5] == 49u8 { mut_checked = false }
+        else if header[0] == 48u8 && header[1] == 55u8 && header[2] == 48u8 && header[3] == 55u8 && header[4] == 48u8 && header[5] == 50u8 { mut_checked = true }
+        else { fail arch_error_offset(ArchErrorKind.Unsupported, "cpio magic is not newc (070701 or 070702)", offset.to_i64()) }
+        let mode = arch_hex_field(header, 14u64)?
+        let uid = arch_hex_field(header, 22u64)?
+        let gid = arch_hex_field(header, 30u64)?
+        let nlink = arch_hex_field(header, 38u64)?
+        let mtime = arch_hex_field(header, 46u64)?
+        let size = arch_hex_field(header, 54u64)?
+        let rdev_major = arch_hex_field(header, 78u64)?
+        let rdev_minor = arch_hex_field(header, 86u64)?
+        let name_size = arch_hex_field(header, 94u64)?
+        let check = arch_hex_field(header, 102u64)?
+        if name_size <= 0i64 {
+            fail arch_error_offset(ArchErrorKind.Corrupt, "cpio entry has no name", offset.to_i64())
+        }
+        if name_size > 65536i64 {
+            fail arch_error_offset(ArchErrorKind.Limit, "cpio name is too long", offset.to_i64())
+        }
+        mut_pos = mut_pos + 110u64
+        if mut_pos + name_size.to_u64() > data.len {
+            fail arch_error_offset(ArchErrorKind.Truncated, "cpio archive ended inside a name", offset.to_i64())
+        }
+        let name_bytes = data[mut_pos..mut_pos + name_size.to_u64()]
+        if name_bytes[name_bytes.len - 1u64] != 0u8 {
+            fail arch_error_offset(ArchErrorKind.Corrupt, "cpio name is not NUL terminated", offset.to_i64())
+        }
+        let mut_nul = false
+        let ni: u64 = 0u64
+        while ni + 1u64 < name_bytes.len {
+            if name_bytes[ni] == 0u8 { mut_nul = true }
+            ni = ni + 1u64
+        }
+        if mut_nul { fail arch_error_offset(ArchErrorKind.Corrupt, "cpio name is not NUL terminated", offset.to_i64()) }
+        let name = std.text.from_utf8_lossy(name_bytes[0u64..name_bytes.len - 1u64])
+        let name_total = 110u64 + name_size.to_u64()
+        let name_pad = (4u64 - name_total % 4u64) % 4u64
+        mut_pos = mut_pos + name_size.to_u64() + name_pad
+        if mut_pos > data.len {
+            fail arch_error_offset(ArchErrorKind.Truncated, "cpio archive ended inside a name", offset.to_i64())
+        }
+        if name == "TRAILER!!!" {
+            let k = mut_pos
+            while k < data.len {
+                if data[k] != 0u8 {
+                    fail arch_error_offset(ArchErrorKind.Corrupt, "data follows the cpio trailer", k.to_i64())
+                }
+                k = k + 1u64
+            }
+            ended = true
+            break
+        }
+        let mut_entry = arch_entry_new(name, arch_cpio_kind_of(mode))
+        mut_entry.mode = mode & 4095i64
+        mut_entry.modified = mtime
+        mut_entry.uid = uid
+        mut_entry.gid = gid
+        mut_entry.size = size
+        if mut_entry.kind == ARCH_KIND_CHAR_DEVICE || mut_entry.kind == ARCH_KIND_BLOCK_DEVICE {
+            mut_entry.dev_major = rdev_major
+            mut_entry.dev_minor = rdev_minor
+            mut_entry.has_device = true
+        }
+        let body_end = mut_pos + size.to_u64()
+        if body_end > data.len {
+            fail arch_error_offset(ArchErrorKind.Truncated, "archive ended inside an entry body", offset.to_i64())
+        }
+        if mut_entry.kind == ARCH_KIND_SYMLINK {
+            if size > 65536i64 {
+                fail arch_error_entry(ArchErrorKind.Limit, "cpio symlink target is too long", mut_entry.name.clone())
+            }
+            mut_entry.link = std.text.from_utf8_lossy(data[mut_pos..body_end])
+            mut_entry.has_link = true
+            if mut_checked {
+                let sum = 0i64
+                let i = mut_pos
+                while i < body_end { sum = (sum + data[i].to_i64()) & 0xffffffffi64; i = i + 1u64 }
+                if sum != check { fail arch_error_entry(ArchErrorKind.Corrupt, "cpio checksum mismatch", mut_entry.name.clone()) }
+            }
+        } else if mut_entry.kind == ARCH_KIND_FILE {
+            mut_entry.data.push_bytes(data[mut_pos..body_end])
+            if mut_checked {
+                let sum = 0i64
+                let i = mut_pos
+                while i < body_end { sum = (sum + data[i].to_i64()) & 0xffffffffi64; i = i + 1u64 }
+                if sum != check { fail arch_error_entry(ArchErrorKind.Corrupt, "cpio checksum mismatch", mut_entry.name.clone()) }
+            }
+        }
+        let body_pad = (4i64 - size % 4i64) % 4i64
+        mut_pos = body_end + body_pad.to_u64()
+        if mut_pos > data.len {
+            fail arch_error_offset(ArchErrorKind.Truncated, "archive ended inside an entry body", offset.to_i64())
+        }
+        let _ = nlink
+        let _ = uid
+        entries.push(mut_entry)
+    }
+    entries
+}
+
+fn arch_path_exists(path: str) -> bool needs { std.sys.Fs } fails { ArchError } {
+    let result: bool = try { std.sys.Fs.exists(path)? } catch {
+        std.sys.IoError { kind, .. } => fail arch_error_io(true, kind, path.clone(), ""),
+    }
+    result
+}
+
+fn arch_remove_temp(path: str) needs { std.sys.Fs } {
+    let _ = try { std.sys.Fs.remove_tree(path)?; true } catch { _ => false }
+}
+
+fn arch_make_temp_file(dest: str) -> str needs { std.sys.Fs } fails { ArchError } {
+    let parent = arch_path_dir_of(dest)
+    let leaf = arch_path_base_of(dest)
+    let k: u64 = 0u64
+    while k < 64u64 {
+        let tmp = arch_join(parent, ".xsh-archive-out-")
+        tmp.push(leaf)
+        tmp.push("-")
+        tmp.push_u64(k)
+        let code: i64 = 0
+        let made: bool = try {
+            let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(tmp), std.sys.OpenHow.CreateNew, 438u32)?
+            std.sys.close_quiet(move fd)
+            true
+        } catch {
+            std.sys.IoError { kind, .. } => { code = xa_io_errno(kind); false },
+        }
+        if made { return tmp }
+        if code != std.os.EEXIST.to_i64() {
+            fail arch_error_io_code(true, code, tmp.clone(), "")
+        }
+        k = k + 1u64
+    }
+    fail arch_error(ArchErrorKind.Io, "could not create a unique temporary file".clone())
+}
+
+fn arch_write_temp(path: str, data: [u8]) needs { std.sys.Fs } fails { ArchError } {
+    let code: i64 = 0
+    let ok: bool = try {
+        let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), std.sys.OpenHow.WriteOnlyNoFollow, 438u32)?
+        let w: bool = try {
+            std.sys.Fs.write_all(fd, data)?
+            true
+        } catch {
+            std.sys.IoError { kind, .. } => { code = xa_io_errno(kind); false },
+        }
+        std.sys.close_quiet(move fd)
+        w
+    } catch {
+        std.sys.IoError { kind, .. } => { code = xa_io_errno(kind); false },
+    }
+    if ok { return }
+    fail arch_error_io_code(false, code, path.clone(), "")
+}
+
+fn arch_write_publish(dest: str, data: [u8], collision: i64) needs { std.sys.Fs } fails { ArchError } {
+    let leaf = arch_path_base_of(dest)
+    if leaf.len() == 0u64 || leaf == "." || leaf == ".." {
+        fail arch_error(ArchErrorKind.Options, "destination has no final name")
+    }
+    let tmp = arch_make_temp_file(dest)?
+    try {
+        arch_write_temp(tmp.clone(), data)?
+    } catch {
+        err => { arch_remove_temp(tmp.clone()); fail err },
+    }
+    let existed = arch_path_exists(dest)?
+    if existed && collision == ARCH_COLLISION_REFUSE {
+        arch_remove_temp(tmp.clone())
+        fail arch_error(ArchErrorKind.Collision, "destination exists")
+    }
+    try {
+        std.sys.Fs.rename(tmp.clone(), dest.clone())?
+    } catch {
+        std.sys.IoError { kind, .. } => { arch_remove_temp(tmp.clone()); fail arch_error_io(true, kind, dest.clone(), "") },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Creation: walk a rooted tree and serialize tar or cpio.
+// ---------------------------------------------------------------------------
+
+struct ArchWalkState {
+    entries: Vec<ArchEntry>,
+}
+
+fn arch_lstat(path: str, entry: str) -> std.sys.Stat needs { std.sys.Fs } fails { ArchError } {
+    let st: std.sys.Stat = try { std.sys.Fs.lstat(path)? } catch {
+        std.sys.IoError { kind, .. } => fail arch_error_io(true, kind, path.clone(), entry),
+    }
+    st
+}
+
+fn arch_read_dir(path: str, entry: str) -> Vec<std.sys.DirEntry> needs { std.sys.Fs } fails { ArchError } {
+    let listed: Vec<std.sys.DirEntry> = try { std.sys.Fs.list(path)? } catch {
+        std.sys.IoError { kind, .. } => fail arch_error_io(true, kind, path.clone(), entry),
+    }
+    listed
+}
+
+fn arch_read_file(path: str, entry: str) -> Vec<u8> needs { std.sys.Fs } fails { ArchError } {
+    let data: Vec<u8> = try { std.sys.Fs.read_os(std.path.OsPath.from_str(path))? } catch {
+        std.sys.IoError { kind, .. } => fail arch_error_io(false, kind, path.clone(), entry),
+    }
+    data
+}
+
+fn arch_walk_entry(mut st: ArchWalkState, root: str, components: Vec<str>) needs { std.sys.Fs } fails { ArchError } {
+    let rel = arch_join_components(components.clone())
+    let path = arch_join(root, rel.clone())
+    let meta = arch_lstat(path.clone(), rel.clone())?
+    let kind = meta.kind
+    let mut_kind = ARCH_KIND_OTHER
+    if kind is std.sys.FileKind.File { mut_kind = ARCH_KIND_FILE }
+    else if kind is std.sys.FileKind.Dir { mut_kind = ARCH_KIND_DIRECTORY }
+    else if kind is std.sys.FileKind.Symlink { mut_kind = ARCH_KIND_SYMLINK }
+    else {
+        let mode_bits = meta.mode.to_i64() & 0o170000i64
+        if mode_bits == 0o010000i64 { mut_kind = ARCH_KIND_FIFO }
+        else if mode_bits == 0o020000i64 { mut_kind = ARCH_KIND_CHAR_DEVICE }
+        else if mode_bits == 0o060000i64 { mut_kind = ARCH_KIND_BLOCK_DEVICE }
+        else if mode_bits == 0o140000i64 {
+            fail arch_error_entry(ArchErrorKind.Unsupported, "a socket cannot be archived", rel)
+        }
+    }
+    let entry = arch_entry_new(rel.clone(), mut_kind)
+    let raw_mode = meta.mode.to_i64() & 4095i64
+    if mut_kind == ARCH_KIND_SYMLINK {
+        entry.mode = (raw_mode & 0i64) | 511i64
+    } else {
+        entry.mode = raw_mode
+    }
+    entry.size = if mut_kind == ARCH_KIND_FILE { meta.len.to_i64() } else { 0i64 }
+    if mut_kind == ARCH_KIND_SYMLINK {
+        let target: str = try { std.sys.Fs.read_link(path.clone())? } catch {
+            std.sys.IoError { kind, .. } => fail arch_error_io(false, kind, path.clone(), rel.clone()),
+        }
+        entry.link = target
+        entry.has_link = true
+    }
+    if mut_kind == ARCH_KIND_FILE {
+        entry.data = arch_read_file(path.clone(), rel.clone())?
+    }
+    st.entries.push(entry)
+    if mut_kind == ARCH_KIND_DIRECTORY {
+        let kids = arch_read_dir(path.clone(), rel.clone())?
+        let i: u64 = 0u64
+        while i < kids.len() {
+            let name = kids[i].name.clone()
+            let next: Vec<str> = Vec.new()
+            let cj: u64 = 0u64
+            while cj < components.len() { next.push(components[cj].clone()); cj = cj + 1u64 }
+            next.push(name)
+            arch_walk_entry(mut st, root.clone(), next)?
+            i = i + 1u64
+        }
+    }
+}
+
+fn arch_walk_root(mut st: ArchWalkState, root: str, components: Vec<str>) needs { std.sys.Fs } fails { ArchError } {
+    if components.len() == 0u64 {
+        let kids = arch_read_dir(root.clone(), "")?
+        let i: u64 = 0u64
+        while i < kids.len() {
+            let next: Vec<str> = Vec.new()
+            next.push(kids[i].name.clone())
+            arch_walk_entry(mut st, root.clone(), next)?
+            i = i + 1u64
+        }
+        return
+    }
+    arch_walk_entry(mut st, root, components)?
+}
+
+fn arch_serialize_entries(entries: Vec<ArchEntry>, format: i64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity_u8(4096u64)
+    if format == ARCH_FMT_TAR {
+        let i: u64 = 0u64
+        while i < entries.len() {
+            arch_tar_append_entry(mut out, entries[i].clone())
+            i = i + 1u64
+        }
+        let z: u64 = 0u64
+        while z < 1024u64 { out.push(0u8); z = z + 1u64 }
+    } else {
+        let inode: i64 = 1i64
+        let i: u64 = 0u64
+        while i < entries.len() {
+            arch_cpio_append(mut out, inode + i.to_i64(), entries[i].clone())
+            i = i + 1u64
+        }
+        let trailer = arch_cpio_header(inode + entries.len().to_i64(), 0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64, "TRAILER!!!".clone())
+        out.push_bytes(trailer.view_of())
+    }
+    out
+}
+
+pub fn arch_create(dest: str, root: str, entry_paths: Vec<str>, format: i64, compression: i64, has_level: bool, level: i64, collision: i64) needs { std.sys.Fs } fails { ArchError } {
+    if entry_paths.len() == 0u64 {
+        fail arch_error(ArchErrorKind.Options, "entries cannot be empty")
+    }
+    if format == ARCH_FMT_ZIP {
+        fail arch_error(ArchErrorKind.Unsupported, "zip archives cannot be created")
+    }
+    let leaf = arch_path_base_of(dest)
+    if leaf.len() == 0u64 || leaf == "." || leaf == ".." {
+        fail arch_error(ArchErrorKind.Options, "destination has no final name")
+    }
+    let mut_roots: Vec<Vec<str>> = Vec.new()
+    let i: u64 = 0u64
+    while i < entry_paths.len() {
+        let parts = arch_norm_components(entry_paths[i].clone())?
+        mut_roots.push(parts)
+        i = i + 1u64
+    }
+    let codec = arch_resolve_write_codec(compression, leaf.clone())
+    if codec == 0i64 && has_level {
+        fail arch_error(ArchErrorKind.Options, "a level needs a compression")
+    }
+    let lvl = if has_level { level } else { 6i64 }
+    if codec != 0i64 { arch_check_level(codec, lvl)? }
+    let st = ArchWalkState { entries: Vec.new() }
+    let r: u64 = 0u64
+    while r < mut_roots.len() {
+        arch_walk_root(mut st, root.clone(), mut_roots[r].clone())?
+        r = r + 1u64
+    }
+    let raw = arch_serialize_entries(st.entries, format)
+    let packed: Vec<u8> = if codec == 0i64 { raw } else { arch_encode_stream(codec, raw.view_of(), lvl) }
+    arch_write_publish(dest, packed.view_of(), collision)?
+}
+
+// ---------------------------------------------------------------------------
+// Single-file compression operations.
+// ---------------------------------------------------------------------------
+
+fn arch_read_source_file(path: str) -> Vec<u8> needs { std.sys.Fs } fails { ArchError } {
+    let data: Vec<u8> = try { std.sys.Fs.read_os(std.path.OsPath.from_str(path))? } catch {
+        std.sys.IoError { kind, .. } => fail arch_error_io(true, kind, path.clone(), ""),
+    }
+    data
+}
+
+pub fn arch_compress_file(source: str, dest: str, compression: i64, has_level: bool, level: i64, collision: i64) needs { std.sys.Fs } fails { ArchError } {
+    let leaf = arch_path_base_of(dest)
+    if leaf.len() == 0u64 || leaf == "." || leaf == ".." {
+        fail arch_error(ArchErrorKind.Options, "destination has no final name")
+    }
+    let codec = arch_resolve_write_codec(compression, leaf.clone())
+    if codec == 0i64 {
+        fail arch_error(ArchErrorKind.Options, "compression format required")
+    }
+    let lvl = if has_level { level } else { 6i64 }
+    arch_check_level(codec, lvl)?
+    let input = arch_read_source_file(source)?
+    let output = arch_encode_stream(codec, input.view_of(), lvl)
+    arch_write_publish(dest, output.view_of(), collision)?
+}
+
+pub fn arch_decompress_file(source: str, dest: str, compression: i64, collision: i64) needs { std.sys.Fs } fails { ArchError } {
+    let leaf = arch_path_base_of(dest)
+    if leaf.len() == 0u64 || leaf == "." || leaf == ".." {
+        fail arch_error(ArchErrorKind.Options, "destination has no final name")
+    }
+    let input = arch_read_source_file(source)?
+    let codec = arch_resolve_read_codec(compression, input.view_of(), arch_path_base_of(source.clone()), true)
+    if codec == 0i64 {
+        fail arch_error(ArchErrorKind.Options, "compression format required")
+    }
+    let output = arch_decode_stream(codec, input.view_of(), 1073741824u64)?
+    arch_write_publish(dest, output.view_of(), collision)?
+}
+
+pub fn arch_decompress_to_memory(source: str, compression: i64, has_max: bool, max_bytes: i64) -> Vec<u8> needs { std.sys.Fs } fails { ArchError } {
+    let input = arch_read_source_file(source)?
+    let codec = arch_resolve_read_codec(compression, input.view_of(), arch_path_base_of(source.clone()), true)
+    if codec == 0i64 {
+        fail arch_error(ArchErrorKind.Options, "compression format required")
+    }
+    let limit = if has_max { max_bytes } else { ARCH_DEFAULT_MEMORY_LIMIT }
+    if limit < 0i64 {
+        fail arch_error(ArchErrorKind.Options, "max_bytes must be nonnegative")
+    }
+    arch_decode_stream(codec, input.view_of(), limit.to_u64())?
+}
+
+// ---------------------------------------------------------------------------
+// ZIP reader (stored and raw DEFLATE, central-directory driven).
+// ---------------------------------------------------------------------------
+
+fn arch_zip_eocd_offset(data: [u8]) -> i64 {
+    let n = data.len.to_i64()
+    if n < 22i64 { return -1i64 }
+    let min = if n > 65557i64 { n - 65557i64 } else { 0i64 }
+    let i = n - 22i64
+    while i >= min {
+        let u = i.to_u64()
+        if data[u] == 80u8 && data[u + 1u64] == 75u8 && data[u + 2u64] == 5u8 && data[u + 3u64] == 6u8 {
+            let clen = std.bytes.load_u16_le(data, u + 20u64).to_i64()
+            if i + 22i64 + clen == n { return i }
+        }
+        i = i - 1i64
+    }
+    -1i64
+}
+
+struct ArchZipExtra {
+    has_time: bool,
+    mtime: i64,
+}
+
+fn arch_zip_extra(extra: [u8]) -> ArchZipExtra {
+    let out = ArchZipExtra { has_time: false, mtime: 0i64 }
+    let ex: u64 = 0u64
+    while ex + 4u64 <= extra.len {
+        let id = std.bytes.load_u16_le(extra, ex).to_u32()
+        let sz = std.bytes.load_u16_le(extra, ex + 2u64).to_u64()
+        if ex + 4u64 + sz > extra.len { break }
+        if id == 0x5455u32 && sz >= 5u64 {
+            let flags = extra[ex + 4u64]
+            if (flags & 1u8) != 0u8 {
+                out.has_time = true
+                out.mtime = std.bytes.load_u32_le(extra, ex + 5u64).to_i64()
+            }
+        }
+        ex = ex + 4u64 + sz
+    }
+    out
+}
+
+fn arch_zip_inflate(comp: [u8], usize: i64, max_inflate: u64) -> Vec<u8> fails { ArchError } {
+    if usize < 0i64 {
+        fail arch_error(ArchErrorKind.Corrupt, "zip entry has a negative size")
+    }
+    if max_inflate > 0u64 && usize.to_u64() > max_inflate {
+        fail arch_error(ArchErrorKind.Limit, "decoded output exceeds its limit")
+    }
+    let out: Vec<u8> = try {
+        compress.deflate_decode(comp, usize.to_u64(), false)?
+    } catch {
+        err => {
+            if err is compress.Error.OutputTooLarge {
+                fail arch_error(ArchErrorKind.Limit, "decoded output exceeds its limit")
+            }
+            fail arch_error(ArchErrorKind.Corrupt, "corrupt zip entry data")
+        },
+    }
+    out
+}
+
+pub fn arch_parse_zip(data: [u8], max_inflate: u64) -> Vec<ArchEntry> fails { ArchError } {
+    let eocd = arch_zip_eocd_offset(data)
+    if eocd < 0i64 {
+        fail arch_error(ArchErrorKind.Corrupt, "zip central directory: could not find end of central directory")
+    }
+    let e = eocd.to_u64()
+    let disk = std.bytes.load_u16_le(data, e + 4u64).to_i64()
+    if disk != 0i64 {
+        fail arch_error(ArchErrorKind.Unsupported, "zip archives split across disks are not supported")
+    }
+    let count = std.bytes.load_u16_le(data, e + 10u64).to_i64()
+    let cd_size = std.bytes.load_u32_le(data, e + 12u64).to_i64()
+    let cd_off = std.bytes.load_u32_le(data, e + 16u64).to_i64()
+    if cd_off < 0i64 || cd_size < 0i64 || cd_off + cd_size > e.to_i64() {
+        fail arch_error(ArchErrorKind.Corrupt, "zip central directory is out of bounds")
+    }
+    let mut_pos = cd_off.to_u64()
+    let dir_end = mut_pos + cd_size.to_u64()
+    let entries: Vec<ArchEntry> = Vec.new()
+    let idx: i64 = 0i64
+    while idx < count {
+        if mut_pos + 46u64 > data.len {
+            fail arch_error(ArchErrorKind.Corrupt, "zip central directory entry is truncated")
+        }
+        let sig = std.bytes.load_u32_le(data, mut_pos)
+        if sig != 0x02014b50u32 {
+            fail arch_error(ArchErrorKind.Corrupt, "zip central directory entry has a bad signature")
+        }
+        let made = std.bytes.load_u16_le(data, mut_pos + 4u64).to_u32()
+        let creator = (made >> 8u32).to_i64()
+        let method = std.bytes.load_u16_le(data, mut_pos + 10u64).to_i64()
+        let crc = std.bytes.load_u32_le(data, mut_pos + 16u64)
+        let csize = std.bytes.load_u32_le(data, mut_pos + 20u64).to_i64()
+        let usize = std.bytes.load_u32_le(data, mut_pos + 24u64).to_i64()
+        let nlen = std.bytes.load_u16_le(data, mut_pos + 28u64).to_i64()
+        let elen = std.bytes.load_u16_le(data, mut_pos + 30u64).to_i64()
+        let clen = std.bytes.load_u16_le(data, mut_pos + 32u64).to_i64()
+        let ext = std.bytes.load_u32_le(data, mut_pos + 38u64)
+        let loff = std.bytes.load_u32_le(data, mut_pos + 42u64).to_i64()
+        if nlen < 0i64 || elen < 0i64 || clen < 0i64 {
+            fail arch_error(ArchErrorKind.Corrupt, "zip central directory entry has a bad length")
+        }
+        let name_start = mut_pos + 46u64
+        let name_end = name_start + nlen.to_u64()
+        let extra_end = name_end + elen.to_u64()
+        let next_pos = extra_end + clen.to_u64()
+        if next_pos > dir_end || next_pos > data.len {
+            fail arch_error(ArchErrorKind.Corrupt, "zip central directory entry overruns the directory")
+        }
+        if nlen == 0i64 {
+            fail arch_error(ArchErrorKind.Corrupt, "zip member has an empty name")
+        }
+        let name_bytes = data[name_start..name_end]
+        let name = std.text.from_utf8_lossy(name_bytes)
+        let extra_bytes = data[name_end..extra_end]
+        let ex = arch_zip_extra(extra_bytes)
+        let unix = creator == 3i64 || creator == 19i64
+        let mode_bits = (ext >> 16u32).to_i64()
+        let mut_kind = ARCH_KIND_FILE
+        if std.text.ends_with(name.clone(), "/") {
+            mut_kind = ARCH_KIND_DIRECTORY
+        } else if unix {
+            let typ = mode_bits & 0o170000i64
+            if typ == 0o040000i64 { mut_kind = ARCH_KIND_DIRECTORY }
+            else if typ == 0o120000i64 { mut_kind = ARCH_KIND_SYMLINK }
+            else if typ == 0o020000i64 { mut_kind = ARCH_KIND_CHAR_DEVICE }
+            else if typ == 0o060000i64 { mut_kind = ARCH_KIND_BLOCK_DEVICE }
+            else if typ == 0o010000i64 { mut_kind = ARCH_KIND_FIFO }
+            else if typ == 0o100000i64 || typ == 0i64 { mut_kind = ARCH_KIND_FILE }
+            else { mut_kind = ARCH_KIND_OTHER }
+        }
+        let mut_entry = arch_entry_new(name.clone(), mut_kind)
+        mut_entry.size = usize
+        if unix { mut_entry.mode = mode_bits & 4095i64 }
+        if ex.has_time { mut_entry.modified = ex.mtime }
+        if loff < 0i64 || loff.to_u64() + 30u64 > data.len {
+            fail arch_error(ArchErrorKind.Corrupt, "zip local header is out of bounds")
+        }
+        let lo = loff.to_u64()
+        if std.bytes.load_u32_le(data, lo) != 0x04034b50u32 {
+            fail arch_error(ArchErrorKind.Corrupt, "zip local header has a bad signature")
+        }
+        let lnlen = std.bytes.load_u16_le(data, lo + 26u64).to_i64()
+        let lelen = std.bytes.load_u16_le(data, lo + 28u64).to_i64()
+        if lnlen < 0i64 || lelen < 0i64 {
+            fail arch_error(ArchErrorKind.Corrupt, "zip local header has a bad length")
+        }
+        let data_start = lo + 30u64 + lnlen.to_u64() + lelen.to_u64()
+        if data_start + csize.to_u64() > data.len || csize < 0i64 {
+            fail arch_error(ArchErrorKind.Corrupt, "zip entry data is truncated")
+        }
+        let comp = data[data_start..data_start + csize.to_u64()]
+        if mut_kind == ARCH_KIND_FILE || mut_kind == ARCH_KIND_SYMLINK {
+            let mut_plain: Vec<u8> = Vec.new()
+            if method == 0i64 {
+                if csize != usize {
+                    fail arch_error_offset(ArchErrorKind.Corrupt, "zip entry size mismatch", loff)
+                }
+                mut_plain.push_bytes(comp)
+            } else if method == 8i64 {
+                mut_plain = arch_zip_inflate(comp, usize, max_inflate)?
+                if mut_plain.len().to_i64() != usize {
+                    fail arch_error_offset(ArchErrorKind.Corrupt, "zip entry size mismatch", loff)
+                }
+            } else {
+                fail arch_error(ArchErrorKind.Unsupported, "zip compression method is not supported")
+            }
+            if std.hash.crc32(mut_plain.view_of()) != crc {
+                fail arch_error_entry(ArchErrorKind.Corrupt, "zip entry checksum mismatch", name.clone())
+            }
+            if mut_kind == ARCH_KIND_SYMLINK {
+                if usize > 65536i64 {
+                    fail arch_error_entry(ArchErrorKind.Limit, "zip symlink target is too long", name.clone())
+                }
+                mut_entry.link = std.text.from_utf8_lossy(mut_plain.view_of())
+                mut_entry.has_link = true
+            } else {
+                mut_entry.data = mut_plain
+            }
+        }
+        entries.push(mut_entry)
+        mut_pos = next_pos
+        idx = idx + 1i64
+    }
+    if mut_pos != dir_end {
+        fail arch_error(ArchErrorKind.Corrupt, "zip central directory entry count does not match its header")
+    }
+    entries
+}
+
+pub fn arch_open_entries(format: i64, compression: i64, data: [u8], name: str, has_name: bool, seekable: bool, max_output: i64, max_entry: i64, max_entries: i64) -> Vec<ArchEntry> fails { ArchError } {
+    if format == ARCH_FMT_ZIP {
+        if compression != ARCH_COMP_AUTO && compression != ARCH_COMP_PLAIN {
+            fail arch_error(ArchErrorKind.Unsupported, "zip compresses its entries itself and cannot sit behind another compression")
+        }
+        if !seekable {
+            fail arch_error(ArchErrorKind.NeedsSeek, "zip needs a seekable input; a pipe or byte stream cannot be read as zip")
+        }
+        let mut_entries = arch_parse_zip(data, 1073741824u64)?
+        arch_check_limits(mut_entries.clone(), data.len.to_i64(), max_output, max_entry, max_entries)?
+        return mut_entries
+    }
+    let codec = arch_resolve_read_codec(compression, data, name.clone(), has_name)
+    let decoded: Vec<u8> = if codec == 0i64 {
+        let out: Vec<u8> = Vec.with_capacity_u8(data.len)
+        out.push_bytes(data)
+        out
+    } else {
+        let cap: u64 = if max_output >= 0i64 && max_output < 1073741824i64 { max_output.to_u64() } else { 1073741824u64 }
+        arch_decode_stream(codec, data, cap)?
+    }
+    let mut_entries: Vec<ArchEntry> = Vec.new()
+    if format == ARCH_FMT_TAR {
+        mut_entries = arch_parse_tar(decoded.view_of())?
+    } else if format == ARCH_FMT_CPIO {
+        mut_entries = arch_parse_cpio(decoded.view_of())?
+    } else {
+        fail arch_error(ArchErrorKind.Unsupported, "unsupported archive format")
+    }
+    arch_check_limits(mut_entries.clone(), decoded.len().to_i64(), max_output, max_entry, max_entries)?
+    mut_entries
+}
+
+// ---------------------------------------------------------------------------
+// Extraction: staged tree, policy checks, publication.
+// ---------------------------------------------------------------------------
+
+struct ArchExtractState {
+    known_dirs: Vec<str>,
+    implicit_dirs: Vec<str>,
+    explicit_dirs: Vec<str>,
+    explicit_modes: Vec<i64>,
+    seen: Vec<str>,
+    files: Vec<str>,
+}
+
+fn arch_vec_has(v: Vec<str>, s: str) -> bool {
+    let i: u64 = 0u64
+    while i < v.len() {
+        if v[i] == s { return true }
+        i = i + 1u64
+    }
+    false
+}
+
+fn arch_vec_remove(mut v: Vec<str>, s: str) {
+    let out: Vec<str> = Vec.new()
+    let i: u64 = 0u64
+    while i < v.len() {
+        if v[i] != s { out.push(v[i].clone()) }
+        i = i + 1u64
+    }
+    v.clear()
+    let j: u64 = 0u64
+    while j < out.len() { v.push(out[j].clone()); j = j + 1u64 }
+}
+
+fn arch_str_to_bytes(s: str) -> Vec<u8> {
+    let out: Vec<u8> = Vec.new()
+    let i: u64 = 0u64
+    while i < s.len() {
+        out.push(std.text.byte(s, i))
+        i = i + 1u64
+    }
+    out.push(0u8)
+    out
+}
+
+fn arch_chmod_path(path: str, mode: i64) needs { XaFsSys } fails { ArchError } {
+    let pb = arch_str_to_bytes(path)
+    let code: i64 = try {
+        let _ = XaFsSys.chmod(pb.view_of(), mode.to_u32())?
+        0i64
+    } catch {
+        std.os.Errno { code: c } => c.to_i64(),
+    }
+    if code != 0i64 {
+        fail arch_error_io_code(false, code, path.clone(), "")
+    }
+}
+
+fn arch_lchown_path(path: str, uid: i64, gid: i64) needs { XaFsSys } fails { ArchError } {
+    let pb = arch_str_to_bytes(path)
+    let code: i64 = try {
+        let _ = XaFsSys.lchown(pb.view_of(), uid.to_u32(), gid.to_u32())?
+        0i64
+    } catch {
+        std.os.Errno { code: c } => c.to_i64(),
+    }
+    if code != 0i64 {
+        fail arch_error_io_code(false, code, path.clone(), "")
+    }
+}
+
+fn arch_perm_bits(mode: i64, modes: i64) -> i64 {
+    if modes == ARCH_MODES_EXACT { mode & 0o7777i64 } else { mode & 0o777i64 }
+}
+
+fn arch_stage_contains(components: Vec<str>, target: str) -> bool {
+    let i: u64 = 0u64
+    while i < components.len() {
+        if components[i] == target { return true }
+        i = i + 1u64
+    }
+    false
+}
+
+fn arch_contained(entry: str, components: Vec<str>, target: str) fails { ArchError } {
+    if target.len() > 0u64 && std.text.byte(target, 0u64) == 47u8 {
+        fail arch_error_entry(ArchErrorKind.Unsafe, "symbolic link target is absolute", entry)
+    }
+    let mut_depth: i64 = components.len().to_i64() - 1i64
+    if mut_depth < 0i64 { mut_depth = 0i64 }
+    let parts = std.text.split(target, "/")
+    let i: u64 = 0u64
+    while i < parts.len() {
+        let part = parts[i].clone()
+        if part.len() > 0u64 && part != "." {
+            if part == ".." {
+                if mut_depth == 0i64 {
+                    fail arch_error_entry(ArchErrorKind.Unsafe, "symbolic link target escapes the extraction root", entry)
+                }
+                mut_depth = mut_depth - 1i64
+            } else {
+                mut_depth = mut_depth + 1i64
+            }
+        }
+        i = i + 1u64
+    }
+}
+
+fn arch_make_stage_dir(holder: str) -> str needs { std.sys.Fs } fails { ArchError } {
+    let k: u64 = 0u64
+    while k < 64u64 {
+        let cand = arch_join(holder, ".xsh-archive-stage-")
+        cand.push_u64(k)
+        let code: i64 = 0i64
+        let made: bool = try {
+            std.sys.Fs.create_dir_mode(cand.clone(), 448u32)?
+            true
+        } catch {
+            std.sys.IoError { kind, .. } => { code = xa_io_errno(kind); false },
+        }
+        if made { return cand }
+        if code != std.os.EEXIST.to_i64() {
+            fail arch_error_io_code(true, code, cand.clone(), "")
+        }
+        k = k + 1u64
+    }
+    fail arch_error(ArchErrorKind.Io, "could not create a unique staging directory")
+}
+
+fn ArchExtractState.ensure_parents(mut st: ArchExtractState, stage: str, components: Vec<str>, entry_name: str) needs { std.sys.Fs } fails { ArchError } {
+    if components.len() <= 1u64 { return }
+    let prefix: Vec<str> = Vec.new()
+    let i: u64 = 0u64
+    while i + 1u64 < components.len() {
+        prefix.push(components[i].clone())
+        let key = arch_join_components(prefix.clone())
+        if !arch_vec_has(st.known_dirs.clone(), key.clone()) {
+            let path = arch_join(stage.clone(), key.clone())
+            let code: i64 = 0i64
+            let made: bool = try {
+                std.sys.Fs.create_dir_mode(path.clone(), 448u32)?
+                true
+            } catch {
+                std.sys.IoError { kind, .. } => { code = xa_io_errno(kind); false },
+            }
+            if made {
+                st.implicit_dirs.push(key.clone())
+            } else if code == std.os.EEXIST.to_i64() {
+                let ex = try { std.sys.Fs.lstat(path.clone())? } catch {
+                    std.sys.IoError { kind, .. } => fail arch_error_io_code(false, xa_io_errno(kind), path.clone(), entry_name.clone()),
+                }
+                if ex.kind is std.sys.FileKind.Dir {
+                    // Existing directory is fine.
+                } else if ex.kind is std.sys.FileKind.Symlink {
+                    fail arch_error_entry(ArchErrorKind.Unsafe, "a parent of the member is a symbolic link", entry_name.clone())
+                } else {
+                    fail arch_error_entry(ArchErrorKind.Collision, "a parent of the member is not a directory", entry_name.clone())
+                }
+            } else {
+                fail arch_error_io_code(false, code, path.clone(), entry_name.clone())
+            }
+            st.known_dirs.push(key.clone())
+        }
+        i = i + 1u64
+    }
+}
+
+fn ArchExtractState.claim(mut st: ArchExtractState, entry_name: str, components: Vec<str>, collision: i64) -> bool fails { ArchError } {
+    let key = arch_join_components(components.clone())
+    let replacing = arch_vec_has(st.seen.clone(), key.clone())
+    if replacing && collision == ARCH_COLLISION_REFUSE {
+        fail arch_error_entry(ArchErrorKind.Collision, "member name appears twice", entry_name.clone())
+    }
+    if !replacing { st.seen.push(key) }
+    replacing
+}
+
+fn ArchExtractState.clear(mut st: ArchExtractState, stage: str, components: Vec<str>) needs { std.sys.Fs } fails { ArchError } {
+    let key = arch_join_components(components.clone())
+    let path = arch_join(stage, key.clone())
+    let code: i64 = 0i64
+    let ok: bool = try {
+        std.sys.Fs.remove(path.clone())?
+        true
+    } catch {
+        std.sys.IoError { kind, .. } => { code = xa_io_errno(kind); false },
+    }
+    if !ok && code != std.os.ENOENT.to_i64() {
+        fail arch_error_io_code(false, code, path.clone(), key.clone())
+    }
+    arch_vec_remove(mut st.files, key)
+}
+
+fn ArchExtractState.add_explicit(mut st: ArchExtractState, key: str, mode: i64) {
+    let idx: i64 = -1i64
+    let i: u64 = 0u64
+    while i < st.explicit_dirs.len() {
+        if st.explicit_dirs[i] == key { idx = i.to_i64() }
+        i = i + 1u64
+    }
+    if idx >= 0i64 {
+        st.explicit_modes[idx.to_u64()] = mode
+    } else {
+        st.explicit_dirs.push(key.clone())
+        st.explicit_modes.push(mode)
+    }
+}
+
+fn ArchExtractState.apply_owner(mut st: ArchExtractState, entry_name: str, path: str, uid: i64, gid: i64, ownership: i64) needs { XaFsSys } fails { ArchError } {
+    let _ = st
+    if ownership == ARCH_OWNERSHIP_APPLY && uid >= 0i64 && gid >= 0i64 {
+        try { arch_lchown_path(path.clone(), uid, gid)? } catch {
+            err => fail arch_error_entry(ArchErrorKind.Io, "setting member owner failed", entry_name.clone()),
+        }
+    }
+}
+
+fn arch_extract_into(entries: Vec<ArchEntry>, stage: str, filters: Vec<Vec<str>>, strip: i64, collision: i64, links: i64, special: i64, modes: i64, ownership: i64, mut st: ArchExtractState) needs { std.sys.Fs, XaFsSys } fails { ArchError } {
+    let ei: u64 = 0u64
+    while ei < entries.len() {
+        let e = entries[ei].clone()
+        let full = arch_norm_components(e.name.clone())?
+        if !arch_selected(full.clone(), filters.clone()) { ei = ei + 1u64; continue }
+        if full.len().to_i64() <= strip { ei = ei + 1u64; continue }
+        let components: Vec<str> = Vec.new()
+        let si: u64 = strip.to_u64()
+        while si < full.len() {
+            components.push(full[si].clone())
+            si = si + 1u64
+        }
+        let key = arch_join_components(components.clone())
+        let entry_name = e.name.clone()
+        if e.kind == ARCH_KIND_DIRECTORY {
+            if components.len() == 0u64 { ei = ei + 1u64; continue }
+            st.ensure_parents(stage.clone(), components.clone(), entry_name.clone())?
+            let path = arch_join(stage.clone(), key.clone())
+            if !arch_vec_has(st.known_dirs.clone(), key.clone()) {
+                let code: i64 = 0i64
+                let made: bool = try {
+                    std.sys.Fs.create_dir_mode(path.clone(), 448u32)?
+                    true
+                } catch {
+                    std.sys.IoError { kind, .. } => { code = xa_io_errno(kind); false },
+                }
+                if !made {
+                    if code == std.os.EEXIST.to_i64() {
+                        let ex = try { std.sys.Fs.lstat(path.clone())? } catch {
+                            std.sys.IoError { kind, .. } => fail arch_error_io_code(false, xa_io_errno(kind), path.clone(), entry_name.clone()),
+                        }
+                        if !(ex.kind is std.sys.FileKind.Dir) {
+                            if collision == ARCH_COLLISION_REPLACE {
+                                let rcode: i64 = 0i64
+                                let rok: bool = try { std.sys.Fs.remove(path.clone())?; true } catch {
+                                    std.sys.IoError { kind, .. } => { rcode = xa_io_errno(kind); false },
+                                }
+                                if !rok { fail arch_error_io_code(false, rcode, path.clone(), entry_name.clone()) }
+                                arch_vec_remove(mut st.files, key.clone())
+                                let code2: i64 = 0i64
+                                let made2: bool = try { std.sys.Fs.create_dir_mode(path.clone(), 448u32)?; true } catch {
+                                    std.sys.IoError { kind, .. } => { code2 = xa_io_errno(kind); false },
+                                }
+                                if !made2 { fail arch_error_io_code(false, code2, path.clone(), entry_name.clone()) }
+                            } else {
+                                fail arch_error_entry(ArchErrorKind.Collision, "a directory member collides with a non-directory", entry_name.clone())
+                            }
+                        }
+                    } else {
+                        fail arch_error_io_code(false, code, path.clone(), entry_name.clone())
+                    }
+                }
+                st.known_dirs.push(key.clone())
+            }
+            arch_vec_remove(mut st.implicit_dirs, key.clone())
+            let mode = arch_perm_bits(if e.mode >= 0i64 { e.mode } else { 493i64 }, modes)
+            st.add_explicit(key.clone(), mode)
+            st.apply_owner(entry_name.clone(), path.clone(), e.uid, e.gid, ownership)?
+        } else if e.kind == ARCH_KIND_FILE {
+            if components.len() == 0u64 {
+                fail arch_error_entry(ArchErrorKind.Unsafe, "member names the extraction root", entry_name.clone())
+            }
+            st.ensure_parents(stage.clone(), components.clone(), entry_name.clone())?
+            let replacing = st.claim(entry_name.clone(), components.clone(), collision)?
+            if arch_vec_has(st.known_dirs.clone(), key.clone()) {
+                fail arch_error_entry(ArchErrorKind.Collision, "a member collides with a directory of the same name", entry_name.clone())
+            }
+            if replacing { st.clear(stage.clone(), components.clone())? }
+            let path = arch_join(stage.clone(), key.clone())
+            let code: i64 = 0i64
+            let wok: bool = try {
+                let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path.clone()), std.sys.OpenHow.CreateNew, 384u32)?
+                let w: bool = try {
+                    std.sys.Fs.write_all(fd, e.data.view_of())?
+                    true
+                } catch {
+                    std.sys.IoError { kind, .. } => { code = xa_io_errno(kind); false },
+                }
+                std.sys.close_quiet(move fd)
+                w
+            } catch {
+                std.sys.IoError { kind, .. } => { code = xa_io_errno(kind); false },
+            }
+            if !wok { fail arch_error_io_code(false, code, path.clone(), entry_name.clone()) }
+            st.apply_owner(entry_name.clone(), path.clone(), e.uid, e.gid, ownership)?
+            let mode = arch_perm_bits(if e.mode >= 0i64 { e.mode } else { 420i64 }, modes)
+            arch_chmod_path(path.clone(), mode)?
+            st.files.push(key)
+        } else if e.kind == ARCH_KIND_SYMLINK {
+            if components.len() == 0u64 {
+                fail arch_error_entry(ArchErrorKind.Unsafe, "member names the extraction root", entry_name.clone())
+            }
+            if !e.has_link || e.link.len() == 0u64 {
+                fail arch_error_entry(ArchErrorKind.Corrupt, "symbolic link has no target", entry_name.clone())
+            }
+            let target = e.link.clone()
+            if links == ARCH_LINKS_REFUSE {
+                fail arch_error_entry(ArchErrorKind.Unsafe, "symbolic links are refused by the extraction policy", entry_name.clone())
+            }
+            if links == ARCH_LINKS_CONTAINED {
+                arch_contained(entry_name.clone(), components.clone(), target.clone())?
+            }
+            st.ensure_parents(stage.clone(), components.clone(), entry_name.clone())?
+            let replacing = st.claim(entry_name.clone(), components.clone(), collision)?
+            if arch_vec_has(st.known_dirs.clone(), key.clone()) {
+                fail arch_error_entry(ArchErrorKind.Collision, "a member collides with a directory of the same name", entry_name.clone())
+            }
+            if replacing { st.clear(stage.clone(), components.clone())? }
+            let path = arch_join(stage.clone(), key.clone())
+            let code: i64 = 0i64
+            let sok: bool = try {
+                std.sys.Fs.symlink(target.clone(), path.clone())?
+                true
+            } catch {
+                std.sys.IoError { kind, .. } => { code = xa_io_errno(kind); false },
+            }
+            if !sok { fail arch_error_io_code(false, code, path.clone(), entry_name.clone()) }
+            st.apply_owner(entry_name.clone(), path.clone(), e.uid, e.gid, ownership)?
+            st.files.push(key)
+        } else if e.kind == ARCH_KIND_HARDLINK {
+            if links == ARCH_LINKS_REFUSE {
+                fail arch_error_entry(ArchErrorKind.Unsafe, "hard links are refused by the extraction policy", entry_name.clone())
+            }
+            if !e.has_link || e.link.len() == 0u64 {
+                fail arch_error_entry(ArchErrorKind.Corrupt, "hard link has no target", entry_name.clone())
+            }
+            let target_full = arch_norm_components(e.link.clone())?
+            if target_full.len().to_i64() <= strip {
+                fail arch_error_entry(ArchErrorKind.Unsafe, "hard link target is stripped out of the extracted tree", entry_name.clone())
+            }
+            let target_components: Vec<str> = Vec.new()
+            let ti: u64 = strip.to_u64()
+            while ti < target_full.len() {
+                target_components.push(target_full[ti].clone())
+                ti = ti + 1u64
+            }
+            let target_key = arch_join_components(target_components)
+            if !arch_vec_has(st.files.clone(), target_key.clone()) {
+                fail arch_error_entry(ArchErrorKind.Unsafe, "hard link target is not an earlier regular file of this extraction", entry_name.clone())
+            }
+            st.ensure_parents(stage.clone(), components.clone(), entry_name.clone())?
+            let replacing = st.claim(entry_name.clone(), components.clone(), collision)?
+            if arch_vec_has(st.known_dirs.clone(), key.clone()) {
+                fail arch_error_entry(ArchErrorKind.Collision, "a member collides with a directory of the same name", entry_name.clone())
+            }
+            if replacing { st.clear(stage.clone(), components.clone())? }
+            let path = arch_join(stage.clone(), key.clone())
+            let from = arch_join(stage.clone(), target_key)
+            let code: i64 = 0i64
+            let lok: bool = try {
+                std.sys.Fs.link_os(std.path.OsPath.from_str(from.clone()), std.path.OsPath.from_str(path.clone()))?
+                true
+            } catch {
+                std.sys.IoError { kind, .. } => { code = xa_io_errno(kind); false },
+            }
+            if !lok { fail arch_error_io_code(false, code, path.clone(), entry_name.clone()) }
+            st.files.push(key)
+        } else if e.kind == ARCH_KIND_FIFO || e.kind == ARCH_KIND_CHAR_DEVICE || e.kind == ARCH_KIND_BLOCK_DEVICE {
+            if special == ARCH_SPECIAL_REFUSE {
+                fail arch_error_entry(ArchErrorKind.Unsafe, "special files are refused by the extraction policy", entry_name.clone())
+            }
+            if components.len() == 0u64 {
+                fail arch_error_entry(ArchErrorKind.Unsafe, "member names the extraction root", entry_name.clone())
+            }
+            st.ensure_parents(stage.clone(), components.clone(), entry_name.clone())?
+            let replacing = st.claim(entry_name.clone(), components.clone(), collision)?
+            if arch_vec_has(st.known_dirs.clone(), key.clone()) {
+                fail arch_error_entry(ArchErrorKind.Collision, "a member collides with a directory of the same name", entry_name.clone())
+            }
+            if replacing { st.clear(stage.clone(), components.clone())? }
+            let path = arch_join(stage.clone(), key.clone())
+            let pb = arch_str_to_bytes(path.clone())
+            let mode = arch_perm_bits(if e.mode >= 0i64 { e.mode } else { 384i64 }, modes)
+            let code: i64 = 0i64
+            if e.kind == ARCH_KIND_FIFO {
+                code = try {
+                    let _ = XaFsSys.mkfifo(pb.view_of(), mode.to_u32())?
+                    0i64
+                } catch {
+                    std.os.Errno { code: c } => c.to_i64(),
+                }
+            } else {
+                let dm = if e.has_device { e.dev_major } else { 0i64 }
+                let dn = if e.has_device { e.dev_minor } else { 0i64 }
+                let dev = xa_fs_makedev_darwin(dm, dn).to_i32()
+                let typ: u32 = if e.kind == ARCH_KIND_CHAR_DEVICE { 8192u32 } else { 24576u32 }
+                code = try {
+                    let _ = XaFsSys.mknod(pb.view_of(), mode.to_u32() | typ, dev)?
+                    0i64
+                } catch {
+                    std.os.Errno { code: c } => c.to_i64(),
+                }
+            }
+            if code != 0i64 { fail arch_error_io_code(false, code, path.clone(), entry_name.clone()) }
+            st.apply_owner(entry_name.clone(), path.clone(), e.uid, e.gid, ownership)?
+            st.files.push(key)
+        } else {
+            fail arch_error_entry(ArchErrorKind.Unsupported, "member has an unsupported entry type", entry_name.clone())
+        }
+        ei = ei + 1u64
+    }
+}
+
+fn ArchExtractState.finish_dirs(mut st: ArchExtractState, stage: str, modes: i64, fresh_root: bool) needs { std.sys.Fs, XaFsSys } fails { ArchError } {
+    let paths: Vec<str> = Vec.new()
+    let pm: Vec<i64> = Vec.new()
+    let i: u64 = 0u64
+    while i < st.implicit_dirs.len() {
+        paths.push(st.implicit_dirs[i].clone())
+        pm.push(493i64)
+        i = i + 1u64
+    }
+    let j: u64 = 0u64
+    while j < st.explicit_dirs.len() {
+        let found: i64 = -1i64
+        let k: u64 = 0u64
+        while k < paths.len() {
+            if paths[k] == st.explicit_dirs[j] { found = k.to_i64() }
+            k = k + 1u64
+        }
+        if found >= 0i64 {
+            pm[found.to_u64()] = st.explicit_modes[j]
+        } else {
+            paths.push(st.explicit_dirs[j].clone())
+            pm.push(st.explicit_modes[j])
+        }
+        j = j + 1u64
+    }
+    // Deepest paths first so restrictive directory modes do not block their children.
+    let a: u64 = 0u64
+    while a < paths.len() {
+        let b: u64 = a + 1u64
+        while b < paths.len() {
+            if paths[b].len() > paths[a].len() {
+                let tp = paths[a].clone()
+                paths[a] = paths[b].clone()
+                paths[b] = tp
+                let tm = pm[a]
+                pm[a] = pm[b]
+                pm[b] = tm
+            }
+            b = b + 1u64
+        }
+        a = a + 1u64
+    }
+    let m: u64 = 0u64
+    while m < paths.len() {
+        let p = arch_join(stage.clone(), paths[m].clone())
+        arch_chmod_path(p, pm[m])?
+        m = m + 1u64
+    }
+    let _ = modes
+    if fresh_root {
+        arch_chmod_path(stage.clone(), 493i64)?
+    }
+}
+
+fn arch_list_dir(path: str) -> Vec<std.sys.DirEntry> needs { std.sys.Fs } fails { ArchError } {
+    let out: Vec<std.sys.DirEntry> = try { std.sys.Fs.list(path.clone())? } catch {
+        std.sys.IoError { kind, .. } => fail arch_error_io(true, kind, path.clone(), ""),
+    }
+    out
+}
+
+fn arch_check_conflicts(dest: str, stage: str, rel: str) needs { std.sys.Fs } fails { ArchError } {
+    let dir = if rel.len() == 0u64 { stage.clone() } else { arch_join(stage.clone(), rel.clone()) }
+    let kids = arch_list_dir(dir)?
+    let i: u64 = 0u64
+    while i < kids.len() {
+        let name = kids[i].name.clone()
+        let kind = kids[i].kind
+        let child_rel = if rel.len() == 0u64 { name } else { arch_join(rel.clone(), name) }
+        let target = arch_join(dest.clone(), child_rel.clone())
+        let present: bool = true
+        let existing_kind: i64 = 0i64
+        try {
+            let ex = std.sys.Fs.lstat(target.clone())?
+            existing_kind = if ex.kind is std.sys.FileKind.Dir { 1i64 } else { 0i64 }
+        } catch {
+            std.sys.IoError { kind: ik, .. } => {
+                if ik is std.sys.IoKind.NotFound { present = false } else {
+                    fail arch_error_io(true, ik, target.clone(), child_rel.clone())
+                }
+            },
+        }
+        if present {
+            if (kind is std.sys.FileKind.Dir) && existing_kind == 1i64 {
+                arch_check_conflicts(dest.clone(), stage.clone(), child_rel)?
+            } else {
+                let msg = "destination already has "
+                msg.push(child_rel.clone())
+                fail arch_error_entry(ArchErrorKind.Collision, msg, child_rel)
+            }
+        }
+        i = i + 1u64
+    }
+}
+
+fn arch_merge(dest: str, stage: str, rel: str, collision: i64) needs { std.sys.Fs } fails { ArchError } {
+    let dir = if rel.len() == 0u64 { stage.clone() } else { arch_join(stage.clone(), rel.clone()) }
+    let kids = arch_list_dir(dir)?
+    let i: u64 = 0u64
+    while i < kids.len() {
+        let name = kids[i].name.clone()
+        let kind = kids[i].kind
+        let child_rel = if rel.len() == 0u64 { name } else { arch_join(rel.clone(), name) }
+        let from = arch_join(stage.clone(), child_rel.clone())
+        let target = arch_join(dest.clone(), child_rel.clone())
+        let present: bool = true
+        let existing_kind: i64 = 0i64
+        try {
+            let ex = std.sys.Fs.lstat(target.clone())?
+            existing_kind = if ex.kind is std.sys.FileKind.Dir { 1i64 } else { 0i64 }
+        } catch {
+            std.sys.IoError { kind: ik, .. } => {
+                if ik is std.sys.IoKind.NotFound { present = false } else {
+                    fail arch_error_io(true, ik, target.clone(), child_rel.clone())
+                }
+            },
+        }
+        let stage_is_dir = kind is std.sys.FileKind.Dir
+        if !present {
+            try { std.sys.Fs.rename(from.clone(), target.clone())? } catch {
+                std.sys.IoError { kind: ik, .. } => fail arch_error_io(true, ik, target.clone(), child_rel.clone()),
+            }
+        } else if stage_is_dir && existing_kind == 1i64 {
+            arch_merge(dest.clone(), stage.clone(), child_rel.clone(), collision)?
+            let _ = try { std.sys.Fs.remove_tree(from.clone())?; true } catch { _ => false }
+        } else if collision == ARCH_COLLISION_REPLACE {
+            if !stage_is_dir && existing_kind == 1i64 {
+                let msg = "destination already has "
+                msg.push(child_rel.clone())
+                fail arch_error_entry(ArchErrorKind.Collision, msg, child_rel)
+            }
+            if stage_is_dir && existing_kind != 1i64 {
+                let rcode: i64 = 0i64
+                let rok: bool = try { std.sys.Fs.remove_tree(target.clone())?; true } catch {
+                    std.sys.IoError { kind: ik, .. } => { rcode = xa_io_errno(ik); false },
+                }
+                if !rok { fail arch_error_io_code(false, rcode, target.clone(), child_rel.clone()) }
+            }
+            try { std.sys.Fs.rename(from.clone(), target.clone())? } catch {
+                std.sys.IoError { kind: ik, .. } => fail arch_error_io(true, ik, target.clone(), child_rel.clone()),
+            }
+        } else {
+            let msg = "destination already has "
+            msg.push(child_rel.clone())
+            fail arch_error_entry(ArchErrorKind.Collision, msg, child_rel)
+        }
+        i = i + 1u64
+    }
+}
+
+fn arch_publish(stage: str, dest: str, collision: i64, existing: bool) needs { std.sys.Fs } fails { ArchError } {
+    if !existing {
+        if arch_path_exists(dest.clone())? {
+            fail arch_error(ArchErrorKind.Collision, "destination appeared during extraction")
+        }
+        try { std.sys.Fs.rename(stage.clone(), dest.clone())? } catch {
+            std.sys.IoError { kind, .. } => fail arch_error_io(true, kind, dest.clone(), ""),
+        }
+        return
+    }
+    if collision == ARCH_COLLISION_REFUSE {
+        arch_check_conflicts(dest.clone(), stage.clone(), "")?
+    }
+    arch_merge(dest.clone(), stage.clone(), "", collision)?
+    let _ = try { std.sys.Fs.remove_tree(stage.clone())?; true } catch { _ => false }
+}
+
+pub fn arch_extract(entries: Vec<ArchEntry>, dest: str, format: i64, filters: Vec<Vec<str>>, strip_components: i64, collision: i64, links: i64, special: i64, modes: i64, ownership: i64) needs { std.sys.Fs, XaFsSys } fails { ArchError } {
+    let _ = format
+    if strip_components < 0i64 {
+        fail arch_error(ArchErrorKind.Options, "strip_components is too large")
+    }
+    let mut_existing = false
+    let mut_is_dir = false
+    try {
+        let st = std.sys.Fs.lstat(dest.clone())?
+        mut_existing = true
+        mut_is_dir = st.kind is std.sys.FileKind.Dir
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            let c = xa_io_errno(kind)
+            if c == std.os.ENOENT.to_i64() || c == std.os.ENOTDIR.to_i64() {
+                mut_existing = false
+            } else {
+                fail arch_error_io(true, kind, dest.clone(), "")
+            }
+        },
+    }
+    if mut_existing && !mut_is_dir {
+        fail arch_error(ArchErrorKind.Collision, "destination exists and is not a directory")
+    }
+    let holder = if mut_existing {
+        dest.clone()
+    } else {
+        let parent = arch_path_dir_of(dest.clone())
+        let leaf = arch_path_base_of(dest.clone())
+        if leaf.len() == 0u64 || leaf == "." || leaf == ".." {
+            fail arch_error(ArchErrorKind.Options, "destination has no final name")
+        }
+        try { std.sys.Fs.make_dir_all(parent.clone())? } catch {
+            std.sys.IoError { kind, .. } => fail arch_error_io(true, kind, parent.clone(), ""),
+        }
+        parent
+    }
+    let stage = arch_make_stage_dir(holder.clone())?
+    let st = ArchExtractState {
+        known_dirs: Vec.new(),
+        implicit_dirs: Vec.new(),
+        explicit_dirs: Vec.new(),
+        explicit_modes: Vec.new(),
+        seen: Vec.new(),
+        files: Vec.new(),
+    }
+    try {
+        arch_extract_into(entries, stage.clone(), filters, strip_components, collision, links, special, modes, ownership, mut st)?
+        st.finish_dirs(stage.clone(), modes, !mut_existing)?
+        arch_publish(stage.clone(), dest.clone(), collision, mut_existing)?
+    } catch {
+        err => {
+            arch_remove_temp(stage.clone())
+            fail err
+        },
+    }
+}

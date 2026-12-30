@@ -473,6 +473,7 @@ pub struct Machine {
     command_name: str,
     script_operand: str,
     call_stack: Vec<u32>,
+    call_spans: Vec<u32>,
     overflow_names: str,
     hook_fd: i32,
     hook_saved_nums: Vec<i64>,
@@ -580,6 +581,7 @@ fn machine_new(limits: Limits) -> Machine {
         stream_failed_sig: false,
         command_name: "command".clone(),
         call_stack: Vec.new(),
+        call_spans: Vec.new(),
         overflow_names: "".clone(),
         script_operand: "",
         hook_fd: -1i32,
@@ -1948,7 +1950,7 @@ fn Machine.cancel_after(mut m: Machine, steps: u64) {
 // Host filesystem operations.
 // ---------------------------------------------------------------------------
 
-fn xa_io_errno(kind: std.sys.IoKind) -> i64 {
+pub fn xa_io_errno(kind: std.sys.IoKind) -> i64 {
     let code: i32 = match kind {
         std.sys.IoKind.NotFound => std.os.ENOENT,
         std.sys.IoKind.NotPermitted => std.os.EPERM,
@@ -5231,7 +5233,7 @@ fn xa_fs_ftruncate_fd(fd: i32, len: i64) -> i64 needs { XaFsSys } {
     code
 }
 
-fn xa_fs_makedev_darwin(major: i64, minor: i64) -> i64 {
+pub fn xa_fs_makedev_darwin(major: i64, minor: i64) -> i64 {
     ((major & 255i64) << 24i64) | (minor & 16777215i64)
 }
 
@@ -6751,7 +6753,7 @@ fn xa_opt_int(m: Machine, h: u32) -> XaOptInt {
     XaOptInt { has: false, value: 0i64 }
 }
 
-fn xa_oserr_text(code: i64) -> str {
+pub fn xa_oserr_text(code: i64) -> str {
     let out = xa_errno_message(code)
     out.push(" (os error ")
     out.push_i64(code)
@@ -9822,6 +9824,9 @@ fn xa_format_spec(text: str, spec: str) -> str {
 fn Machine.call_module_core(mut m: Machine, p: Program, modname: view str, member: view str, names: Vec<u32>, vals: Vec<u32>) -> u32 needs { std.sys.Fs, std.sys.Stdio, std.os.Libc, XaFsSys } {
     let mhit = m.xa_mock_intercept(p, modname, member, names, vals)
     if mhit.hit { return mhit.value }
+    if modname == "archive" {
+        return m.arch_module_call(p, member.to_owned(), names, vals)
+    }
     if modname == "system" && member == "__xsh_fstring_format" {
         let vh = xa_arg(p, names, vals, 0u64, "value")
         let sh = xa_arg(p, names, vals, 1u64, "spec")
@@ -15271,6 +15276,9 @@ fn xa_test_xsht_trace_host(mut m: Machine, p: Program, names: Vec<u32>, vals: Ve
 }
 
 fn Machine.call_module_host(mut m: Machine, p: Program, modname: view str, member: view str, names: Vec<u32>, vals: Vec<u32>) -> u32 needs { XaExecSys, std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, std.os.Libc, XaFsSys } {
+    if modname == "archive" {
+        return m.arch_module_call(p, member.to_owned(), names, vals)
+    }
     if modname == "compression" {
         if member == "gzip_name" { return xa_compression_gzip_name(mut m, p, names, vals) }
         if member == "transform" { return xa_compression_transform(mut m, p, names, vals) }
@@ -16541,6 +16549,20 @@ fn Machine.is_facet(m: Machine, p: Program, vh: u32, code: u32) -> bool {
         let vid = m.store.variant_id(vh)
         let fname: str = p.text(p.err_name[fam.to_u64()]).to_owned()
         let vname: str = if vid.to_u64() < p.var_name.len() { p.text(p.var_name[vid.to_u64()]).to_owned() } else { "" }
+        if fname == "ArchiveError" && (vname == "Open" || vname == "Io") {
+            let host_facet: u32 = 0u32
+            if m.store.variant_field_len(vh) > 4u32 {
+                let eh = m.store.variant_field(vh, 4u32)
+                if eh != 0u32 && m.store.kind(eh) == VK_OPTION && m.store.option_tag(eh) == 1u32 {
+                    let ph = m.store.result_payload(eh)
+                    if ph != 0u32 && m.store.kind(ph) == VK_INT {
+                        host_facet = xa_host_facet_from_errno(m.store.int(ph))
+                    }
+                }
+            }
+            if host_facet != 0u32 { return host_facet == code }
+            return code == 9u32
+        }
         let fc = xa_variant_facets(fname, vname)
         if fc != 0u32 { return fc == code }
         if vid.to_u64() < p.var_facet_mask.len() && code >= 1u32 && code <= 31u32 {
@@ -21440,7 +21462,9 @@ fn Machine.eval_fn(mut m: Machine, p: Program, prog: u32, fn_id: u32, argv: Vec<
     }
     let prev_prog = m.enter_prog(prog)
     m.depth = m.depth + 1u32
+    let caller_span = m.cur_span
     m.call_stack.push(fn_id)
+    m.call_spans.push(caller_span)
     let scope_entry = m.cwd_stack.len()
     let env_entry = m.env_stack.len()
     let try_entry = m.try_targets.len()
@@ -24186,6 +24210,8 @@ fn Machine.eval_fn(mut m: Machine, p: Program, prog: u32, fn_id: u32, argv: Vec<
     m.release_dead_streams()
     let csn = m.call_stack.len()
     if csn > 0u64 { m.call_stack.truncate(csn - 1u64) }
+    let cspn = m.call_spans.len()
+    if cspn > 0u64 { m.call_spans.truncate(cspn - 1u64) }
     m.depth = m.depth - 1u32
     m.finish_raise()
     m.leave_prog(prog, prev_prog)
@@ -24200,7 +24226,9 @@ fn Machine.eval_fn_host(mut m: Machine, p: Program, prog: u32, fn_id: u32, argv:
     }
     let prev_prog = m.enter_prog(prog)
     m.depth = m.depth + 1u32
+    let caller_span = m.cur_span
     m.call_stack.push(fn_id)
+    m.call_spans.push(caller_span)
     let scope_entry = m.cwd_stack.len()
     let env_entry = m.env_stack.len()
     let try_entry = m.try_targets.len()
@@ -27285,6 +27313,8 @@ fn Machine.eval_fn_host(mut m: Machine, p: Program, prog: u32, fn_id: u32, argv:
     m.release_dead_streams()
     let csn = m.call_stack.len()
     if csn > 0u64 { m.call_stack.truncate(csn - 1u64) }
+    let cspn = m.call_spans.len()
+    if cspn > 0u64 { m.call_spans.truncate(cspn - 1u64) }
     m.depth = m.depth - 1u32
     m.finish_raise()
     m.leave_prog(prog, prev_prog)
@@ -28376,8 +28406,40 @@ fn x12a_nested_error_report(mut m: Machine, p: Program, err: str) -> str {
     let m0 = m.message.clone()
     let sp0 = if m.err_span != 4294967295u32 { m.err_span } else { m.cur_span }
     let lp: Program = if m.err_prog != 0u32 && m.err_prog <= m.store.dyn_prog_count() { m.store.dyn_prog(m.err_prog) } else { p.clone() }
+    let mut_sp = sp0
+    let mut_trace = ""
+    let mut_arch_leaf = ""
+    let mut_arch_body = ""
+    if m.code == EVAL_TRAP && m.unwind != 0u32 && m.store.kind(m.unwind) == VK_VARIANT {
+        let uh0 = m.unwind
+        let fam0 = m.store.variant_family(uh0)
+        let vid0 = m.store.variant_id(uh0)
+        if fam0.to_u64() < p.err_name.len() && p.str_is(p.err_name[fam0.to_u64()], "ArchiveError") {
+            if vid0.to_u64() < p.var_name.len() { mut_arch_leaf = p.text(p.var_name[vid0.to_u64()]).to_owned() }
+            if m.store.variant_field_len(uh0) > 0u32 {
+                let f0 = m.store.variant_field(uh0, 0u32)
+                if f0 != 0u32 && m.store.kind(f0) == VK_STR { mut_arch_body = m.store.text(f0).to_owned() }
+            }
+            if m.store.variant_field_len(uh0) > 5u32 {
+                let sh = m.store.variant_field(uh0, 5u32)
+                if sh != 0u32 && m.store.kind(sh) == VK_INT {
+                    let sv = m.store.int(sh)
+                    if sv >= 0i64 && sv.to_u64() < lp.span_file.len() { mut_sp = sv.to_u32() }
+                }
+            }
+            if m.store.variant_field_len(uh0) > 6u32 {
+                let th = m.store.variant_field(uh0, 6u32)
+                if th != 0u32 && m.store.kind(th) == VK_STR { mut_trace = m.store.text(th).to_owned() }
+            }
+        }
+    }
     let diag = ""
-    if m.code == EVAL_TRAP && m.unwind == 0u32 {
+    if m.code == EVAL_TRAP && m.unwind != 0u32 && mut_arch_leaf.len() > 0u64 {
+        let dmsg = mut_arch_leaf.clone()
+        dmsg.push(": ")
+        dmsg.push(mut_arch_body.clone())
+        diag = xa_runtime_diag(lp, dmsg, mut_sp)
+    } else if m.code == EVAL_TRAP && m.unwind == 0u32 {
         if std.text.starts_with(m0, "stream stage `") { diag = xa_runtime_diag(lp, m0, sp0) }
         else if m0 == "integer overflow" { diag = xa_runtime_diag(lp, "integer overflow", sp0) }
         else if m0 == "division error" { diag = xa_runtime_diag(lp, "division by zero", sp0) }
@@ -28419,6 +28481,12 @@ fn x12a_nested_error_report(mut m: Machine, p: Program, err: str) -> str {
         out.push("err: ")
         if kind == "pipeline-failure" || kind == "nonzero-exit" || kind == "unexpected-exit" {
             out.push(std.text.replace(body, " exited with status ", " exited "))
+        } else if mut_arch_leaf.len() > 0u64 {
+            out.push(kind)
+            out.push(": ")
+            out.push(mut_arch_leaf.clone())
+            out.push(": ")
+            out.push(body)
         } else {
             out.push(kind)
             out.push(": ")
@@ -28458,7 +28526,7 @@ fn x12a_nested_error_report(mut m: Machine, p: Program, err: str) -> str {
         out.push("err: ")
         out.push(msg)
     }
-    let sp = sp0
+    let sp = mut_sp
     if sp != 4294967295u32 && sp.to_u64() < lp.span_file.len() {
         let file = lp.span_file[sp.to_u64()]
         if file.to_u64() < lp.file_names.len() && file.to_u64() < lp.file_texts.len() {
@@ -28476,6 +28544,10 @@ fn x12a_nested_error_report(mut m: Machine, p: Program, err: str) -> str {
             out.push(":")
             out.push_u64(b.col.to_u64())
         }
+    }
+    if mut_trace.len() > 0u64 {
+        out.push("\n")
+        out.push(mut_trace)
     }
     out.push("\n")
     out
@@ -30946,4 +31018,578 @@ fn xa_tty_table_value(mut m: Machine) -> u32 {
     let r3 = xa_map_put_keep(mut m, r2, "speeds", speeds)
     let _ = m.store.destroy(speeds)
     r3
+}
+
+// ---------------------------------------------------------------------------
+// XSH `archive` module glue: argument decoding, value conversion, result
+// construction.
+// ---------------------------------------------------------------------------
+
+fn arch_find_family(p: Program, name: view str) -> u32 {
+    let i: u64 = 0u64
+    while i < p.err_name.len() {
+        if p.str_is(p.err_name[i], name) { return i.to_u32() }
+        i = i + 1u64
+    }
+    NONE_U32
+}
+
+fn arch_find_variant(p: Program, fam: u32, name: view str) -> u32 {
+    let i: u64 = 0u64
+    while i < p.var_name.len() {
+        if p.var_owner[i] == fam && p.str_is(p.var_name[i], name) { return i.to_u32() }
+        i = i + 1u64
+    }
+    NONE_U32
+}
+
+fn arch_tag_handle(mut m: Machine, p: Program, family: view str, variant: view str) -> u32 {
+    let fam = arch_find_family(p, family)
+    if fam == NONE_U32 { return 0u32 }
+    let vid = arch_find_variant(p, fam, variant)
+    if vid == NONE_U32 { return 0u32 }
+    let fields: Vec<u32> = Vec.new()
+    m.store.new_variant(fam, vid, fields)
+}
+
+fn arch_tag_name(m: Machine, p: Program, h: u32) -> str {
+    if h == 0u32 || m.store.kind(h) != VK_VARIANT { return "" }
+    let vid = m.store.variant_id(h)
+    if vid.to_u64() < p.var_name.len() { return p.text(p.var_name[vid.to_u64()]).to_owned() }
+    ""
+}
+
+fn arch_format_name(format: i64) -> str {
+    if format == ARCH_FMT_TAR { return "Tar".clone() }
+    if format == ARCH_FMT_ZIP { return "Zip".clone() }
+    if format == ARCH_FMT_CPIO { return "Cpio".clone() }
+    "".clone()
+}
+
+fn arch_kind_name(kind: i64) -> str {
+    if kind == ARCH_KIND_FILE { return "File".clone() }
+    if kind == ARCH_KIND_DIRECTORY { return "Directory".clone() }
+    if kind == ARCH_KIND_SYMLINK { return "Symlink".clone() }
+    if kind == ARCH_KIND_HARDLINK { return "Hardlink".clone() }
+    if kind == ARCH_KIND_FIFO { return "Fifo".clone() }
+    if kind == ARCH_KIND_CHAR_DEVICE { return "CharDevice".clone() }
+    if kind == ARCH_KIND_BLOCK_DEVICE { return "BlockDevice".clone() }
+    "Other".clone()
+}
+
+fn arch_parse_format_tag(m: Machine, p: Program, h: u32) -> i64 {
+    let nm = arch_tag_name(m, p, h)
+    if nm == "Tar" { return ARCH_FMT_TAR }
+    if nm == "Zip" { return ARCH_FMT_ZIP }
+    if nm == "Cpio" { return ARCH_FMT_CPIO }
+    -1i64
+}
+
+fn arch_parse_compression_tag(m: Machine, p: Program, h: u32) -> i64 {
+    if h == 0u32 { return ARCH_COMP_AUTO }
+    let nm = arch_tag_name(m, p, h)
+    if nm == "Auto" { return ARCH_COMP_AUTO }
+    if nm == "Plain" { return ARCH_COMP_PLAIN }
+    if nm == "Gzip" { return ARCH_COMP_GZIP }
+    if nm == "Bzip2" { return ARCH_COMP_BZIP2 }
+    if nm == "Xz" { return ARCH_COMP_XZ }
+    if nm == "Lzma" { return ARCH_COMP_LZMA }
+    if nm == "Zstd" { return ARCH_COMP_ZSTD }
+    -1i64
+}
+
+fn arch_parse_collision_tag(m: Machine, p: Program, h: u32) -> i64 {
+    if h == 0u32 { return ARCH_COLLISION_REFUSE }
+    let nm = arch_tag_name(m, p, h)
+    if nm == "Refuse" { return ARCH_COLLISION_REFUSE }
+    if nm == "Replace" { return ARCH_COLLISION_REPLACE }
+    -1i64
+}
+
+fn arch_parse_links_tag(m: Machine, p: Program, h: u32) -> i64 {
+    if h == 0u32 { return ARCH_LINKS_CONTAINED }
+    let nm = arch_tag_name(m, p, h)
+    if nm == "Refuse" { return ARCH_LINKS_REFUSE }
+    if nm == "Contained" { return ARCH_LINKS_CONTAINED }
+    if nm == "Verbatim" { return ARCH_LINKS_VERBATIM }
+    -1i64
+}
+
+fn arch_parse_special_tag(m: Machine, p: Program, h: u32) -> i64 {
+    if h == 0u32 { return ARCH_SPECIAL_REFUSE }
+    let nm = arch_tag_name(m, p, h)
+    if nm == "Refuse" { return ARCH_SPECIAL_REFUSE }
+    if nm == "Create" { return ARCH_SPECIAL_CREATE }
+    -1i64
+}
+
+fn arch_parse_modes_tag(m: Machine, p: Program, h: u32) -> i64 {
+    if h == 0u32 { return ARCH_MODES_PLAIN }
+    let nm = arch_tag_name(m, p, h)
+    if nm == "Plain" { return ARCH_MODES_PLAIN }
+    if nm == "Exact" { return ARCH_MODES_EXACT }
+    -1i64
+}
+
+fn arch_parse_ownership_tag(m: Machine, p: Program, h: u32) -> i64 {
+    if h == 0u32 { return ARCH_OWNERSHIP_IGNORE }
+    let nm = arch_tag_name(m, p, h)
+    if nm == "Ignore" { return ARCH_OWNERSHIP_IGNORE }
+    if nm == "Apply" { return ARCH_OWNERSHIP_APPLY }
+    -1i64
+}
+
+fn arch_span_label(p: Program, span: u32) -> str {
+    if span == 4294967295u32 || span.to_u64() >= p.span_file.len() { return "" }
+    let file = p.span_file[span.to_u64()]
+    if file.to_u64() >= p.file_names.len() || file.to_u64() >= p.file_texts.len() { return "" }
+    let a = p.pos_of(file, p.span_start[span.to_u64()])
+    let b = p.pos_of(file, p.span_end[span.to_u64()])
+    let out = xa_prog_display_file(p, file)
+    out.push(":")
+    out.push_u64(a.line.to_u64())
+    out.push(":")
+    out.push_u64(a.col.to_u64())
+    out.push("-")
+    out.push_u64(b.line.to_u64())
+    out.push(":")
+    out.push_u64(b.col.to_u64())
+    out
+}
+
+fn arch_trace_text(m: Machine, p: Program) -> str {
+    let out = ""
+    let count: u64 = 0u64
+    let i: u64 = 0u64
+    while i < m.call_stack.len() {
+        let fid = m.call_stack[i]
+        let sp = if i < m.call_spans.len() { m.call_spans[i] } else { 4294967295u32 }
+        let fi = fid.to_u64()
+        if fi < p.fn_name.len() && sp != 4294967295u32 && sp.to_u64() < p.span_file.len() {
+            let nm = p.text(p.fn_name[fi]).to_owned()
+            if nm != "__script" {
+                let kind = if (p.fn_flags[fi] & FN_STREAM) != 0u8 { "stream".clone() } else if (p.fn_flags[fi] & FN_PURE) != 0u8 { "pure".clone() } else { "proc".clone() }
+                if count == 0u64 { out.push("call path:\n") }
+                count = count + 1u64
+                out.push("  ")
+                out.push_u64(count)
+                out.push(". ")
+                out.push(kind)
+                out.push(" ")
+                out.push(nm)
+                out.push(" at ")
+                out.push(arch_span_label(p, sp))
+                out.push("\n")
+            }
+        }
+        i = i + 1u64
+    }
+    out
+}
+
+fn arch_store_error_result(mut m: Machine, p: Program, err: ArchError, format: i64, has_format: bool) -> u32 {
+    let out: u32 = 0u32
+    match err {
+        ArchError.Failed { kind, msg, entry, has_entry, offset, has_offset, errno } => {
+            let fam = arch_find_family(p, "ArchiveError")
+            let kname = arch_error_kind_name(kind)
+            let vid = arch_find_variant(p, fam, kname)
+            if fam == NONE_U32 || vid == NONE_U32 {
+                out = m.host_result_err(msg.clone(), "ArchiveError", errno)
+            } else {
+                let msg_h = m.store.new_str(msg.clone())
+                let format_opt: u32 = if has_format {
+                    let tag = arch_tag_handle(mut m, p, "archive.Format", arch_format_name(format))
+                    let oh = m.store.new_option_some(tag)
+                    let _ = m.store.destroy(tag)
+                    oh
+                } else {
+                    m.store.new_option_none()
+                }
+                let entry_opt: u32 = if has_entry {
+                    let ph = m.store.new_path(entry.clone())
+                    let oh = m.store.new_option_some(ph)
+                    let _ = m.store.destroy(ph)
+                    oh
+                } else {
+                    m.store.new_option_none()
+                }
+                let offset_opt: u32 = if has_offset {
+                    let ih = m.store.new_int(offset)
+                    let oh = m.store.new_option_some(ih)
+                    let _ = m.store.destroy(ih)
+                    oh
+                } else {
+                    m.store.new_option_none()
+                }
+                let errno_opt: u32 = if errno >= 0i64 {
+                    let ih2 = m.store.new_int(errno)
+                    let oh2 = m.store.new_option_some(ih2)
+                    let _ = m.store.destroy(ih2)
+                    oh2
+                } else {
+                    m.store.new_option_none()
+                }
+                let sp_val: i64 = if m.cur_span == NONE_U32 { -1i64 } else { m.cur_span.to_i64() }
+                let sp_h = m.store.new_int(sp_val)
+                let trace_h = m.store.new_str(arch_trace_text(m, p))
+                let fields: Vec<u32> = Vec.new()
+                fields.push(msg_h)
+                fields.push(format_opt)
+                fields.push(entry_opt)
+                fields.push(offset_opt)
+                fields.push(errno_opt)
+                fields.push(sp_h)
+                fields.push(trace_h)
+                let vh = m.store.new_variant(fam, vid, fields)
+                let fi: u64 = 0u64
+                while fi < fields.len() {
+                    let fh = fields[fi]
+                    let _ = m.store.destroy(fh)
+                    fi = fi + 1u64
+                }
+                let rr = m.store.new_result_err(fam, vid, vh)
+                let _ = m.store.destroy(vh)
+                out = rr
+            }
+        },
+    }
+    out
+}
+
+fn arch_put_field(mut m: Machine, mh: u32, key: view str, val: u32) -> u32 {
+    let kh = m.store.new_str(key)
+    let nm = m.store.new_map_with(mh, -1i64, kh, val)
+    let _ = m.store.destroy(mh)
+    let _ = m.store.destroy(kh)
+    if val != 0u32 { let _ = m.store.destroy(val) }
+    nm
+}
+
+fn arch_opt_val(mut m: Machine, present: bool, value: i64) -> u32 {
+    if present { return m.store.new_int(value) }
+    m.store.new_option_none()
+}
+
+fn arch_entry_record(mut m: Machine, p: Program, e: ArchEntry) -> u32 {
+    let mh = m.store.new_map()
+    let ph = m.store.new_path(e.name.clone())
+    mh = arch_put_field(mut m, mh, "path", ph)
+    let kt = arch_tag_handle(mut m, p, "archive.EntryKind", arch_kind_name(e.kind))
+    mh = arch_put_field(mut m, mh, "kind", kt)
+    mh = arch_put_field(mut m, mh, "size", arch_opt_val(mut m, e.size >= 0i64, e.size))
+    mh = arch_put_field(mut m, mh, "mode", arch_opt_val(mut m, e.mode >= 0i64, e.mode))
+    mh = arch_put_field(mut m, mh, "modified", arch_opt_val(mut m, e.modified >= 0i64, e.modified))
+    mh = arch_put_field(mut m, mh, "uid", arch_opt_val(mut m, e.uid >= 0i64, e.uid))
+    mh = arch_put_field(mut m, mh, "gid", arch_opt_val(mut m, e.gid >= 0i64, e.gid))
+    let link: u32 = if e.has_link {
+        let lh = m.store.new_path(e.link.clone())
+        let lo = m.store.new_option_some(lh)
+        let _ = m.store.destroy(lh)
+        lo
+    } else {
+        m.store.new_option_none()
+    }
+    mh = arch_put_field(mut m, mh, "link_name", link)
+    mh = arch_put_field(mut m, mh, "device_major", arch_opt_val(mut m, e.has_device, e.dev_major))
+    mh = arch_put_field(mut m, mh, "device_minor", arch_opt_val(mut m, e.has_device, e.dev_minor))
+    mh
+}
+
+fn arch_value_path_text(m: Machine, h: u32) -> str {
+    if h == 0u32 { return "" }
+    let k = m.store.kind(h)
+    if k == VK_PATH {
+        if m.store.path_is_raw(h) { return m.store.raw_path_display(h) }
+        return m.store.text(h).to_owned()
+    }
+    if k == VK_STR { return m.store.text(h).to_owned() }
+    ""
+}
+
+fn arch_value_path_list(m: Machine, h: u32) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    if h == 0u32 || m.store.kind(h) != VK_LIST { return out }
+    let n = m.store.list_len(h)
+    let i: u32 = 0u32
+    while i < n {
+        let eh = m.store.list_at(h, i)
+        let k = m.store.kind(eh)
+        if k == VK_PATH || k == VK_STR { out.push(arch_value_path_text(m, eh)) }
+        i = i + 1u32
+    }
+    out
+}
+
+struct ArchSourceData {
+    data: Vec<u8>,
+    seekable: bool,
+    name: str,
+    has_name: bool,
+}
+
+struct ArchOptArg {
+    has: bool,
+    value: i64,
+}
+
+fn arch_opt_arg(m: Machine, h: u32) -> ArchOptArg {
+    let o = xa_opt_int(m, h)
+    ArchOptArg { has: o.has, value: o.value }
+}
+
+fn arch_load_source(mut m: Machine, p: Program, h: u32) -> ArchSourceData needs { std.sys.Fs, XaFsSys } fails { ArchError } {
+    let k = if h == 0u32 { 0u8 } else { m.store.kind(h) }
+    if k == VK_PATH {
+        let path = m.abs_path(arch_value_path_text(m, h))
+        let mut_seekable = true
+        try {
+            let st = std.sys.Fs.lstat(path.clone())?
+            if st.kind is std.sys.FileKind.Other { mut_seekable = false }
+        } catch {
+            std.sys.IoError { kind, .. } => fail arch_error_io_code(true, xa_io_errno(kind), path.clone(), ""),
+        }
+        let data: Vec<u8> = try {
+            std.sys.Fs.read_os(std.path.OsPath.from_str(path.clone()))?
+        } catch {
+            std.sys.IoError { kind, .. } => fail arch_error_io_code(true, xa_io_errno(kind), path.clone(), ""),
+        }
+        let nm = arch_path_base_of(path)
+        return ArchSourceData { data: data, seekable: mut_seekable, name: nm, has_name: true }
+    }
+    if k == VK_BYTES {
+        return ArchSourceData { data: m.store.byte_owned(h), seekable: true, name: "", has_name: false }
+    }
+    if k == VK_LIST {
+        let data: Vec<u8> = Vec.new()
+        let n = m.store.list_len(h)
+        let i: u32 = 0u32
+        while i < n {
+            let eh = m.store.list_at(h, i)
+            if m.store.kind(eh) != VK_BYTES {
+                fail arch_error(ArchErrorKind.Options, "an archive stream must yield Bytes")
+            }
+            let chunk = m.store.byte_owned(eh)
+            data.push_bytes(chunk.view_of())
+            i = i + 1u32
+        }
+        return ArchSourceData { data: data, seekable: false, name: "", has_name: false }
+    }
+    fail arch_error(ArchErrorKind.Options, "expected a Path, Bytes or Stream[Bytes] source")
+}
+
+fn arch_parse_filters(paths: Vec<str>) -> Vec<Vec<str>> fails { ArchError } {
+    let out: Vec<Vec<str>> = Vec.new()
+    let i: u64 = 0u64
+    while i < paths.len() {
+        let parts = arch_norm_components(paths[i].clone())?
+        out.push(parts)
+        i = i + 1u64
+    }
+    out
+}
+
+fn arch_build_list_records(mut m: Machine, p: Program, entries: Vec<ArchEntry>, filters: Vec<Vec<str>>) -> Vec<u32> fails { ArchError } {
+    let items: Vec<u32> = Vec.new()
+    let i: u64 = 0u64
+    while i < entries.len() {
+        let e = entries[i].clone()
+        let mut_selected = true
+        if filters.len() > 0u64 {
+            let parts = arch_norm_components(e.name.clone())?
+            mut_selected = arch_selected(parts, filters.clone())
+        }
+        if mut_selected {
+            items.push(arch_entry_record(mut m, p, e))
+        }
+        i = i + 1u64
+    }
+    items
+}
+
+fn arch_bad_options(mut m: Machine, p: Program, msg: str, format: i64, has_format: bool) -> u32 {
+    arch_store_error_result(mut m, p, arch_error(ArchErrorKind.Options, msg), format, has_format)
+}
+
+fn Machine.arch_module_call(mut m: Machine, p: Program, member: str, names: Vec<u32>, vals: Vec<u32>) -> u32 needs { std.sys.Fs, XaFsSys } {
+    if member == "list" {
+        let fh = xa_arg(p, names, vals, 1u64, "format")
+        let fmt = arch_parse_format_tag(m, p, fh)
+        if fmt < 0i64 { return arch_bad_options(mut m, p, "archive.list requires archive.Format".clone(), ARCH_FMT_TAR, false) }
+        let ch = xa_arg(p, names, vals, 2u64, "compression")
+        let comp = arch_parse_compression_tag(m, p, ch)
+        if comp < 0i64 { return arch_bad_options(mut m, p, "archive.list does not accept this compression".clone(), fmt, true) }
+        let mh = xa_arg(p, names, vals, 3u64, "members")
+        let member_paths = arch_value_path_list(m, mh)
+        let filters: Vec<Vec<str>> = try {
+            arch_parse_filters(member_paths)?
+        } catch {
+            err => return arch_store_error_result(mut m, p, err, fmt, true),
+        }
+        let mo = arch_opt_arg(m, xa_arg(p, names, vals, 4u64, "max_output"))
+        let me = arch_opt_arg(m, xa_arg(p, names, vals, 5u64, "max_entry"))
+        let mc = arch_opt_arg(m, xa_arg(p, names, vals, 6u64, "max_entries"))
+        if (mo.has && mo.value < 0i64) || (me.has && me.value < 0i64) || (mc.has && mc.value < 0i64) {
+            return arch_bad_options(mut m, p, "archive.list limits must be nonnegative".clone(), fmt, true)
+        }
+        let max_output = if mo.has { mo.value } else { ARCH_LIMIT_OUTPUT }
+        let max_entry = if me.has { me.value } else { ARCH_LIMIT_ENTRY }
+        let max_entries = if mc.has { mc.value } else { ARCH_LIMIT_ENTRIES }
+        let sh = xa_arg(p, names, vals, 0u64, "source")
+        let loaded: ArchSourceData = try {
+            arch_load_source(mut m, p, sh)?
+        } catch {
+            err => return arch_store_error_result(mut m, p, err, fmt, true),
+        }
+        let entries: Vec<ArchEntry> = try {
+            arch_open_entries(fmt, comp, loaded.data.view_of(), loaded.name.clone(), loaded.has_name, loaded.seekable, max_output, max_entry, max_entries)?
+        } catch {
+            err => return arch_store_error_result(mut m, p, err, fmt, true),
+        }
+        let items: Vec<u32> = try {
+            arch_build_list_records(mut m, p, entries, filters)?
+        } catch {
+            err => return arch_store_error_result(mut m, p, err, fmt, true),
+        }
+        let lh = m.store.new_list(items)
+        let ii: u64 = 0u64
+        while ii < items.len() {
+            let _ = m.store.destroy(items[ii])
+            ii = ii + 1u64
+        }
+        let sh2 = m.new_eager_stream(lh)
+        let rr = m.store.new_result_ok(sh2)
+        let _ = m.store.destroy(sh2)
+        let _ = m.store.destroy(lh)
+        return rr
+    }
+    if member == "extract" {
+        let fh = xa_arg(p, names, vals, 2u64, "format")
+        let fmt = arch_parse_format_tag(m, p, fh)
+        if fmt < 0i64 { return arch_bad_options(mut m, p, "archive.extract requires archive.Format".clone(), ARCH_FMT_TAR, false) }
+        let ch = xa_arg(p, names, vals, 3u64, "compression")
+        let comp = arch_parse_compression_tag(m, p, ch)
+        if comp < 0i64 { return arch_bad_options(mut m, p, "archive.extract does not accept this compression".clone(), fmt, true) }
+        let mh = xa_arg(p, names, vals, 4u64, "members")
+        let member_paths = arch_value_path_list(m, mh)
+        let filters: Vec<Vec<str>> = try {
+            arch_parse_filters(member_paths)?
+        } catch {
+            err => return arch_store_error_result(mut m, p, err, fmt, true),
+        }
+        let so = arch_opt_arg(m, xa_arg(p, names, vals, 5u64, "strip_components"))
+        let collision = arch_parse_collision_tag(m, p, xa_arg(p, names, vals, 6u64, "collision"))
+        let links = arch_parse_links_tag(m, p, xa_arg(p, names, vals, 7u64, "links"))
+        let special = arch_parse_special_tag(m, p, xa_arg(p, names, vals, 8u64, "special"))
+        let modes = arch_parse_modes_tag(m, p, xa_arg(p, names, vals, 9u64, "modes"))
+        let ownership = arch_parse_ownership_tag(m, p, xa_arg(p, names, vals, 10u64, "ownership"))
+        if collision < 0i64 || links < 0i64 || special < 0i64 || modes < 0i64 || ownership < 0i64 {
+            return arch_bad_options(mut m, p, "archive.extract does not accept this policy".clone(), fmt, true)
+        }
+        let mo = arch_opt_arg(m, xa_arg(p, names, vals, 11u64, "max_output"))
+        let me = arch_opt_arg(m, xa_arg(p, names, vals, 12u64, "max_entry"))
+        let mc = arch_opt_arg(m, xa_arg(p, names, vals, 13u64, "max_entries"))
+        if (mo.has && mo.value < 0i64) || (me.has && me.value < 0i64) || (mc.has && mc.value < 0i64) {
+            return arch_bad_options(mut m, p, "archive.extract limits must be nonnegative".clone(), fmt, true)
+        }
+        let max_output = if mo.has { mo.value } else { ARCH_LIMIT_OUTPUT }
+        let max_entry = if me.has { me.value } else { ARCH_LIMIT_ENTRY }
+        let max_entries = if mc.has { mc.value } else { ARCH_LIMIT_ENTRIES }
+        let strip = if so.has { so.value } else { 0i64 }
+        if strip < 0i64 { return arch_bad_options(mut m, p, "strip_components is too large".clone(), fmt, true) }
+        let dest_h = xa_arg(p, names, vals, 1u64, "dest")
+        let dest = m.abs_path(arch_value_path_text(m, dest_h))
+        let sh = xa_arg(p, names, vals, 0u64, "source")
+        let loaded: ArchSourceData = try {
+            arch_load_source(mut m, p, sh)?
+        } catch {
+            err => return arch_store_error_result(mut m, p, err, fmt, true),
+        }
+        let entries: Vec<ArchEntry> = try {
+            arch_open_entries(fmt, comp, loaded.data.view_of(), loaded.name.clone(), loaded.has_name, loaded.seekable, max_output, max_entry, max_entries)?
+        } catch {
+            err => return arch_store_error_result(mut m, p, err, fmt, true),
+        }
+        try {
+            arch_extract(entries, dest, fmt, filters, strip, collision, links, special, modes, ownership)?
+        } catch {
+            err => return arch_store_error_result(mut m, p, err, fmt, true),
+        }
+        return xa_ok_unit(mut m)
+    }
+    if member == "create" {
+        let fh = xa_arg(p, names, vals, 3u64, "format")
+        let fmt = arch_parse_format_tag(m, p, fh)
+        if fmt < 0i64 { return arch_bad_options(mut m, p, "archive.create requires archive.Format".clone(), ARCH_FMT_TAR, false) }
+        let ch = xa_arg(p, names, vals, 4u64, "compression")
+        let comp = arch_parse_compression_tag(m, p, ch)
+        if comp < 0i64 { return arch_bad_options(mut m, p, "archive.create does not accept this compression".clone(), fmt, true) }
+        let lo = arch_opt_arg(m, xa_arg(p, names, vals, 5u64, "level"))
+        let collision = arch_parse_collision_tag(m, p, xa_arg(p, names, vals, 6u64, "collision"))
+        if collision < 0i64 { return arch_bad_options(mut m, p, "archive.create does not accept this collision policy".clone(), fmt, true) }
+        let dest_h = xa_arg(p, names, vals, 0u64, "dest")
+        let root_h = xa_arg(p, names, vals, 1u64, "root")
+        let eh = xa_arg(p, names, vals, 2u64, "entries")
+        let dest = m.abs_path(arch_value_path_text(m, dest_h))
+        let root = m.abs_path(arch_value_path_text(m, root_h))
+        let roots = arch_value_path_list(m, eh)
+        let lvl = if lo.has { lo.value } else { 6i64 }
+        try {
+            arch_create(dest, root, roots, fmt, comp, lo.has, lvl, collision)?
+        } catch {
+            err => return arch_store_error_result(mut m, p, err, fmt, true),
+        }
+        return xa_ok_unit(mut m)
+    }
+    if member == "compress" {
+        let ch = xa_arg(p, names, vals, 2u64, "format")
+        let comp = arch_parse_compression_tag(m, p, ch)
+        if comp < 0i64 { return arch_bad_options(mut m, p, "archive.compress does not accept this compression".clone(), 0i64, false) }
+        let lo = arch_opt_arg(m, xa_arg(p, names, vals, 3u64, "level"))
+        let collision = arch_parse_collision_tag(m, p, xa_arg(p, names, vals, 4u64, "collision"))
+        if collision < 0i64 { return arch_bad_options(mut m, p, "archive.compress does not accept this collision policy".clone(), 0i64, false) }
+        let src_h = xa_arg(p, names, vals, 0u64, "source")
+        let dst_h = xa_arg(p, names, vals, 1u64, "dest")
+        let source = m.abs_path(arch_value_path_text(m, src_h))
+        let dest = m.abs_path(arch_value_path_text(m, dst_h))
+        let lvl = if lo.has { lo.value } else { 6i64 }
+        try {
+            arch_compress_file(source, dest, comp, lo.has, lvl, collision)?
+        } catch {
+            err => return arch_store_error_result(mut m, p, err, 0i64, false),
+        }
+        return xa_ok_unit(mut m)
+    }
+    if member == "decompress" {
+        let ch = xa_arg(p, names, vals, 2u64, "format")
+        let comp = arch_parse_compression_tag(m, p, ch)
+        if comp < 0i64 { return arch_bad_options(mut m, p, "archive.decompress does not accept this compression".clone(), 0i64, false) }
+        let collision = arch_parse_collision_tag(m, p, xa_arg(p, names, vals, 3u64, "collision"))
+        if collision < 0i64 { return arch_bad_options(mut m, p, "archive.decompress does not accept this collision policy".clone(), 0i64, false) }
+        let src_h = xa_arg(p, names, vals, 0u64, "source")
+        let dst_h = xa_arg(p, names, vals, 1u64, "dest")
+        let source = m.abs_path(arch_value_path_text(m, src_h))
+        let dest = m.abs_path(arch_value_path_text(m, dst_h))
+        try {
+            arch_decompress_file(source, dest, comp, collision)?
+        } catch {
+            err => return arch_store_error_result(mut m, p, err, 0i64, false),
+        }
+        return xa_ok_unit(mut m)
+    }
+    if member == "decompress_bytes" {
+        let ch = xa_arg(p, names, vals, 1u64, "format")
+        let comp = arch_parse_compression_tag(m, p, ch)
+        if comp < 0i64 { return arch_bad_options(mut m, p, "archive.decompress_bytes does not accept this compression".clone(), 0i64, false) }
+        let mo = arch_opt_arg(m, xa_arg(p, names, vals, 2u64, "max_bytes"))
+        let src_h = xa_arg(p, names, vals, 0u64, "source")
+        let source = m.abs_path(arch_value_path_text(m, src_h))
+        let data: Vec<u8> = try {
+            arch_decompress_to_memory(source, comp, mo.has, mo.value)?
+        } catch {
+            err => return arch_store_error_result(mut m, p, err, 0i64, false),
+        }
+        return xa_ok_bytes_vec(mut m, move data)
+    }
+    m.host_result_err("unknown archive operation", "type-error", -1i64)
 }
