@@ -2457,3 +2457,73 @@ By root (matched / tests): `core/tests` 8,974/10,374, `tests/xsh` 3,494/6,032, `
 - `receipts/parser-pattern-tests/README.md`
 - `receipts/frontier/flake-recheck-da5c/README.md`
 - `receipts/frontier/landing-gate/main-da5c6e05.json`
+
+### Landing gate evidence — main 16a8e0de (language/runtime wave 5: signal hooks, lint effects, archive, net, live stream/par-map, run/accept, record types, behavior fixes)
+
+`receipts/frontier/landing-gate/main-16a8e0de.json`: main `16a8e0de` = wave 5 six lanes on
+`ec368fa5` (`lane/signal-hooks` `47de1a3e`, `lane/lint-effects` `acdb6478`,
+`lane/stdlib-archive` `54d40f52`, `lane/stdlib-net` `b47e53d8`,
+`lane/streams-live-parmap` `4caaed94`, `lane/run-accept` `6aec26e6`+`9bc358c8`) merged through
+`wave5-integration` → `e8a18efa` (conflicts in `evaluator.blood`/`lower.blood`/`checker.blood`/
+`ir.blood`/`xsht_lint.blood` resolved), then landing-gate fixes `0b111546`, `b99996d1`,
+`6e3a1f7c`, `9cb9f487` (record-types `23f7a64c`), `549ce2a2` (wave5-behavior
+`efc0c254`…`2437f628`), `16a8e0de`. Binaries `xsh 8cbab27c…` (5,673,488 B) / `xsht ff6a4e7c…`
+(6,533,825 B) at identity `23bbda29…` (SDKROOT 27.2; store HIT).
+
+- signal-hooks: hook snapshots/shutdown cleanup/pre-cancel, cleanup-depth IR ops, wait polling
+  with process-group tracking, exit/failure/escalation status, `--pre-cancel`, signal trace
+  events; signal-hooks 33/33.
+- lint-effects: `lint.missing-effects`, `lint.prefer-inferred-private-effects`,
+  `lint.redundant-private-clause`, `lint.prefer-signature-cli`, `lint.try-result-assertion`
+  with fixes; inferred exported effects through module values; ctx label parsing;
+  lint-effects 0→5/5, lint2-effects 5→11/11, exported-effects 4→7/7.
+- stdlib-archive: `archive.create/extract/list` engine (`archive_engine.blood`) tar/cpio/zip
+  reading, tar/cpio creation, bounded compression, staged extraction, limits, enum errors;
+  archive.xsh 20 matched (1 host-blocked differ).
+- stdlib-net: `net.listen`/`connect`/`udp_bind`, `TcpListener`/`TcpConnection`/`UdpSocket`
+  methods with poll/`within` deadlines, NetJob ownership/admission/mocks,
+  `net.request`/`start`/batches validation; net.xsh 9→0, net_sockets 27→8 (TLS only).
+- streams-live-parmap: resumable live stage frames, named stream options + `lint.stream-options`,
+  `bytes_lines`, lazy files/lines, projected reduce-by map types, par-map queue/captured-write
+  guards, stage error/trace attribution; streams 54→0, stream-options 9→0, stage-functions 5→0,
+  par-map-result 4→0, par-map-worker-propagation 2→0.
+- run-accept: run redirection/timeout/capture/status/trace/CLI semantics, accept policy
+  validation/typing/runtime, statement `unresolved-proc-command`, `Outcome.report`; run.xsh +
+  run-accept*.xsh 106/107.
+- landing-gate fixes: `0b111546` proc-stream frames use `deleg_mode` 7 (distinct from stage
+  streams' 6); `b99996d1` `check.dynamic-boundary` method-receiver rejection only for explicit
+  `Any` (not `TY_INFER`), `TY_INFER` receivers stay permissive; `6e3a1f7c` `EnvRawEntry`/
+  `EnvPathEntry` records and env list/entries/path_entries typing, `TestCall.args` an open
+  `Record` (reference `ErasedRecord`); `9cb9f487` record-types lane: typed Linux socket/storage/
+  sampling/process records, `UnixPollEntry`/`unix.poll_fds`, `FsRoot` `read_chunks`/
+  `filesystem_stats`/`write_atomic`/`syncfs`/`metadata`, `fs.root_install_file*`/
+  `remove_manifest`, `cli.parse` → `Record`, exit-unwind epilogue guarded by the defer-count
+  slot; `549ce2a2` wave5-behavior lane: exit/status callee handle leak, exit-unwind per-frame
+  save/restore, traceback capture at error point, try-unwind `par_bases`/stream scope, owned
+  process stream cancel at scope pop, `Path.executable` symlink non-executable, `run.status`
+  propagate, implicit `Result[Unit]` statement/tail propagation, OP_FAIL error kind,
+  live stream scope ops, nested interpolation lexing, `if let _ is Type` narrowing,
+  `unix.daemon_start` typing, `table.print` record items, match-no-arm kind; `16a8e0de`
+  propagating plain pipelines still require zero exit (`propagate && RUN_PLAIN`), a trap
+  without an unwind clears the stale trace instead of capturing a call path.
+
+Gates on `16a8e0de`: check 0 diagnostics; bxsh **476/476**; oracles s1 7/7 x12a 2/2 argv 12/12;
+Repomod **5/5** byte-exact; 13,332-id gate **13,327/13,332** at `--jobs 4 --timeout 120
+--memory-mb 4096` with 4 big-input timeouts (`basenc` base58 large zero, `gnu-basenc` large
+input, `gnu-od` big-`w`, `gnu-sort` discrim-log — CPU-bound watchdogs under load) and one
+load-timeout row (`core/tests/test-uu-sort-3.xsh::test_uu_sort_sigpipe_panic`, timeout 300 s);
+solo targeted recheck `--timeout 1800 --jobs 4` on basenc/gnu-basenc/gnu-od/gnu-sort → 28/28
+protected matched, regressed `[]`, problems `[]`; `--file core/tests/test-uu-sort-3.xsh
+--timeout 300` → 23/23 protected matched, regressed `[]` → all 13,332 covered.
+
+### Lane evidence (wave 5)
+
+- `receipts/signal-hooks/README.md`
+- `receipts/lint-effects/README.md`
+- `receipts/stdlib-archive/README.md`
+- `receipts/stdlib-net/README.md`
+- `receipts/streams-live-parmap/README.md`
+- `receipts/run-accept/README.md`
+- `receipts/record-types/README.md`
+- `receipts/wave5-behavior/README.md`
+- `receipts/frontier/landing-gate/main-16a8e0de.json`
