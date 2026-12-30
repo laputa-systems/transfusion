@@ -121,6 +121,9 @@ struct Checker {
     param_scan: bool,
     param_cand: Vec<u32>,
     param_cand_state: Vec<u8>,
+    par_map_bases: Vec<u32>,
+    par_map_env_bases: Vec<u32>,
+    env_scope_count: u32,
 }
 
 fn checker_new() -> Checker {
@@ -190,6 +193,9 @@ fn checker_new() -> Checker {
         param_scan: false,
         param_cand: Vec.new(),
         param_cand_state: Vec.new(),
+        par_map_bases: Vec.new(),
+        par_map_env_bases: Vec.new(),
+        env_scope_count: 0u32,
     }
 }
 
@@ -473,6 +479,18 @@ fn expr_has_placeholder(p: Program, node: u32) -> bool {
     false
 }
 
+fn checker_has_nested_fn(p: Program, node: u32, depth: u32) -> bool {
+    if node == NONE || depth > 64u32 { return false }
+    if p.ast_kind[node.to_u64()] == NK_FN { return true }
+    let n = p.child_count(node)
+    let i: u32 = 0u32
+    while i < n {
+        if checker_has_nested_fn(p, p.child(node, i), depth + 1u32) { return true }
+        i = i + 1u32
+    }
+    false
+}
+
 fn Checker.stage_callable(mut c: Checker, mut p: Program, node: u32, arg: u32, lhs_ty: u32, want_params: u32, want_bool: bool, allow_named_fn: bool, statement_cb: bool) -> u32 {
     let val = p.child(arg, 0u32)
     let vk = p.ast_kind[val.to_u64()]
@@ -489,6 +507,10 @@ fn Checker.stage_callable(mut c: Checker, mut p: Program, node: u32, arg: u32, l
     let saved_impl = c.implicit_ty
     c.implicit_ty = elem_ty
     if vk == NK_BLOCK {
+        if !allow_named_fn && checker_has_nested_fn(p, val, 0u32) {
+            let nmsg = "a `par-map` callback cannot declare a nested proc that writes its caller's environment"
+            c.stage_diag(mut p, node, "check.par-map-captured-write", nmsg)
+        }
         let bp = block_param_count(p, val)
         if bp > want_params {
             let bmsg: view str = if want_params == 1u32 { "stream stage blocks accept at most one parameter" } else { "fold/reduce blocks accept at most two parameters (accumulator, item)" }
@@ -537,10 +559,19 @@ fn Checker.stage_callable(mut c: Checker, mut p: Program, node: u32, arg: u32, l
             return fret
         }
         let ff_caps = fn_explicit_caps(p, ff)
-        let ff_cap_mask = ff_caps & 2147483647u32
-        let ff_pure = (p.fn_flags[ff.to_u64()] & FN_PURE) != 0u8 || (ff_cap_mask == 0u32 && ((ff_caps & 2147483648u32) != 0u32 || (fn_decl_node(p, ff) != NONE && fn_header_has_empty_caps(p, fn_decl_node(p, ff), p.fn_body[ff.to_u64()]))))
-        if !ff_pure {
-            c.stage_diag(mut p, node, "check.type-mismatch", "stream stage callable must be pure")
+        let ff_mask = ff_caps & 2147483647u32
+        if ff_mask != 0u32 && !c.cur_is_script && c.cur_fn != NONE {
+            let cur_node = fn_decl_node(p, c.cur_fn)
+            let cur_caps = fn_explicit_caps(p, c.cur_fn)
+            let cur_pure = (p.fn_flags[c.cur_fn.to_u64()] & FN_PURE) != 0u8
+            let cur_explicit = (cur_caps & 2147483648u32) != 0u32 || (cur_node != NONE && fn_header_has_empty_caps(p, cur_node, p.fn_body[c.cur_fn.to_u64()]))
+            if cur_pure || cur_explicit {
+                let allowed = if cur_pure { 0u32 } else { cur_caps & 2147483647u32 }
+                if !effects_cover_mask(allowed, ff_mask) {
+                    let emsg = "declared effect bound does not cover used effects"
+                    c.stage_diag(mut p, node, "check.effect-violation", emsg)
+                }
+            }
         }
         if statement_cb {
             let ut0 = p.ty_unit()
@@ -829,13 +860,22 @@ fn Checker.check_stage(mut c: Checker, mut p: Program, stage: u32, sname: u32, l
                 let arg = p.child(stage, 1u32 + ai)
                 let aname = p.ast_a[arg.to_u64()]
                 let val = p.child(arg, 0u32)
-                if aname == 0u32 {
+                if val != NONE && p.ast_kind[val.to_u64()] == NK_SPREAD {
+                    let _ = c.expr(mut p, val, NONE)
+                } else if aname == 0u32 || p.str_is(aname, "block") {
                     mut_count = mut_count + 1u32
-                    let rty = c.stage_callable(mut p, stage, arg, lhs_ty, 1u32, predicate_bool, name != "par-map", name == "each" || name == "tee")
-                    if rty != NONE { cb_ret = rty }
-                } else if p.str_is(aname, "block") {
-                    mut_count = mut_count + 1u32
-                    let rty = c.stage_callable(mut p, stage, arg, lhs_ty, 1u32, predicate_bool, name != "par-map", name == "each" || name == "tee")
+                    let is_par = name == "par-map"
+                    if is_par {
+                        c.par_map_bases.push(c.loc_count)
+                        c.par_map_env_bases.push(c.env_scope_count)
+                    }
+                    let rty = c.stage_callable(mut p, stage, arg, lhs_ty, 1u32, predicate_bool, !is_par, name == "each" || name == "tee")
+                    if is_par {
+                        let pn = c.par_map_bases.len()
+                        if pn > 0u64 { c.par_map_bases.truncate(pn - 1u64) }
+                        let en = c.par_map_env_bases.len()
+                        if en > 0u64 { c.par_map_env_bases.truncate(en - 1u64) }
+                    }
                     if rty != NONE { cb_ret = rty }
                 } else {
                     let _ = c.expr(mut p, val, NONE)
@@ -849,6 +889,18 @@ fn Checker.check_stage(mut c: Checker, mut p: Program, stage: u32, sname: u32, l
             c.stage_diag(mut p, stage, "check.named-arg", "stream stage requires a callable")
         }
         let _ = mut_has_callable
+        if name == "sort-by" && p.ast_kind[stage.to_u64()] == NK_CALL {
+            let si: u32 = 0u32
+            while si < argc {
+                let sarg = p.child(stage, 1u32 + si)
+                let san = p.ast_a[sarg.to_u64()]
+                let sval = p.child(sarg, 0u32)
+                if san != 0u32 && !p.str_is(san, "block") && !p.str_is(san, "desc") && (sval == NONE || p.ast_kind[sval.to_u64()] != NK_SPREAD) {
+                    c.stage_diag(mut p, sarg, "check.named-arg", "unknown named parameter for sort-by")
+                }
+                si = si + 1u32
+            }
+        }
         if name == "sort-by" && cb_ret != NONE && !ty_kind_is(p, cb_ret, TY_ERROR) {
             if !sort_key_ok(p, cb_ret) {
                 c.stage_diag(mut p, stage, "check.stream-sort", "SortKey does not support this type")
@@ -5681,8 +5733,34 @@ fn Checker.std_set(mut c: Checker, mut p: Program, call: u32, selector: u32, rty
     rty
 }
 
+fn Checker.par_map_captured_target(mut c: Checker, mut p: Program, lhs: u32) {
+    let pn = c.par_map_bases.len()
+    if pn == 0u64 { return }
+    let base = c.par_map_bases[pn - 1u64]
+    let root = lhs
+    let guard: u32 = 0u32
+    while guard < 64u32 && root != NONE && (p.ast_kind[root.to_u64()] == NK_DOT || p.ast_kind[root.to_u64()] == NK_INDEX) {
+        root = p.child(root, 0u32)
+        guard = guard + 1u32
+    }
+    if root == NONE || p.ast_kind[root.to_u64()] != NK_IDENT { return }
+    let name = p.ast_a[root.to_u64()]
+    let slot = c.lookup(p, name)
+    if slot != NONE && slot >= base { return }
+    if slot == NONE {
+        let limit: u32 = if c.cur_is_script { c.cur_top_decl } else { c.cur_fn_decl }
+        if p.find_top_let(c.cur_mod, name, limit) == NONE { return }
+    }
+    let vm = "a `par-map` callback cannot assign to `"
+    vm.push(p.text(name))
+    vm.push("`, which is declared outside it: each worker runs on its own copy, so the write would be lost")
+    p.diag("check.par-map-captured-write", vm, p.ast_span[lhs.to_u64()], vm)
+    c.errs = c.errs + 1u64
+}
+
 fn Checker.assign_lhs_target(mut c: Checker, mut p: Program, node: u32, lhs: u32, rhs: u32) -> u32 {
     let lk = p.ast_kind[lhs.to_u64()]
+    c.par_map_captured_target(mut p, lhs)
     if lk == NK_INDEX {
         let tt = c.expr(mut p, p.child(lhs, 0u32), NONE)
         let idx = p.child(lhs, 1u32)
@@ -5836,6 +5914,12 @@ fn Checker.assign_stmt(mut c: Checker, mut p: Program, node: u32) -> u32 {
         return p.ty_unit()
     }
     if lk == NK_ENV {
+        let pen = c.par_map_env_bases.len()
+        if pen > 0u64 && c.par_map_env_bases[pen - 1u64] == c.env_scope_count {
+            let pemsg = "a par-map callback cannot write its caller's environment"
+            p.diag("check.par-map-captured-write", pemsg, p.ast_span[node.to_u64()], pemsg)
+            c.errs = c.errs + 1u64
+        }
         if op != SYM_EQ.to_u32() {
             let msg = "environment assignment requires `=`"
             p.diag("check.assign-type", msg, p.ast_span[node.to_u64()], msg)
@@ -5855,6 +5939,14 @@ fn Checker.assign_stmt(mut c: Checker, mut p: Program, node: u32) -> u32 {
         let limit: u32 = if c.cur_is_script { c.cur_top_decl } else { c.cur_fn_decl }
         let tl = p.find_top_let(c.cur_mod, name, limit)
         if tl != NONE {
+            let pn_tl = c.par_map_bases.len()
+            if pn_tl > 0u64 {
+                let vmt = "a `par-map` callback cannot assign to `"
+                vmt.push(p.text(name))
+                vmt.push("`, which is declared outside it: each worker runs on its own copy, so the write would be lost")
+                p.diag("check.par-map-captured-write", vmt, p.ast_span[lhs.to_u64()], vmt)
+                c.errs = c.errs + 1u64
+            }
             if p.top_let_mutable[tl.to_u64()] == 0u8 {
                 let m0 = "cannot assign to `"
                 m0.push(p.text(name))
@@ -5925,6 +6017,14 @@ fn Checker.assign_stmt(mut c: Checker, mut p: Program, node: u32) -> u32 {
         let _ = c.expr(mut p, rhs, NONE)
         p.set_ty(node, p.ty_unit())
         return p.ty_unit()
+    }
+    let pn_loc = c.par_map_bases.len()
+    if pn_loc > 0u64 && slot < c.par_map_bases[pn_loc - 1u64] {
+        let vml = "a `par-map` callback cannot assign to `"
+        vml.push(p.text(name))
+        vml.push("`, which is declared outside it: each worker runs on its own copy, so the write would be lost")
+        p.diag("check.par-map-captured-write", vml, p.ast_span[lhs.to_u64()], vml)
+        c.errs = c.errs + 1u64
     }
     c.assigned_names.push(name)
     let lty = c.loc_ty[slot.to_u64()]
@@ -6627,6 +6727,8 @@ fn Checker.scope_expr(mut c: Checker, mut p: Program, node: u32, expected: u32) 
     let unit_exp: u32 = if ty_kind_is(p, expected, TY_UNIT) || (ty_kind_is(p, expected, TY_RESULT) && ty_kind_is(p, p.ty_a[expected.to_u64()], TY_UNIT)) { p.ty_unit() } else { NONE }
     let saved_tail = c.unit_tail
     let saved_ctx_depth = c.ctx_scope_depth
+    let saved_env_count = c.env_scope_count
+    if kind == 0u32 { c.env_scope_count = c.env_scope_count + 1u32 }
     if kind == 0u32 || kind == 1u32 || kind == 4u32 { c.ctx_scope_depth = c.ctx_scope_depth + 1u32 }
     if n > 0u32 {
         if unit_exp != NONE { c.unit_tail = true }
@@ -6634,6 +6736,7 @@ fn Checker.scope_expr(mut c: Checker, mut p: Program, node: u32, expected: u32) 
         c.unit_tail = saved_tail
     }
     c.ctx_scope_depth = saved_ctx_depth
+    c.env_scope_count = saved_env_count
     c.without_excluded = saved_without
     let ty: u32 = bty
     if kind == 0u32 || kind == 1u32 || kind == 2u32 || kind == 4u32 {
