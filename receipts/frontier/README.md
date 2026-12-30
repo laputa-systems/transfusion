@@ -1629,6 +1629,26 @@ this list should be empty):
 - Negative control: pair 35–36 runs (a, c) differ in the matched set (scalar-routes deadline
   row) and are refused; (a, b) pass with the single cp row waived.
 
+## Row-level flake recheck (busy-box pairs, owner policy 2026-12-30)
+
+Pairs run alongside normal fleet work — no quiet window is held. A protected row that
+times out (or otherwise fails) under host load in a pair run is handled at the row level:
+re-run just that row's test file from the same candidate binaries in a fresh sandbox on the
+same host (`frontier.py run --file <file> --jobs 1 --timeout 300 --memory-mb 8192`; a direct
+`xsht test --exact-id` is supporting evidence). If the recheck passes it, the row is a
+host-load flake — record it with the recheck receipt (run `run.json` + `frontier.tsv`) under
+`receipts/frontier/flake-recheck-<tag>/README.md` and restore the row to its recheck outcome
+in the run artifacts with that receipt's `restore.py` (recomputes counts, `matched_sha256`,
+`first_cause`, `by_root`, `protected` and the rows digest exactly as `frontier.py run` does,
+and records a `flake_restore` block naming the source run and the raw label). If the recheck
+still fails it is a real regression and blocks the pair — fix lane, not a waiver. A pair
+whose only differences are recheck-passed flake rows is a valid promotion pair once restored:
+the restored runs must agree on `matched_sha256`, counts, `protected`, `first_cause`,
+`by_root` and columns 1–7 (and match the baseline's protected set). The raw pair runs stay
+as evidence under `receipts/TRF-41/v0.0.25/diag-sweeps-<tag>/`. First use:
+`receipts/frontier/flake-recheck-3c07b/README.md` (runs 51–52 on `8c962ee6`: four `uu`
+5 s-process-timeout rows rechecked to pass; restored runs 13,181, `matched_sha256` `4fe09708…`).
+
 ### Landing gate evidence — main 13873460 (scalar-deadline-flake + awk-shard-flake; cp-nanotime-flake host receipt; host-flake waiver)
 
 `receipts/frontier/landing-gate/main-13873460.json`: main `13873460` = `1ea05535` + `lane/scalar-deadline-flake`

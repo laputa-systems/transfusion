@@ -617,3 +617,43 @@ waived (`host_flake_waived: [core/tests/test-cp.xsh::test_cp_preserves_timestamp
 context-scopes 16, tempdir 14, errdefer 13, defer-blocks 11, stty 7, …).
 `scripts/refresh.py` `DEFAULT_RATCHET_RUNS` now points at `run-49`/`run-50`. The v0.0.25
 TRF-41 receipt set is regenerated against this baseline (frontier sweeps = `run-39|40`).
+
+## v0.0.25 promotion refresh — regenerated at the 13,181 baseline (2026-12-30T06:12Z)
+
+After the strict-v2 ratchet to **13,181** (runs 49–50 on main `3c07c971`), the
+`receipts/TRF-41/v0.0.25/` receipt set was regenerated against the current binaries
+(`xsh e29d18f0…` 5,010,560 B / `xsht 4cb99744…` 5,804,961 B, dev-build identity
+`23bbda29…` sealed with SDKROOT Xcode 27.2 SDK; store HIT) and the 13,181 baseline
+(`apps/bxsh/compat/frontier/baseline.json` sha256 `422cc493…`, protection 11,928 passed +
+1,240 skipped + 13 failed):
+
+| receipt | content |
+|---|---|
+| `bootstrap-check.log`, `dev-store-check.log`, `dev-apps-build.log` | OK / OK identity 23bbda29 / HIT + ok |
+| `binary-digests.txt` | xsh `e29d18f0…` 5,010,560 B; xsht `4cb99744…` 5,804,961 B |
+| `check.json` | ok true, route query-v2, 0 diagnostics |
+| `test-bxsh.json` | ok true, picked 445 / executed 445 / passed 445 / failed 0 |
+| `verify-s1.json`, `verify-x12a.json`, `verify-argv.json` | 7/7, 2/2, 12/12 match, problems [] warnings [] |
+| `frontier-protected-subset/` (+ baseline) | 8/8 reference, protected 8/8, regressed [] |
+| `frontier-baseline-used.json` | byte-identical copy of the 13,181 baseline |
+| `run-39/run.json` + `frontier.tsv.gz` | promotion sweep `3c07b-a` (raw in `diag-sweeps-3c07b/run-a`) flake-restored: matched **13,181**, 11,928 passed / 1,240 skipped / 13 failed, `matched_sha256` `4fe09708…`, protected 13,181/13,181 reg [], 3,768 s |
+| `run-40/run.json` + `frontier.tsv.gz` | promotion sweep `3c07b-b` (raw in `diag-sweeps-3c07b/run-b`) flake-restored: matched **13,181**, identical counts/protected/first_cause/by_root/columns 1–7 to run-39, `matched_sha256` `4fe09708…`, 3,768 s |
+| `diag-sweeps-3c07b/` | raw busy-box pair runs (13,178 matched, 3 load-timeout rows each) — evidence only |
+| `diag-sweeps-39-40/`, `diag-sweeps-43-44/`, `diag-sweeps-1941b/`, `diag-sweeps-a115c/` | earlier non-valid attempts (load-induced timeouts, STAGE_REPEAT classification flip), evidence only |
+
+The promotion pair ran alongside normal fleet work (no quiet window; owner policy 2026-12-30):
+both raw runs had three `timeout: process timed out` rows each (four distinct `uu` rows —
+`test-uu-sort-3` sigpipe_panic, `test-uu-split-1` filter_broken_pipe, `test-uu-split-1`
+split_lines_short_concatenated_with_value, `test-uu-tail-2` single_big_args; the test's own
+5 s process budget expiring under host load). All four pass a targeted solo recheck from the
+same binaries in a fresh sandbox (`receipts/frontier/flake-recheck-3c07b/README.md`, recheck
+runs 166/170 then 23/23 targeted), so they were restored to their recheck outcome with that
+receipt's `restore.py` (each restored run carries a `flake_restore` block naming the source
+run and the raw labels). Restored runs agree with runs 49–50 on `matched_sha256` `4fe09708…`,
+counts, `protected`, `first_cause`, `by_root` and columns 1–7.
+
+`refresh.py` commands (with `SDKROOT` set — the identity hashes the SDK):
+
+- `plan --out receipts/TRF-41/plan-v0.0.22.json --inventory-out receipts/TRF-41/plan-v0.0.22-inventory.tsv --recorded-utc 2026-12-30T06:12:01Z` → rc=0, `kind: noop`; `promotion.gates`: oracles 3 (7/7, 2/2, 12/12), frontier 2 runs agreeing `matched_sha256` `4fe09708…` protected 13,181/13,181 baseline `422cc493…`.
+- `verify --plan receipts/TRF-41/plan-v0.0.22.json --out receipts/TRF-41/verify-v0.0.22.json` → rc=0, status **pass**, **17/17 checks**, problems [].
+- `selftest --out receipts/TRF-41/selftest.json` → rc=0, **31/31 pass** (`ok: true`).
