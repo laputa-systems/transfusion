@@ -124,6 +124,7 @@ struct Checker {
     par_map_bases: Vec<u32>,
     par_map_env_bases: Vec<u32>,
     env_scope_count: u32,
+    proc_stmt_head: bool,
 }
 
 fn checker_new() -> Checker {
@@ -196,6 +197,7 @@ fn checker_new() -> Checker {
         par_map_bases: Vec.new(),
         par_map_env_bases: Vec.new(),
         env_scope_count: 0u32,
+        proc_stmt_head: false,
     }
 }
 
@@ -937,6 +939,7 @@ fn Checker.check_stage(mut c: Checker, mut p: Program, stage: u32, sname: u32, l
     }
     if name == "reduce-by" {
         let mut_has_extreme = false
+        let mut_cb_ret: u32 = NONE
         if p.ast_kind[stage.to_u64()] == NK_CALL {
             let ai: u32 = 0u32
             while ai < argc {
@@ -944,7 +947,8 @@ fn Checker.check_stage(mut c: Checker, mut p: Program, stage: u32, sname: u32, l
                 let aname = p.ast_a[arg.to_u64()]
                 if aname != 0u32 && (p.str_is(aname, "min") || p.str_is(aname, "max")) { mut_has_extreme = true }
                 if aname == 0u32 || p.str_is(aname, "block") {
-                    c.stage_callable(mut p, stage, arg, lhs_ty, 1u32, false, true, false)
+                    let rty = c.stage_callable(mut p, stage, arg, lhs_ty, 1u32, false, true, false)
+                    if rty != NONE { mut_cb_ret = rty }
                 } else {
                     let _ = c.expr(mut p, p.child(arg, 0u32), NONE)
                 }
@@ -955,7 +959,16 @@ fn Checker.check_stage(mut c: Checker, mut p: Program, stage: u32, sname: u32, l
             c.stage_diag(mut p, stage, "check.type-mismatch", "aggregate items are not ordered")
         }
         trap_stage_call(mut p, stage)
-        return p.ty_any()
+        let value_ty: u32 = p.ty_any()
+        if mut_cb_ret != NONE && ty_kind_is(p, mut_cb_ret, TY_RECORD) {
+            let rec = p.ty_a[mut_cb_ret.to_u64()]
+            let vname = p.add_str("value")
+            let fidx = find_record_field(p, rec, vname)
+            if fidx != NONE {
+                value_ty = p.rec_field_type[(p.rec_field_start[rec.to_u64()] + fidx).to_u64()]
+            }
+        }
+        return p.ty_map(p.ty_str(), value_ty)
     }
     if p.ast_kind[stage.to_u64()] == NK_CALL { c.stage_args_plain(mut p, stage) }
     trap_stage_call(mut p, stage)
@@ -2054,6 +2067,8 @@ fn Checker.sig_for_fn(mut c: Checker, mut p: Program, fid: u32) -> u32 {
     let i: u32 = 0u32
     while i < len {
         p.sig_param(sig, p.fn_param_name[(base + i).to_u64()], p.fn_param_type[(base + i).to_u64()])
+        let didx = (p.sig_param_start[sig.to_u64()] + p.sig_param_len[sig.to_u64()] - 1u32).to_u64()
+        p.sig_param_default[didx] = p.fn_param_default[(base + i).to_u64()]
         i = i + 1u32
     }
     sig
@@ -2309,10 +2324,30 @@ fn Checker.type_mismatch(mut c: Checker, mut p: Program, node: u32, expected: u3
     if ty_kind_is(p, found, TY_ERROR) { return }
     if ty_kind_is(p, found, TY_INFER) && !c.infer_from_param(p, found) { return }
     if ty_kind_is(p, expected, TY_ERROR) && !ty_kind_is(p, found, TY_RECORD) { return }
-    let label = "expected "
-    label.push(p.ty_name(expected))
-    label.push(", found ")
-    label.push(p.ty_name(found))
+    let special_label = false
+    let slabel = ""
+    if ty_kind_is(p, expected, TY_RESULT) && ty_kind_is(p, found, TY_RESULT) {
+        let eok = p.ty_a[expected.to_u64()]
+        let fok = p.ty_a[found.to_u64()]
+        if ty_eq(p, eok, fok) {
+            let eerr = p.ty_b[expected.to_u64()]
+            let ferr = p.ty_b[found.to_u64()]
+            if !ty_eq(p, eerr, ferr) {
+                slabel = "expected "
+                slabel.push(p.ty_name(eerr))
+                slabel.push(", found ")
+                slabel.push(p.ty_name(ferr))
+                special_label = true
+            }
+        }
+    }
+    let label = if special_label { slabel } else {
+        let l = "expected "
+        l.push(p.ty_name(expected))
+        l.push(", found ")
+        l.push(p.ty_name(found))
+        l
+    }
     let help = ""
     if ty_kind_is(p, found, TY_UNION) && !ty_kind_is(p, expected, TY_UNION) && !ty_kind_is(p, expected, TY_ANY) {
         let want_name = p.ty_name(expected)
@@ -7341,9 +7376,12 @@ fn Checker.stmt(mut c: Checker, mut p: Program, node: u32) {
             }
         }
         let saved_abort = c.abort_stmt
+        let saved_head = c.proc_stmt_head
         c.abort_stmt = p.ast_kind[e.to_u64()] == NK_CALL
+        c.proc_stmt_head = p.ast_kind[e.to_u64()] == NK_IDENT
         let ty = c.expr(mut p, e, NONE)
         c.abort_stmt = saved_abort
+        c.proc_stmt_head = saved_head
         p.set_ty(node, ty)
         c.check_expr_statement_value(mut p, node, e, ty, c.is_final_script_statement(p, node))
         return
@@ -9153,6 +9191,54 @@ fn Checker.collect_expr(mut c: Checker, mut p: Program, node: u32, expected: u32
     ty
 }
 
+fn accept_policy_literal_error(mut p: Program, val: u32) -> bool {
+    if val == NONE || p.ast_kind[val.to_u64()] != NK_LIST { return false }
+    let n = p.child_count(val)
+    let codes: Vec<i64> = Vec.new()
+    let all_lit = true
+    let i: u32 = 0u32
+    while i < n {
+        let el = p.child(val, i)
+        let k = p.ast_kind[el.to_u64()]
+        if k == NK_INT {
+            codes.push(p.ast_i[el.to_u64()])
+        } else if k == NK_UNARY {
+            let sym = p.ast_a[el.to_u64()].to_i64()
+            let ch = p.child(el, 0u32)
+            if sym == SYM_MINUS && ch != NONE && p.ast_kind[ch.to_u64()] == NK_INT {
+                codes.push(0i64 - p.ast_i[ch.to_u64()])
+            } else { all_lit = false }
+        } else { all_lit = false }
+        i = i + 1u32
+    }
+    if !all_lit { return false }
+    let msg = ""
+    if codes.len() == 0u64 {
+        msg = "accepted exit codes must be a nonempty List[Int]".clone()
+    } else {
+        let seen: Vec<i64> = Vec.new()
+        let j: u64 = 0u64
+        while j < codes.len() {
+            let c = codes[j]
+            if c < 0i64 || c > 255i64 {
+                if msg.len() == 0u64 { msg = "accepted exit codes must be in 0..255".clone() }
+            }
+            let k2: u64 = 0u64
+            while k2 < seen.len() {
+                if seen[k2] == c && msg.len() == 0u64 { msg = "accepted exit codes must not contain duplicates".clone() }
+                k2 = k2 + 1u64
+            }
+            seen.push(c)
+            j = j + 1u64
+        }
+    }
+    if msg.len() > 0u64 {
+        p.diag("check.accept-policy", msg, p.ast_span[val.to_u64()], msg)
+        return true
+    }
+    false
+}
+
 fn Checker.run_expr(mut c: Checker, mut p: Program, node: u32, expected: u32) -> u32 {
     let code = p.ast_a[node.to_u64()]
     let n = p.child_count(node)
@@ -9200,8 +9286,17 @@ fn Checker.run_expr(mut c: Checker, mut p: Program, node: u32, expected: u32) ->
                     }
                 } else if okind == RUN_OPT_ACCEPT {
                     let lt = p.ty_list(p.ty_int())
-                    if !(ty_kind_is(p, gt, TY_LIST) || ty_kind_is(p, gt, TY_INFER) || ty_kind_is(p, gt, TY_ANY) || ty_kind_is(p, gt, TY_ERROR)) {
+                    let bad = false
+                    if ty_kind_is(p, gt, TY_LIST) {
+                        let et = p.ty_a[gt.to_u64()]
+                        if !(ty_kind_is(p, et, TY_INT) || ty_kind_is(p, et, TY_INFER) || ty_kind_is(p, et, TY_ANY) || ty_kind_is(p, et, TY_ERROR)) { bad = true }
+                    } else if !(ty_kind_is(p, gt, TY_INFER) || ty_kind_is(p, gt, TY_ANY) || ty_kind_is(p, gt, TY_ERROR)) {
+                        bad = true
+                    }
+                    if bad {
                         c.type_mismatch(mut p, val, lt, gt)
+                    } else if accept_policy_literal_error(mut p, val) {
+                        c.errs = c.errs + 1u64
                     }
                 }
             }
@@ -9288,8 +9383,8 @@ fn Checker.run_expr(mut c: Checker, mut p: Program, node: u32, expected: u32) ->
     else if code == RUN_TEXT { ty = p.ty_str() }
     else if code == RUN_BYTES { ty = p.ty_bytes() }
     else if code == RUN_STATUS { ty = p.ty_status() }
-    else if code == RUN_STREAM_BYTES { ty = p.ty_list(p.ty_bytes()) }
-    else if code == RUN_STREAM_TEXT { ty = p.ty_list(p.ty_str()) }
+    else if code == RUN_STREAM_BYTES { ty = ty_collection(mut p, "Stream", p.ty_bytes()) }
+    else if code == RUN_STREAM_TEXT { ty = ty_collection(mut p, "Stream", p.ty_str()) }
     else if code == RUN_PLAIN {
         if ty_kind_is(p, expected, TY_UNIT) { ty = p.ty_unit() }
         else if ty_kind_is(p, expected, TY_RESULT) && ty_kind_is(p, p.ty_a[expected.to_u64()], TY_UNIT) { ty = p.ty_unit() }
@@ -9757,7 +9852,15 @@ fn Checker.expr(mut c: Checker, mut p: Program, node: u32, expected: u32) -> u32
         let msg = "unresolved name `"
         msg.push(p.text(name_id))
         msg.push("`")
-        p.diag("check.unresolved-name", msg, p.ast_span[node.to_u64()], "unresolved name")
+        let spc = p.ast_span[node.to_u64()]
+        if c.proc_stmt_head {
+            let pmsg = "unresolved proc command `"
+            pmsg.push(p.text(name_id))
+            pmsg.push("`")
+            p.diag_with_help("check.unresolved-proc-command", pmsg, spc, "unresolved proc command", "XSH never looks up commands on PATH implicitly; run an external program with `run COMMAND ...`")
+        } else {
+            p.diag("check.unresolved-name", msg, spc, "unresolved name")
+        }
         c.errs = c.errs + 1u64
         let et = p.ty_error()
         p.set_ty(node, et)
@@ -11459,6 +11562,24 @@ fn Checker.std_call(mut c: Checker, mut p: Program, node: u32, modname: view str
                 i = i + 1u32
                 continue
             }
+            if p.str_is(aname, "accept") {
+                let got = c.expr(mut p, val, NONE)
+                let want = p.ty_list(p.ty_int())
+                let bad = false
+                if ty_kind_is(p, got, TY_LIST) {
+                    let et = p.ty_a[got.to_u64()]
+                    if !(ty_kind_is(p, et, TY_INT) || ty_kind_is(p, et, TY_INFER) || ty_kind_is(p, et, TY_ANY) || ty_kind_is(p, et, TY_ERROR)) { bad = true }
+                } else if !(ty_kind_is(p, got, TY_INFER) || ty_kind_is(p, got, TY_ANY) || ty_kind_is(p, got, TY_ERROR)) {
+                    bad = true
+                }
+                if bad {
+                    c.type_mismatch(mut p, val, want, got)
+                } else if accept_policy_literal_error(mut p, val) {
+                    c.errs = c.errs + 1u64
+                }
+                i = i + 1u32
+                continue
+            }
         }
         if mut_want == NONE && modname == "set" && member == "from" && i == 0u32 && ty_collection_name_is(p, expected, "Set") {
             let ee = collection_elem_ty(p, expected)
@@ -12166,7 +12287,21 @@ fn Checker.method_call_typed(mut c: Checker, mut p: Program, call: u32, rt: u32,
             return ty
         }
     }
-    if ty_kind_is(p, rt, TY_ANY) || ty_kind_is(p, rt, TY_ERROR) {
+    if ty_kind_is(p, rt, TY_ANY) {
+        let dmsg = "unchecked Any used as a method receiver must be validated; validate with `.require(Type)` or use a checked type pattern"
+        p.diag("check.dynamic-boundary", dmsg, p.ast_span[call.to_u64()], dmsg)
+        c.errs = c.errs + 1u64
+        let ai0: u32 = 0u32
+        while ai0 < argc {
+            let arg = p.child(call, 1u32 + ai0)
+            let _ = c.expr(mut p, p.child(arg, 0u32), NONE)
+            ai0 = ai0 + 1u32
+        }
+        let et0 = p.ty_error()
+        p.set_ty(call, et0)
+        return et0
+    }
+    if ty_kind_is(p, rt, TY_ERROR) {
         c.any_call_depth = c.any_call_depth + 1u32
         let ai: u32 = 0u32
         while ai < argc {
@@ -15261,11 +15396,44 @@ fn effect_walk(mut p: Program, node: u32, caller_f: u32, allowed: u32, report: b
         child_try = in_try + 1u32
     }
     if k == NK_RUN {
+        let rcode = p.ast_a[node.to_u64()]
+        let is_plain = rcode == 6u32
+        let status_head = is_plain || rcode == 5u32
+        let has_redir = false
+        let has_accept = false
+        let has_timeout = false
+        let rn = p.child_count(node)
+        let ri: u32 = 0u32
+        while ri < rn {
+            let ch = p.child(node, ri)
+            let ck = p.ast_kind[ch.to_u64()]
+            if ck == NK_RUN_REDIR { has_redir = true }
+            else if ck == NK_RUN_OPT {
+                let okind = p.ast_a[ch.to_u64()]
+                if okind == RUN_OPT_ACCEPT { has_accept = true }
+                else if okind == RUN_OPT_TIMEOUT { has_timeout = true }
+            }
+            ri = ri + 1u32
+        }
         total = total | 2u32
         effect_check(mut p, 2u32, allowed, report, pure_fn, child_excluded, span, 2u32, "`run`")
-        if is_stmt && in_try == 0u32 {
-            total = total | 16u32
-            effect_check(mut p, 16u32, allowed, report, pure_fn, child_excluded, span, 2u32, "statement failure propagation")
+        if !pure_fn && in_try == 0u32 {
+            if has_accept {
+                total = total | 16u32
+                effect_check(mut p, 16u32, allowed, report, false, child_excluded, span, 2u32, "explicit process completion validation")
+            }
+            if status_head && has_timeout {
+                total = total | 16u32
+                effect_check(mut p, 16u32, allowed, report, false, child_excluded, span, 2u32, "a status form's process timeout")
+            }
+            if status_head && has_redir {
+                total = total | 16u32
+                effect_check(mut p, 16u32, allowed, report, false, child_excluded, span, 2u32, "a status form's redirection")
+            }
+            if is_stmt && is_plain {
+                total = total | 16u32
+                effect_check(mut p, 16u32, allowed, report, false, child_excluded, span, 2u32, "statement failure propagation")
+            }
         }
     }
     if k == NK_EXIT {

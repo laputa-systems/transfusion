@@ -1908,11 +1908,7 @@ fn Parser.parse_print_item(mut ps: Parser, mut p: Program) -> u32 {
             let e = ps.parse_expr_item(mut p)
             if e != NONE { return e }
         }
-        let id = p.tok_text[ps.tok(p).to_u64()]
-        let n = p.node(NK_STR, 0u32, id, 0u32, 0u32, 0u32)
-        p.set_span(n, ps.span_here(mut p))
-        ps.adv(p)
-        return n
+        return ps.parse_command_word_string(mut p, NK_STR)
     }
     if k == TK_FSTR {
         let ns = ps.peek_sym(p, 1u32)
@@ -3246,7 +3242,13 @@ fn Parser.parse_primary(mut ps: Parser, mut p: Program) -> u32 {
     if k == TK_INT {
         let tok = ps.tok(p)
         let n = p.node(NK_INT, 0u32, 0u32, 0u32, 0u32, 0u32)
-        p.ast_i[n.to_u64()] = p.tok_i[tok.to_u64()]
+        let iv = p.tok_i[tok.to_u64()]
+        if iv == -9223372036854775807i64 {
+            p.diag("lex.invalid-octal", "invalid octal integer literal", ps.span_here(mut p), "expected octal digits after 0o")
+            p.ast_i[n.to_u64()] = 0i64
+        } else {
+            p.ast_i[n.to_u64()] = iv
+        }
         // tok_text carries the lexer's out-of-range flag on integer tokens.
         p.ast_aux[n.to_u64()] = p.tok_text[tok.to_u64()]
         p.set_span(n, ps.span_here(mut p))
@@ -4365,7 +4367,7 @@ fn Parser.parse_run_form(mut ps: Parser, mut p: Program) -> u32 {
     ps.adv(p) // run
     let form: u32 = 0u32
     let fname: u32 = 0u32
-    if ps.kind(p) == TK_SYM && ps.sym(p) == SYM_DOT {
+    if ps.kind(p) == TK_SYM && ps.sym(p) == SYM_DOT && ps.tok_start(p) == ps.prev_end(p) {
         ps.adv(p)
         fname = ps.expect_member_ident(mut p, "expected run form after `run.`")
         form = 1u32
@@ -4397,6 +4399,9 @@ fn Parser.parse_run_form(mut ps: Parser, mut p: Program) -> u32 {
     }
     let node = p.node(NK_RUN, 0u32, code, 0u32, 0u32, 0u32)
     // Run options: `--timeout=EXPR`, `--accept=EXPR`, `--cpumax=EXPR`.
+    let seen_timeout = false
+    let seen_accept = false
+    let seen_cpumax = false
     let parsing_opts = true
     while parsing_opts && !ps.at_end(p) {
         parsing_opts = false
@@ -4427,6 +4432,11 @@ fn Parser.parse_run_form(mut ps: Parser, mut p: Program) -> u32 {
                 let optn = p.node(NK_RUN_OPT, 0u32, mut_okind, 0u32, 0u32, 0u32)
                 if val != NONE { p.push_child(optn, val) }
                 p.set_span(optn, p.add_span(ps.file, ostart.to_u32(), ps.prev_end(p).to_u32()))
+                let dup = false
+                if mut_okind == RUN_OPT_TIMEOUT { if seen_timeout { dup = true }; seen_timeout = true }
+                else if mut_okind == RUN_OPT_ACCEPT { if seen_accept { dup = true }; seen_accept = true }
+                else if mut_okind == RUN_OPT_CPUMAX { if seen_cpumax { dup = true }; seen_cpumax = true }
+                if dup { p.diag("parse.run-option", "duplicate run option", p.ast_span[optn.to_u64()], "duplicate run option") }
                 p.push_child(node, optn)
                 parsing_opts = true
             }
@@ -4561,7 +4571,9 @@ fn Parser.parse_run_redirect_target(mut ps: Parser, mut p: Program) -> u32 {
         return ps.parse_primary(mut p)
     }
     if k == TK_SYM && ps.sym(p) == SYM_LPAREN {
-        return ps.parse_expr(mut p, 0u32)
+        let e0 = ps.parse_primary(mut p)
+        if e0 == NONE { return NONE }
+        return ps.parse_postfix_after(mut p, e0, false)
     }
     if k == TK_SYM && ps.sym(p) == SYM_DOLLAR {
         let a = ps.parse_run_arg_node(mut p)
@@ -4647,7 +4659,9 @@ fn Parser.parse_run_arg_node(mut ps: Parser, mut p: Program) -> u32 {
                 arg = sp
             }
         }
-    } else if ps.kind(p) == TK_FSTR || ps.kind(p) == TK_PATHFMT || ps.kind(p) == TK_PATH || ps.kind(p) == TK_REGEX || ps.kind(p) == TK_BYTES || ps.kind(p) == TK_GLOB || ps.kind(p) == TK_ENV || ps.kind(p) == TK_STR {
+    } else if ps.kind(p) == TK_STR {
+        arg = ps.parse_command_word_string(mut p, NK_STR)
+    } else if ps.kind(p) == TK_FSTR || ps.kind(p) == TK_PATHFMT || ps.kind(p) == TK_PATH || ps.kind(p) == TK_REGEX || ps.kind(p) == TK_BYTES || ps.kind(p) == TK_GLOB || ps.kind(p) == TK_ENV {
         arg = ps.parse_primary(mut p)
     } else if ps.kind(p) == TK_SYM && ps.sym(p) == SYM_LPAREN {
         arg = ps.parse_primary(mut p)
@@ -5125,6 +5139,177 @@ fn fraw_interp_scan(raw: view str, start: u64) -> FInterpScan {
         j = j + 1u64
     }
     FInterpScan { close: n, colon: colon }
+}
+
+
+fn cmd_interp_brace_close(text: view str, from: u64, limit: u64) -> u64 {
+    let depth: u32 = 1u32
+    let i = from
+    while i < limit {
+        let c = std.text.byte(text, i)
+        if c == 92u8 && i + 1u64 < limit { i = i + 2u64; continue }
+        if c == 34u8 {
+            i = i + 1u64
+            while i < limit {
+                let q = std.text.byte(text, i)
+                if q == 92u8 && i + 1u64 < limit { i = i + 2u64; continue }
+                if q == 34u8 { i = i + 1u64; break }
+                i = i + 1u64
+            }
+            continue
+        }
+        if c == 123u8 { depth = depth + 1u32; i = i + 1u64; continue }
+        if c == 125u8 {
+            depth = depth - 1u32
+            if depth == 0u32 { return i }
+            i = i + 1u64
+            continue
+        }
+        i = i + 1u64
+    }
+    limit
+}
+
+fn cmd_word_string_has_interp(text: view str, from: u64, limit: u64) -> bool {
+    let i = from
+    while i < limit {
+        let c = std.text.byte(text, i)
+        if c == 92u8 && i + 1u64 < limit { i = i + 2u64; continue }
+        if c == 36u8 && i + 1u64 < limit {
+            let n = std.text.byte(text, i + 1u64)
+            if n == 123u8 { return true }
+            if (n >= 65u8 && n <= 90u8) || (n >= 97u8 && n <= 122u8) || n == 95u8 { return true }
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+fn Parser.parse_command_word_string(mut ps: Parser, mut p: Program, node_kind: u8) -> u32 {
+    let ti = ps.tok(p)
+    let tok_start = p.tok_start[ti.to_u64()].to_u64()
+    let tok_end = p.tok_end[ti.to_u64()].to_u64()
+    let text = p.file_texts[ps.file.to_u64()]
+    let mut_q = tok_start
+    let raw_str = tok_end > tok_start && std.text.byte(text, tok_start) == 114u8
+    if raw_str { mut_q = tok_start + 1u64 }
+    let triple: bool = mut_q + 2u64 < tok_end
+        && std.text.byte(text, mut_q) == 34u8
+        && std.text.byte(text, mut_q + 1u64) == 34u8
+        && std.text.byte(text, mut_q + 2u64) == 34u8
+    let delim: u64 = if triple { 3u64 } else { 1u64 }
+    let content_start = mut_q + delim
+    let content_end: u64 = if tok_end >= content_start + delim { tok_end - delim } else { content_start }
+    if raw_str || !cmd_word_string_has_interp(text, content_start, content_end) {
+        let id = p.tok_text[ti.to_u64()]
+        let n = p.node(node_kind, 0u32, id, 0u32, 0u32, 0u32)
+        p.set_span(n, ps.span_here(mut p))
+        ps.adv(p)
+        return n
+    }
+    let part_kinds: Vec<u8> = Vec.new()
+    let part_vals: Vec<u32> = Vec.new()
+    let part_specs: Vec<u32> = Vec.new()
+    let text_from: u64 = content_start
+    let count: u32 = 0u32
+    let i = content_start
+    while i < content_end {
+        let c = std.text.byte(text, i)
+        if c == 92u8 && i + 1u64 < content_end { i = i + 2u64; continue }
+        if c == 36u8 && i + 1u64 < content_end {
+            let n = std.text.byte(text, i + 1u64)
+            let braced: bool = n == 123u8
+            let ident: bool = (n >= 65u8 && n <= 90u8) || (n >= 97u8 && n <= 122u8) || n == 95u8
+            if braced || ident {
+                if i > text_from {
+                    let chunk = decode_escapes(mut p, ps.file, text_from, i, tok_start, tok_end)
+                    let lid = p.add_str(chunk)
+                    part_kinds.push(FPART_TEXT)
+                    part_vals.push(lid)
+                    part_specs.push(0u32)
+                    count = count + 1u32
+                }
+                let mut_expr_from: u64 = if braced { i + 2u64 } else { i + 1u64 }
+                let expr_from = mut_expr_from
+                let expr_to = content_end
+                let next_i = content_end
+                if braced {
+                    let close = cmd_interp_brace_close(text, i + 2u64, content_end)
+                    expr_to = close
+                    next_i = if close < content_end { close + 1u64 } else { close }
+                } else {
+                    let j = i + 1u64
+                    while j < content_end {
+                        let b = std.text.byte(text, j)
+                        if (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || (b >= 48u8 && b <= 57u8) || b == 95u8 { j = j + 1u64 } else { break }
+                    }
+                    // Dotted field chains and parenthesized call arguments.
+                    let chain = true
+                    while chain && j < content_end {
+                        let b = std.text.byte(text, j)
+                        if b == 46u8 && j + 1u64 < content_end {
+                            let b2 = std.text.byte(text, j + 1u64)
+                            if (b2 >= 65u8 && b2 <= 90u8) || (b2 >= 97u8 && b2 <= 122u8) || b2 == 95u8 {
+                                j = j + 2u64
+                                while j < content_end {
+                                    let b3 = std.text.byte(text, j)
+                                    if (b3 >= 65u8 && b3 <= 90u8) || (b3 >= 97u8 && b3 <= 122u8) || (b3 >= 48u8 && b3 <= 57u8) || b3 == 95u8 { j = j + 1u64 } else { break }
+                                }
+                                continue
+                            }
+                        }
+                        if b == 40u8 {
+                            let depth: u32 = 1u32
+                            j = j + 1u64
+                            while j < content_end && depth > 0u32 {
+                                let b2 = std.text.byte(text, j)
+                                if b2 == 40u8 { depth = depth + 1u32 }
+                                else if b2 == 41u8 { depth = depth - 1u32 }
+                                j = j + 1u64
+                            }
+                            continue
+                        }
+                        chain = false
+                    }
+                    expr_to = j
+                    next_i = j
+                }
+                let from_off = ps.file.to_u64()
+                let _ = from_off
+                let frag = p.lex_span(ps.file, expr_from, expr_to)
+                let sub = Parser { file: ps.file, off: frag.off, len: frag.len, pos: 0u32, head: false, stmt_head: false, adj_calls: false }
+                let expr = sub.parse_expr(mut p, 0u32)
+                if expr != NONE {
+                    part_kinds.push(FPART_EXPR)
+                    part_vals.push(expr)
+                    part_specs.push(0u32)
+                    count = count + 1u32
+                }
+                text_from = next_i
+                i = next_i
+                continue
+            }
+        }
+        i = i + 1u64
+    }
+    if text_from < content_end {
+        let chunk = decode_escapes(mut p, ps.file, text_from, content_end, tok_start, tok_end)
+        let lid = p.add_str(chunk)
+        part_kinds.push(FPART_TEXT)
+        part_vals.push(lid)
+        part_specs.push(0u32)
+        count = count + 1u32
+    }
+    let begin = p.fpart_begin()
+    let pi: u32 = 0u32
+    while pi < count {
+        p.fpart_push(part_kinds[pi.to_u64()], part_vals[pi.to_u64()], part_specs[pi.to_u64()])
+        pi = pi + 1u32
+    }
+    let node = p.node(NK_FSTR, 0u32, begin, count, 0u32, 0u32)
+    p.set_span(node, ps.span_here(mut p))
+    ps.adv(p)
+    node
 }
 
 fn Parser.parse_fstring(mut ps: Parser, mut p: Program, prefix_len: u64, node_kind: u8) -> u32 {
