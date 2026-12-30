@@ -41,6 +41,8 @@ struct Lower {
     stream_cancel_nodes: Vec<u32>,
     stream_cancel_marks: Vec<u64>,
     with_scopes: Vec<WithScope>,
+    ctx_scope_flags: Vec<u32>,
+    ctx_scope_loop_depth: Vec<u64>,
     try_depth: u64,
     loop_try_marks: Vec<u64>,
     ph_active: bool,
@@ -1622,6 +1624,7 @@ fn Lower.stmt(mut lw: Lower, mut p: Program, node: u32) {
         } else {
             lw.emit_defers(mut p, span)
         }
+        lw.emit_ctx_pops(mut p, 0u64, span)
         let tu = p.ty_unit()
         let _ = lw.emit1(mut p, OP_RETURN, tu, r, span)
         return
@@ -1671,6 +1674,7 @@ fn Lower.stmt(mut lw: Lower, mut p: Program, node: u32) {
             }
         }
         if lw.atom_tmp.len() > 0u64 { lw.atom_cleanup_leave(mut p, false, span) }
+        lw.emit_loop_scope_pops(mut p, span)
         let uty = p.ty_unit()
         if lw.loop_try_marks.len() > 0u64 {
             let lm = lw.loop_try_marks[lw.loop_try_marks.len() - 1u64]
@@ -1698,6 +1702,7 @@ fn Lower.stmt(mut lw: Lower, mut p: Program, node: u32) {
             }
         }
         if lw.atom_tmp.len() > 0u64 { lw.atom_cleanup_leave(mut p, false, span) }
+        lw.emit_loop_scope_pops(mut p, span)
         let uty = p.ty_unit()
         if lw.loop_try_marks.len() > 0u64 {
             let lm = lw.loop_try_marks[lw.loop_try_marks.len() - 1u64]
@@ -6406,6 +6411,161 @@ fn Lower.ctx_attach_question(mut lw: Lower, mut p: Program, errres: u32, msg_r: 
     lw.unit_const(mut p, span)
 }
 
+fn Lower.emit_scope_pop(mut lw: Lower, mut p: Program, flag: u32, span: u32) {
+    let uty = p.ty_unit()
+    if flag == 1u32 {
+        let _ = lw.emit(mut p, OP_SCOPE_POP, uty, 0u32, 0u32, 0u32, 0, span)
+    } else {
+        let _ = lw.emit(mut p, OP_ENV_POP, uty, 0u32, 0u32, 0u32, 0, span)
+    }
+}
+
+fn Lower.emit_ctx_pops(mut lw: Lower, mut p: Program, keep: u64, span: u32) {
+    while lw.ctx_scope_flags.len() > keep {
+        let idx = lw.ctx_scope_flags.len() - 1u64
+        let flag = lw.ctx_scope_flags[idx]
+        lw.emit_scope_pop(mut p, flag, span)
+        lw.ctx_scope_flags.truncate(idx)
+        lw.ctx_scope_loop_depth.truncate(idx)
+    }
+}
+
+fn Lower.emit_loop_scope_pops(mut lw: Lower, mut p: Program, span: u32) {
+    while lw.ctx_scope_loop_depth.len() > 0u64 {
+        let idx = lw.ctx_scope_loop_depth.len() - 1u64
+        if lw.ctx_scope_loop_depth[idx] < lw.break_marks.len() { break }
+        let flag = lw.ctx_scope_flags[idx]
+        lw.emit_scope_pop(mut p, flag, span)
+        lw.ctx_scope_flags.truncate(idx)
+        lw.ctx_scope_loop_depth.truncate(idx)
+    }
+}
+
+fn Lower.scope_statement_block(mut lw: Lower, mut p: Program, block: u32) -> u32 {
+    let span = p.ast_span[block.to_u64()]
+    let n = p.child_count(block)
+    let dmark = lw.defers.len()
+    let i: u32 = 0u32
+    while i < n && !lw.failed {
+        let st = p.child(block, i)
+        let k = p.ast_kind[st.to_u64()]
+        if k == NK_PARAM {
+        } else if i + 1u32 == n && k == NK_EXPRSTMT {
+            let e = p.child(st, 0u32)
+            let _ = lw.stmt_expr_result(mut p, e, p.ast_span[st.to_u64()])
+        } else {
+            lw.stmt(mut p, st)
+        }
+        i = i + 1u32
+    }
+    lw.last_block_defers.clear()
+    if block != lw.fn_body_node && block != lw.defer_hold_node && lw.defers.len() > dmark {
+        let di: u64 = dmark
+        while di < lw.defers.len() {
+            lw.last_block_defers.push(lw.defers[di])
+            di = di + 1u64
+        }
+        let tail_term = false
+        if n > 0u32 {
+            let tail = p.child(block, n - 1u32)
+            let tk = p.ast_kind[tail.to_u64()]
+            if tk == NK_RETURN || tk == NK_BREAK || tk == NK_CONTINUE || tk == NK_EXIT || tk == NK_FAIL || tk == NK_ASSERT { tail_term = true }
+        }
+        if !tail_term { lw.emit_defers_from(mut p, dmark, span) }
+        lw.defers.truncate(dmark)
+    }
+    lw.unit_const(mut p, span)
+}
+
+fn Lower.context_scope(mut lw: Lower, mut p: Program, node: u32, span: u32, flag: u32) -> u32 {
+    let ty = p.ast_ty[node.to_u64()]
+    let uty = p.ty_unit()
+    let er = p.ty_error()
+    let entry_ty = p.ty_result(uty, er)
+    let input_node = p.child(node, 0u32)
+    let body_node = p.child(node, 1u32)
+    let input = lw.expr(mut p, input_node)
+    if lw.failed { return lw.unit_const(mut p, span) }
+    let push_op: u8 = if flag == 1u32 { OP_SCOPE_PUSH } else { OP_ENV_PUSH }
+    let push_arg: u32 = if flag == 1u32 { 1u32 } else { 0u32 }
+    let entry = lw.emit(mut p, push_op, entry_ty, push_arg, 0u32, 0u32, 0, span)
+    p.ir_arg(entry, input)
+    let jok = lw.emit(mut p, OP_JMP_IF_OK, uty, entry, 0u32, 0u32, 0, span)
+    let jfail = lw.emit(mut p, OP_JMP, uty, 0u32, 0u32, 0u32, 0, span)
+    let body_l = p.ir_count()
+    p.set_ir_target(jok, body_l)
+    let as_stmt = ty_kind_is(p, ty, TY_RESULT) && ty_kind_is(p, p.ty_a[ty.to_u64()], TY_UNIT)
+    let tryp = lw.emit(mut p, OP_TRY_PUSH, uty, 0u32, 0u32, 0u32, 0, span)
+    lw.try_depth = lw.try_depth + 1u64
+    lw.ctx_scope_flags.push(flag)
+    lw.ctx_scope_loop_depth.push(lw.break_marks.len())
+    let dmark = lw.defers.len()
+    let prev_hold = lw.defer_hold_node
+    lw.defer_hold_node = body_node
+    let res: u32 = if as_stmt { lw.scope_statement_block(mut p, body_node) } else { lw.block(mut p, body_node) }
+    lw.defer_hold_node = prev_hold
+    let body_defers: Vec<u32> = Vec.new()
+    let dcur = lw.defers.len()
+    let bdi = dmark
+    while bdi < dcur {
+        body_defers.push(lw.defers[bdi])
+        bdi = bdi + 1u64
+    }
+    lw.defers.truncate(dmark)
+    let csn = lw.ctx_scope_flags.len()
+    if csn > 0u64 {
+        lw.ctx_scope_flags.truncate(csn - 1u64)
+        lw.ctx_scope_loop_depth.truncate(csn - 1u64)
+    }
+    if lw.failed {
+        lw.try_depth = lw.try_depth - 1u64
+        return lw.unit_const(mut p, span)
+    }
+    let _ = lw.emit(mut p, OP_TRY_POP, uty, 0u32, 0u32, 0u32, 0, span)
+    lw.try_depth = lw.try_depth - 1u64
+    lw.emit_defer_list(mut p, body_defers)
+    let okr = lw.emit1(mut p, OP_MAKE_RESULT_OK, ty, res, span)
+    lw.emit_scope_pop(mut p, flag, span)
+    let jdone = lw.emit(mut p, OP_JMP, uty, 0u32, 0u32, 0u32, 0, span)
+    let catch_l = p.ir_count()
+    p.set_ir_target(tryp, catch_l)
+    let errr = lw.emit(mut p, OP_TRY_RESULT, entry_ty, 0u32, 0u32, 0u32, 0, span)
+    if body_defers.len() > 0u64 {
+        let ctry = lw.emit(mut p, OP_TRY_PUSH, uty, 0u32, 0u32, 0u32, 0, span)
+        lw.try_depth = lw.try_depth + 1u64
+        let di = body_defers.len()
+        while di > 0u64 {
+            di = di - 1u64
+            let _ = lw.expr(mut p, body_defers[di])
+        }
+        let _ = lw.emit(mut p, OP_TRY_POP, uty, 0u32, 0u32, 0u32, 0, span)
+        lw.try_depth = lw.try_depth - 1u64
+        let jclean = lw.emit(mut p, OP_JMP, uty, 0u32, 0u32, 0u32, 0, span)
+        let ccatch = p.ir_count()
+        p.set_ir_target(ctry, ccatch)
+        let cerr = lw.emit(mut p, OP_TRY_RESULT, entry_ty, 0u32, 0u32, 0u32, 0, span)
+        let ep = lw.emit1(mut p, OP_RESULT_ERR_PAYLOAD, er, cerr, span)
+        let sty3 = p.ty_str()
+        let vmsg = lw.emit(mut p, OP_VARIANT_FIELD, sty3, ep, 0u32, 0u32, 0, span)
+        let epi = lw.emit(mut p, OP_EPRINT, uty, 0u32, 0u32, 0u32, 0, span)
+        p.ir_arg(epi, vmsg)
+        let cl = p.ir_count()
+        p.set_ir_target(jclean, cl)
+    }
+    lw.emit_scope_pop(mut p, flag, span)
+    let reraise = lw.emit1(mut p, OP_QUESTION, ty, errr, span)
+    let jrd = lw.emit(mut p, OP_JMP, uty, 0u32, 0u32, 0u32, 0, span)
+    let end_l = p.ir_count()
+    p.set_ir_target(jfail, end_l)
+    p.set_ir_target(jdone, end_l)
+    p.set_ir_target(jrd, end_l)
+    let phi = lw.emit(mut p, OP_PHI_MANY, ty, 0u32, 0u32, 0u32, 0, span)
+    p.ir_arg(phi, okr)
+    p.ir_arg(phi, entry)
+    p.ir_arg(phi, reraise)
+    phi
+}
+
 fn Lower.expr(mut lw: Lower, mut p: Program, node: u32) -> u32 {
     if node == NONE {
         lw.fail(mut p, 0u8, 0u32, "expression node is missing")
@@ -6474,53 +6634,8 @@ fn Lower.expr(mut lw: Lower, mut p: Program, node: u32) -> u32 {
         if flag == 3u32 && n == 1u32 {
             return lw.block(mut p, p.child(node, 0u32))
         }
-        if flag == 1u32 && n == 2u32 {
-            let uty = p.ty_unit()
-            let input = lw.expr(mut p, p.child(node, 0u32))
-            let push = lw.emit(mut p, OP_SCOPE_PUSH, uty, 1u32, 0u32, 0u32, 0, span)
-            p.ir_arg(push, input)
-            let tryp = lw.emit(mut p, OP_TRY_PUSH, uty, 0u32, 0u32, 0u32, 0, span)
-            lw.try_depth = lw.try_depth + 1u64
-            let res: u32 = lw.block(mut p, p.child(node, 1u32))
-            let _ = lw.emit(mut p, OP_TRY_POP, uty, 0u32, 0u32, 0u32, 0, span)
-            lw.try_depth = lw.try_depth - 1u64
-            let okr = lw.emit1(mut p, OP_MAKE_RESULT_OK, ty, res, span)
-            let _ = lw.emit(mut p, OP_SCOPE_POP, uty, 0u32, 0u32, 0u32, 0, span)
-            let jend = lw.emit(mut p, OP_JMP, uty, 0u32, 0u32, 0u32, 0, span)
-            let catch_l = p.ir_count()
-            p.set_ir_target(tryp, catch_l)
-            let errr = lw.emit(mut p, OP_TRY_RESULT, ty, 0u32, 0u32, 0u32, 0, span)
-            let _ = lw.emit(mut p, OP_SCOPE_POP, uty, 0u32, 0u32, 0u32, 0, span)
-            let end_l = p.ir_count()
-            p.set_ir_target(jend, end_l)
-            let phi = lw.emit(mut p, OP_PHI, ty, 0u32, 0u32, 0u32, 0, span)
-            p.ir_arg(phi, okr)
-            p.ir_arg(phi, errr)
-            return phi
-        }
-        if flag == 0u32 && n == 2u32 {
-            let uty = p.ty_unit()
-            let input = lw.expr(mut p, p.child(node, 0u32))
-            let push = lw.emit(mut p, OP_ENV_PUSH, uty, 0u32, 0u32, 0u32, 0, span)
-            p.ir_arg(push, input)
-            let tryp = lw.emit(mut p, OP_TRY_PUSH, uty, 0u32, 0u32, 0u32, 0, span)
-            lw.try_depth = lw.try_depth + 1u64
-            let res: u32 = lw.block(mut p, p.child(node, 1u32))
-            let _ = lw.emit(mut p, OP_TRY_POP, uty, 0u32, 0u32, 0u32, 0, span)
-            lw.try_depth = lw.try_depth - 1u64
-            let okr = lw.emit1(mut p, OP_MAKE_RESULT_OK, ty, res, span)
-            let _ = lw.emit(mut p, OP_ENV_POP, uty, 0u32, 0u32, 0u32, 0, span)
-            let jend = lw.emit(mut p, OP_JMP, uty, 0u32, 0u32, 0u32, 0, span)
-            let catch_l = p.ir_count()
-            p.set_ir_target(tryp, catch_l)
-            let errr = lw.emit(mut p, OP_TRY_RESULT, ty, 0u32, 0u32, 0u32, 0, span)
-            let _ = lw.emit(mut p, OP_ENV_POP, uty, 0u32, 0u32, 0u32, 0, span)
-            let end_l = p.ir_count()
-            p.set_ir_target(jend, end_l)
-            let phi = lw.emit(mut p, OP_PHI, ty, 0u32, 0u32, 0u32, 0, span)
-            p.ir_arg(phi, okr)
-            p.ir_arg(phi, errr)
-            return phi
+        if (flag == 1u32 || flag == 0u32) && n == 2u32 {
+            return lw.context_scope(mut p, node, span, flag)
         }
         if flag == 4u32 && n == 2u32 {
             let dur = lw.expr(mut p, p.child(node, 0u32))
@@ -7236,7 +7351,7 @@ fn lower_cli_defaults(mut p: Program) {
 
 pub fn lower_program(mut p: Program) -> bool {
     lower_cli_defaults(mut p)
-    let lw = Lower { cur_mod: 0u32, cur_fn: 0u32, breaks: Vec.new(), break_vals: Vec.new(), break_marks: Vec.new(), continues: Vec.new(), continue_marks: Vec.new(), collect_slots: Vec.new(), atom_tmp: Vec.new(), atom_defer_mark: Vec.new(), atom_loop_depth: Vec.new(), defers: Vec.new(), defer_loop_marks: Vec.new(), fn_body_node: NONE, defer_hold_node: NONE, last_block_defers: Vec.new(), stream_cancel_slot: NONE, stream_cancel_nodes: Vec.new(), stream_cancel_marks: Vec.new(), with_scopes: Vec.new(), try_depth: 0u64, loop_try_marks: Vec.new(), failed: false, ph_active: false, ph_reg: 0u32, hole_active: false, hole_reg: 0u32, recv_override_node: 0u32, recv_override_reg: NONE, safe_skip_node: NONE, ty_override_node: NONE, ty_override_ty: NONE }
+    let lw = Lower { cur_mod: 0u32, cur_fn: 0u32, breaks: Vec.new(), break_vals: Vec.new(), break_marks: Vec.new(), continues: Vec.new(), continue_marks: Vec.new(), collect_slots: Vec.new(), atom_tmp: Vec.new(), atom_defer_mark: Vec.new(), atom_loop_depth: Vec.new(), defers: Vec.new(), defer_loop_marks: Vec.new(), fn_body_node: NONE, defer_hold_node: NONE, last_block_defers: Vec.new(), stream_cancel_slot: NONE, stream_cancel_nodes: Vec.new(), stream_cancel_marks: Vec.new(), with_scopes: Vec.new(), ctx_scope_flags: Vec.new(), ctx_scope_loop_depth: Vec.new(), try_depth: 0u64, loop_try_marks: Vec.new(), failed: false, ph_active: false, ph_reg: 0u32, hole_active: false, hole_reg: 0u32, recv_override_node: 0u32, recv_override_reg: NONE, safe_skip_node: NONE, ty_override_node: NONE, ty_override_ty: NONE }
     let fcount = p.fn_name.len()
     let f: u64 = 0
     while f < fcount && !lw.failed {

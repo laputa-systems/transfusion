@@ -350,6 +350,8 @@ struct XaStreamFrame {
     range_next: i64,
     range_remaining: u64,
     range_descending: bool,
+    saved_env: Vec<u32>,
+    saved_cwd: Vec<str>,
 }
 
 struct XaPull {
@@ -1000,6 +1002,8 @@ fn Machine.stream_new_frame(mut m: Machine, fn_id: u32, argv: Vec<u32>, cancel_t
         range_next: 0i64,
         range_remaining: 0u64,
         range_descending: false,
+        saved_env: Vec.new(),
+        saved_cwd: Vec.new(),
     })
     fid
 }
@@ -1028,6 +1032,8 @@ fn Machine.new_eager_stream(mut m: Machine, list_h: u32) -> u32 {
         range_next: 0i64,
         range_remaining: 0u64,
         range_descending: false,
+        saved_env: Vec.new(),
+        saved_cwd: Vec.new(),
     })
     m.store.new_stream(fid)
 }
@@ -1079,6 +1085,8 @@ fn Machine.new_range_stream(mut m: Machine, start: i64, end: i64) -> u32 {
         range_next: start,
         range_remaining: remaining,
         range_descending: descending,
+        saved_env: Vec.new(),
+        saved_cwd: Vec.new(),
     })
     m.store.new_stream(fid)
 }
@@ -1131,6 +1139,10 @@ fn Machine.release_stream_vec(mut m: Machine, vec: Vec<u32>) {
 fn Machine.release_stream_frame(mut m: Machine, fid: u32) {
     let idx = fid.to_u64()
     if idx >= m.stream_frames.len() { return }
+    let se = m.stream_frames[idx].saved_env.clone()
+    m.stream_frames[idx].saved_env = Vec.new()
+    m.release_stream_vec(se)
+    m.stream_frames[idx].saved_cwd = Vec.new()
     let lv = m.stream_frames[idx].locals.clone()
     m.stream_frames[idx].locals = Vec.new()
     m.release_stream_vec(lv)
@@ -1371,6 +1383,159 @@ fn Machine.stream_pull_host(mut m: Machine, p: Program, stream_h: u32) -> XaPull
     XaPull { ok: true, done: true, failed: false, value: 0u32, err: 0u32 }
 }
 
+fn Machine.stream_restore_saved(mut m: Machine, csu: u32) {
+    let rf = csu.to_u64()
+    let senv = m.stream_frames[rf].saved_env.clone()
+    m.stream_frames[rf].saved_env = Vec.new()
+    let si: u64 = 0u64
+    while si < senv.len() {
+        m.env_stack.push(senv[si])
+        si = si + 1u64
+    }
+    let scwd = m.stream_frames[rf].saved_cwd.clone()
+    m.stream_frames[rf].saved_cwd = Vec.new()
+    let sj: u64 = 0u64
+    while sj < scwd.len() {
+        m.cwd_stack.push(scwd[sj].clone())
+        sj = sj + 1u64
+    }
+}
+
+fn Machine.env_scope_push(mut m: Machine, vh: u32) -> u32 {
+    if vh != 0u32 && m.store.kind(vh) != VK_MAP {
+        return xa_err(mut m, "environment overlay requires a Record or string-keyed Map")
+    }
+    let errmsg = ""
+    if vh != 0u32 {
+        let mn = m.store.map_len(vh)
+        let mi: u32 = 0u32
+        while mi < mn && errmsg.len() == 0u64 {
+            let kh = m.store.map_key(vh, mi)
+            let vv = m.store.map_val(vh, mi)
+            if m.store.kind(kh) != VK_STR {
+                errmsg = "environment names must be Str"
+            } else if !xa_env_key_ok(m.store.text(kh)) {
+                errmsg = "environment names cannot be empty or contain NUL or `=`"
+            } else if vv != 0u32 {
+                let vk = m.store.kind(vv)
+                let okv = vk == VK_STR || vk == VK_INT || vk == VK_BOOL || vk == VK_PATH
+                if !okv { errmsg = "environment values must convert to one scalar argv item or be a List[Path]" }
+            }
+            mi = mi + 1u32
+        }
+    }
+    if errmsg.len() > 0u64 {
+        let eh = m.store.x12a_make_err_kind(HOST_ERR_FAMILY, errmsg.clone(), "env-name")
+        let rr = m.store.new_result_err(HOST_ERR_FAMILY, 0u32, eh)
+        let _ = m.store.destroy(eh)
+        return rr
+    }
+    let stored: u32 = if vh == 0u32 { 0u32 } else { m.store.alias(vh) }
+    m.env_stack.push(stored)
+    m.store.new_result_ok(0u32)
+}
+
+fn Machine.scope_push_op(mut m: Machine, ia: u32, vh: u32) -> u32 needs { std.sys.Fs } {
+    if ia == 1u32 {
+        let raw = xa_text_of(m, vh)
+        let joined = ""
+        if raw.len() > 0u64 && std.text.byte(raw, 0u64) == 47u8 {
+            joined = raw.clone()
+        } else {
+            let base0 = m.current_cwd()
+            if base0.len() == 0u64 {
+                let got = ""
+                let oks: bool = try { got = std.sys.Fs.resolve(".")?; true } catch { std.sys.IoError { .. } => false }
+                if oks { base0 = got }
+            }
+            if base0.len() > 0u64 {
+                joined = base0.clone()
+                if std.text.byte(joined, joined.len() - 1u64) != 47u8 { joined.push("/") }
+                joined.push(raw)
+            }
+        }
+        let isdir = false
+        if joined.len() > 0u64 {
+            let okd: bool = try {
+                let st = std.sys.Fs.stat(joined)?
+                isdir = st.kind is std.sys.FileKind.Dir
+                true
+            } catch { std.sys.IoError { .. } => false }
+            let _ = okd
+        }
+        if isdir {
+            if m.trace_on { m.trace_cwd_enter() }
+            m.cwd_stack.push(joined)
+            return m.store.new_result_ok(0u32)
+        }
+        return xa_err(mut m, "cwd target is not a directory")
+    }
+    let cur = m.current_cwd()
+    m.cwd_stack.push(cur)
+    m.store.new_result_ok(0u32)
+}
+
+fn Machine.stream_ctx_push_saved(mut m: Machine, csu: u64) {
+    let senv = m.stream_frames[csu].saved_env.clone()
+    m.stream_frames[csu].saved_env = Vec.new()
+    let i: u64 = 0u64
+    while i < senv.len() {
+        m.env_stack.push(senv[i])
+        i = i + 1u64
+    }
+    let scwd = m.stream_frames[csu].saved_cwd.clone()
+    m.stream_frames[csu].saved_cwd = Vec.new()
+    let j: u64 = 0u64
+    while j < scwd.len() {
+        m.cwd_stack.push(scwd[j].clone())
+        j = j + 1u64
+    }
+}
+
+fn Machine.stream_ctx_reclaim(mut m: Machine, env_base: u64, cwd_base: u64, csu: u64) {
+    let envs: Vec<u32> = Vec.new()
+    let ei = env_base
+    while ei < m.env_stack.len() {
+        let h = m.env_stack[ei]
+        envs.push(if h == 0u32 { 0u32 } else { m.store.alias(h) })
+        ei = ei + 1u64
+    }
+    let k = m.env_stack.len()
+    while k > env_base {
+        k = k - 1u64
+        let h = m.env_stack[k]
+        if h != 0u32 { let _ = m.store.destroy(h) }
+    }
+    m.env_stack.truncate(env_base)
+    m.stream_frames[csu].saved_env = envs
+    let cwds: Vec<str> = Vec.new()
+    let ci = cwd_base
+    while ci < m.cwd_stack.len() {
+        cwds.push(m.cwd_stack[ci].clone())
+        ci = ci + 1u64
+    }
+    m.cwd_stack.truncate(cwd_base)
+    m.stream_frames[csu].saved_cwd = cwds
+}
+
+fn Machine.stream_save_ctx(mut m: Machine, env_entry: u64, cwd_entry: u64, csu: u64) {
+    let envs: Vec<u32> = Vec.new()
+    let ei = env_entry
+    while ei < m.env_stack.len() {
+        let h = m.env_stack[ei]
+        envs.push(if h == 0u32 { 0u32 } else { m.store.alias(h) })
+        ei = ei + 1u64
+    }
+    m.stream_frames[csu].saved_env = envs
+    let cwds: Vec<str> = Vec.new()
+    let ci = cwd_entry
+    while ci < m.cwd_stack.len() {
+        cwds.push(m.cwd_stack[ci].clone())
+        ci = ci + 1u64
+    }
+    m.stream_frames[csu].saved_cwd = cwds
+}
+
 fn Machine.stream_cancel_core(mut m: Machine, p: Program, stream_h: u32) needs { std.sys.Fs, std.sys.Stdio, std.os.Libc, XaFsSys } {
     if stream_h == 0u32 || m.store.kind(stream_h) != VK_STREAM { return }
     let fid = m.store.stream_frame(stream_h)
@@ -1387,7 +1552,13 @@ fn Machine.stream_cancel_core(mut m: Machine, p: Program, stream_h: u32) needs {
     }
     if m.stream_frames[fni].deleg_active && m.stream_frames[fni].deleg_mode == 2u8 {
         let ch = m.stream_frames[fni].deleg_handle
-        if ch != 0u32 { m.stream_cancel_core(p, ch) }
+        if ch != 0u32 {
+            let env_base = m.env_stack.len()
+            let cwd_base = m.cwd_stack.len()
+            m.stream_ctx_push_saved(fid.to_u64())
+            m.stream_cancel_core(p, ch)
+            m.stream_ctx_reclaim(env_base, cwd_base, fid.to_u64())
+        }
     }
     if m.stream_frames[fni].deleg_handle != 0u32 {
         let dh = m.stream_frames[fni].deleg_handle
@@ -1439,7 +1610,13 @@ fn Machine.stream_cancel_host(mut m: Machine, p: Program, stream_h: u32) needs {
     }
     if m.stream_frames[fni].deleg_active && m.stream_frames[fni].deleg_mode == 2u8 {
         let ch = m.stream_frames[fni].deleg_handle
-        if ch != 0u32 { m.stream_cancel_host(p, ch) }
+        if ch != 0u32 {
+            let env_base = m.env_stack.len()
+            let cwd_base = m.cwd_stack.len()
+            m.stream_ctx_push_saved(fid.to_u64())
+            m.stream_cancel_host(p, ch)
+            m.stream_ctx_reclaim(env_base, cwd_base, fid.to_u64())
+        }
     }
     if m.stream_frames[fni].deleg_handle != 0u32 {
         let dh = m.stream_frames[fni].deleg_handle
@@ -10900,6 +11077,8 @@ fn Machine.call_module_core(mut m: Machine, p: Program, modname: view str, membe
             return m.store.new_int(v & 16777215i64)
         }
         if member == "cwd" {
+            let cur = m.current_cwd()
+            if cur.len() > 0u64 { return xa_ok_path(mut m, cur) }
             let pth = ""
             let ok: bool = try {
                 pth = std.sys.Fs.resolve(".")?
@@ -12966,6 +13145,8 @@ fn Machine.call_method_core(mut m: Machine, p: Program, member: view str, recv: 
             range_next: 0i64,
             range_remaining: 0u64,
             range_descending: false,
+            saved_env: Vec.new(),
+            saved_cwd: Vec.new(),
         })
         return m.store.new_stream(fid)
     }
@@ -20630,6 +20811,7 @@ fn Machine.eval_fn(mut m: Machine, p: Program, fn_id: u32, argv: Vec<u32>) -> u3
     if resume_id != 4294967295u32 { m.resume_frame = 4294967295u32 }
     let cur_stream = resume_id
     let resuming = cur_stream != 4294967295u32
+    if resuming { m.stream_restore_saved(cur_stream) }
     let mut_inst = start
     let locals: Vec<u32> = Vec.new()
     let vals: Vec<u32> = Vec.new()
@@ -21801,6 +21983,7 @@ fn Machine.eval_fn(mut m: Machine, p: Program, fn_id: u32, argv: Vec<u32>) -> u3
                     m.stream_frames[csu].vals = vals.clone()
                     m.stream_frames[csu].seq = seq.clone()
                     m.stream_frames[csu].inst = inst
+                    m.stream_save_ctx(env_entry, scope_entry, csu)
                     suspended = true
                     stopped = true
                     break
@@ -22948,13 +23131,7 @@ fn Machine.eval_fn(mut m: Machine, p: Program, fn_id: u32, argv: Vec<u32>) -> u3
         } else if op == OP_ENV_PUSH {
             let a0 = p.ir_arg_at(inst, 0u32)
             let vh = vals[(a0 - start).to_u64()]
-            if vh != 0u32 && m.store.kind(vh) != VK_MAP {
-                m.set_status(EVAL_TRAP, "env scope expects a Record")
-                break
-            }
-            let stored: u32 = if vh == 0u32 { 0u32 } else { m.store.alias(vh) }
-            m.env_stack.push(stored)
-            vals[ri] = 0u32
+            vals[ri] = m.env_scope_push(vh)
             seq[ri] = m.steps
             inst = inst + 1u32
         } else if op == OP_ENV_POP {
@@ -23002,19 +23179,7 @@ fn Machine.eval_fn(mut m: Machine, p: Program, fn_id: u32, argv: Vec<u32>) -> u3
         } else if op == OP_SCOPE_PUSH {
             let arg = p.ir_arg_at(inst, 0u32)
             let vh = vals[(arg - start).to_u64()]
-            if ia == 1u32 {
-                let pth = m.abs_path(xa_text_of(m, vh))
-                if pth.len() == 0u64 {
-                    m.set_status(EVAL_TRAP, "cd scope expects Path")
-                    break
-                }
-                if m.trace_on { m.trace_cwd_enter() }
-                m.cwd_stack.push(pth)
-            } else {
-                let cur = m.current_cwd()
-                m.cwd_stack.push(cur)
-            }
-            vals[ri] = 0u32
+            vals[ri] = m.scope_push_op(ia, vh)
             seq[ri] = m.steps
             inst = inst + 1u32
         } else if op == OP_SCOPE_POP {
@@ -23325,6 +23490,7 @@ fn Machine.eval_fn(mut m: Machine, p: Program, fn_id: u32, argv: Vec<u32>) -> u3
                 m.stream_frames[csu].vals = vals.clone()
                 m.stream_frames[csu].seq = seq.clone()
                 m.stream_frames[csu].inst = inst
+                m.stream_save_ctx(env_entry, scope_entry, csu)
                 m.stream_failed_sig = true
                 suspended = true
                 stopped = true
@@ -23339,6 +23505,7 @@ fn Machine.eval_fn(mut m: Machine, p: Program, fn_id: u32, argv: Vec<u32>) -> u3
                 m.stream_frames[csu].vals = vals.clone()
                 m.stream_frames[csu].seq = seq.clone()
                 if ys.advance { m.stream_frames[csu].inst = inst + 1u32 } else { m.stream_frames[csu].inst = inst }
+                m.stream_save_ctx(env_entry, scope_entry, csu)
                 m.stream_paused = true
                 suspended = true
                 stopped = true
@@ -23424,6 +23591,7 @@ fn Machine.eval_fn_host(mut m: Machine, p: Program, fn_id: u32, argv: Vec<u32>) 
     if resume_id != 4294967295u32 { m.resume_frame = 4294967295u32 }
     let cur_stream = resume_id
     let resuming = cur_stream != 4294967295u32
+    if resuming { m.stream_restore_saved(cur_stream) }
     let mut_inst = start
     let locals: Vec<u32> = Vec.new()
     let vals: Vec<u32> = Vec.new()
@@ -24598,6 +24766,7 @@ fn Machine.eval_fn_host(mut m: Machine, p: Program, fn_id: u32, argv: Vec<u32>) 
                     m.stream_frames[csu].vals = vals.clone()
                     m.stream_frames[csu].seq = seq.clone()
                     m.stream_frames[csu].inst = inst
+                    m.stream_save_ctx(env_entry, scope_entry, csu)
                     suspended = true
                     stopped = true
                     break
@@ -26050,13 +26219,7 @@ fn Machine.eval_fn_host(mut m: Machine, p: Program, fn_id: u32, argv: Vec<u32>) 
         } else if op == OP_ENV_PUSH {
             let a0 = p.ir_arg_at(inst, 0u32)
             let vh = vals[(a0 - start).to_u64()]
-            if vh != 0u32 && m.store.kind(vh) != VK_MAP {
-                m.set_status(EVAL_TRAP, "env scope expects a Record")
-                break
-            }
-            let stored: u32 = if vh == 0u32 { 0u32 } else { m.store.alias(vh) }
-            m.env_stack.push(stored)
-            vals[ri] = 0u32
+            vals[ri] = m.env_scope_push(vh)
             seq[ri] = m.steps
             inst = inst + 1u32
         } else if op == OP_ENV_POP {
@@ -26104,19 +26267,7 @@ fn Machine.eval_fn_host(mut m: Machine, p: Program, fn_id: u32, argv: Vec<u32>) 
         } else if op == OP_SCOPE_PUSH {
             let arg = p.ir_arg_at(inst, 0u32)
             let vh = vals[(arg - start).to_u64()]
-            if ia == 1u32 {
-                let pth = m.abs_path(xa_text_of(m, vh))
-                if pth.len() == 0u64 {
-                    m.set_status(EVAL_TRAP, "cd scope expects Path")
-                    break
-                }
-                if m.trace_on { m.trace_cwd_enter() }
-                m.cwd_stack.push(pth)
-            } else {
-                let cur = m.current_cwd()
-                m.cwd_stack.push(cur)
-            }
-            vals[ri] = 0u32
+            vals[ri] = m.scope_push_op(ia, vh)
             seq[ri] = m.steps
             inst = inst + 1u32
         } else if op == OP_SCOPE_POP {
@@ -26451,6 +26602,7 @@ fn Machine.eval_fn_host(mut m: Machine, p: Program, fn_id: u32, argv: Vec<u32>) 
                 m.stream_frames[csu].vals = vals.clone()
                 m.stream_frames[csu].seq = seq.clone()
                 m.stream_frames[csu].inst = inst
+                m.stream_save_ctx(env_entry, scope_entry, csu)
                 m.stream_failed_sig = true
                 suspended = true
                 stopped = true
@@ -26465,6 +26617,7 @@ fn Machine.eval_fn_host(mut m: Machine, p: Program, fn_id: u32, argv: Vec<u32>) 
                 m.stream_frames[csu].vals = vals.clone()
                 m.stream_frames[csu].seq = seq.clone()
                 if ys.advance { m.stream_frames[csu].inst = inst + 1u32 } else { m.stream_frames[csu].inst = inst }
+                m.stream_save_ctx(env_entry, scope_entry, csu)
                 m.stream_paused = true
                 suspended = true
                 stopped = true
