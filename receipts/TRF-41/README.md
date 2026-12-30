@@ -573,3 +573,31 @@ flake per run — `diag-runs-a115a/`); 11,705 passed + 1,240 matched skips + 13 
 matches; refused 49; baseline sha256 `55c138e8…`; old 12,828 all retained, 130 added (all
 passed). `scripts/refresh.py` `DEFAULT_RATCHET_RUNS` now points at `run-47`/`run-48`. The
 v0.0.25 TRF-41 receipt set is regenerated against this baseline (frontier sweeps = `run-39|40`).
+
+## v0.0.25 promotion refresh — regenerated at the 12,958 baseline (2026-12-30T00:42Z)
+
+After the language/runtime wave 2 ratchet (12,828 → **12,958**, runs 47–48 on main
+`864206d4` / `c9183f55`), the `receipts/TRF-41/v0.0.25/` receipt set was regenerated against
+the current binaries (`xsh c9665beb…` 4,877,872 B / `xsht d0e78ff2…` 5,655,793 B, dev-build
+identity `23bbda29…` sealed with SDKROOT Xcode 27.2 SDK; store HIT) and the 12,958 baseline
+(`apps/bxsh/compat/frontier/baseline.json`, sha256 `55c138e8…`, protection 11,705 passed +
+1,240 skipped + 13 failed):
+
+| receipt | content |
+|---|---|
+| `bootstrap-check.log`, `dev-store-check.log`, `dev-apps-build.log` | OK / OK identity 23bbda29 / HIT + ok |
+| `binary-digests.txt` | xsh `c9665beb…` 4,877,872 B; xsht `d0e78ff2…` 5,655,793 B |
+| `check.json` | ok true, route query-v2, 0 diagnostics |
+| `test-bxsh.json` | ok true, picked 430 / executed 430 / passed 430 / failed 0 |
+| `verify-s1.json`, `verify-x12a.json`, `verify-argv.json` | 7/7, 2/2, 12/12 match, problems [] warnings [] |
+| `frontier-protected-subset/` (+ baseline) | 8/8 reference, protected 8/8, regressed [] |
+| `frontier-baseline-used.json` | byte-identical copy of the 12,958 baseline |
+| `run-39/run.json` + `frontier.tsv.gz` | promotion-frontier sweep a115c-b: matched **12,958**, 11,705 passed / 1,240 skipped / 13 failed, matched_sha256 `8ec3a01c…`, protected 12,958/12,958 reg [], refused 49, 3,081 s |
+| `run-40/run.json` + `frontier.tsv.gz` | promotion-frontier sweep a115c-c: matched **12,958**, identical counts/protected/first_cause/by_root/columns-1-7 to run-39, 2,624 s |
+| `diag-sweeps-39-40/`, `diag-sweeps-43-44/`, `diag-sweeps-1941b/`, `diag-sweeps-a115c/` | earlier non-valid attempts (load-induced timeouts, STAGE_REPEAT classification flip), evidence only |
+
+`refresh.py` commands (with `SDKROOT` set — the identity hashes the SDK):
+
+- `plan --out receipts/TRF-41/plan-v0.0.22.json --inventory-out receipts/TRF-41/plan-v0.0.22-inventory.tsv --recorded-utc 2026-12-30T00:42:18Z` → rc=0, `kind: noop`; `promotion.gates`: oracles 3 (7/2/12), frontier 2 runs agreeing `matched_sha256 8ec3a01c…`, baseline sha `55c138e8…` protected 12,958 / protection 11,705+1,240+13, protected subset 8/8, logs 6, dev-store identity `23bbda29…`.
+- `verify --plan receipts/TRF-41/plan-v0.0.22.json --out receipts/TRF-41/verify-v0.0.22.json` → rc=0, status **pass**, **17/17 checks**, problems [].
+- `selftest --out receipts/TRF-41/selftest.json` → rc=0, **31/31 pass** (`ok: true`).
