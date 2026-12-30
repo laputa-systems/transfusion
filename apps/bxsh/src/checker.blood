@@ -4959,7 +4959,6 @@ fn Checker.check_call_fn(mut c: Checker, mut p: Program, call: u32, f: u32) -> u
             ii = ii + 1u32
         }
     }
-    c.check_callable_application(mut p, call, f)
     ret_val
 }
 
@@ -15690,8 +15689,11 @@ fn effect_find_null_guard_if(mut p: Program, node: u32, f: u32, pbase: u32, plen
     NONE
 }
 
-fn effect_called_param_walk(p: Program, node: u32, f: u32, depth: u32) -> u32 {
-    if node == NONE { return 0u32 }
+// One linear pass over f's body: a direct param call `param(...)` sets the
+// param's bit; a call to another proc g whose own mask is already computed
+// maps g's called-parameter bits back through ident arguments of f's params.
+fn effect_called_direct_walk(p: Program, node: u32, f: u32, depth: u32) -> u32 {
+    if node == NONE || depth > 64u32 { return 0u32 }
     let pbase = p.fn_param_start[f.to_u64()]
     let plen = p.fn_param_len[f.to_u64()]
     let mask = 0u32
@@ -15708,8 +15710,8 @@ fn effect_called_param_walk(p: Program, node: u32, f: u32, depth: u32) -> u32 {
             }
         } else if ck == CK_CALL_FN {
             let f2 = p.ast_aux2[node.to_u64()]
-            if f2 != NONE && f2.to_u64() < p.fn_body.len() {
-                let m2 = effect_called_param_mask(p, f2, depth + 1u32)
+            if f2 != NONE && f2.to_u64() < p.fn_called_mask.len() {
+                let m2 = p.fn_called_mask[f2.to_u64()]
                 if m2 != 0u32 {
                     let got = p.child_count(node) - 1u32
                     let want2 = p.fn_param_len[f2.to_u64()]
@@ -15736,21 +15738,35 @@ fn effect_called_param_walk(p: Program, node: u32, f: u32, depth: u32) -> u32 {
     let n = p.child_count(node)
     let i: u32 = 0u32
     while i < n {
-        mask = mask | effect_called_param_walk(p, p.child(node, i), f, depth)
+        mask = mask | effect_called_direct_walk(p, p.child(node, i), f, depth + 1u32)
         i = i + 1u32
     }
     mask
 }
 
-fn effect_called_param_mask(p: Program, f: u32, depth: u32) -> u32 {
-    if depth > 6u32 { return 0u32 }
-    if f == NONE || f.to_u64() >= p.fn_body.len() { return 0u32 }
-    let body = p.fn_body[f.to_u64()]
-    if body == NONE { return 0u32 }
-    return effect_called_param_walk(p, body, f, depth)
+fn effect_compute_called_masks(mut p: Program, fcount: u64) {
+    let round: u32 = 0u32
+    while round < 8u32 {
+        let changed = false
+        let fi: u64 = 0u64
+        while fi < fcount {
+            let f = fi.to_u32()
+            let body = p.fn_body[f.to_u64()]
+            if body != NONE {
+                let m = effect_called_direct_walk(p, body, f, 0u32)
+                if m != p.fn_called_mask[f.to_u64()] {
+                    p.fn_called_mask[f.to_u64()] = m
+                    changed = true
+                }
+            }
+            fi = fi + 1u64
+        }
+        if !changed { break }
+        round = round + 1u32
+    }
 }
 
-fn Checker.check_callable_application(mut c: Checker, mut p: Program, call: u32, f: u32) {
+fn effect_callable_application(mut p: Program, call: u32, f: u32) {
     let fnode = effect_decl_node(p, f)
     if fnode == NONE { return }
     let pure_callee = (p.fn_flags[f.to_u64()] & FN_PURE) != 0u8
@@ -15758,7 +15774,7 @@ fn Checker.check_callable_application(mut c: Checker, mut p: Program, call: u32,
     let explicit = pure_callee || (ec & 2147483648u32) != 0u32 || fn_header_has_empty_caps(p, fnode, p.fn_body[f.to_u64()])
     if !explicit { return }
     let allowed = if pure_callee { 0u32 } else if (ec & 2147483648u32) != 0u32 { ec & 2147483647u32 } else { 0u32 }
-    let pmask = effect_called_param_mask(p, f, 0u32)
+    let pmask = p.fn_called_mask[f.to_u64()]
     if pmask == 0u32 { return }
     let want = p.fn_param_len[f.to_u64()]
     let got = p.child_count(call) - 1u32
@@ -15809,16 +15825,28 @@ fn Checker.check_callable_application(mut c: Checker, mut p: Program, call: u32,
                         if !arg_pure {
                             let m = "callable application requirement failed: requires a pure callable, found a proc callable"
                             p.diag("check.callable-mismatch", m, p.ast_span[call.to_u64()], m)
-                            c.errs = c.errs + 1u64
                         }
                     } else if (arg_mask & (2147483647u32 ^ allowed)) != 0u32 {
                         let m = "callable application requirement failed: application effects violate the required contract"
                         p.diag("check.effect-violation", m, p.ast_span[call.to_u64()], m)
-                        c.errs = c.errs + 1u64
                     }
                 }
             }
         }
+        i = i + 1u32
+    }
+}
+
+fn effect_application_walk(mut p: Program, node: u32, depth: u32) {
+    if node == NONE || depth > 64u32 { return }
+    if p.ast_kind[node.to_u64()] == NK_CALL && p.ast_aux[node.to_u64()] == CK_CALL_FN {
+        let f = p.ast_aux2[node.to_u64()]
+        if f != NONE && f.to_u64() < p.fn_name.len() { effect_callable_application(mut p, node, f) }
+    }
+    let n = p.child_count(node)
+    let i: u32 = 0u32
+    while i < n {
+        effect_application_walk(mut p, p.child(node, i), depth + 1u32)
         i = i + 1u32
     }
 }
@@ -15887,6 +15915,13 @@ fn Checker.check_effect_bounds(mut c: Checker, mut p: Program) {
             }
         }
         gfi = gfi + 1u64
+    }
+    effect_compute_called_masks(mut p, fcount)
+    let afi: u64 = 0u64
+    while afi < fcount {
+        let abody = p.fn_body[afi]
+        if abody != NONE { effect_application_walk(mut p, abody, 0u32) }
+        afi = afi + 1u64
     }
     // Bounds and pure-effect diagnostics.
     let f2: u64 = 0u64
