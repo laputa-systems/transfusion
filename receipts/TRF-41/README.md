@@ -601,3 +601,19 @@ identity `23bbda29…` sealed with SDKROOT Xcode 27.2 SDK; store HIT) and the 12
 - `plan --out receipts/TRF-41/plan-v0.0.22.json --inventory-out receipts/TRF-41/plan-v0.0.22-inventory.tsv --recorded-utc 2026-12-30T00:42:18Z` → rc=0, `kind: noop`; `promotion.gates`: oracles 3 (7/2/12), frontier 2 runs agreeing `matched_sha256 8ec3a01c…`, baseline sha `55c138e8…` protected 12,958 / protection 11,705+1,240+13, protected subset 8/8, logs 6, dev-store identity `23bbda29…`.
 - `verify --plan receipts/TRF-41/plan-v0.0.22.json --out receipts/TRF-41/verify-v0.0.22.json` → rc=0, status **pass**, **17/17 checks**, problems [].
 - `selftest --out receipts/TRF-41/selftest.json` → rc=0, **31/31 pass** (`ok: true`).
+
+## Strict-v2 ratchet to 13,181 (runs 49–50, 2026-12-30T05:01Z)
+
+Main `3c07c971` (language/runtime wave 3: test-dd-fifo-flake, tempdir-construct,
+context-scopes, dynamic-modules, errdefer-defer, plus the gate-sequence fixes; landing receipt
+`main-a4801a98.json`) on binaries `xsh e29d18f0…` (5,010,560 B) / `xsht 4cb99744…`
+(5,804,961 B) ratcheted the strict-v2 protected baseline from 12,958 to **13,181** (73.93% of
+17,829): runs 49–50 in `receipts/frontier/run-49`/`run-50` (`--jobs 4 --timeout 300 --memory-mb
+8192`), agreeing on `matched_sha256` `4fe09708…`, counts, `protected` (12,958/12,958,
+`regressed: []`) and every matched row; one listed host-flake classification diff (cp atime row)
+waived (`host_flake_waived: [core/tests/test-cp.xsh::test_cp_preserves_timestamps_captured_before_source_reads]`);
+11,928 passed + 1,240 matched skips + 13 exact failure matches; refused 71; baseline sha256
+`422cc493…`; old 12,958 all retained, **223 added** (all passed: stdlib/module 45,
+context-scopes 16, tempdir 14, errdefer 13, defer-blocks 11, stty 7, …).
+`scripts/refresh.py` `DEFAULT_RATCHET_RUNS` now points at `run-49`/`run-50`. The v0.0.25
+TRF-41 receipt set is regenerated against this baseline (frontier sweeps = `run-39|40`).

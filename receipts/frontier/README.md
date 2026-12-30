@@ -2204,3 +2204,83 @@ Repomod 5/5 byte-exact; 12,958-id gate **12,957/12,958** at `--jobs 4 --timeout 
 4096` with only `core/tests/test-gnu-od.xsh::test_gnu_od_big_w_log` timing out; solo recheck of
 `core/tests/test-gnu-od.xsh` (`--jobs 1 --timeout 400 --memory-mb 8192`) → 5/5 protected
 matched, `regressed: []` → all 12,958 covered.
+
+## Strict re-anchor — `main` `3c07c971` (runs 49–50, strict-v2 judge): baseline 13,181
+
+After language/runtime wave 3 landed on `a4801a98` (landing receipt `3c07c971`; five lanes:
+test-dd-fifo-flake `efa7809d`, tempdir-construct `850b1247`, context-scopes `f0861ad6`,
+dynamic-modules `78f64b9a`, errdefer-defer `711a7c9d`, plus the gate-sequence fixes
+`46917749`, `0b61c11c`, `f599eea5`, `d5a2ff12`, `dbedab48`, `59126421`, `2d0c0769`,
+`a4801a98`), the strict-v2 protected baseline was **ratcheted from the preserved 12,958** (all
+retained, 0 outcome changed; the upstream-blocked `gnu-touch` demotion carried forward) to two
+agreeing complete strict-v2 runs on the `3c07c971` binaries:
+
+- `xsh`  `e29d18f08b804300f4e30761c06f45b1de32862fff35bfbe11bcceb248682a61` (5,010,560 B)
+- `xsht` `4cb9974406e046514fa595c8adbf992be6afa8223c4b8cce88f7cc08ac9c2a46` (5,804,961 B)
+
+| run | elapsed s | scope | matched | refused | differ | problems | run.json |
+|---|---|---|---|---|---|---|---|
+| 49 | 2,577 | 1,235 files / 17,829 tests (complete, full scope) | 13,181 | 71 | 4,577 | none | [`run-49/run.json`](run-49/run.json) |
+| 50 | 2,577 | 1,235 files / 17,829 tests (complete, full scope) | 13,181 | 71 | 4,577 | none | [`run-50/run.json`](run-50/run.json) |
+
+`--jobs 4 --timeout 300 --memory-mb 8192` on a quiet box (03:52–04:34Z). Both runs agree exactly
+on `matched_sha256` (`4fe0970807e4…`), counts, `protected` (12,958/12,958, `regressed: []`) and
+every matched row. One non-protected row had a classification-only label difference between the
+runs: `core/tests/test-cp.xsh::test_cp_preserves_timestamps_captured_before_source_reads`
+(`failure-class-only` in run 49 vs `outcome/failed-to-passed` in run 50, the host ESF atime
+class in `host-flakes.tsv`); the ratchet **waived that listed host-flake row**
+(`host_flake_waived: [that row]`), the same documented waiver used in runs 43–44.
+
+`python3 scripts/frontier.py ratchet --run receipts/frontier/run-49/run.json --run
+receipts/frontier/run-50/run.json --out-dir apps/bxsh/compat/frontier`, followed by re-attaching
+the documented demotion and refreshing `summary.json`'s baseline digest, wrote:
+
+- **matched 13,181 / 17,829 (73.93%), protected outcomes: 13,181** — judge `strict-v2`
+- protection: **11,928 passed**, **1,240 skipped**, **13 failed**
+- previous 12,958 all retained; **223 added** (all `passed`): `stdlib/module` 45,
+  `context-scopes` 16, `tempdir` 14, `errdefer` 13, `defer-blocks` 11, `test-stty` 7,
+  `dynamic-module-imports` 7, `module-returned-callables` 7, `with-resource` 6, `test-uu-stty` 5,
+  `spec/ordinary_scopes` 5, `dev/tests/test-targets` 4, `module-require-match` 4,
+  `statement-driver` 4, and 86 more across the same ownership/scope/module/stty families
+- refused **71** (`parse.unexpected-token` 26, `check.with-resource` 22, `check.named-arg` 14,
+  `check.env-value` 6, `check.type-mismatch` 3 — the 22 `check.with-resource` rows are non-protected
+  `with` binding rows classified refused after the resource-type list change), differ 4,577;
+  `python3 scripts/frontier.py verify` → `verify: ok`, protected 13,181
+- baseline sha256 `422cc4939afa4a9b99d10e7cb460ffe2cc761a09a613ed3dbfd8badc196b7191`
+  (`frontier.tsv.gz` `f6641854…` 345,621 B; `passing.txt` `18dc399b…`)
+- demotion carried forward: `core/tests/test-gnu-touch.xsh::test_gnu_touch_no_dereference_log`
+- `host_flake_waivers`: one — `core/tests/test-cp.xsh::test_cp_preserves_timestamps_captured_before_source_reads`
+  (listed in `host-flakes.tsv`)
+
+### Five-part breakdown (strict-v2, run 49)
+
+1. **Genuine passing tests: 11,928** (+223 beyond the 12,958 baseline's 11,705 passed).
+2. **Correctly matched skips: 1,240** (0 change).
+3. **Exact failure matches: 13** (0 change).
+4. **Remaining unsupported functionality and runtime divergences: 4,648 rows** = refused 71 +
+   differ 4,577: `outcome/passed-to-failed` 4,124; refused `parse.unexpected-token` 26,
+   `check.with-resource` 22, `check.named-arg` 14, `check.env-value` 6, `check.type-mismatch` 3;
+   other differ `host-blocked/failed` 287, `failure-class-only` 57, `outcome/skipped-to-passed` 22,
+   `timeout/candidate` 17, `outcome/skipped-to-failed` 15, `timeout/reference` 11,
+   `error/trap-integer_overflow` 9, `outcome/failed-to-passed` 8, `outcome/passed-to-skipped` 7,
+   `signaled/signal-15` 7, `error/exit-1` 5, `error/memory-limit` 3, `error/exit-101` 1,
+   `error/output-overflow` 1, `error/runner-problem` 1, `signaled/signal-1` 1, `signaled/signal-9` 1
+5. **Infrastructure failures excluded from qualification: 28 timeouts** (`timeouts_excluded`),
+   `host-blocked/failed` 287, `timeout/candidate` 17, `timeout/reference` 11,
+   `error/memory-limit` 3, `error/runner-problem` 1, `signaled/signal-15` 7,
+   `signaled/signal-1` 1, `signaled/signal-9` 1.
+
+By root (matched / tests): `core/tests` 8,973/10,374, `tests/xsh` 3,345/6,032, `dev/tests`
+749/1,216, `bench/codemode/harness_xsh/tests` 51/74, `showcase/tests` 38/88,
+`formal/tests/scripts` 25/45.
+
+`scripts/refresh.py` `DEFAULT_RATCHET_RUNS` now points at `run-49`/`run-50`.
+
+### Lane evidence (wave 3)
+
+- `receipts/test-dd-fifo-flake/README.md`
+- `receipts/tempdir-construct/README.md`
+- `receipts/context-scopes/README.md`
+- `receipts/dynamic-modules/README.md`
+- `receipts/errdefer-defer/README.md`
+- `receipts/frontier/landing-gate/main-a4801a98.json`
