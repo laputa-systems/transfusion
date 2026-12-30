@@ -96,6 +96,10 @@ fn xs_lint_rule_is_implemented(code: view str) -> bool {
     || xs_eq(code, "lint.unused-type")
     || xs_eq(code, "lint.prefer-tempdir")
     || xs_eq(code, "lint.block-header")
+    || xs_eq(code, "lint.missing-effects")
+    || xs_eq(code, "lint.prefer-inferred-private-effects")
+    || xs_eq(code, "lint.prefer-signature-cli")
+    || xs_eq(code, "lint.try-result-assertion")
 }
 
 fn xs_lint_rule_selected(cfg: XsToolCfg, has_only: bool, only: Vec<str>, code: view str, rel: str) -> bool {
@@ -299,7 +303,8 @@ pub fn xsht_lint(args_start: u64) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys
         }
         entered_check = true
         check_program(mut p)
-        if p.has_errors() {
+        let check_failed = p.has_errors()
+        if check_failed && !fix {
             xs_lint_append_check_diags(p, mut stderr, mut seen_check)
             status = xs_lint_max(status, 2u8)
             fi = fi + 1u64
@@ -313,7 +318,7 @@ pub fn xsht_lint(args_start: u64) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys
         if fix && diags.len() > 0u64 {
             let text = p.file_texts[0u64]
             let fixed0 = xs_lint_apply_fixes(p, text, diags)
-            if !xs_eq(fixed0.clone(), text) && xs_lint_fix_valid(fixed0) {
+            if !xs_eq(fixed0.clone(), text) && xs_lint_fix_valid_at(path, fixed0.clone()) {
                 let fixed = if has_only { fixed0.clone() } else {
                     let pf = program_new()
                     let _ = load_source(mut pf, "fixed.xsh", fixed0)
@@ -344,6 +349,12 @@ pub fn xsht_lint(args_start: u64) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys
                     }
                 }
             }
+        }
+        if check_failed {
+            xs_lint_append_check_diags(p, mut stderr, mut seen_check)
+            status = xs_lint_max(status, 2u8)
+            fi = fi + 1u64
+            continue
         }
         let did = xs_lint_dedup_diags(p, move diags, mut seen_lint)
         let r = xs_lint_render(p, did, mut stderr, mut findings, mut notes)
@@ -556,12 +567,18 @@ fn xs_lint_apply_fixes(p: Program, text: str, diags: Vec<XsLintDiag>) -> str {
     out
 }
 
-fn xs_lint_fix_valid(text: str) -> bool {
+fn xs_lint_fix_valid_at(path: str, text: str) -> bool needs { std.sys.Fs } {
+    let tmp = path.clone()
+    tmp.push(".lint.tmp")
+    if !xs_tool_write_file(tmp.clone(), text) { return false }
     let p = program_new()
-    let _ = load_source(mut p, "fixed.xsh", text)
-    if p.has_errors() { return false }
-    check_program(mut p)
-    !p.has_errors()
+    let loaded = load_program(mut p, tmp.clone())
+    let ok = if !loaded || p.has_errors() { false } else {
+        check_program(mut p)
+        !p.has_errors()
+    }
+    let _ = try { std.sys.Fs.remove(tmp)?; true } catch { std.sys.IoError { .. } => false }
+    ok
 }
 
 fn xs_lint_fix_pass(path: str, has_only: bool, only_codes: Vec<str>) -> bool needs { std.sys.Fs } {
@@ -578,7 +595,7 @@ fn xs_lint_fix_pass(path: str, has_only: bool, only_codes: Vec<str>) -> bool nee
     let text = p.file_texts[0u64]
     let fixed0 = xs_lint_apply_fixes(p, text, diags)
     if xs_eq(fixed0.clone(), text) { return false }
-    if !xs_lint_fix_valid(fixed0.clone()) { return false }
+    if !xs_lint_fix_valid_at(path, fixed0.clone()) { return false }
     let fixed = if has_only { fixed0.clone() } else {
         let pf = program_new()
         let _ = load_source(mut pf, "fixed.xsh", fixed0)
@@ -1168,6 +1185,462 @@ fn xs_lint_top_phase(p: Program, stmt: u32, text: view str) -> u8 {
     4u8
 }
 
+fn xs_lint_effects_annotation(mask: u32) -> str {
+    let out = ""
+    let first = true
+    if (mask & 1u32) != 0u32 { out.push("fs"); first = false }
+    if (mask & 64u32) != 0u32 { if !first { out.push(", ") }; out.push("net"); first = false }
+    if (mask & 2u32) != 0u32 { if !first { out.push(", ") }; out.push("process"); first = false }
+    if (mask & 4u32) != 0u32 { if !first { out.push(", ") }; out.push("env"); first = false }
+    if (mask & 32u32) != 0u32 { if !first { out.push(", ") }; out.push("time"); first = false }
+    if (mask & 16u32) != 0u32 { if !first { out.push(", ") }; out.push("error"); first = false }
+    if (mask & 8u32) != 0u32 { if !first { out.push(", ") }; out.push("io"); first = false }
+    if (mask & 128u32) != 0u32 { if !first { out.push(", ") }; out.push("ssh"); first = false }
+    if (mask & 256u32) != 0u32 { if !first { out.push(", ") }; out.push("sqlite"); first = false }
+    out
+}
+
+fn xs_lint_cap_bracket_span(mut p: Program, fn_node: u32) -> u32 {
+    let sp = p.ast_span[fn_node.to_u64()]
+    if sp == 4294967295u32 || sp == 0u32 { return 4294967295u32 }
+    let file = p.span_file[sp.to_u64()]
+    let text = p.file_texts[file.to_u64()]
+    let start = p.span_start[sp.to_u64()].to_u64()
+    let end = p.span_end[sp.to_u64()].to_u64()
+    let n = text.len()
+    let lim = if end > n { n } else { end }
+    let i = start
+    while i < lim && std.text.byte(text, i) != 40u8 { i = i + 1u64 }
+    if i >= lim { return 4294967295u32 }
+    let depth: u32 = 0u32
+    let quote: u8 = 0u8
+    let j = i
+    let done = false
+    while j < lim && !done {
+        let b = std.text.byte(text, j)
+        if quote != 0u8 {
+            if b == 92u8 { j = j + 2u64; continue }
+            if b == quote { quote = 0u8 }
+        } else if b == 34u8 || b == 39u8 {
+            quote = b
+        } else if b == 40u8 {
+            depth = depth + 1u32
+        } else if b == 41u8 {
+            depth = depth - 1u32
+            if depth == 0u32 { done = true }
+        }
+        j = j + 1u64
+    }
+    if !done || j >= lim { return 4294967295u32 }
+    let k = j
+    while k < lim {
+        let b = std.text.byte(text, k)
+        if b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 { k = k + 1u64 } else { break }
+    }
+    if k >= lim || std.text.byte(text, k) != 91u8 { return 4294967295u32 }
+    let m = k + 1u64
+    let q2: u8 = 0u8
+    while m < lim {
+        let b = std.text.byte(text, m)
+        if q2 != 0u8 {
+            if b == 92u8 { m = m + 2u64; continue }
+            if b == q2 { q2 = 0u8 }
+        } else if b == 34u8 || b == 39u8 {
+            q2 = b
+        } else if b == 93u8 {
+            return p.add_span(file, k.to_u32(), (m + 1u64).to_u32())
+        }
+        m = m + 1u64
+    }
+    4294967295u32
+}
+
+fn xs_lint_cap_delete_span(mut p: Program, bracket_span: u32) -> u32 {
+    if bracket_span == 4294967295u32 { return 4294967295u32 }
+    let file = p.span_file[bracket_span.to_u64()]
+    let start = p.span_start[bracket_span.to_u64()].to_u64()
+    let end = p.span_end[bracket_span.to_u64()].to_u64()
+    let text = p.file_texts[file.to_u64()]
+    let a = start
+    while a > 0u64 && std.text.byte(text, a - 1u64) == 32u8 { a = a - 1u64 }
+    p.add_span(file, a.to_u32(), end.to_u32())
+}
+
+fn xs_lint_rule_missing_effects(mut p: Program, node: u32, cfg: XsToolCfg, has_only: bool, only: Vec<str>, rel: str, mut diags: Vec<XsLintDiag>) {
+    if !xs_lint_want(cfg, has_only, only, "lint.missing-effects", rel) { return }
+    let flags = p.ast_flags[node.to_u64()]
+    if (flags & FN_PURE) != 0u8 { return }
+    let exported = (flags & FN_EXPORT) != 0u8 || xs_node_exported(p, node)
+    let name = p.text(p.ast_a[node.to_u64()]).to_owned()
+    let entry = (flags & FN_CLI) != 0u8 || (xs_eq(name, "main") && !exported)
+    if entry { return }
+    let f = p.ast_aux[node.to_u64()]
+    if f == 0u32 || f == 4294967295u32 || f.to_u64() >= p.fn_name.len() { return }
+    let declared = fn_declared_effect_mask(p, f)
+    if declared == 4294967295u32 { return }
+    let req = fn_required_effect_mask(p, f)
+    if req == 4294967295u32 || req == 0u32 { return }
+    let covered = if (declared & 8u32) != 0u32 { declared | 71u32 } else { declared }
+    let missing = req & (4294967295u32 ^ covered) & 1073741823u32
+    if missing == 0u32 { return }
+    let union = (declared | missing) & 1073741823u32
+    let ann = xs_lint_effects_annotation(union)
+    let bspan = xs_lint_cap_bracket_span(mut p, node)
+    if bspan == 4294967295u32 { return }
+    let msg = "proc `"
+    msg.push(name)
+    msg.push("` is missing declared effects")
+    let label = "suggest ["
+    label.push(ann.clone())
+    label.push("]")
+    let help = "replace effect annotation with `["
+    help.push(ann.clone())
+    help.push("]`")
+    let repl = "["
+    repl.push(ann)
+    repl.push("]")
+    let d = xs_lint_diag_warn_fix("lint.missing-effects", msg, p.ast_span[node.to_u64()], label, help, repl.clone(), bspan, repl)
+    diags.push(d)
+}
+
+fn xs_lint_rule_inferred_private_effects(mut p: Program, node: u32, cfg: XsToolCfg, has_only: bool, only: Vec<str>, rel: str, mut diags: Vec<XsLintDiag>) {
+    if !xs_lint_want(cfg, has_only, only, "lint.prefer-inferred-private-effects", rel) { return }
+    let flags = p.ast_flags[node.to_u64()]
+    if (flags & FN_PURE) != 0u8 { return }
+    let exported = (flags & FN_EXPORT) != 0u8 || xs_node_exported(p, node)
+    let name = p.text(p.ast_a[node.to_u64()]).to_owned()
+    let entry = (flags & FN_CLI) != 0u8 || (xs_eq(name, "main") && !exported)
+    if exported || entry { return }
+    let f = p.ast_aux[node.to_u64()]
+    if f == 0u32 || f == 4294967295u32 || f.to_u64() >= p.fn_name.len() { return }
+    if !fn_clause_redundant(p, f) { return }
+    let bspan = xs_lint_cap_bracket_span(mut p, node)
+    if bspan == 4294967295u32 { return }
+    let dspan = xs_lint_cap_delete_span(mut p, bspan)
+    let d = xs_lint_diag_warn_fix("lint.prefer-inferred-private-effects", "private effect clause names exactly the inferred effects", bspan, "checked body, caller contracts, and statement purposes remain equivalent", "infer the private effects", "", dspan, "")
+    diags.push(d)
+}
+
+fn xs_lint_rule_try_result_assertion(mut p: Program, node: u32, cfg: XsToolCfg, has_only: bool, only: Vec<str>, rel: str, mut diags: Vec<XsLintDiag>) {
+    if !xs_lint_want(cfg, has_only, only, "lint.try-result-assertion", rel) { return }
+    if p.child_count(node) == 0u32 { return }
+    let cond = p.child(node, 0u32)
+    if p.ast_kind[cond.to_u64()] != NK_IS || p.child_count(cond) < 2u32 { return }
+    let lhs = p.child(cond, 0u32)
+    let pat = p.child(cond, 1u32)
+    if p.ast_kind[pat.to_u64()] != NK_PAT || p.ast_a[pat.to_u64()] != PK_ERR || p.child_count(pat) != 1u32 { return }
+    let sub = p.child(pat, 0u32)
+    if p.ast_kind[sub.to_u64()] != NK_PAT || p.ast_a[sub.to_u64()] != PK_WILD { return }
+    if p.ast_kind[lhs.to_u64()] != NK_TRY || p.ast_a[lhs.to_u64()] != 0u32 || p.child_count(lhs) != 1u32 { return }
+    let blk = p.child(lhs, 0u32)
+    if p.ast_kind[blk.to_u64()] != NK_BLOCK || p.child_count(blk) != 1u32 { return }
+    let st = p.child(blk, 0u32)
+    if p.ast_kind[st.to_u64()] != NK_EXPRSTMT || p.child_count(st) < 1u32 { return }
+    let call = p.child(st, 0u32)
+    if p.ast_kind[call.to_u64()] != NK_CALL || p.child_count(call) < 1u32 { return }
+    let callee = p.child(call, 0u32)
+    let simple = false
+    if p.ast_kind[callee.to_u64()] == NK_IDENT {
+        simple = true
+    } else if p.ast_kind[callee.to_u64()] == NK_DOT && p.child_count(callee) > 0u32 {
+        let base = p.child(callee, 0u32)
+        if p.ast_kind[base.to_u64()] == NK_IDENT { simple = true }
+    }
+    if !simple { return }
+    if !ty_kind_is(p, p.ast_ty[call.to_u64()], TY_RESULT) { return }
+    let lty = p.ast_ty[lhs.to_u64()]
+    if !ty_kind_is(p, lty, TY_RESULT) { return }
+    if !ty_kind_is(p, p.ty_a[lty.to_u64()], TY_RESULT) { return }
+    let argc = p.child_count(call) - 1u32
+    let ai: u32 = 0u32
+    while ai < argc {
+        let arg = p.child(call, 1u32 + ai)
+        if p.child_count(arg) < 1u32 { return }
+        let val = p.child(arg, 0u32)
+        let vk = p.ast_kind[val.to_u64()]
+        let ok = vk == NK_IDENT || vk == NK_STR || vk == NK_BYTES || vk == NK_BOOL || vk == NK_NULL || vk == NK_INT || vk == NK_FLOAT || vk == NK_DURATION || vk == NK_PATH
+        if !ok { return }
+        ai = ai + 1u32
+    }
+    let d = xs_lint_diag_note("lint.try-result-assertion", "this assertion checks the outer Result, not the call's returned Result", p.ast_span[call.to_u64()], "a returned Err is kept inside Ok", "to assert on the call's returned Result, test it directly; to capture its propagation, add `?` inside `try`")
+    diags.push(d)
+}
+
+fn xs_lint_sig_kind_allowed(kind: view str) -> bool {
+    if xs_eq(kind, "Str") || xs_eq(kind, "Int") || xs_eq(kind, "UInt") || xs_eq(kind, "Bool") { return true }
+    if xs_eq(kind, "Path") || xs_eq(kind, "Duration") { return true }
+    false
+}
+
+fn xs_lint_sig_default_matches_node(p: Program, kind: view str, dn: u32) -> bool {
+    let k = p.ast_kind[dn.to_u64()]
+    if xs_eq(kind, "Int") || xs_eq(kind, "UInt") { return k == NK_INT }
+    if xs_eq(kind, "Bool") { return k == NK_BOOL }
+    if xs_eq(kind, "Str") { return k == NK_STR }
+    if xs_eq(kind, "Path") { return k == NK_PATH }
+    if xs_eq(kind, "Duration") { return k == NK_DURATION }
+    false
+}
+
+fn xs_lint_sig_default_help(p: Program, kind: view str, dn: u32) -> str {
+    let out = ""
+    if xs_eq(kind, "Int") || xs_eq(kind, "UInt") {
+        out.push_i64(p.ast_i[dn.to_u64()])
+        return out
+    }
+    if xs_eq(kind, "Bool") {
+        if p.ast_i[dn.to_u64()] != 0i64 { return "true" }
+        return "false"
+    }
+    if xs_eq(kind, "Str") {
+        out.push("\"")
+        out.push(p.text(p.ast_a[dn.to_u64()]))
+        out.push("\"")
+        return out
+    }
+    if xs_eq(kind, "Path") {
+        out.push(p.text(p.ast_a[dn.to_u64()]))
+        return out
+    }
+    if xs_eq(kind, "Duration") {
+        out.push_i64(p.ast_i[dn.to_u64()])
+        out.push("ms")
+        return out
+    }
+    out
+}
+
+fn xs_lint_rule_signature_cli(mut p: Program, root: u32, cfg: XsToolCfg, has_only: bool, only: Vec<str>, rel: str, mut diags: Vec<XsLintDiag>) {
+    if !xs_lint_want(cfg, has_only, only, "lint.prefer-signature-cli", rel) { return }
+    if p.file_texts.len() == 0u64 || p.mod_name.len() != 1u64 { return }
+    let text = p.file_texts[0u64]
+    let n = p.child_count(root)
+    if n == 0u32 { return }
+    let ti: u64 = 0u64
+    while ti < text.len() {
+        let b = std.text.byte(text, ti)
+        if b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 { ti = ti + 1u64 } else { break }
+    }
+    if ti + 3u64 <= text.len() && std.text.byte(text, ti) == 35u8 && std.text.byte(text, ti + 1u64) == 35u8 && std.text.byte(text, ti + 2u64) == 33u8 { return }
+    let i: u32 = 0u32
+    while i < n {
+        let k = p.ast_kind[p.child(root, i).to_u64()]
+        if k != NK_FN && k != NK_TYPEDECL && k != NK_ERRORFAM && k != NK_ENUMDECL { return }
+        i = i + 1u32
+    }
+    let fn_node = 4294967295u32
+    let si: u32 = 0u32
+    while si < n {
+        let st = p.child(root, si)
+        if p.ast_kind[st.to_u64()] == NK_FN {
+            let fl = p.ast_flags[st.to_u64()]
+            if (fl & FN_CLI) == 0u8 && (fl & FN_PURE) == 0u8 && p.str_is(p.ast_a[st.to_u64()], "main") {
+                fn_node = st
+                break
+            }
+        }
+        si = si + 1u32
+    }
+    if fn_node == 4294967295u32 { return }
+    let f = p.ast_aux[fn_node.to_u64()]
+    if f == 0u32 || f == 4294967295u32 || f.to_u64() >= p.fn_name.len() { return }
+    if p.fn_variadic[f.to_u64()] == 0u8 || p.fn_param_len[f.to_u64()] != 1u32 { return }
+    let pbase = p.fn_param_start[f.to_u64()]
+    if !p.str_is(p.fn_param_name[pbase.to_u64()], "argv") { return }
+    let pty = p.fn_param_type[pbase.to_u64()]
+    if !ty_kind_is(p, pty, TY_LIST) { return }
+    if !ty_kind_is(p, p.ty_a[pty.to_u64()], TY_STR) { return }
+    let ann_ok = false
+    let pn = p.child_count(fn_node)
+    let pi0: u32 = 0u32
+    while pi0 < pn {
+        let ch = p.child(fn_node, pi0)
+        if p.ast_kind[ch.to_u64()] == NK_PARAM && p.str_is(p.ast_a[ch.to_u64()], "argv") && p.ast_b[ch.to_u64()] != 0u32 && p.ast_b[ch.to_u64()] != 4294967295u32 { ann_ok = true }
+        pi0 = pi0 + 1u32
+    }
+    if !ann_ok { return }
+    let body = p.fn_body[f.to_u64()]
+    if body == 4294967295u32 || p.ast_kind[body.to_u64()] != NK_BLOCK || p.child_count(body) == 0u32 { return }
+    let letn = p.child(body, 0u32)
+    if p.ast_kind[letn.to_u64()] != NK_LET { return }
+    let pat = p.ast_c[letn.to_u64()]
+    if pat == 0u32 || pat == 4294967295u32 || p.ast_kind[pat.to_u64()] != NK_PAT || p.ast_a[pat.to_u64()] != PK_RECORD { return }
+    let ty = p.ast_b[letn.to_u64()]
+    if ty == 0u32 || ty == 4294967295u32 || p.ast_kind[ty.to_u64()] != NK_TYPE || p.ast_a[ty.to_u64()] != TYK_NAMED { return }
+    let tname_id = p.ast_b[ty.to_u64()]
+    if tname_id == 0u32 { return }
+    let rec = find_record_in(p, 0u32, tname_id)
+    if rec == 4294967295u32 { return }
+    let expected_n = p.rec_field_len[rec.to_u64()]
+    if expected_n == 0u32 { return }
+    let pat_n = p.child_count(pat)
+    if pat_n != expected_n { return }
+    let bi: u32 = 0u32
+    while bi < pat_n {
+        let pf = p.child(pat, bi)
+        if p.ast_kind[pf.to_u64()] != NK_PATFIELD { return }
+        let fname = p.ast_a[pf.to_u64()]
+        if p.child_count(pf) != 1u32 { return }
+        let sub = p.child(pf, 0u32)
+        if p.ast_kind[sub.to_u64()] != NK_PAT || p.ast_a[sub.to_u64()] != PK_BIND || p.ast_b[sub.to_u64()] != fname { return }
+        let found = false
+        let rj: u32 = 0u32
+        while rj < expected_n {
+            if xs_eq(p.text(p.rec_field_name[(p.rec_field_start[rec.to_u64()] + rj).to_u64()]), p.text(fname)) { found = true }
+            rj = rj + 1u32
+        }
+        if !found { return }
+        bi = bi + 1u32
+    }
+    if p.child_count(letn) == 0u32 { return }
+    let init = p.child(letn, 0u32)
+    if p.ast_kind[init.to_u64()] != NK_QUESTION || p.child_count(init) != 1u32 { return }
+    let call = p.child(init, 0u32)
+    if p.ast_kind[call.to_u64()] != NK_CALL || p.child_count(call) != 3u32 { return }
+    let callee = p.child(call, 0u32)
+    if p.ast_kind[callee.to_u64()] != NK_DOT || p.child_count(callee) != 1u32 { return }
+    let recv = p.child(callee, 0u32)
+    if p.ast_kind[recv.to_u64()] != NK_IDENT || !p.str_is(p.ast_a[recv.to_u64()], "cli") { return }
+    if !p.str_is(p.ast_a[callee.to_u64()], "parse") { return }
+    let arg0 = p.child(call, 1u32)
+    if p.ast_a[arg0.to_u64()] != 0u32 || p.child_count(arg0) != 1u32 { return }
+    let v0 = p.child(arg0, 0u32)
+    if p.ast_kind[v0.to_u64()] != NK_IDENT || !p.str_is(p.ast_a[v0.to_u64()], "argv") { return }
+    let arg1 = p.child(call, 2u32)
+    if p.ast_a[arg1.to_u64()] != 0u32 || p.child_count(arg1) != 1u32 { return }
+    let schema = p.child(arg1, 0u32)
+    if p.ast_kind[schema.to_u64()] != NK_RECORD || p.child_count(schema) != expected_n { return }
+    let params: Vec<str> = Vec.new()
+    let keys: Vec<u32> = Vec.new()
+    let sf_i: u32 = 0u32
+    while sf_i < expected_n {
+        let fnode = p.child(schema, sf_i)
+        if p.ast_kind[fnode.to_u64()] != NK_FIELDINIT || p.ast_b[fnode.to_u64()] == 1u32 { return }
+        let key = p.ast_a[fnode.to_u64()]
+        if key == 0u32 { return }
+        let dup_i: u64 = 0u64
+        while dup_i < keys.len() {
+            if keys[dup_i] == key { return }
+            dup_i = dup_i + 1u64
+        }
+        let fidx: u32 = 4294967295u32
+        let rj: u32 = 0u32
+        while rj < expected_n {
+            if xs_eq(p.text(p.rec_field_name[(p.rec_field_start[rec.to_u64()] + rj).to_u64()]), p.text(key)) { fidx = rj }
+            rj = rj + 1u32
+        }
+        if fidx == 4294967295u32 { return }
+        keys.push(key)
+        if p.child_count(fnode) != 1u32 { return }
+        let desc = p.child(fnode, 0u32)
+        if p.ast_kind[desc.to_u64()] != NK_RECORD || p.child_count(desc) != 3u32 { return }
+        let kind = ""
+        let help = ""
+        let dnode = 4294967295u32
+        let dcount: u32 = 0u32
+        let di: u32 = 0u32
+        while di < p.child_count(desc) {
+            let df = p.child(desc, di)
+            if p.ast_kind[df.to_u64()] != NK_FIELDINIT || p.child_count(df) < 1u32 || p.ast_a[df.to_u64()] == 0u32 { return }
+            let dfn = p.text(p.ast_a[df.to_u64()])
+            let dv = p.child(df, 0u32)
+            if xs_eq(dfn, "kind") {
+                if p.ast_kind[dv.to_u64()] != NK_STR { return }
+                kind = p.text(p.ast_a[dv.to_u64()]).to_owned()
+            } else if xs_eq(dfn, "help") {
+                if p.ast_kind[dv.to_u64()] != NK_STR { return }
+                help = p.text(p.ast_a[dv.to_u64()]).to_owned()
+            } else if xs_eq(dfn, "default") {
+                dnode = dv
+                dcount = dcount + 1u32
+            } else { return }
+            di = di + 1u32
+        }
+        if dcount != 1u32 || dnode == 4294967295u32 { return }
+        if !xs_lint_sig_kind_allowed(kind) { return }
+        if !xs_lint_sig_default_matches_node(p, kind, dnode) { return }
+        let dhelp = xs_lint_sig_default_help(p, kind, dnode)
+        let exp_help = kind.clone()
+        exp_help.push(", default: ")
+        exp_help.push(dhelp)
+        if !xs_eq(help, exp_help) { return }
+        let fty = p.rec_field_type[(p.rec_field_start[rec.to_u64()] + fidx).to_u64()]
+        let ftname = p.ty_name(fty)
+        if xs_eq(kind, "UInt") || xs_eq(kind, "Int") {
+            if !xs_eq(ftname, "Int") { return }
+        } else if !xs_eq(ftname, kind) { return }
+        let dsp = p.ast_span[dnode.to_u64()]
+        if dsp == 4294967295u32 || p.span_file[dsp.to_u64()] != 0u32 { return }
+        let dsrc = xs_lint_span_src(p, dsp)
+        let ps = p.text(key).to_owned()
+        ps.push(": ")
+        ps.push(kind)
+        ps.push(" = ")
+        ps.push(dsrc)
+        params.push(ps)
+        sf_i = sf_i + 1u32
+    }
+    let decl_sp = p.ast_span[fn_node.to_u64()]
+    let decl_start = p.span_start[decl_sp.to_u64()].to_u64()
+    let decl_end = p.span_end[decl_sp.to_u64()].to_u64()
+    let let_sp = p.ast_span[letn.to_u64()]
+    let let_start = p.span_start[let_sp.to_u64()].to_u64()
+    let let_end = p.span_end[let_sp.to_u64()].to_u64()
+    if p.span_file[let_sp.to_u64()] != 0u32 || let_start < decl_start || let_end > decl_end { return }
+    let tail_v: view str = text[let_end..decl_end]
+    if xs_lint_find_bytes(tail_v, "argv", 0u64, tail_v.len()) != 18446744073709551615u64 { return }
+    let header: view str = text[decl_start..let_start]
+    let open = xs_lint_find_bytes(header, "(", 0u64, header.len())
+    if open == 18446744073709551615u64 { return }
+    let close = xs_lint_find_bytes(header, ")", open + 1u64, header.len())
+    if close == 18446744073709551615u64 || close < open { return }
+    let after_start = close + 1u64
+    let after_end = header.len()
+    while after_end > after_start {
+        let b = std.text.byte(header, after_end - 1u64)
+        if b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 { after_end = after_end - 1u64 } else { break }
+    }
+    let repl = "cli main("
+    let pj: u64 = 0u64
+    while pj < params.len() {
+        if pj > 0u64 { repl.push(", ") }
+        repl.push(params[pj])
+        pj = pj + 1u64
+    }
+    repl.push(")")
+    let after_v: view str = header[after_start..after_end]
+    repl.push(after_v)
+    repl.push(tail_v)
+    let has_comment = xs_lint_has_byte_range(text, decl_start, decl_end, 35u8)
+    let prev_doc = false
+    if decl_file_doc_prev(p, decl_start) { prev_doc = true }
+    let msg = "this literal CLI schema can be represented by its entry signature"
+    let label = "parameter defaults and generated help match the strict option schema"
+    if has_comment || prev_doc {
+        let d = xs_lint_diag_warn("lint.prefer-signature-cli", msg, decl_sp, label, "no automatic fix: the entry contains documentation or comments", "", "", 0u32, "", false)
+        diags.push(d)
+    } else {
+        let d = xs_lint_diag_warn_fix("lint.prefer-signature-cli", msg, decl_sp, label, "derive the CLI from the signature", "", decl_sp, repl)
+        diags.push(d)
+    }
+}
+
+fn decl_file_doc_prev(p: Program, decl_start: u64) -> bool {
+    if p.file_texts.len() == 0u64 { return false }
+    let text = p.file_texts[0u64]
+    if decl_start > text.len() || decl_start == 0u64 { return false }
+    let ls = p.line_start_of(0u32, decl_start.to_u32()).to_u64()
+    if ls == 0u64 { return false }
+    let pls = p.line_start_of(0u32, (ls - 1u64).to_u32()).to_u64()
+    let i = pls
+    while i < ls {
+        let b = std.text.byte(text, i)
+        if b == 32u8 || b == 9u8 { i = i + 1u64 } else { break }
+    }
+    if i + 1u64 < ls && std.text.byte(text, i) == 35u8 && std.text.byte(text, i + 1u64) == 35u8 { return true }
+    false
+}
+
 fn xs_lint_rule_root(mut p: Program, root: u32, cfg: XsToolCfg, has_only: bool, only: Vec<str>, rel: str, mut diags: Vec<XsLintDiag>) {
     let file = 0u32
     let text = p.file_texts[file.to_u64()]
@@ -1209,6 +1682,10 @@ fn xs_lint_rule_root(mut p: Program, root: u32, cfg: XsToolCfg, has_only: bool, 
                     }
                 }
             }
+        }
+        if k == NK_FN {
+            xs_lint_rule_missing_effects(mut p, st, cfg, has_only, only, rel, mut diags)
+            xs_lint_rule_inferred_private_effects(mut p, st, cfg, has_only, only, rel, mut diags)
         }
         i = i + 1u32
     }
@@ -2420,6 +2897,9 @@ fn xs_lint_walk(mut p: Program, node: u32, root: u32, cfg: XsToolCfg, has_only: 
     if k == NK_LET {
         xs_lint_rule_needless_annotation(mut p, node, cfg, has_only, only, rel, mut diags)
     }
+    if k == NK_ASSERT {
+        xs_lint_rule_try_result_assertion(mut p, node, cfg, has_only, only, rel, mut diags)
+    }
     if k == NK_EXPRSTMT {
         xs_lint_rule_redundant_propagation(mut p, node, cfg, has_only, only, rel, mut diags)
     }
@@ -2492,6 +2972,7 @@ fn xs_lint_walk(mut p: Program, node: u32, root: u32, cfg: XsToolCfg, has_only: 
 fn xs_lint_rules(mut p: Program, root: u32, cfg: XsToolCfg, has_only: bool, only: Vec<str>, rel: str, mut diags: Vec<XsLintDiag>) {
     let decls = xs_lint_collect_decls(p, root)
     xs_lint_rule_root(mut p, root, cfg, has_only, only, rel, mut diags)
+    xs_lint_rule_signature_cli(mut p, root, cfg, has_only, only, rel, mut diags)
     xs_lint_walk(mut p, root, root, cfg, has_only, only, rel, decls, mut diags)
     if xs_lint_want(cfg, has_only, only, "lint.dead-code", rel) {
         xs_dead_walk(mut p, root, mut diags)

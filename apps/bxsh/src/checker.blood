@@ -49,6 +49,7 @@ pub const DOT_TOP_LET: u32 = 9u32;
 pub const IDENT_CONST_FN: u32 = 2u32;
 pub const IDENT_TOP_LET: u32 = 7u32;
 pub const IDENT_STD_MODULE: u32 = 8u32;
+pub const IDENT_MODULE: u32 = 9u32;
 pub const SCHEMA_PLACEHOLDER: u32 = 20903u32;
 
 pub const CK_METHOD_STR_TRIM: u32 = 1u32;
@@ -1059,6 +1060,52 @@ fn find_used_module(p: Program, cur_mod: u32, name_id: u32) -> u32 {
         i = i + 1u32
     }
     NONE
+}
+
+// The module value type carries one field per exported member: functions as
+// named callable references (so calls keep checked effects), constants and
+// immutable top-level lets with their checked types.
+fn ensure_module_value_type(mut p: Program, mod_id: u32) -> u32 {
+    if mod_id == NONE || mod_id.to_u64() >= p.mod_value_rec.len() { return p.ty_any() }
+    let existing = p.mod_value_rec[mod_id.to_u64()]
+    if existing != NONE { return p.ty_record(existing) }
+    let rec = p.add_record("__module_value", NONE)
+    p.mod_value_rec[mod_id.to_u64()] = rec
+    let root = p.mod_root[mod_id.to_u64()]
+    if root == NONE { return p.ty_record(rec) }
+    let n = p.child_count(root)
+    let i: u32 = 0u32
+    while i < n {
+        let it = p.child(root, i)
+        let k = p.ast_kind[it.to_u64()]
+        if k == NK_FN {
+            let name_id = p.ast_a[it.to_u64()]
+            let f = find_fn_in(p, mod_id, name_id)
+            if f != NONE && (p.fn_export[f.to_u64()] != 0u8 || decl_is_exported(p, it)) {
+                let nm = p.text(name_id).to_owned()
+                let fty = p.ty(TY_FN, p.fn_ret[f.to_u64()], f)
+                p.add_record_field(rec, nm, fty)
+            }
+        } else if k == NK_CONST {
+            let name_id = p.ast_a[it.to_u64()]
+            let cf = find_const_fn(p, mod_id, name_id)
+            if cf != NONE && decl_is_exported(p, it) {
+                let nm = p.text(name_id).to_owned()
+                let cty = p.fn_ret[cf.to_u64()]
+                p.add_record_field(rec, nm, cty)
+            }
+        } else if k == NK_LET {
+            let name_id = p.ast_a[it.to_u64()]
+            let tl = p.find_top_let(mod_id, name_id, NONE)
+            if name_id != 0u32 && tl != NONE && decl_is_exported(p, it) {
+                let nm = p.text(name_id).to_owned()
+                let lty = p.top_let_ty[tl.to_u64()]
+                p.add_record_field(rec, nm, lty)
+            }
+        }
+        i = i + 1u32
+    }
+    p.ty_record(rec)
 }
 
 pub fn find_fn_in(p: Program, mod_id: u32, name_id: u32) -> u32 {
@@ -8374,8 +8421,9 @@ fn fn_decl_node(p: Program, fid: u32) -> u32 {
     let decl = p.fn_top_decl[fid.to_u64()]
     if decl >= p.child_count(root) { return NONE }
     let fn_node = p.child(root, decl)
-    if p.ast_kind[fn_node.to_u64()] != NK_FN { return NONE }
-    fn_node
+    if p.ast_kind[fn_node.to_u64()] == NK_FN { return fn_node }
+    if p.ast_kind[fn_node.to_u64()] == NK_TEST && p.ast_aux2[fn_node.to_u64()] == fid { return fn_node }
+    NONE
 }
 
 fn fn_explicit_caps(p: Program, fid: u32) -> u32 {
@@ -9726,6 +9774,14 @@ fn Checker.expr(mut c: Checker, mut p: Program, node: u32, expected: u32) -> u32
             let ty = p.ty_any()
             p.set_ty(node, ty)
             return ty
+        }
+        let used_mod = find_used_module(p, c.cur_mod, name_id)
+        if used_mod != NONE {
+            p.ast_aux[node.to_u64()] = used_mod
+            p.ast_aux2[node.to_u64()] = IDENT_MODULE
+            let mty = ensure_module_value_type(mut p, used_mod)
+            p.set_ty(node, mty)
+            return mty
         }
         if c.cur_mod == 0u32 && p.str_is(name_id, "args") {
             p.ast_aux[node.to_u64()] = 0u32
@@ -15346,12 +15402,6 @@ fn effect_walk(mut p: Program, node: u32, caller_f: u32, allowed: u32, report: b
                     else if ty_kind_is(p, cty0, TY_CALLABLE) { mut_sig = p.ty_a[cty0.to_u64()] }
                 }
             }
-            if dff == NONE && mut_sig == NONE {
-                let asig = p.ast_aux2[node.to_u64()]
-                if asig != NONE && asig != 0u32 && (asig - 1u32).to_u64() < p.sig_pure.len() {
-                    mut_sig = asig - 1u32
-                }
-            }
             if dff == NONE && mut_sig == NONE && callee != NONE && p.ast_kind[callee.to_u64()] == NK_DOT {
                 let rcv1 = p.child(callee, 0u32)
                 if rcv1 != NONE && ty_kind_is(p, p.ast_ty[rcv1.to_u64()], TY_RECORD) {
@@ -15362,6 +15412,12 @@ fn effect_walk(mut p: Program, node: u32, caller_f: u32, allowed: u32, report: b
                         if ty_kind_is(p, fty1, TY_FN) { dff = p.ty_b[fty1.to_u64()] }
                         else if ty_kind_is(p, fty1, TY_CALLABLE) { mut_sig = p.ty_a[fty1.to_u64()] }
                     }
+                }
+            }
+            if dff == NONE && mut_sig == NONE {
+                let asig = p.ast_aux2[node.to_u64()]
+                if asig != NONE && asig != 0u32 && (asig - 1u32).to_u64() < p.sig_pure.len() {
+                    mut_sig = asig - 1u32
                 }
             }
             if dff != NONE && dff.to_u64() < p.fn_name.len() {
@@ -15652,6 +15708,7 @@ fn effect_decl_node(p: Program, fid: u32) -> u32 {
     let k = p.ast_kind[node.to_u64()]
     let fname = p.text(p.fn_name[fid.to_u64()])
     if k == NK_FN && fname == p.text(p.ast_a[node.to_u64()]) { return node }
+    if k == NK_TEST && p.ast_aux2[node.to_u64()] == fid { return node }
     if k == NK_SIGNAL_HOOK && p.ast_aux2[node.to_u64()] == fid + 1u32 { return node }
     NONE
 }
@@ -15857,6 +15914,20 @@ fn effect_application_walk(mut p: Program, node: u32, depth: u32) {
     }
 }
 
+fn effect_body_calls_fn(p: Program, node: u32, target: u32, depth: u32) -> bool {
+    if node == NONE || depth > 64u32 { return false }
+    if p.ast_kind[node.to_u64()] == NK_CALL && p.ast_aux[node.to_u64()] == CK_CALL_FN && p.ast_aux2[node.to_u64()] == target {
+        return true
+    }
+    let n = p.child_count(node)
+    let i: u32 = 0u32
+    while i < n {
+        if effect_body_calls_fn(p, p.child(node, i), target, depth + 1u32) { return true }
+        i = i + 1u32
+    }
+    false
+}
+
 fn Checker.check_effect_bounds(mut c: Checker, mut p: Program) {
     let fcount = p.fn_name.len()
     let f: u64 = 0u64
@@ -15962,6 +16033,71 @@ fn Checker.check_effect_bounds(mut c: Checker, mut p: Program) {
         }
         f2 = f2 + 1u64
     }
+    // Body requirements under the solved contracts, and exact clauses.
+    let f3: u64 = 0u64
+    while f3 < fcount {
+        let fi = f3.to_u32()
+        let body = p.fn_body[fi.to_u64()]
+        let pure_fn = (p.fn_flags[fi.to_u64()] & FN_PURE) != 0u8
+        let req: u32 = 0u32
+        let block_body = body != NONE && p.ast_kind[body.to_u64()] == NK_BLOCK
+        if block_body && !pure_fn {
+            req = effect_walk(mut p, body, fi, 0u32, false, false, 0u32, 0u32, false, 0u32)
+        }
+        p.fn_required[fi.to_u64()] = req
+        let red = false
+        let node = effect_decl_node(p, fi)
+        if node != NONE && block_body && !pure_fn && p.ast_kind[node.to_u64()] == NK_FN {
+            let ec = fn_explicit_caps(p, fi)
+            let has_caps = (ec & 2147483648u32) != 0u32
+            let has_empty = fn_header_has_empty_caps(p, node, body)
+            if has_caps || has_empty {
+                let declared: u32 = if has_caps { ec & 2147483647u32 } else { 0u32 }
+                if (req & 1073741824u32) == 0u32 && req == declared {
+                    red = true
+                    if effect_body_calls_fn(p, body, fi, 0u32) {
+                        let saved = p.fn_caps[fi.to_u64()]
+                        p.fn_caps[fi.to_u64()] = 0u32
+                        let rr: u32 = 0u32
+                        while rr < 8u32 {
+                            let used = effect_walk(mut p, body, fi, 0u32, false, false, 0u32, 0u32, false, 0u32)
+                            if used == p.fn_caps[fi.to_u64()] { break }
+                            p.fn_caps[fi.to_u64()] = used
+                            rr = rr + 1u32
+                        }
+                        let cf = p.fn_caps[fi.to_u64()]
+                        p.fn_caps[fi.to_u64()] = saved
+                        if cf != declared { red = false }
+                    }
+                }
+            }
+        }
+        p.fn_redundant[fi.to_u64()] = if red { 1u8 } else { 0u8 }
+        f3 = f3 + 1u64
+    }
+}
+
+pub fn fn_declared_effect_mask(p: Program, fid: u32) -> u32 {
+    if fid == NONE || fid.to_u64() >= p.fn_name.len() { return NONE }
+    let node = effect_decl_node(p, fid)
+    if node == NONE { return NONE }
+    if p.ast_kind[node.to_u64()] == NK_SIGNAL_HOOK { return effect_node_caps(p, node) }
+    let ec = fn_explicit_caps(p, fid)
+    if (ec & 2147483648u32) != 0u32 { return ec & 2147483647u32 }
+    if fn_header_has_empty_caps(p, node, p.fn_body[fid.to_u64()]) { return 0u32 }
+    NONE
+}
+
+pub fn fn_required_effect_mask(p: Program, fid: u32) -> u32 {
+    if fid == NONE || fid.to_u64() >= p.fn_required.len() { return NONE }
+    let m = p.fn_required[fid.to_u64()]
+    if (m & 1073741824u32) != 0u32 { return NONE }
+    m
+}
+
+pub fn fn_clause_redundant(p: Program, fid: u32) -> bool {
+    if fid == NONE || fid.to_u64() >= p.fn_redundant.len() { return false }
+    p.fn_redundant[fid.to_u64()] != 0u8
 }
 
 fn fn_param_is_annotated(p: Program, f: u32, idx: u32) -> bool {
