@@ -100,6 +100,7 @@ struct Checker {
     stage_blocks: u32,
     loop_depth: u32,
     defer_depth: u32,
+    ctx_scope_depth: u32,
     without_depth: u32,
     type_params: Vec<u32>,
     type_arg_ty: Vec<u32>,
@@ -166,6 +167,7 @@ fn checker_new() -> Checker {
         stage_blocks: 0u32,
         loop_depth: 0u32,
         defer_depth: 0u32,
+        ctx_scope_depth: 0u32,
         without_depth: 0u32,
         type_params: Vec.new(),
         type_arg_ty: Vec.new(),
@@ -5857,6 +5859,11 @@ fn Checker.assign_stmt(mut c: Checker, mut p: Program, node: u32) -> u32 {
             p.set_ty(lhs, tlty)
             if op == SYM_EQ.to_u32() {
                 let got = c.expr(mut p, rhs, tlty)
+                if c.ctx_scope_depth > 0u32 && checker_scope_escapes(p, got, 0u32) {
+                    let emsg = "a live producer or host handle cannot escape through an outer assignment"
+                    p.diag("check.context-scope-escape", emsg, p.ast_span[node.to_u64()], emsg)
+                    c.errs = c.errs + 1u64
+                }
                 if !ty_ctx_ok(p, got, tlty) {
                     c.type_mismatch(mut p, rhs, tlty, got)
                 } else {
@@ -5912,6 +5919,11 @@ fn Checker.assign_stmt(mut c: Checker, mut p: Program, node: u32) -> u32 {
     p.set_ty(lhs, lty)
     if op == SYM_EQ.to_u32() {
         let got = c.expr(mut p, rhs, lty)
+        if c.ctx_scope_depth > 0u32 && checker_scope_escapes(p, got, 0u32) && c.loc_depth[slot.to_u64()] != c.active_scope {
+            let emsg = "a live producer or host handle cannot escape through an outer assignment"
+            p.diag("check.context-scope-escape", emsg, p.ast_span[node.to_u64()], emsg)
+            c.errs = c.errs + 1u64
+        }
         if !ty_ctx_ok(p, got, lty) {
             c.type_mismatch(mut p, rhs, lty, got)
         } else {
@@ -6400,6 +6412,89 @@ fn find_assign_to_name(p: Program, node: u32, name_id: u32, depth: u32) -> u32 {
     NONE
 }
 
+fn checker_env_value_ok(p: Program, ty: u32) -> bool {
+    if ty_kind_is(p, ty, TY_ERROR) || ty_kind_is(p, ty, TY_ANY) || ty_kind_is(p, ty, TY_INFER) { return true }
+    if ty_kind_is(p, ty, TY_STR) || ty_kind_is(p, ty, TY_INT) || ty_kind_is(p, ty, TY_BOOL) || ty_kind_is(p, ty, TY_PATH) { return true }
+    if ty_kind_is(p, ty, TY_LIST) { return ty_kind_is(p, p.ty_a[ty.to_u64()], TY_PATH) }
+    false
+}
+
+fn checker_stream_run_expr(p: Program, e: u32) -> bool {
+    if e == NONE { return false }
+    let k = p.ast_kind[e.to_u64()]
+    if k == NK_QUESTION && p.child_count(e) > 0u32 { return checker_stream_run_expr(p, p.child(e, 0u32)) }
+    if k == NK_RUN {
+        let code = p.ast_a[e.to_u64()]
+        return code == RUN_STREAM_TEXT || code == RUN_STREAM_BYTES
+    }
+    false
+}
+
+fn checker_scope_escapes(p: Program, ty: u32, depth: u32) -> bool {
+    if ty == NONE || depth > 8u32 { return false }
+    if ty_kind_is(p, ty, TY_RESULT) || ty_kind_is(p, ty, TY_OPTION) {
+        return checker_scope_escapes(p, p.ty_a[ty.to_u64()], depth + 1u32)
+    }
+    if ty_kind_is(p, ty, TY_LIST) || ty_kind_is(p, ty, TY_MAP) {
+        if checker_scope_escapes(p, p.ty_a[ty.to_u64()], depth + 1u32) { return true }
+        return checker_scope_escapes(p, p.ty_b[ty.to_u64()], depth + 1u32)
+    }
+    if ty_kind_is(p, ty, TY_RECORD) {
+        let rec = p.ty_a[ty.to_u64()]
+        let rn = p.text(p.rec_name[rec.to_u64()])
+        if p.rec_module[rec.to_u64()] == NONE && (rn == "Stream" || rn == "ProcessHandle" || rn == "NetJob") { return true }
+        let n = p.rec_field_len[rec.to_u64()]
+        let base = p.rec_field_start[rec.to_u64()]
+        let i: u32 = 0u32
+        while i < n {
+            if checker_scope_escapes(p, p.rec_field_type[(base + i).to_u64()], depth + 1u32) { return true }
+            i = i + 1u32
+        }
+        return checker_scope_escapes(p, p.ty_b[ty.to_u64()], depth + 1u32)
+    }
+    false
+}
+
+fn Checker.check_env_overlay_type(mut c: Checker, mut p: Program, input: u32, it: u32) {
+    if ty_kind_is(p, it, TY_ERROR) || ty_kind_is(p, it, TY_ANY) || ty_kind_is(p, it, TY_INFER) { return }
+    let span = p.ast_span[input.to_u64()]
+    if ty_kind_is(p, it, TY_RECORD) {
+        let rec = p.ty_a[it.to_u64()]
+        let n = p.rec_field_len[rec.to_u64()]
+        let base = p.rec_field_start[rec.to_u64()]
+        let i: u32 = 0u32
+        while i < n {
+            let ft = p.rec_field_type[(base + i).to_u64()]
+            if !checker_env_value_ok(p, ft) {
+                let msg = "environment values must convert to one scalar argv item or be a List[Path]"
+                p.diag("check.env-value", msg, span, msg)
+                c.errs = c.errs + 1u64
+                return
+            }
+            i = i + 1u32
+        }
+        return
+    }
+    if ty_kind_is(p, it, TY_MAP) {
+        if !ty_kind_is(p, p.ty_a[it.to_u64()], TY_STR) {
+            let msg = "environment overlay requires a Record or string-keyed Map"
+            p.diag("check.context-scope-input", msg, span, msg)
+            c.errs = c.errs + 1u64
+            return
+        }
+        let vt = p.ty_b[it.to_u64()]
+        if !checker_env_value_ok(p, vt) {
+            let msg = "environment values must convert to one scalar argv item or be a List[Path]"
+            p.diag("check.env-value", msg, span, msg)
+            c.errs = c.errs + 1u64
+        }
+        return
+    }
+    let msg2 = "environment overlay requires a Record or string-keyed Map"
+    p.diag("check.context-scope-input", msg2, span, msg2)
+    c.errs = c.errs + 1u64
+}
+
 fn Checker.scope_expr(mut c: Checker, mut p: Program, node: u32, expected: u32) -> u32 {
     let kind = p.ast_a[node.to_u64()]
     let n = p.child_count(node)
@@ -6453,6 +6548,9 @@ fn Checker.scope_expr(mut c: Checker, mut p: Program, node: u32, expected: u32) 
             let st5 = p.ty_str()
             let dt5 = c.expr(mut p, input, st5)
             if !ty_ctx_ok(p, dt5, st5) && !ty_kind_is(p, dt5, TY_ERROR) { c.type_mismatch(mut p, input, st5, dt5) }
+        } else if kind == 0u32 {
+            let it = c.expr(mut p, input, NONE)
+            c.check_env_overlay_type(mut p, input, it)
         } else {
             let _ = c.expr(mut p, input, NONE)
         }
@@ -6462,11 +6560,14 @@ fn Checker.scope_expr(mut c: Checker, mut p: Program, node: u32, expected: u32) 
     let bty: u32 = p.ty_unit()
     let unit_exp: u32 = if ty_kind_is(p, expected, TY_UNIT) || (ty_kind_is(p, expected, TY_RESULT) && ty_kind_is(p, p.ty_a[expected.to_u64()], TY_UNIT)) { p.ty_unit() } else { NONE }
     let saved_tail = c.unit_tail
+    let saved_ctx_depth = c.ctx_scope_depth
+    if kind == 0u32 || kind == 1u32 || kind == 4u32 { c.ctx_scope_depth = c.ctx_scope_depth + 1u32 }
     if n > 0u32 {
         if unit_exp != NONE { c.unit_tail = true }
         bty = c.block(mut p, p.child(node, n - 1u32), unit_exp)
         c.unit_tail = saved_tail
     }
+    c.ctx_scope_depth = saved_ctx_depth
     if without_scope { c.without_depth = c.without_depth - 1u32 }
     let ty: u32 = bty
     if kind == 0u32 || kind == 1u32 || kind == 2u32 || kind == 4u32 {
@@ -6474,6 +6575,21 @@ fn Checker.scope_expr(mut c: Checker, mut p: Program, node: u32, expected: u32) 
             ty = expected
         } else {
             ty = p.ty_result(bty, p.ty_error())
+        }
+        let esc = checker_scope_escapes(p, bty, 0u32)
+        if !esc && n > 0u32 {
+            let bn = p.child(node, n - 1u32)
+            if p.ast_kind[bn.to_u64()] == NK_BLOCK && p.child_count(bn) > 0u32 {
+                let tail = p.child(bn, p.child_count(bn) - 1u32)
+                if p.ast_kind[tail.to_u64()] == NK_EXPRSTMT {
+                    esc = checker_stream_run_expr(p, p.child(tail, 0u32))
+                }
+            }
+        }
+        if esc {
+            let emsg = "a live producer or host handle cannot escape a restored context"
+            p.diag("check.context-scope-escape", emsg, p.ast_span[node.to_u64()], emsg)
+            c.errs = c.errs + 1u64
         }
     }
     p.set_ty(node, ty)
@@ -6875,6 +6991,11 @@ fn Checker.stmt(mut c: Checker, mut p: Program, node: u32) {
             p.ty_unit()
         }
         p.set_ty(node, rt)
+        if c.ctx_scope_depth > 0u32 && checker_scope_escapes(p, rt, 0u32) {
+            let emsg = "a live producer or host handle cannot escape through a lexical return"
+            p.diag("check.context-scope-escape", emsg, p.ast_span[node.to_u64()], emsg)
+            c.errs = c.errs + 1u64
+        }
         if p.child_count(node) == 0u32 || ty_unit_completion(p, rt) {
             c.ret_unit_seen = true
         } else {
@@ -14103,7 +14224,8 @@ fn Checker.check_one_fn(mut c: Checker, mut p: Program, f: u32) {
         let ret = c.cur_ret
         if p.ast_kind[body.to_u64()] == NK_BLOCK {
             let val_ret = ty_value_expect_result(p, ret)
-            let bty = c.block(mut p, body, ret)
+            let body_expected: u32 = if c.stream_fn { p.ty_unit() } else { ret }
+            let bty = c.block(mut p, body, body_expected)
             if ty_kind_is(p, bty, TY_UNIT) { c.ret_unit_seen = true }
             let decl_idx = p.fn_top_decl[f.to_u64()]
             let root = p.mod_root[c.cur_mod.to_u64()]
