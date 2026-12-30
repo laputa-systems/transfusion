@@ -2304,3 +2304,69 @@ By root (matched / tests): `core/tests` 8,973/10,374, `tests/xsh` 3,345/6,032, `
 - `receipts/dynamic-modules/README.md`
 - `receipts/errdefer-defer/README.md`
 - `receipts/frontier/landing-gate/main-a4801a98.json`
+
+### Landing gate evidence — main da5c6e05 (language/runtime wave 4: stdlib template/json, stage callables, effect rules and signal hooks, parser/pattern diagnostics)
+
+`receipts/frontier/landing-gate/main-da5c6e05.json`: main `da5c6e05` = wave 4 merged through
+`wave4-integration` (`e7914abb`: `lane/effects-signal-hooks` `4163bb0c`, `lane/streams-par-map`
+`e8bcd389`, `lane/stdlib-module-calls` `48783150`, `lane/parser-pattern-tests` `e5ed128a`;
+one `checker.blood` conflict resolved keeping `env_scope_count` and `without_excluded`) → merge
+`9681c02d` → landing-gate fix sequence `3d03979e` → `b5c88f0a` → `b2a91168` → `209d28d9` →
+`fd926d8d` → `9bc23e9d` → `55a88ee3` → `72bfd4f1` → `0f538f75` → `da5c6e05`. Binaries
+`xsh 76afcede…` (5,192,848 B) / `xsht c2e24d2f…` (6,003,553 B) at identity `23bbda29…`
+(SDKROOT 27.2; store HIT).
+
+- stdlib-module-calls: `template.render` ported end to end (`template_engine.blood` 1,552 lines,
+  checker typing, host dispatch, `template-syntax`/`template-render` kinds and positions);
+  template.xsh 0/11 → 11/11 matched; JSON finite Float encoding + non-finite rejection and
+  `json.write_lines` (+2 rows).
+- streams-par-map: named stage callables fill per-call defaults/rest, callable values and
+  top-let aliases recognised; `flat-map` collects Stream callback results; first EVAL_TRAP in a
+  stage wrapped once as `stream stage \`<stage>\` item <N> failed: <message>` with a
+  `stream.item.error` trace leaf; stage callable purity replaced by the reference effect-bound
+  rule; `check.par-map-captured-write`; stage-functions +7, stage-engine-oracles +8,
+  checker-streams +2.
+- effects-signal-hooks: `MODULE_CALL_ROWS` ported into `effect_module_bit`, per-function effect
+  masks as a fixed point, cross-module callee resolution (`TY_FN`/`TY_CALLABLE` payloads,
+  module-contract fields), `try` error capture, glob Fs requirement, `without` excluded masks,
+  chain notes; signal hook parser/checker rules (`on 15`, `export on`, return/break/continue,
+  tail types) and arming in nested runners; effects 20/0, socket-effects 8/0, method 2/0,
+  private 26/0, full-inference-deferred 5/0, signal-hook-pipelines 6/0, checker-signal-hooks 4/0.
+- parser-pattern-tests: payload-less dot-enum pattern heads, negative literal patterns in
+  `ast_b`, multiline `if let`/`while let`, `||` block params, `with` handler, bare-path and
+  set-literal diagnostics, block-header migration + lint fix validation, pattern-test
+  alternation/binding/arity/capitalized/ambiguous checks, for-iterator, handler/block params,
+  standard-module shadow; pattern-tests 12/26, block-parameters 9/9, parser-forms 35/35,
+  pattern-conditionals 14/19.
+- landing-gate fixes (each found by a gate or a probe against the reference `xsht`):
+  `3d03979e` handler-param `check.standard-module-shadow` excludes `error` (repomod 0/5 → 5/5);
+  `b5c88f0a` `std_module_fn_pure` table from the reference registry `sig.pure` (pure module
+  functions require no effects in pure functions or effect bounds; restores ~727 rows),
+  `pattern_test_bindings` skips capitalized names and `null`, `Path.require*` pure;
+  `b2a91168` `json.declared_keys` pure; `209d28d9` `assert` names itself in the effect message,
+  `fail` statement and `error.fail` need no `error` effect; `fd926d8d` callable-value effect
+  rules (untyped callback is dynamic, typed unknown-contract callable message, `Pure`/`Proc.call`,
+  unknown effect summary emitted at the call site with call chain); `9bc23e9d` callable
+  application requirement for untyped callbacks, guarded null effect drops
+  (`if param != null`), user error variant facet masks (`is NotFound`), stack-overflow stage
+  message; `55a88ee3` pattern-test name normalization only in test position (`is (Int | Float)`,
+  `retry on (NotFound)`), match-arm `Err(NotFound)` stays `check.pattern-capitalized-binding`;
+  `72bfd4f1` transitive called-param mask; `0f538f75` memoized fixed point + post-pass
+  application check (previous per-call scan was exponential); `da5c6e05` application
+  requirement only for unannotated callback params (declared callable-type params charged by
+  their type bound).
+
+Gates on `da5c6e05`: check 0 diagnostics; bxsh **452/452**; oracles s1 7/7 x12a 2/2 argv 12/12;
+Repomod **5/5** byte-exact; 13,181-id gate **13,179/13,181** at `--jobs 4 --timeout 120
+--memory-mb 4096` with 2 timeouts (`test-gnu-od` big-`w`, `test-gnu-sort` discrim-log — known
+CPU-bound watchdogs under load); solo recheck `--file core/tests/test-gnu-od.xsh --file
+core/tests/test-gnu-sort.xsh --jobs 1 --timeout 400 --memory-mb 8192` → 16/16 protected
+matched, `regressed: []` → all 13,181 covered.
+
+### Lane evidence (wave 4)
+
+- `receipts/stdlib-module-calls/README.md`
+- `receipts/streams-par-map/README.md`
+- `receipts/effects-signal-hooks/README.md`
+- `receipts/parser-pattern-tests/README.md`
+- `receipts/frontier/landing-gate/main-da5c6e05.json`
