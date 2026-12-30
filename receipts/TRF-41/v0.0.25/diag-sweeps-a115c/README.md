@@ -2,7 +2,7 @@
 
 Settings `--jobs 4 --timeout 300 --memory-mb 8192`, baseline 12,958 (protection 11,705 passed /
 1,240 skipped / 13 failed), binaries `xsh c9665beb…` (4,877,872 B) / `xsht d0e78ff2…`
-(5,565,793 B → 5,655,793 B).
+(5,655,793 B).
 
 | run | window | matched | protected | note |
 |---|---|---:|---|---|
