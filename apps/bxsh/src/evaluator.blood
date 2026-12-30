@@ -402,6 +402,8 @@ pub struct Machine {
     message: str,
     unwind: u32,
     cur_span: u32,
+    err_prog: u32,
+    err_span: u32,
     exit_code: u8,
     exited: bool,
     nested_eval: bool,
@@ -442,6 +444,11 @@ pub struct Machine {
     root_next_id: i64,
     root_closed: Vec<i64>,
     root_lets: Vec<u32>,
+    main_roots: Vec<u32>,
+    dyn_roots: Vec<Vec<u32>>,
+    main_prog: Program,
+    cur_prog: u32,
+    dyn_loading: Vec<str>,
     lock_next_id: i64,
     lock_closed: Vec<i64>,
     mock_ops: Vec<str>,
@@ -500,6 +507,8 @@ fn machine_new(limits: Limits) -> Machine {
         message: "",
         unwind: 0u32,
         cur_span: 4294967295u32,
+        err_prog: 0u32,
+        err_span: 4294967295u32,
         exit_code: 0u8,
         exited: false,
         nested_eval: false,
@@ -540,6 +549,11 @@ fn machine_new(limits: Limits) -> Machine {
         root_next_id: 0i64,
         root_closed: Vec.new(),
         root_lets: Vec.new(),
+        main_roots: Vec.new(),
+        dyn_roots: Vec.new(),
+        main_prog: program_new(),
+        cur_prog: 0u32,
+        dyn_loading: Vec.new(),
         lock_next_id: 0i64,
         lock_closed: Vec.new(),
         mock_ops: Vec.new(),
@@ -1251,7 +1265,7 @@ fn Machine.stream_pull_core(mut m: Machine, p: Program, stream_h: u32) -> XaPull
     m.stream_failed_sig = false
     m.resume_frame = fid
     let empty: Vec<u32> = Vec.new()
-    let rv = m.eval_fn(p, frame_fn, empty)
+    let rv = m.eval_fn(p, m.cur_prog, frame_fn, empty)
     if rv != 0u32 { let _ = m.store.destroy(rv) }
     if m.code != 0u8 {
         return XaPull { ok: false, done: false, failed: false, value: 0u32, err: 0u32 }
@@ -1347,7 +1361,7 @@ fn Machine.stream_pull_host(mut m: Machine, p: Program, stream_h: u32) -> XaPull
     m.stream_failed_sig = false
     m.resume_frame = fid
     let empty: Vec<u32> = Vec.new()
-    let rv = m.eval_fn_host(p, frame_fn, empty)
+    let rv = m.eval_fn_host(p, m.cur_prog, frame_fn, empty)
     if rv != 0u32 { let _ = m.store.destroy(rv) }
     if m.code != 0u8 {
         return XaPull { ok: false, done: false, failed: false, value: 0u32, err: 0u32 }
@@ -1417,7 +1431,7 @@ fn Machine.stream_cancel_core(mut m: Machine, p: Program, stream_h: u32) needs {
     m.stream_failed_sig = false
     m.resume_frame = fid
     let empty: Vec<u32> = Vec.new()
-    let rv = m.eval_fn(p, frame_fn, empty)
+    let rv = m.eval_fn(p, m.cur_prog, frame_fn, empty)
     if rv != 0u32 { let _ = m.store.destroy(rv) }
     m.stream_frames[fni].finished = true
     m.stream_frames[fni].cancelled = true
@@ -1469,7 +1483,7 @@ fn Machine.stream_cancel_host(mut m: Machine, p: Program, stream_h: u32) needs {
     m.stream_failed_sig = false
     m.resume_frame = fid
     let empty: Vec<u32> = Vec.new()
-    let rv = m.eval_fn_host(p, frame_fn, empty)
+    let rv = m.eval_fn_host(p, m.cur_prog, frame_fn, empty)
     if rv != 0u32 { let _ = m.store.destroy(rv) }
     m.stream_frames[fni].finished = true
     m.stream_frames[fni].cancelled = true
@@ -1676,6 +1690,8 @@ fn Machine.set_status(mut m: Machine, code: u8, msg: str) {
     if m.code == 0u8 {
         m.code = code
         m.message = msg.clone()
+        m.err_prog = m.cur_prog
+        m.err_span = m.cur_span
     }
 }
 
@@ -18918,7 +18934,7 @@ fn Machine.xa_service_signals(mut m: Machine, p: Program) -> bool needs { XaExec
     m.root_lets = temp
     m.hook_running = true
     let argv: Vec<u32> = Vec.new()
-    let ret = m.eval_fn_host(p, fid, argv)
+    let ret = m.eval_fn_host(p, 0u32, fid, argv)
     if ret != 0u32 { let _ = m.store.destroy(ret) }
     m.hook_running = false
     let used: Vec<u32> = std.mem.take(mut m.root_lets)
@@ -20607,12 +20623,201 @@ fn Machine.within_take_due_target(mut m: Machine) -> u32 {
     m.within_targets[ku]
 }
 
-fn Machine.eval_fn(mut m: Machine, p: Program, fn_id: u32, argv: Vec<u32>) -> u32 needs { std.sys.Fs, std.sys.Stdio, std.os.Libc, XaFsSys } {
+fn Machine.enter_prog(mut m: Machine, prog: u32) -> u32 {
+    let prev_prog = m.cur_prog
+    if prog != prev_prog {
+        let saved: Vec<u32> = std.mem.take(mut m.root_lets)
+        if prev_prog == 0u32 { m.main_roots = saved } else {
+            let pi = (prev_prog - 1u32).to_u64()
+            while m.dyn_roots.len() <= pi { m.dyn_roots.push(Vec.new()) }
+            m.dyn_roots[pi] = saved
+        }
+        if prog == 0u32 { m.root_lets = std.mem.take(mut m.main_roots) } else {
+            let ti = (prog - 1u32).to_u64()
+            while m.dyn_roots.len() <= ti { m.dyn_roots.push(Vec.new()) }
+            m.root_lets = std.mem.take(mut m.dyn_roots[ti])
+        }
+        m.cur_prog = prog
+    }
+    prev_prog
+}
+
+fn Machine.leave_prog(mut m: Machine, prog: u32, prev_prog: u32) {
+    if prog != prev_prog {
+        let used: Vec<u32> = std.mem.take(mut m.root_lets)
+        if prog == 0u32 { m.main_roots = used } else {
+            let ti = (prog - 1u32).to_u64()
+            while m.dyn_roots.len() <= ti { m.dyn_roots.push(Vec.new()) }
+            m.dyn_roots[ti] = used
+        }
+        if prev_prog == 0u32 { m.root_lets = std.mem.take(mut m.main_roots) } else {
+            let pi = (prev_prog - 1u32).to_u64()
+            while m.dyn_roots.len() <= pi { m.dyn_roots.push(Vec.new()) }
+            m.root_lets = std.mem.take(mut m.dyn_roots[pi])
+        }
+        m.cur_prog = prev_prog
+    }
+}
+
+fn Machine.call_value_core(mut m: Machine, p: Program, ch: u32, argv: Vec<u32>) -> u32 needs { std.sys.Fs, std.sys.Stdio, std.os.Libc, XaFsSys } {
+    let callee = m.store.closure_fn(ch)
+    let ctag = m.store.closure_prog(ch)
+    let cp = m.prog_select(p, m.cur_prog, ctag)
+    if callee.to_u64() >= cp.fn_name.len() {
+        m.set_status(EVAL_UNSUPPORTED, "call to unknown function id")
+        return 0u32
+    }
+    if m.trace_on { m.trace_fn_enter(cp, callee) }
+    let h = m.eval_fn(cp, ctag, callee, argv)
+    if m.trace_on { m.trace_fn_exit(cp, callee) }
+    h
+}
+
+fn Machine.call_value_host(mut m: Machine, p: Program, ch: u32, argv: Vec<u32>) -> u32 needs { XaExecSys, std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, std.os.Libc, XaFsSys } {
+    let callee = m.store.closure_fn(ch)
+    let ctag = m.store.closure_prog(ch)
+    let cp = m.prog_select(p, m.cur_prog, ctag)
+    if callee.to_u64() >= cp.fn_name.len() {
+        m.set_status(EVAL_UNSUPPORTED, "call to unknown function id")
+        return 0u32
+    }
+    if m.trace_on { m.trace_fn_enter(cp, callee) }
+    let h = m.eval_fn_host(cp, ctag, callee, argv)
+    if m.trace_on { m.trace_fn_exit(cp, callee) }
+    h
+}
+
+fn Machine.call_spread_core(mut m: Machine, p: Program, ch: u32, inst: u32, start: u32, vals: Vec<u32>) -> u32 needs { std.sys.Fs, std.sys.Stdio, std.os.Libc, XaFsSys } {
+    let callee = m.store.closure_fn(ch)
+    let ctag = m.store.closure_prog(ch)
+    let cp = m.prog_select(p, m.cur_prog, ctag)
+    if callee.to_u64() >= cp.fn_name.len() {
+        m.set_status(EVAL_UNSUPPORTED, "call to unknown function id")
+        return 0u32
+    }
+    let nfixed = p.ir_a[inst.to_u64()].to_u64()
+    let nspread = p.ir_c[inst.to_u64()].to_u64()
+    let variadic = cp.fn_variadic[callee.to_u64()] != 0u8
+    let want = cp.fn_param_len[callee.to_u64()].to_u64()
+    let argv: Vec<u32> = Vec.new()
+    let extras: Vec<u32> = Vec.new()
+    if variadic {
+        let fcount = if want >= 1u64 { want - 1u64 } else { 0u64 }
+        let k: u64 = 0u64
+        while k < nfixed {
+            let r = p.ir_arg_at(inst, (1u64 + k).to_u32())
+            let v = vals[(r - start).to_u64()]
+            if k < fcount { argv.push(v) } else { extras.push(v) }
+            k = k + 1u64
+        }
+        let mj: u64 = 0u64
+        while mj < nspread {
+            let r = p.ir_arg_at(inst, (1u64 + nfixed + mj).to_u32())
+            let v = vals[(r - start).to_u64()]
+            if m.store.kind(v) == VK_LIST {
+                let ln = m.store.list_len(v)
+                let li: u32 = 0u32
+                while li < ln { extras.push(m.store.list_at(v, li)); li = li + 1u32 }
+            } else { extras.push(v) }
+            mj = mj + 1u64
+        }
+        while argv.len() < fcount { argv.push(0u32) }
+        let rest = m.store.new_list(extras)
+        argv.push(rest)
+    } else {
+        let k: u64 = 0u64
+        while k < nfixed {
+            let r = p.ir_arg_at(inst, (1u64 + k).to_u32())
+            argv.push(vals[(r - start).to_u64()])
+            k = k + 1u64
+        }
+        let mj: u64 = 0u64
+        while mj < nspread {
+            let r = p.ir_arg_at(inst, (1u64 + nfixed + mj).to_u32())
+            let v = vals[(r - start).to_u64()]
+            if m.store.kind(v) == VK_LIST {
+                let ln = m.store.list_len(v)
+                let li: u32 = 0u32
+                while li < ln { argv.push(m.store.list_at(v, li)); li = li + 1u32 }
+            } else { argv.push(v) }
+            mj = mj + 1u64
+        }
+    }
+    if m.trace_on { m.trace_fn_enter(cp, callee) }
+    let h = m.eval_fn(cp, ctag, callee, argv)
+    if m.trace_on { m.trace_fn_exit(cp, callee) }
+    h
+}
+
+fn Machine.call_spread_host(mut m: Machine, p: Program, ch: u32, inst: u32, start: u32, vals: Vec<u32>) -> u32 needs { XaExecSys, std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, std.os.Libc, XaFsSys } {
+    let callee = m.store.closure_fn(ch)
+    let ctag = m.store.closure_prog(ch)
+    let cp = m.prog_select(p, m.cur_prog, ctag)
+    if callee.to_u64() >= cp.fn_name.len() {
+        m.set_status(EVAL_UNSUPPORTED, "call to unknown function id")
+        return 0u32
+    }
+    let nfixed = p.ir_a[inst.to_u64()].to_u64()
+    let nspread = p.ir_c[inst.to_u64()].to_u64()
+    let variadic = cp.fn_variadic[callee.to_u64()] != 0u8
+    let want = cp.fn_param_len[callee.to_u64()].to_u64()
+    let argv: Vec<u32> = Vec.new()
+    let extras: Vec<u32> = Vec.new()
+    if variadic {
+        let fcount = if want >= 1u64 { want - 1u64 } else { 0u64 }
+        let k: u64 = 0u64
+        while k < nfixed {
+            let r = p.ir_arg_at(inst, (1u64 + k).to_u32())
+            let v = vals[(r - start).to_u64()]
+            if k < fcount { argv.push(v) } else { extras.push(v) }
+            k = k + 1u64
+        }
+        let mj: u64 = 0u64
+        while mj < nspread {
+            let r = p.ir_arg_at(inst, (1u64 + nfixed + mj).to_u32())
+            let v = vals[(r - start).to_u64()]
+            if m.store.kind(v) == VK_LIST {
+                let ln = m.store.list_len(v)
+                let li: u32 = 0u32
+                while li < ln { extras.push(m.store.list_at(v, li)); li = li + 1u32 }
+            } else { extras.push(v) }
+            mj = mj + 1u64
+        }
+        while argv.len() < fcount { argv.push(0u32) }
+        let rest = m.store.new_list(extras)
+        argv.push(rest)
+    } else {
+        let k: u64 = 0u64
+        while k < nfixed {
+            let r = p.ir_arg_at(inst, (1u64 + k).to_u32())
+            argv.push(vals[(r - start).to_u64()])
+            k = k + 1u64
+        }
+        let mj: u64 = 0u64
+        while mj < nspread {
+            let r = p.ir_arg_at(inst, (1u64 + nfixed + mj).to_u32())
+            let v = vals[(r - start).to_u64()]
+            if m.store.kind(v) == VK_LIST {
+                let ln = m.store.list_len(v)
+                let li: u32 = 0u32
+                while li < ln { argv.push(m.store.list_at(v, li)); li = li + 1u32 }
+            } else { argv.push(v) }
+            mj = mj + 1u64
+        }
+    }
+    if m.trace_on { m.trace_fn_enter(cp, callee) }
+    let h = m.eval_fn_host(cp, ctag, callee, argv)
+    if m.trace_on { m.trace_fn_exit(cp, callee) }
+    h
+}
+
+fn Machine.eval_fn(mut m: Machine, p: Program, prog: u32, fn_id: u32, argv: Vec<u32>) -> u32 needs { std.sys.Fs, std.sys.Stdio, std.os.Libc, XaFsSys } {
     if m.depth >= m.max_depth {
         m.record_depth_overflow(p)
         m.set_status(EVAL_TRAP, "call depth exceeded")
         return 0u32
     }
+    let prev_prog = m.enter_prog(prog)
     m.depth = m.depth + 1u32
     m.call_stack.push(fn_id)
     let scope_entry = m.cwd_stack.len()
@@ -21173,7 +21378,7 @@ fn Machine.eval_fn(mut m: Machine, p: Program, fn_id: u32, argv: Vec<u32>) -> u3
                 inst = inst + 1u32
             } else {
             if m.trace_on { m.trace_fn_enter(p, callee) }
-            let h = m.eval_fn(p, callee, argv)
+            let h = m.eval_fn(p, prog, callee, argv)
             if m.trace_on { m.trace_fn_exit(p, callee) }
             if m.exited { break }
             if m.within_expired_here() { continue }
@@ -21258,7 +21463,7 @@ fn Machine.eval_fn(mut m: Machine, p: Program, fn_id: u32, argv: Vec<u32>) -> u3
                 break
             }
             let env: Vec<u32> = Vec.new()
-            let h = m.store.new_closure(ia, env)
+            let h = m.store.new_closure_tagged(ia, env, prog)
             vals[ri] = h
             seq[ri] = m.steps
             inst = inst + 1u32
@@ -21269,11 +21474,7 @@ fn Machine.eval_fn(mut m: Machine, p: Program, fn_id: u32, argv: Vec<u32>) -> u3
                 m.set_status(EVAL_TRAP, "call of non-callable value")
                 break
             }
-            let callee = m.store.closure_fn(ch)
-            if callee.to_u64() >= p.fn_name.len() {
-                m.set_status(EVAL_UNSUPPORTED, "call to unknown function id")
-                break
-            }
+            let ctag = m.store.closure_prog(ch)
             let argc = p.ir_arg_count(inst).to_u64() - 1u64
             let argv: Vec<u32> = Vec.new()
             let k: u64 = 0u64
@@ -21282,9 +21483,20 @@ fn Machine.eval_fn(mut m: Machine, p: Program, fn_id: u32, argv: Vec<u32>) -> u3
                 argv.push(vals[(r - start).to_u64()])
                 k = k + 1u64
             }
-            if m.trace_on { m.trace_fn_enter(p, callee) }
-            let h = m.eval_fn(p, callee, argv)
-            if m.trace_on { m.trace_fn_exit(p, callee) }
+            let hval: u32 = if ctag == prog {
+                let callee = m.store.closure_fn(ch)
+                if callee.to_u64() >= p.fn_name.len() {
+                    m.set_status(EVAL_UNSUPPORTED, "call to unknown function id")
+                    0u32
+                } else {
+                    if m.trace_on { m.trace_fn_enter(p, callee) }
+                    let hh = m.eval_fn(p, prog, callee, argv)
+                    if m.trace_on { m.trace_fn_exit(p, callee) }
+                    hh
+                }
+            } else {
+                m.call_value_core(p, ch, argv)
+            }
             if m.exited { break }
             if m.within_expired_here() { continue }
             if m.code != 0u8 { break }
@@ -21294,7 +21506,7 @@ fn Machine.eval_fn(mut m: Machine, p: Program, fn_id: u32, argv: Vec<u32>) -> u3
                 inst = t
                 continue
             }
-            vals[ri] = h
+            vals[ri] = hval
             seq[ri] = m.steps
             inst = inst + 1u32
         } else if op == OP_CALL_VALUE_SPREAD {
@@ -21304,62 +21516,7 @@ fn Machine.eval_fn(mut m: Machine, p: Program, fn_id: u32, argv: Vec<u32>) -> u3
                 m.set_status(EVAL_TRAP, "call of non-callable value")
                 break
             }
-            let callee = m.store.closure_fn(ch)
-            if callee.to_u64() >= p.fn_name.len() {
-                m.set_status(EVAL_UNSUPPORTED, "call to unknown function id")
-                break
-            }
-            let nfixed = ia.to_u64()
-            let nspread = icv.to_u64()
-            let variadic = p.fn_variadic[callee.to_u64()] != 0u8
-            let want = p.fn_param_len[callee.to_u64()].to_u64()
-            let argv: Vec<u32> = Vec.new()
-            let extras: Vec<u32> = Vec.new()
-            if variadic {
-                let fcount = if want >= 1u64 { want - 1u64 } else { 0u64 }
-                let k: u64 = 0u64
-                while k < nfixed {
-                    let r = p.ir_arg_at(inst, (1u64 + k).to_u32())
-                    let v = vals[(r - start).to_u64()]
-                    if k < fcount { argv.push(v) } else { extras.push(v) }
-                    k = k + 1u64
-                }
-                let mj: u64 = 0u64
-                while mj < nspread {
-                    let r = p.ir_arg_at(inst, (1u64 + nfixed + mj).to_u32())
-                    let v = vals[(r - start).to_u64()]
-                    if m.store.kind(v) == VK_LIST {
-                        let ln = m.store.list_len(v)
-                        let li: u32 = 0u32
-                        while li < ln { extras.push(m.store.list_at(v, li)); li = li + 1u32 }
-                    } else { extras.push(v) }
-                    mj = mj + 1u64
-                }
-                while argv.len() < fcount { argv.push(0u32) }
-                let rest = m.store.new_list(extras)
-                argv.push(rest)
-            } else {
-                let k: u64 = 0u64
-                while k < nfixed {
-                    let r = p.ir_arg_at(inst, (1u64 + k).to_u32())
-                    argv.push(vals[(r - start).to_u64()])
-                    k = k + 1u64
-                }
-                let mj: u64 = 0u64
-                while mj < nspread {
-                    let r = p.ir_arg_at(inst, (1u64 + nfixed + mj).to_u32())
-                    let v = vals[(r - start).to_u64()]
-                    if m.store.kind(v) == VK_LIST {
-                        let ln = m.store.list_len(v)
-                        let li: u32 = 0u32
-                        while li < ln { argv.push(m.store.list_at(v, li)); li = li + 1u32 }
-                    } else { argv.push(v) }
-                    mj = mj + 1u64
-                }
-            }
-            if m.trace_on { m.trace_fn_enter(p, callee) }
-            let h = m.eval_fn(p, callee, argv)
-            if m.trace_on { m.trace_fn_exit(p, callee) }
+            let hval = m.call_spread_core(p, ch, inst, start, vals.clone())
             if m.exited { break }
             if m.within_expired_here() { continue }
             if m.code != 0u8 { break }
@@ -21369,7 +21526,7 @@ fn Machine.eval_fn(mut m: Machine, p: Program, fn_id: u32, argv: Vec<u32>) -> u3
                 inst = t
                 continue
             }
-            vals[ri] = h
+            vals[ri] = hval
             seq[ri] = m.steps
             inst = inst + 1u32
         } else if op == OP_CALL_HOST_TRIM {
@@ -21993,9 +22150,12 @@ fn Machine.eval_fn(mut m: Machine, p: Program, fn_id: u32, argv: Vec<u32>) -> u3
             let vk = m.store.kind(vh)
             if vk == VK_MAP {
                 let key = p.text(member_id).to_owned()
-                let slot = x12a_map_lookup(m.store, vh, key)
+                let slot = x12a_map_lookup(m.store, vh, key.clone())
                 if slot < 0 {
-                    m.set_status(EVAL_TRAP, "missing field")
+                    let mm = "missing-field `"
+                    mm.push(key)
+                    mm.push("`")
+                    m.set_status(EVAL_TRAP, mm)
                     break
                 }
                 let ph = m.store.map_val(vh, slot.to_u32())
@@ -22559,7 +22719,7 @@ fn Machine.eval_fn(mut m: Machine, p: Program, fn_id: u32, argv: Vec<u32>) -> u3
             seq[ri] = m.steps
             inst = inst + 1u32
         } else if op == OP_LOAD_MODULE {
-            let mh = m.build_module_map_core(p, ia)
+            let mh = m.build_module_map_core(p, prog, ia)
             if m.code != 0u8 || m.exited {
                 if mh != 0u32 { let _ = m.store.destroy(mh) }
                 break
@@ -22567,6 +22727,23 @@ fn Machine.eval_fn(mut m: Machine, p: Program, fn_id: u32, argv: Vec<u32>) -> u3
             let rh = m.store.new_result_ok(mh)
             let _ = m.store.destroy(mh)
             vals[ri] = rh
+            seq[ri] = m.steps
+            inst = inst + 1u32
+        } else if op == OP_LOAD_MODULE_DYN {
+            let darg = p.ir_arg_at(inst, 0u32)
+            let dph = vals[(darg - start).to_u64()]
+            let dkind = m.store.kind(dph)
+            if dph == 0u32 || (dkind != VK_PATH && dkind != VK_STR) {
+                m.set_status(EVAL_TRAP, "module.load expects a Path")
+                break
+            }
+            let draw = m.store.text(dph).to_owned()
+            let drh = m.dyn_load_module(p, prog, draw, p.ir_span[ii])
+            if m.code != 0u8 || m.exited {
+                if drh != 0u32 { let _ = m.store.destroy(drh) }
+                break
+            }
+            vals[ri] = drh
             seq[ri] = m.steps
             inst = inst + 1u32
         } else if op == OP_CALL_MODULE {
@@ -23398,15 +23575,17 @@ fn Machine.eval_fn(mut m: Machine, p: Program, fn_id: u32, argv: Vec<u32>) -> u3
     if csn > 0u64 { m.call_stack.truncate(csn - 1u64) }
     m.depth = m.depth - 1u32
     m.finish_raise()
+    m.leave_prog(prog, prev_prog)
     ret
 }
 
-fn Machine.eval_fn_host(mut m: Machine, p: Program, fn_id: u32, argv: Vec<u32>) -> u32 needs { XaExecSys, std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, std.os.Libc, XaFsSys } {
+fn Machine.eval_fn_host(mut m: Machine, p: Program, prog: u32, fn_id: u32, argv: Vec<u32>) -> u32 needs { XaExecSys, std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, std.os.Libc, XaFsSys } {
     if m.depth >= m.max_depth {
         m.record_depth_overflow(p)
         m.set_status(EVAL_TRAP, "call depth exceeded")
         return 0u32
     }
+    let prev_prog = m.enter_prog(prog)
     m.depth = m.depth + 1u32
     m.call_stack.push(fn_id)
     let scope_entry = m.cwd_stack.len()
@@ -23970,7 +24149,7 @@ fn Machine.eval_fn_host(mut m: Machine, p: Program, fn_id: u32, argv: Vec<u32>) 
                 inst = inst + 1u32
             } else {
             if m.trace_on { m.trace_fn_enter(p, callee) }
-            let h = m.eval_fn_host(p, callee, argv)
+            let h = m.eval_fn_host(p, prog, callee, argv)
             if m.trace_on { m.trace_fn_exit(p, callee) }
             if m.exited { break }
             if m.within_expired_here() { continue }
@@ -24055,7 +24234,7 @@ fn Machine.eval_fn_host(mut m: Machine, p: Program, fn_id: u32, argv: Vec<u32>) 
                 break
             }
             let env: Vec<u32> = Vec.new()
-            let h = m.store.new_closure(ia, env)
+            let h = m.store.new_closure_tagged(ia, env, prog)
             vals[ri] = h
             seq[ri] = m.steps
             inst = inst + 1u32
@@ -24066,11 +24245,7 @@ fn Machine.eval_fn_host(mut m: Machine, p: Program, fn_id: u32, argv: Vec<u32>) 
                 m.set_status(EVAL_TRAP, "call of non-callable value")
                 break
             }
-            let callee = m.store.closure_fn(ch)
-            if callee.to_u64() >= p.fn_name.len() {
-                m.set_status(EVAL_UNSUPPORTED, "call to unknown function id")
-                break
-            }
+            let ctag = m.store.closure_prog(ch)
             let argc = p.ir_arg_count(inst).to_u64() - 1u64
             let argv: Vec<u32> = Vec.new()
             let k: u64 = 0u64
@@ -24079,9 +24254,20 @@ fn Machine.eval_fn_host(mut m: Machine, p: Program, fn_id: u32, argv: Vec<u32>) 
                 argv.push(vals[(r - start).to_u64()])
                 k = k + 1u64
             }
-            if m.trace_on { m.trace_fn_enter(p, callee) }
-            let h = m.eval_fn_host(p, callee, argv)
-            if m.trace_on { m.trace_fn_exit(p, callee) }
+            let hval: u32 = if ctag == prog {
+                let callee = m.store.closure_fn(ch)
+                if callee.to_u64() >= p.fn_name.len() {
+                    m.set_status(EVAL_UNSUPPORTED, "call to unknown function id")
+                    0u32
+                } else {
+                    if m.trace_on { m.trace_fn_enter(p, callee) }
+                    let hh = m.eval_fn_host(p, prog, callee, argv)
+                    if m.trace_on { m.trace_fn_exit(p, callee) }
+                    hh
+                }
+            } else {
+                m.call_value_host(p, ch, argv)
+            }
             if m.exited { break }
             if m.within_expired_here() { continue }
             if m.code != 0u8 { break }
@@ -24091,7 +24277,7 @@ fn Machine.eval_fn_host(mut m: Machine, p: Program, fn_id: u32, argv: Vec<u32>) 
                 inst = t
                 continue
             }
-            vals[ri] = h
+            vals[ri] = hval
             seq[ri] = m.steps
             inst = inst + 1u32
         } else if op == OP_CALL_VALUE_SPREAD {
@@ -24101,62 +24287,7 @@ fn Machine.eval_fn_host(mut m: Machine, p: Program, fn_id: u32, argv: Vec<u32>) 
                 m.set_status(EVAL_TRAP, "call of non-callable value")
                 break
             }
-            let callee = m.store.closure_fn(ch)
-            if callee.to_u64() >= p.fn_name.len() {
-                m.set_status(EVAL_UNSUPPORTED, "call to unknown function id")
-                break
-            }
-            let nfixed = ia.to_u64()
-            let nspread = icv.to_u64()
-            let variadic = p.fn_variadic[callee.to_u64()] != 0u8
-            let want = p.fn_param_len[callee.to_u64()].to_u64()
-            let argv: Vec<u32> = Vec.new()
-            let extras: Vec<u32> = Vec.new()
-            if variadic {
-                let fcount = if want >= 1u64 { want - 1u64 } else { 0u64 }
-                let k: u64 = 0u64
-                while k < nfixed {
-                    let r = p.ir_arg_at(inst, (1u64 + k).to_u32())
-                    let v = vals[(r - start).to_u64()]
-                    if k < fcount { argv.push(v) } else { extras.push(v) }
-                    k = k + 1u64
-                }
-                let mj: u64 = 0u64
-                while mj < nspread {
-                    let r = p.ir_arg_at(inst, (1u64 + nfixed + mj).to_u32())
-                    let v = vals[(r - start).to_u64()]
-                    if m.store.kind(v) == VK_LIST {
-                        let ln = m.store.list_len(v)
-                        let li: u32 = 0u32
-                        while li < ln { extras.push(m.store.list_at(v, li)); li = li + 1u32 }
-                    } else { extras.push(v) }
-                    mj = mj + 1u64
-                }
-                while argv.len() < fcount { argv.push(0u32) }
-                let rest = m.store.new_list(extras)
-                argv.push(rest)
-            } else {
-                let k: u64 = 0u64
-                while k < nfixed {
-                    let r = p.ir_arg_at(inst, (1u64 + k).to_u32())
-                    argv.push(vals[(r - start).to_u64()])
-                    k = k + 1u64
-                }
-                let mj: u64 = 0u64
-                while mj < nspread {
-                    let r = p.ir_arg_at(inst, (1u64 + nfixed + mj).to_u32())
-                    let v = vals[(r - start).to_u64()]
-                    if m.store.kind(v) == VK_LIST {
-                        let ln = m.store.list_len(v)
-                        let li: u32 = 0u32
-                        while li < ln { argv.push(m.store.list_at(v, li)); li = li + 1u32 }
-                    } else { argv.push(v) }
-                    mj = mj + 1u64
-                }
-            }
-            if m.trace_on { m.trace_fn_enter(p, callee) }
-            let h = m.eval_fn_host(p, callee, argv)
-            if m.trace_on { m.trace_fn_exit(p, callee) }
+            let hval = m.call_spread_host(p, ch, inst, start, vals.clone())
             if m.exited { break }
             if m.within_expired_here() { continue }
             if m.code != 0u8 { break }
@@ -24166,7 +24297,7 @@ fn Machine.eval_fn_host(mut m: Machine, p: Program, fn_id: u32, argv: Vec<u32>) 
                 inst = t
                 continue
             }
-            vals[ri] = h
+            vals[ri] = hval
             seq[ri] = m.steps
             inst = inst + 1u32
         } else if op == OP_CALL_HOST_TRIM {
@@ -24794,9 +24925,12 @@ fn Machine.eval_fn_host(mut m: Machine, p: Program, fn_id: u32, argv: Vec<u32>) 
             let vk = m.store.kind(vh)
             if vk == VK_MAP {
                 let key = p.text(member_id).to_owned()
-                let slot = x12a_map_lookup(m.store, vh, key)
+                let slot = x12a_map_lookup(m.store, vh, key.clone())
                 if slot < 0 {
-                    m.set_status(EVAL_TRAP, "missing field")
+                    let mm = "missing-field `"
+                    mm.push(key)
+                    mm.push("`")
+                    m.set_status(EVAL_TRAP, mm)
                     break
                 }
                 let ph = m.store.map_val(vh, slot.to_u32())
@@ -25641,7 +25775,7 @@ fn Machine.eval_fn_host(mut m: Machine, p: Program, fn_id: u32, argv: Vec<u32>) 
             seq[ri] = m.steps
             inst = inst + 1u32
         } else if op == OP_LOAD_MODULE {
-            let mh = m.build_module_map_host(p, ia)
+            let mh = m.build_module_map_host(p, prog, ia)
             if m.code != 0u8 || m.exited {
                 if mh != 0u32 { let _ = m.store.destroy(mh) }
                 break
@@ -25649,6 +25783,23 @@ fn Machine.eval_fn_host(mut m: Machine, p: Program, fn_id: u32, argv: Vec<u32>) 
             let rh = m.store.new_result_ok(mh)
             let _ = m.store.destroy(mh)
             vals[ri] = rh
+            seq[ri] = m.steps
+            inst = inst + 1u32
+        } else if op == OP_LOAD_MODULE_DYN {
+            let darg = p.ir_arg_at(inst, 0u32)
+            let dph = vals[(darg - start).to_u64()]
+            let dkind = m.store.kind(dph)
+            if dph == 0u32 || (dkind != VK_PATH && dkind != VK_STR) {
+                m.set_status(EVAL_TRAP, "module.load expects a Path")
+                break
+            }
+            let draw = m.store.text(dph).to_owned()
+            let drh = m.dyn_load_module(p, prog, draw, p.ir_span[ii])
+            if m.code != 0u8 || m.exited {
+                if drh != 0u32 { let _ = m.store.destroy(drh) }
+                break
+            }
+            vals[ri] = drh
             seq[ri] = m.steps
             inst = inst + 1u32
         } else if op == OP_CALL_MODULE {
@@ -26524,6 +26675,7 @@ fn Machine.eval_fn_host(mut m: Machine, p: Program, fn_id: u32, argv: Vec<u32>) 
     if csn > 0u64 { m.call_stack.truncate(csn - 1u64) }
     m.depth = m.depth - 1u32
     m.finish_raise()
+    m.leave_prog(prog, prev_prog)
     ret
 }
 
@@ -26560,6 +26712,24 @@ fn Machine.release_root_lets(mut m: Machine) {
         m.root_lets.truncate(rn - 1u64)
         if rh != 0u32 { let _ = m.store.destroy(rh) }
     }
+    while m.main_roots.len() > 0u64 {
+        let rn = m.main_roots.len()
+        let rh = m.main_roots[rn - 1u64]
+        m.main_roots.truncate(rn - 1u64)
+        if rh != 0u32 { let _ = m.store.destroy(rh) }
+    }
+    let di: u64 = 0u64
+    while di < m.dyn_roots.len() {
+        let vr = m.dyn_roots[di]
+        let rj: u64 = 0u64
+        while rj < vr.len() {
+            let rh = vr[rj]
+            if rh != 0u32 { let _ = m.store.destroy(rh) }
+            rj = rj + 1u64
+        }
+        di = di + 1u64
+    }
+    m.dyn_roots = Vec.new()
 }
 
 fn outcome_from(mut m: Machine, status_in: u8, exit_in: u8, msg_in: str) -> Outcome needs { std.os.Libc } {
@@ -26666,7 +26836,191 @@ fn xa_module_script_fn(p: Program, mod_id: u32) -> u32 {
     NONE_U32
 }
 
-fn Machine.build_module_map_core(mut m: Machine, p: Program, mod_id: u32) -> u32 needs { std.sys.Fs, std.sys.Stdio, std.os.Libc, XaFsSys } {
+fn Machine.prog_select(mut m: Machine, cur: Program, cur_prog: u32, tag: u32) -> Program {
+    if tag == cur_prog { return cur.clone() }
+    if tag == 0u32 { return m.main_prog.clone() }
+    m.store.dyn_prog(tag)
+}
+
+fn Machine.dyn_root_get(m: Machine, tag: u32, eid: u32) -> u32 {
+    if tag == 0u32 { return 0u32 }
+    let ti = (tag - 1u32).to_u64()
+    if ti >= m.dyn_roots.len() { return 0u32 }
+    let idx = eid.to_u64()
+    if idx >= m.dyn_roots[ti].len() { return 0u32 }
+    m.dyn_roots[ti][idx]
+}
+
+fn Machine.dyn_module_roots(mut m: Machine, script_path: str) -> Vec<str> needs { std.sys.Fs } {
+    let roots: Vec<str> = Vec.new()
+    let has_mp = false
+    let mp = ""
+    let i: u64 = 0u64
+    while i < m.env_overlay_keys.len() {
+        if m.env_overlay_keys[i] == "XSH_MODULE_PATH" {
+            has_mp = true
+            mp = m.env_overlay_vals[i].clone()
+        }
+        i = i + 1u64
+    }
+    if has_mp {
+        xa_split_into_roots(mut roots, mp)
+        xa_push_config_roots(mut roots, script_path)
+        return roots
+    }
+    xa_push_config_roots(mut roots, script_path)
+    roots
+}
+
+fn Machine.dyn_load_module(mut m: Machine, p: Program, prog: u32, raw_path: str, span: u32) -> u32 needs { std.sys.Fs, std.sys.Stdio, std.os.Libc, XaFsSys } {
+    let cwd0 = m.current_cwd()
+    let text_path = if raw_path.len() > 0u64 && std.text.byte(raw_path, 0u64) == 47u8 { raw_path.clone() } else if cwd0.len() > 0u64 { path_join(cwd0, raw_path) } else { raw_path.clone() }
+    if !xa_nested_file_exists(text_path) {
+        let msg = "module `"
+        msg.push(raw_path)
+        msg.push("` failed to load: cannot read module file")
+        return m.host_result_err(msg, "module-load", -1i64)
+    }
+    let canon_self = xa_nested_canonical(text_path)
+    let li: u64 = 0u64
+    while li < m.dyn_loading.len() {
+        if m.dyn_loading[li] == canon_self {
+            let msg = "module-cycle: module `"
+            msg.push(raw_path)
+            msg.push("` is already initializing")
+            return m.host_result_err(msg, "module-cycle", -1i64)
+        }
+        li = li + 1u64
+    }
+    m.dyn_loading.push(canon_self)
+    let res = m.dyn_load_module_inner(p, prog, raw_path, text_path, span)
+    let dln = m.dyn_loading.len()
+    if dln > 0u64 { m.dyn_loading.truncate(dln - 1u64) }
+    res
+}
+
+fn Machine.dyn_load_module_inner(mut m: Machine, p: Program, prog: u32, raw_path: str, text_path: str, span: u32) -> u32 needs { std.sys.Fs, std.sys.Stdio, std.os.Libc, XaFsSys } {
+    let _ = p
+    let _ = prog
+    let _ = span
+    let text = xa_nested_file_text(text_path)
+    let dp = program_new()
+    let _ = load_source(mut dp, text_path, text)
+    let eroot = dp.mod_root[0u64]
+    let roots = m.dyn_module_roots(text_path)
+    xa_nested_load_use_items(mut dp, roots, eroot, text_path, xa_path_dir_of(text_path), 0u32, Vec.new())
+    preload_literal_module_loads(mut dp)
+    if dp.has_errors() {
+        let msg = "module `"
+        msg.push(raw_path)
+        msg.push("` failed to parse: ")
+        msg.push(dp.render_diag_causes(3u32))
+        return m.host_result_err(msg, "module-load", -1i64)
+    }
+    let dtop = module_top_level_bad(dp, 0u32)
+    if dtop.len() > 0u64 {
+        let msg = "module-check failed for "
+        msg.push(text_path)
+        msg.push(": ")
+        msg.push(dtop)
+        msg.push(": top-level module forms are limited to imports, declarations, and exports")
+        return m.host_result_err(msg, "module-check", -1i64)
+    }
+    let dundoc = module_undocumented_export(dp, 0u32)
+    if dundoc.len() > 0u64 {
+        let msg = "module-check failed for "
+        msg.push(text_path)
+        msg.push(": loaded module has undocumented exports: export `")
+        msg.push(dundoc)
+        msg.push("` needs a doc comment")
+        return m.host_result_err(msg, "module-check", -1i64)
+    }
+    check_program(mut dp)
+    if dp.has_errors() {
+        let msg = "module `"
+        msg.push(raw_path)
+        msg.push("` failed to check: ")
+        msg.push(dp.render_diag_causes_check(3u32))
+        return m.host_result_err(msg, "module-load", -1i64)
+    }
+    let lowered = lower_program(mut dp)
+    if !lowered || dp.has_errors() {
+        let msg = "module `"
+        msg.push(raw_path)
+        msg.push("` failed to lower: ")
+        msg.push(dp.render_diag_causes(3u32))
+        return m.host_result_err(msg, "module-load", -1i64)
+    }
+    if !verify_program(mut dp) {
+        let msg = "module `"
+        msg.push(raw_path)
+        msg.push("` failed IR verification")
+        return m.host_result_err(msg, "module-load", -1i64)
+    }
+    let tag = m.store.add_dyn_prog(dp)
+    while m.dyn_roots.len() < tag.to_u64() { m.dyn_roots.push(Vec.new()) }
+    let dpm = m.store.dyn_prog(tag)
+    let dmods = dpm.mod_name.len()
+    let dmi: u64 = dmods
+    while dmi > 0u64 {
+        dmi = dmi - 1u64
+        let msf = xa_module_script_fn(dpm, dmi.to_u32())
+        if msf != NONE_U32 {
+            let argv: Vec<u32> = Vec.new()
+            let h = m.eval_fn(dpm, tag, msf, argv)
+            if h != 0u32 { let _ = m.store.destroy(h) }
+            if m.exited || m.code != 0u8 {
+                let em = if m.unwind != 0u32 { m.unwind_message() } else { m.message.clone() }
+                let msg = "module `"
+                msg.push(raw_path)
+                msg.push("` failed to initialize: ")
+                msg.push(em)
+                return m.host_result_err(msg, "module-load", -1i64)
+            }
+        }
+    }
+    let mh = m.store.new_map()
+    let i: u64 = 0u64
+    while i < dpm.ex_module.len() {
+        if dpm.ex_module[i] == 0u32 {
+            let kind = dpm.ex_kind[i]
+            let eid = dpm.ex_id[i]
+            let vh: u32 = 0u32
+            if kind == 0u8 {
+                let env: Vec<u32> = Vec.new()
+                vh = m.store.new_closure_tagged(eid, env, tag)
+            } else if kind == 1u8 {
+                let argv: Vec<u32> = Vec.new()
+                vh = m.eval_fn(dpm, tag, eid, argv)
+            } else {
+                let rh0 = m.dyn_root_get(tag, eid)
+                vh = if rh0 == 0u32 { 0u32 } else { m.store.alias(rh0) }
+            }
+            if m.code != 0u8 || m.exited {
+                if vh != 0u32 { let _ = m.store.destroy(vh) }
+                let _ = m.store.destroy(mh)
+                let em = if m.unwind != 0u32 { m.unwind_message() } else { m.message.clone() }
+                let msg = "module `"
+                msg.push(raw_path)
+                msg.push("` failed to initialize: ")
+                msg.push(em)
+                return m.host_result_err(msg, "module-load", -1i64)
+            }
+            let kh = m.store.new_str(dpm.text(dpm.ex_name[i]))
+            let nm = m.store.new_map_with(mh, -1i64, kh, vh)
+            let _ = m.store.destroy(mh)
+            let _ = m.store.destroy(kh)
+            let _ = m.store.destroy(vh)
+            mh = nm
+        }
+        i = i + 1u64
+    }
+    let rh = m.store.new_result_ok(mh)
+    let _ = m.store.destroy(mh)
+    rh
+}
+
+fn Machine.build_module_map_core(mut m: Machine, p: Program, prog: u32, mod_id: u32) -> u32 needs { std.sys.Fs, std.sys.Stdio, std.os.Libc, XaFsSys } {
     let mh = m.store.new_map()
     let i: u64 = 0u64
     while i < p.ex_module.len() {
@@ -26676,10 +27030,10 @@ fn Machine.build_module_map_core(mut m: Machine, p: Program, mod_id: u32) -> u32
             let vh: u32 = 0u32
             if kind == 0u8 {
                 let env: Vec<u32> = Vec.new()
-                vh = m.store.new_closure(eid, env)
+                vh = m.store.new_closure_tagged(eid, env, prog)
             } else if kind == 1u8 {
                 let argv: Vec<u32> = Vec.new()
-                vh = m.eval_fn(p, eid, argv)
+                vh = m.eval_fn(p, prog, eid, argv)
             } else {
                 let lh: u32 = if eid.to_u64() < m.root_lets.len() { m.root_lets[eid.to_u64()] } else { 0u32 }
                 vh = if lh == 0u32 { 0u32 } else { m.store.alias(lh) }
@@ -26701,7 +27055,7 @@ fn Machine.build_module_map_core(mut m: Machine, p: Program, mod_id: u32) -> u32
     mh
 }
 
-fn Machine.build_module_map_host(mut m: Machine, p: Program, mod_id: u32) -> u32 needs { XaExecSys, std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, std.os.Libc, XaFsSys } {
+fn Machine.build_module_map_host(mut m: Machine, p: Program, prog: u32, mod_id: u32) -> u32 needs { XaExecSys, std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, std.os.Libc, XaFsSys } {
     let mh = m.store.new_map()
     let i: u64 = 0u64
     while i < p.ex_module.len() {
@@ -26711,10 +27065,10 @@ fn Machine.build_module_map_host(mut m: Machine, p: Program, mod_id: u32) -> u32
             let vh: u32 = 0u32
             if kind == 0u8 {
                 let env: Vec<u32> = Vec.new()
-                vh = m.store.new_closure(eid, env)
+                vh = m.store.new_closure_tagged(eid, env, prog)
             } else if kind == 1u8 {
                 let argv: Vec<u32> = Vec.new()
-                vh = m.eval_fn_host(p, eid, argv)
+                vh = m.eval_fn_host(p, prog, eid, argv)
             } else {
                 let lh: u32 = if eid.to_u64() < m.root_lets.len() { m.root_lets[eid.to_u64()] } else { 0u32 }
                 vh = if lh == 0u32 { 0u32 } else { m.store.alias(lh) }
@@ -26745,7 +27099,7 @@ fn Machine.run_module_scripts_core(mut m: Machine, p: Program, include_zero: boo
             let sf = xa_module_script_fn(p, mi.to_u32())
             if sf != NONE_U32 {
                 let argv: Vec<u32> = Vec.new()
-                let h = m.eval_fn(p, sf, argv)
+                let h = m.eval_fn(p, 0u32, sf, argv)
                 if h != 0u32 { let _ = m.store.destroy(h) }
                 if m.exited || m.code != 0u8 || m.test_failed { return false }
             }
@@ -26763,7 +27117,7 @@ fn Machine.run_module_scripts_host(mut m: Machine, p: Program, include_zero: boo
             let sf = xa_module_script_fn(p, mi.to_u32())
             if sf != NONE_U32 {
                 let argv: Vec<u32> = Vec.new()
-                let h = m.eval_fn_host(p, sf, argv)
+                let h = m.eval_fn_host(p, 0u32, sf, argv)
                 if h != 0u32 { let _ = m.store.destroy(h) }
                 if m.exited || m.code != 0u8 || m.test_failed { return false }
             }
@@ -26777,6 +27131,7 @@ fn eval_program_run(mut p: Program, limits: Limits) -> Outcome needs { std.sys.F
         return invalid_ir_outcome()
     }
     let m = machine_new(limits)
+    m.main_prog = p.clone()
     m.xacli_set_command_name(p)
     m.script_operand = p.entry_operand.clone()
     if !m.run_module_scripts_core(p, false) {
@@ -26788,14 +27143,14 @@ fn eval_program_run(mut p: Program, limits: Limits) -> Outcome needs { std.sys.F
         m.set_status(EVAL_UNSUPPORTED, "no entry script in program")
     } else {
         let argv: Vec<u32> = Vec.new()
-        let sh = m.eval_fn(p, entry, argv)
+        let sh = m.eval_fn(p, 0u32, entry, argv)
         if sh != 0u32 { let _ = m.store.destroy(sh) }
         if m.exited { return outcome_from(mut m, EVAL_OK, m.exit_code, "") }
         if m.code == 0u8 {
             let main_id = find_main_fn(p)
             if main_id != NONE_U32 {
                 let margv: Vec<u32> = Vec.new()
-                let mh = m.eval_fn(p, main_id, margv)
+                let mh = m.eval_fn(p, 0u32, main_id, margv)
                 if m.exited {
                     if mh != 0u32 { let _ = m.store.destroy(mh) }
                     return outcome_from(mut m, EVAL_OK, m.exit_code, "")
@@ -26917,6 +27272,7 @@ fn eval_program_run_host_bytes(mut p: Program, limits: Limits, args: Vec<Vec<u8>
         return invalid_ir_outcome()
     }
     let m = machine_new(limits)
+    m.main_prog = p.clone()
     if !m.xa_hook_setup(p) { return xa_hook_open_failure() }
     defer m.xa_hook_teardown()
     m.xacli_set_command_name(p)
@@ -26949,14 +27305,14 @@ fn eval_program_run_host_bytes(mut p: Program, limits: Limits, args: Vec<Vec<u8>
         m.set_status(EVAL_UNSUPPORTED, "no entry script in program")
     } else {
         let argv: Vec<u32> = Vec.new()
-        let sh = m.eval_fn_host(p, entry, argv)
+        let sh = m.eval_fn_host(p, 0u32, entry, argv)
         if sh != 0u32 { let _ = m.store.destroy(sh) }
         if m.exited { return outcome_from(mut m, EVAL_OK, m.exit_code, "") }
         if m.code == 0u8 {
             let main_id = find_main_fn(p)
             if main_id != NONE_U32 {
                 let margv: Vec<u32> = m.x12a_main_argv_bytes(p, main_id, args.clone())
-                let mh = m.eval_fn_host(p, main_id, margv)
+                let mh = m.eval_fn_host(p, 0u32, main_id, margv)
                 m.x12a_release_argv(margv)
                 if m.exited {
                     if mh != 0u32 { let _ = m.store.destroy(mh) }
@@ -26995,6 +27351,7 @@ fn eval_program_run_host(mut p: Program, limits: Limits, args: Vec<str>, wall_of
         return invalid_ir_outcome()
     }
     let m = machine_new(limits)
+    m.main_prog = p.clone()
     if trace_raw || trace_fmt.len() > 0u64 {
         m.trace_on = true
         m.trace_raw = trace_raw
@@ -27025,14 +27382,14 @@ fn eval_program_run_host(mut p: Program, limits: Limits, args: Vec<str>, wall_of
         m.set_status(EVAL_UNSUPPORTED, "no entry script in program")
     } else {
         let argv: Vec<u32> = Vec.new()
-        let sh = m.eval_fn_host(p, entry, argv)
+        let sh = m.eval_fn_host(p, 0u32, entry, argv)
         if sh != 0u32 { let _ = m.store.destroy(sh) }
         if m.exited { return outcome_from(mut m, EVAL_OK, m.exit_code, "") }
         if m.code == 0u8 {
             let main_id = find_main_fn(p)
             if main_id != NONE_U32 {
                 let margv: Vec<u32> = m.x12a_main_argv(p, main_id, args.clone())
-                let mh = m.eval_fn_host(p, main_id, margv)
+                let mh = m.eval_fn_host(p, 0u32, main_id, margv)
                 m.x12a_release_argv(margv)
                 if m.exited {
                     if mh != 0u32 { let _ = m.store.destroy(mh) }
@@ -27332,6 +27689,22 @@ fn xa_assert_diff(lhs: str, rhs: str) -> str {
     out
 }
 
+fn xa_prog_display_file(p: Program, file: u32) -> str {
+    if file.to_u64() >= p.file_names.len() { return "" }
+    let base = p.file_names[file.to_u64()]
+    if base.len() > 0u64 && std.text.byte(base, 0u64) == 47u8 { return base.clone() }
+    let i: u64 = 0u64
+    while i < p.mod_file.len() {
+        if p.mod_file[i] == file {
+            let dir = p.text(p.mod_dir[i])
+            if dir.len() > 0u64 { return path_join(dir, base) }
+            return base.clone()
+        }
+        i = i + 1u64
+    }
+    base.clone()
+}
+
 fn xa_runtime_diag(p: Program, dmsg: view str, span: u32) -> str {
     if span == 4294967295u32 || span.to_u64() >= p.span_file.len() { return "" }
     let file = p.span_file[span.to_u64()]
@@ -27342,7 +27715,7 @@ fn xa_runtime_diag(p: Program, dmsg: view str, span: u32) -> str {
     let out = "err[runtime.error]: "
     out.push(dmsg)
     out.push("\n  ")
-    out.push(p.file_names[file.to_u64()])
+    out.push(xa_prog_display_file(p, file))
     out.push(":")
     out.push_u64(pos.line.to_u64())
     out.push(":")
@@ -27371,14 +27744,15 @@ fn xa_runtime_diag(p: Program, dmsg: view str, span: u32) -> str {
 
 fn x12a_nested_error_report(mut m: Machine, p: Program, err: str) -> str {
     let m0 = m.message.clone()
-    let sp0 = m.cur_span
+    let sp0 = if m.err_span != 4294967295u32 { m.err_span } else { m.cur_span }
+    let lp: Program = if m.err_prog != 0u32 && m.err_prog <= m.store.dyn_prog_count() { m.store.dyn_prog(m.err_prog) } else { p.clone() }
     let diag = ""
     if m.code == EVAL_TRAP && m.unwind == 0u32 {
-        if m0 == "integer overflow" { diag = xa_runtime_diag(p, "integer overflow", sp0) }
-        else if m0 == "division error" { diag = xa_runtime_diag(p, "division by zero", sp0) }
-        else if m0 == "index-out-of-range" { diag = xa_runtime_diag(p, "list index", sp0) }
-        else if std.text.starts_with(m0, "map-missing") { diag = xa_runtime_diag(p, "map has no key", sp0) }
-        else if m0 == "call depth exceeded" { diag = xa_runtime_diag(p, m.overflow_message(), sp0) }
+        if m0 == "integer overflow" { diag = xa_runtime_diag(lp, "integer overflow", sp0) }
+        else if m0 == "division error" { diag = xa_runtime_diag(lp, "division by zero", sp0) }
+        else if m0 == "index-out-of-range" { diag = xa_runtime_diag(lp, "list index", sp0) }
+        else if std.text.starts_with(m0, "map-missing") { diag = xa_runtime_diag(lp, "map has no key", sp0) }
+        else if m0 == "call depth exceeded" { diag = xa_runtime_diag(lp, m.overflow_message(), sp0) }
     }
     let out = diag
     out.push(err)
@@ -27441,15 +27815,15 @@ fn x12a_nested_error_report(mut m: Machine, p: Program, err: str) -> str {
         out.push("err: ")
         out.push(msg)
     }
-    let sp = m.cur_span
-    if sp != 4294967295u32 && sp.to_u64() < p.span_file.len() {
-        let file = p.span_file[sp.to_u64()]
-        if file.to_u64() < p.file_names.len() && file.to_u64() < p.file_texts.len() {
-            let a = p.pos_of(file, p.span_start[sp.to_u64()])
-            let b = p.pos_of(file, p.span_end[sp.to_u64()])
+    let sp = sp0
+    if sp != 4294967295u32 && sp.to_u64() < lp.span_file.len() {
+        let file = lp.span_file[sp.to_u64()]
+        if file.to_u64() < lp.file_names.len() && file.to_u64() < lp.file_texts.len() {
+            let a = lp.pos_of(file, lp.span_start[sp.to_u64()])
+            let b = lp.pos_of(file, lp.span_end[sp.to_u64()])
             out.push("\nexecutable: xsh")
             out.push("\nat ")
-            out.push(p.file_names[file.to_u64()])
+            out.push(xa_prog_display_file(lp, file))
             out.push(":")
             out.push_u64(a.line.to_u64())
             out.push(":")
@@ -27648,8 +28022,22 @@ fn xa_nested_canonical(path: str) -> str needs { std.sys.Fs } {
     r
 }
 
-fn xa_nested_load_use_items(mut p: Program, roots: Vec<str>, root: u32, importer: str, importer_dir: str, depth: u32) needs { std.sys.Fs } {
+fn xa_active_has(active: Vec<str>, canon: str) -> bool {
+    let i: u64 = 0u64
+    while i < active.len() {
+        if active[i] == canon { return true }
+        i = i + 1u64
+    }
+    false
+}
+
+fn xa_nested_load_use_items(mut p: Program, roots: Vec<str>, root: u32, importer: str, importer_dir: str, depth: u32, active: Vec<str>) needs { std.sys.Fs } {
     if depth > 64u32 { return }
+    let stack: Vec<str> = Vec.new()
+    let ai: u64 = 0u64
+    while ai < active.len() { stack.push(active[ai].clone()); ai = ai + 1u64 }
+    let here = xa_nested_canonical(importer)
+    if !xa_active_has(stack.clone(), here) { stack.push(here) }
     p.mark_use_tails(root)
     let n = p.child_count(root)
     let i: u32 = 0u32
@@ -27658,7 +28046,13 @@ fn xa_nested_load_use_items(mut p: Program, roots: Vec<str>, root: u32, importer
         if p.ast_kind[it.to_u64()] == NK_USE {
             let use_path = p.use_path(it)
             let skip_std = !xa_use_has_dot(use_path) && p.has_std_module(use_path)
-            if !skip_std && xa_find_loaded_module(p, use_path) == NONE_U32 {
+            let already = xa_find_loaded_module(p, use_path)
+            if !skip_std && already != NONE_U32 {
+                let canon_a = p.mod_canon[already.to_u64()].clone()
+                if canon_a.len() > 0u64 && xa_active_has(stack.clone(), canon_a) {
+                    p.diag("parse.module-cycle", "module cycle through imported file", p.ast_span[it.to_u64()], "module cycle")
+                }
+            } else if !skip_std {
                 let found = xa_nested_resolve_use(mut p, roots.clone(), importer, importer_dir, use_path)
                 if found.len() == 0u64 {
                     let rel = xa_use_rel_path(use_path)
@@ -27668,6 +28062,9 @@ fn xa_nested_load_use_items(mut p: Program, roots: Vec<str>, root: u32, importer
                     p.diag("load.file-not-found", msg, NONE, "")
                 } else {
                     let canon = xa_nested_canonical(found)
+                    if xa_active_has(stack.clone(), canon) {
+                        p.diag("parse.module-cycle", "module cycle through imported file", p.ast_span[it.to_u64()], "module cycle")
+                    } else {
                     let existing = p.find_module_canon(canon)
                     if existing != NONE_U32 {
                         let alias = p.add_module(use_path, p.mod_file[existing.to_u64()], xa_path_dir_of(found))
@@ -27676,15 +28073,23 @@ fn xa_nested_load_use_items(mut p: Program, roots: Vec<str>, root: u32, importer
                         p.set_module_canon(alias, canon_ex)
                     } else {
                         let text = xa_nested_file_text(found)
-                        let base = xa_path_base_of(found)
-                        let file = p.add_file(base, text)
+                        let probe = program_new()
+                        let _ = load_source(mut probe, found, text.clone())
+                        if probe.has_errors() {
+                            let pm = "failed to load module (`"
+                            pm.push(found)
+                            pm.push("` has parse errors)")
+                            p.diag("parse.module-load", pm, p.ast_span[it.to_u64()], "")
+                        }
+                        let file = p.add_file(found, text)
                         p.lex_file(file)
                         let mroot = p.parse_file(file)
                         let mdir = xa_path_dir_of(found)
                         let mid = p.add_module(use_path, file, mdir)
                         p.set_module_canon(mid, canon)
                         p.mod_root[mid.to_u64()] = mroot
-                        xa_nested_load_use_items(mut p, roots.clone(), mroot, found, mdir, depth + 1u32)
+                        xa_nested_load_use_items(mut p, roots.clone(), mroot, found, mdir, depth + 1u32, stack.clone())
+                    }
                     }
                 }
             }
@@ -27744,7 +28149,7 @@ fn x12a_run_nested_plain(source: str, args: Vec<str>, env_keys: Vec<str>, env_va
         return NestedRun { status: 2, stdout: "", stderr: p.render_diags() }
     }
     let eroot = p.mod_root[0u64]
-    xa_nested_load_use_items(mut p, roots, eroot, script_path, xa_path_dir_of(script_path), 0u32)
+    xa_nested_load_use_items(mut p, roots, eroot, script_path, xa_path_dir_of(script_path), 0u32, Vec.new())
     preload_literal_module_loads(mut p)
     if p.has_errors() {
         return NestedRun { status: 2, stdout: "", stderr: p.render_diags() }
@@ -27761,6 +28166,7 @@ fn x12a_run_nested_plain(source: str, args: Vec<str>, env_keys: Vec<str>, env_va
         return NestedRun { status: 4, stdout: "", stderr: "bxsh.unsupported: IR verification failed\n" }
     }
     let m = machine_new(default_limits())
+    m.main_prog = p.clone()
     m.xacli_set_command_name(p)
     m.script_operand = script_path.clone()
     m.nested_eval = true
@@ -27798,7 +28204,7 @@ fn x12a_run_nested_plain(source: str, args: Vec<str>, env_keys: Vec<str>, env_va
     let entry = find_entry_fn(p)
     if entry != NONE_U32 {
         let argv: Vec<u32> = Vec.new()
-        let sh = m.eval_fn(p, entry, argv)
+        let sh = m.eval_fn(p, 0u32, entry, argv)
         if sh != 0u32 { let _ = m.store.destroy(sh) }
         if m.exited {
             mut_status = m.exit_code.to_i64()
@@ -27806,7 +28212,7 @@ fn x12a_run_nested_plain(source: str, args: Vec<str>, env_keys: Vec<str>, env_va
             let main_id = find_main_fn(p)
             if main_id != NONE_U32 {
                 let margv: Vec<u32> = m.x12a_main_argv(p, main_id, args.clone())
-                let mh = m.eval_fn(p, main_id, margv)
+                let mh = m.eval_fn(p, 0u32, main_id, margv)
                 m.x12a_release_argv(margv)
                 if m.exited {
                     mut_status = m.exit_code.to_i64()
@@ -27861,7 +28267,7 @@ fn x12a_run_nested_traced(source: str, args: Vec<str>, env_keys: Vec<str>, env_v
         return NestedRun { status: 2, stdout: "", stderr: p.render_diags() }
     }
     let eroot = p.mod_root[0u64]
-    xa_nested_load_use_items(mut p, roots, eroot, script_path, xa_path_dir_of(script_path), 0u32)
+    xa_nested_load_use_items(mut p, roots, eroot, script_path, xa_path_dir_of(script_path), 0u32, Vec.new())
     preload_literal_module_loads(mut p)
     if p.has_errors() {
         return NestedRun { status: 2, stdout: "", stderr: p.render_diags() }
@@ -27878,6 +28284,7 @@ fn x12a_run_nested_traced(source: str, args: Vec<str>, env_keys: Vec<str>, env_v
         return NestedRun { status: 4, stdout: "", stderr: "bxsh.unsupported: IR verification failed\n" }
     }
     let m = machine_new(default_limits())
+    m.main_prog = p.clone()
     m.xacli_set_command_name(p)
     m.script_operand = script_path.clone()
     m.nested_eval = true
@@ -27924,7 +28331,7 @@ fn x12a_run_nested_traced(source: str, args: Vec<str>, env_keys: Vec<str>, env_v
     let entry = find_entry_fn(p)
     if entry != NONE_U32 {
         let argv: Vec<u32> = Vec.new()
-        let sh = m.eval_fn_host(p, entry, argv)
+        let sh = m.eval_fn_host(p, 0u32, entry, argv)
         if sh != 0u32 { let _ = m.store.destroy(sh) }
         if m.exited {
             mut_status = m.exit_code.to_i64()
@@ -27932,7 +28339,7 @@ fn x12a_run_nested_traced(source: str, args: Vec<str>, env_keys: Vec<str>, env_v
             let main_id = find_main_fn(p)
             if main_id != NONE_U32 {
                 let margv: Vec<u32> = m.x12a_main_argv(p, main_id, args.clone())
-                let mh = m.eval_fn_host(p, main_id, margv)
+                let mh = m.eval_fn_host(p, 0u32, main_id, margv)
                 m.x12a_release_argv(margv)
                 if m.exited {
                     mut_status = m.exit_code.to_i64()
@@ -28252,6 +28659,7 @@ pub fn eval_fn_entry_test(mut p: Program, fn_id: u32, limits: Limits, wall_offse
         }
     }
     let m = machine_new(limits)
+    m.main_prog = p.clone()
     m.xacli_set_command_name(p)
     m.script_operand = p.entry_operand.clone()
     m.cap_active = capture
@@ -28329,7 +28737,7 @@ pub fn eval_fn_entry_test(mut p: Program, fn_id: u32, limits: Limits, wall_offse
             }
         }
     }
-    let rh = m.eval_fn_host(p, fn_id, argv)
+    let rh = m.eval_fn_host(p, 0u32, fn_id, argv)
     if ct_handle != 0u32 {
         let _ = m.store.destroy(ct_handle)
     }
@@ -29525,7 +29933,7 @@ fn Machine.x12a_cli_dispatch(mut m: Machine, p: Program, args: Vec<str>) -> u8 n
             if spec.has_default {
                 if spec.default_fn != NONE_U32 {
                     let none: Vec<u32> = Vec.new()
-                    let dh = m.eval_fn_host(p, spec.default_fn, none)
+                    let dh = m.eval_fn_host(p, 0u32, spec.default_fn, none)
                     if m.code != 0u8 || m.exited {
                         if dh != 0u32 { let _ = m.store.destroy(dh) }
                         cli_drop(mut m, vals, rest_items)
@@ -29544,7 +29952,7 @@ fn Machine.x12a_cli_dispatch(mut m: Machine, p: Program, args: Vec<str>) -> u8 n
         argv_h.push(vals[ai3.to_u64()])
         ai3 = ai3 + 1u32
     }
-    let rh = m.eval_fn_host(p, fid, argv_h)
+    let rh = m.eval_fn_host(p, 0u32, fid, argv_h)
     if m.exited {
         if rh != 0u32 { let _ = m.store.destroy(rh) }
         cli_drop(mut m, vals, rest_items)
