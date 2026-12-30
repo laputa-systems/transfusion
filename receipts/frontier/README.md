@@ -2156,3 +2156,51 @@ By root (matched / tests): `core/tests` 8,959/10,374, `tests/xsh` 3,147/6,032, `
 - `receipts/xsht-check-annotate/README.md`
 - `receipts/frontier/landing-gate/main-a115d6ad.json`
 - `receipts/frontier/diag-runs-a115a/README.md`
+
+### Landing gate evidence — main a4801a98 (language/runtime wave 3: ownership/effects/scopes/modules)
+
+`receipts/frontier/landing-gate/main-a4801a98.json`: main `a4801a98` on binaries `xsh e29d18f0…`
+/ `xsht 4cb99744…` (identity `23bbda29…`, SDKROOT 27.2, store HIT). Five lanes landed from
+`9bc499bc` (merges 27b6d8c7 test-dd-fifo-flake + tempdir-construct, 4cdad792 context-scopes,
+99a19fee dynamic-modules, e0a71834 merge lane/errdefer-defer):
+
+- **test-dd-fifo-flake** (`efa7809d`): `unix.open_fd` blocking write of a FIFO now opens
+  `O_WRONLY` so the writer waits for a reader (was `O_RDWR`; protected
+  `test_dd_streams_output_records_to_a_fifo` hung when dd finished before the reader opened).
+- **tempdir-construct** (`850b1247`): `tempdir.xsh` 7→22/22 matched (Path field access on the
+  handle, cleanup defer on every exit, `lint.prefer-tempdir`, fs-effect check).
+- **context-scopes** (`f0861ad6`): `context-scopes.xsh` 8→24 matched (env/cd/ctx scope body
+  errors as Result, cleanup-failure precedence, suspended producer context,
+  `parse.env-scope-migration`).
+- **dynamic-modules** (`78f64b9a`): `module.load` + cross-program contracts; `module.xsh` 8→52,
+  seven-file family 25→83.
+- **errdefer-defer** (`711a7c9d`): `errdefer.xsh` 2→15, `defer-blocks` 7→18, `with-resource`
+  10→16 (errdefer, defer/with cleanup failures, exit/return cleanup).
+
+Landing-gate fix commits (gate sequence 46917749 → 0b61c11c → 59126421 → a4801a98):
+
+- `46917749` (fix lower): route `NK_DEFER`/`NK_TEMPDIR_CLEANUP` queue entries through
+  `emit_defer_raw`; emit ctx pops in `emit_return_value` (bxsh back to 445/445).
+- `0b61c11c`: `effect_method_bit` matches the reference API-to-effect table (Path requires Fs
+  only for impure methods; FsRoot/SqliteDb Fs; EnvPathList Env; ProcessHandle Process; Net
+  receivers Net); `check.with-resource` accepts FsRoot FsLock SshSession SqliteDb TcpListener
+  TcpConnection UdpSocket.
+- `f599eea5`: parser flag `FN_CAPS_DECL` so `= []` default parameters are not read as an empty
+  caps clause; `TcpListener`/`TcpConnection`/`UdpSocket` method results + `UdpDatagram` record;
+  plain records compare structurally in `xa_contract_ty_fits_x` (nominal/Set/Stream stay
+  distinct).
+- `d5a2ff12`: `unix.set_tty_attrs` (termios ioctl; Darwin + Linux encoding).
+- `dbedab48`: `xsht test` rejects top-level commands/mutation/control flow in test files with
+  `check.test-top-level`; `Path.strip_prefix` pure; `user.add`/`group.add`.
+- `59126421`: bxsh fail-closed test switches to `user.remove` (still unsupported).
+- `2d0c0769`: `cd` accepts a symlink that resolves to a directory, keeping the joined path as
+  the cwd (frontier case dirs symlink the source tree).
+- `a4801a98`: `emit_return_value`/`emit_defers` return early with no active defers or
+  with-scopes (the errdefer lane's per-return cleanup block overflowed pyrandom's 64M step
+  budget).
+
+Gates on `a4801a98`: check 0 diagnostics; bxsh **445/445**; oracles s1 7/7 x12a 2/2 argv 12/12;
+Repomod 5/5 byte-exact; 12,958-id gate **12,957/12,958** at `--jobs 4 --timeout 120 --memory-mb
+4096` with only `core/tests/test-gnu-od.xsh::test_gnu_od_big_w_log` timing out; solo recheck of
+`core/tests/test-gnu-od.xsh` (`--jobs 1 --timeout 400 --memory-mb 8192`) → 5/5 protected
+matched, `regressed: []` → all 12,958 covered.
