@@ -5119,18 +5119,26 @@ fn Checker.pattern(mut c: Checker, mut p: Program, pat: u32, ty: u32) {
             }
         }
         if nlen > 0u64 && std.text.byte(ntext, 0u64) >= 65u8 && std.text.byte(ntext, 0u64) <= 90u8 {
-            if !is_builtin_facet_name(p, name_id) {
-                let mark = p.diag_len()
+            if is_builtin_facet_name(p, name_id) {
+                // A bare facet name (e.g. `retry on (NotFound)`) is a facet test.
                 let tn = p.node(NK_TYPE, 0u32, TYK_NAMED, name_id, 0u32, 0u32)
                 p.set_span(tn, p.ast_span[pat.to_u64()])
-                let t = c.resolve_type_ref(mut p, tn)
-                p.diag_truncate(mark)
-                if t != NONE && !ty_kind_is(p, t, TY_ERROR) {
-                    p.ast_a[pat.to_u64()] = PK_IS
-                    p.ast_b[pat.to_u64()] = 0u32
-                    p.ast_aux2[pat.to_u64()] = t
-                    return
-                }
+                p.ast_a[pat.to_u64()] = PK_IS
+                p.ast_b[pat.to_u64()] = 0u32
+                p.ast_aux2[pat.to_u64()] = 0u32
+                p.push_child(pat, tn)
+                return
+            }
+            let mark = p.diag_len()
+            let tn = p.node(NK_TYPE, 0u32, TYK_NAMED, name_id, 0u32, 0u32)
+            p.set_span(tn, p.ast_span[pat.to_u64()])
+            let t = c.resolve_type_ref(mut p, tn)
+            p.diag_truncate(mark)
+            if t != NONE && !ty_kind_is(p, t, TY_ERROR) {
+                p.ast_a[pat.to_u64()] = PK_IS
+                p.ast_b[pat.to_u64()] = 0u32
+                p.ast_aux2[pat.to_u64()] = t
+                return
             }
             let msg = "`"
             msg.push(p.text(name_id))
@@ -15191,7 +15199,20 @@ fn effect_callee_check(mut p: Program, f: u32, caller_f: u32, allowed: u32, repo
         }
         return req
     }
-    if req != 0u32 {
+    if report && !pure_fn && (req & 1073741824u32) != 0u32 {
+        let chain = effect_unknown_chain(p, f, 0u32)
+        let msg = "proc `"
+        msg.push(cname)
+        msg.push("` has an unknown effect summary: ")
+        msg.push(cname)
+        if chain.len() > 0u64 {
+            msg.push(" -> ")
+            msg.push(chain)
+        }
+        msg.push("; call a named callable with a checked effect contract instead of an opaque or unrestricted dependency")
+        p.diag("check.effect-violation", msg, span, msg)
+    }
+    if req != 0u32 && (req & 1073741824u32) == 0u32 {
         effect_check(mut p, req, allowed, report, pure_fn && !callee_pure, child_excluded, span, 3u32, cname)
         if report && !pure_fn && caller_f != NONE && caller_f.to_u64() < p.fn_name.len() {
             let miss = 0u32
@@ -15340,24 +15361,75 @@ fn effect_walk(mut p: Program, node: u32, caller_f: u32, allowed: u32, report: b
             } else if mut_sig != NONE && mut_sig.to_u64() < p.sig_pure.len() {
                 let req0 = p.sig_effects[mut_sig.to_u64()]
                 let req = if in_try > 0u32 { req0 & 4294967279u32 } else { req0 }
-                total = total | req
                 let spure = p.sig_pure[mut_sig.to_u64()] != 0u8
-                if pure_fn && !spure {
+                let unknown_contract = !spure && (req0 & 1073741824u32) != 0u32
+                if unknown_contract {
+                    // A callable type written without an effects clause has an
+                    // unknown or unrestricted contract (all effect bits set).
+                    total = total | 1073741824u32
+                    if pure_fn {
+                        if report {
+                            let pm = "effectful proc is not allowed in pure functions"
+                            p.diag("check.pure-effect", pm, span, pm)
+                        }
+                    } else if report {
+                        let cname = if callee != NONE && p.ast_kind[callee.to_u64()] == NK_IDENT { p.text(p.ast_a[callee.to_u64()]).to_owned() } else { "callable" }
+                        let um = "callable `"
+                        um.push(cname)
+                        um.push("` has an unknown or unrestricted effect contract; use a named callable with checked effects or establish an explicit checked contract at its declaration")
+                        p.diag("check.effect-violation", um, span, um)
+                    }
+                } else if pure_fn && !spure {
+                    total = total | req
                     if report {
-                        let pm = "effectful callable value is not allowed in pure functions"
+                        let pm = "effectful proc is not allowed in pure functions"
                         p.diag("check.pure-effect", pm, span, pm)
                     }
                 } else if req != 0u32 {
-                    effect_check(mut p, req, allowed, report, pure_fn && !spure, child_excluded, span, 4u32, "callable")
+                    total = total | req
+                    let cname = if callee != NONE && p.ast_kind[callee.to_u64()] == NK_IDENT { p.text(p.ast_a[callee.to_u64()]).to_owned() } else { "callable" }
+                    effect_check(mut p, req, allowed, report, false, child_excluded, span, 3u32, cname)
                 }
             } else {
-                total = total | 1073741824u32
-                let rname = "Proc"
-                if callee != NONE && p.ast_kind[callee.to_u64()] == NK_DOT {
-                    let rcv = p.child(callee, 0u32)
-                    if rcv != NONE { rname = effect_callable_name(p, p.ast_ty[rcv.to_u64()]) }
+                // A callable value with no checked signature: an untyped
+                // callback parameter is dynamic and carries no contracted
+                // effects; a typed record callable (Pure/Proc `.call()`) has
+                // an unknown contract unless it is pure.
+                let cty = NONE
+                let is_dot = callee != NONE && p.ast_kind[callee.to_u64()] == NK_DOT
+                if callee != NONE {
+                    if is_dot {
+                        let rcv = p.child(callee, 0u32)
+                        if rcv != NONE { cty = p.ast_ty[rcv.to_u64()] }
+                    } else { cty = p.ast_ty[callee.to_u64()] }
                 }
-                effect_check(mut p, 1073741824u32, allowed, report, pure_fn, child_excluded, span, 4u32, rname)
+                let dynamic = cty == NONE || ty_kind_is(p, cty, TY_INFER) || ty_kind_is(p, cty, TY_ANY) || ty_kind_is(p, cty, TY_ERROR)
+                if !dynamic {
+                    let rname = effect_callable_name(p, cty)
+                    if pure_fn && rname == "Pure" && is_dot {
+                        // A Pure callable record called through `.call()`.
+                    } else if pure_fn {
+                        total = total | 1073741824u32
+                        if report {
+                            let pm = if is_dot { "effectful method is not allowed in pure functions" } else { "effectful callable value is not allowed in pure functions" }
+                            p.diag("check.pure-effect", pm, span, pm)
+                        }
+                    } else {
+                        total = total | 1073741824u32
+                        if report {
+                            let cname = effect_callable_name(p, cty)
+                            if is_dot {
+                                cname.push(".call")
+                            } else if callee != NONE && p.ast_kind[callee.to_u64()] == NK_IDENT {
+                                cname = p.text(p.ast_a[callee.to_u64()]).to_owned()
+                            }
+                            let um = "callable `"
+                            um.push(cname)
+                            um.push("` has an unknown or unrestricted effect contract; use a named callable with checked effects or establish an explicit checked contract at its declaration")
+                            p.diag("check.effect-violation", um, span, um)
+                        }
+                    }
+                }
             }
         } else if callee != NONE && p.ast_kind[callee.to_u64()] == NK_DOT {
             let mbit0 = effect_dot_module_bit(p, callee, node)
@@ -15425,13 +15497,21 @@ fn effect_unknown_chain_node(p: Program, node: u32, depth: u32) -> str {
                 return out
             }
         } else if ck == CK_CALL_FNVAL {
-            let rn = "Proc"
             if callee != NONE && p.ast_kind[callee.to_u64()] == NK_DOT {
                 let rcv = p.child(callee, 0u32)
+                let rn = "Proc"
                 if rcv != NONE { rn = effect_callable_name(p, p.ast_ty[rcv.to_u64()]) }
+                let out = rn
+                out.push(".call")
+                return out
             }
-            let out = rn
-            out.push(".call")
+            if callee != NONE && p.ast_kind[callee.to_u64()] == NK_IDENT {
+                let cty = p.ast_ty[callee.to_u64()]
+                if !(cty == NONE || ty_kind_is(p, cty, TY_INFER) || ty_kind_is(p, cty, TY_ANY) || ty_kind_is(p, cty, TY_ERROR)) {
+                    return p.text(p.ast_a[callee.to_u64()]).to_owned()
+                }
+            }
+            let out = ""
             return out
         }
     }
@@ -15638,20 +15718,7 @@ fn Checker.check_effect_bounds(mut c: Checker, mut p: Program) {
                     }
                 }
                 if explicit || pure_fn {
-                    let used = effect_walk(mut p, body, fi, allowed, true, pure_fn, 0u32, 0u32, false, 0u32)
-                    if explicit && !pure_fn && (used & 1073741824u32) != 0u32 {
-                        let fname = p.text(p.fn_name[fi.to_u64()]).to_owned()
-                        let chain = effect_unknown_chain(p, fi, 0u32)
-                        let msg = "proc `"
-                        msg.push(fname)
-                        msg.push("` has an unknown effect summary: ")
-                        msg.push(fname)
-                        if chain.len() > 0u64 {
-                            msg.push(" -> ")
-                            msg.push(chain)
-                        }
-                        p.diag("check.effect-violation", msg, p.ast_span[body.to_u64()], msg)
-                    }
+                    let _used = effect_walk(mut p, body, fi, allowed, true, pure_fn, 0u32, 0u32, false, 0u32)
                 }
             }
         }
