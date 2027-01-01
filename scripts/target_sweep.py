@@ -336,7 +336,7 @@ def build_summary(cases, records_by_root, out_dir, inventory_dir, reference_dir,
             },
         },
         "confinement": {
-            "executor": "/usr/bin/sandbox-exec",
+            "executor": tr.CONFINEMENT if sys.platform == "linux" else "/usr/bin/sandbox-exec",
             "write_roots": ["work"],
             "network": "denied",
             "watchdog_seconds": tr.SWEEP_TIMEOUT,

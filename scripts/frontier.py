@@ -501,7 +501,7 @@ def make_case_dir(work_root, source_entries, index):
 
 
 def invoke_candidate(candidate, test_id, case, profile, env, timeout, memory_mb=None):
-    command = ["/usr/bin/sandbox-exec", "-f", str(profile), str(candidate), "test", "--exact-id", test_id]
+    command = tr.confine([str(candidate), "test", "--exact-id", test_id], profile, [profile.parent / "work"])
     problems = []
     child = subprocess.Popen(
         command, cwd=str(case), env=env, stdin=subprocess.DEVNULL,
@@ -562,6 +562,7 @@ def run_detail(args):
 
     WORK.mkdir(parents=True, exist_ok=True)
     base = Path(tempfile.mkdtemp(prefix="frontier-run-", dir=str(WORK)))
+    base.chmod(0o755)
     try:
         # Snapshot the candidate pair so a concurrent rebuild of the build output
         # directory cannot change or remove the binaries mid-sweep.
@@ -617,6 +618,7 @@ def run_detail(args):
         for path in file_paths:
             case_dirs[path] = make_case_dir(work_root, source_entries, file_index[path])
 
+        tr.give(work_root)
         memory_mb = getattr(args, "memory_mb", None)
 
         def probe_file(path):
@@ -988,7 +990,7 @@ def cmd_ratchet(args):
             "rows": [{"test_id": item["test_id"], "host_cause": item["host_cause"],
                       "receipt": item["receipt"]} for item in waived],
         },
-        "scope": "native-test-body:all; macOS arm64; compatibility frontier, not qualification",
+        "scope": "native-test-body:all; " + tr.HOST_SCOPE + "; compatibility frontier, not qualification",
         "reference": baseline["reference"],
         "candidate": baseline["candidate"],
         "counts": {

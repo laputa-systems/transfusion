@@ -1,5 +1,5 @@
 #!/bin/sh
-# Native macOS arm64 B1 compiler chain and S1 app build, one step per invocation.
+# Native B1 compiler chain and S1 app build, one step per invocation.
 # Every step runs from build.xsh through the approved Buildlib launcher:
 #
 #   sh bootstrap/buildlib-tasks build.xsh run bootstrap/build   # full chain qualification (never reads dev store)
@@ -8,8 +8,9 @@
 #
 # usage: scripts/bootstrap-chain.sh STEP
 #
-# Scope: macOS arm64 (aarch64-apple-darwin) only. No Linux/musl/ELF claim.
-# Inputs are the pinned pristine upstream/blood snapshot, the locked macOS arm64 seed
+# Hosts: macOS arm64 (this file's constants) and Linux x86-64 (scripts/bootstrap-linux.sh
+# overrides them: static musl apps, its own seed lock and digests).
+# Inputs are the pinned pristine upstream/blood snapshot, the locked seed
 # archive already cached under .work/cache/seed (acquire explicitly with the
 # bootstrap/acquire task; this script never touches the network) and the locked
 # toolchain. Everything generated stays under the ignored per-worktree store
@@ -43,8 +44,14 @@ step=${1:-}
 
 method=$(uname -s 2>/dev/null || true)
 machine=$(uname -m 2>/dev/null || true)
-[ "$method" = Darwin ] && [ "$machine" = arm64 ] ||
-    die "this chain is qualified for macOS arm64 only; host is $method/$machine"
+case "$method/$machine" in
+    Darwin/arm64 | Linux/x86_64) ;;
+    *) die "this chain supports macOS arm64 and Linux x86-64; host is $method/$machine" ;;
+esac
+seed_lock=$root/locks/blood.json
+chain_target=aarch64-apple-darwin
+apps_target=
+dev_identity_extra=
 
 log_dir=$chain/logs
 mkdir -p "$chain/home" "$chain/obj-cache" "$log_dir" "$tmp"
@@ -119,6 +126,20 @@ artifacts() {
     note "$logfile" shasum -a 256 "$@"
     note "$logfile" file "$@"
     note "$logfile" otool -L "$@"
+}
+
+# Host-specific binary reports; scripts/bootstrap-linux.sh replaces them with ELF checks.
+content_report() {
+    note "$log" python3 "$root/scripts/macho-content.py" "$@"
+}
+
+content_identical() {
+    run_logged "$log" "$root" python3 "$root/scripts/macho-content.py" --require-identical "$1" "$2"
+}
+
+apps_report() {
+    content_report "$@"
+    note "$log" sh "$root/scripts/bootstrap-macho.sh" "$@"
 }
 
 # --- TRF-38 verified dev-build store (macOS arm64 only) ----------------------------
@@ -272,7 +293,8 @@ dev_identity_compute() {
             scripts/bootstrap-chain.sh \
             scripts/acquire-seed.sh \
             scripts/macho-content.py \
-            scripts/bootstrap-macho.sh; do
+            scripts/bootstrap-macho.sh \
+            $dev_identity_extra; do
             dev_file=$root/$dev_rel
             if [ -f "$dev_file" ] && [ ! -L "$dev_file" ]; then
                 printf 'input\t%s\t%s\n' "$dev_rel" "$(sha256_file "$dev_file")"
@@ -652,24 +674,23 @@ apps_build_with() { # compiler std_store
         printf 'staged-xz-tree-sha256\t%s\n' "$(printf '%s\n' "$apps_xz_files" | sha256_stream)"
     } >> "$log"
     run_logged "$log" "$chain/apps-ws" env BLOOD_STD_STORE="$apps_std_store" BLOOD_OBJ_CACHE=0 \
-        "$apps_compiler" --db "$chain/db-apps" --json build xsh.main -o "$chain/out/xsh"
+        "$apps_compiler" --db "$chain/db-apps" --json build ${apps_target:+--target "$apps_target"} xsh.main -o "$chain/out/xsh"
     jq -e '.ok == true and .route == "query-v2"' "$log.out" >/dev/null ||
         die "xsh build JSON is not an ok query-v2 receipt"
     run_logged "$log" "$chain/apps-ws" env BLOOD_STD_STORE="$apps_std_store" BLOOD_OBJ_CACHE=0 \
-        "$apps_compiler" --db "$chain/db-apps" --json build bxsht.main -o "$chain/out/xsht"
+        "$apps_compiler" --db "$chain/db-apps" --json build ${apps_target:+--target "$apps_target"} bxsht.main -o "$chain/out/xsht"
     jq -e '.ok == true and .route == "query-v2"' "$log.out" >/dev/null ||
         die "xsht build JSON is not an ok query-v2 receipt"
     [ -x "$chain/out/xsh" ] || die "app binary missing at $chain/out/xsh"
     [ -x "$chain/out/xsht" ] || die "app binary missing at $chain/out/xsht"
     artifacts "$log" "$chain/out/xsh" "$chain/out/xsht"
-    note "$log" python3 "$root/scripts/macho-content.py" "$chain/out/xsh" "$chain/out/xsht"
-    note "$log" sh "$root/scripts/bootstrap-macho.sh" "$chain/out/xsh" "$chain/out/xsht"
+    apps_report "$chain/out/xsh" "$chain/out/xsht"
     printf 'app\tout/xsh\t%s\t%s\n' "$(wc -c < "$chain/out/xsh" | tr -d ' ')" "$(sha256_file "$chain/out/xsh")" >> "$log"
     printf 'app\tout/xsht\t%s\t%s\n' "$(wc -c < "$chain/out/xsht" | tr -d ' ')" "$(sha256_file "$chain/out/xsht")" >> "$log"
 }
 
 seed_archive() {
-    lock=$root/locks/blood.json
+    lock=$seed_lock
     [ -f "$lock" ] && [ ! -L "$lock" ] || die "missing lock: $lock"
     field() {
         sed -n "s/^[[:space:]]*\"$1\"[[:space:]]*:[[:space:]]*\"\([^\"]*\)\".*$/\1/p" "$lock" | head -n 1
@@ -677,7 +698,7 @@ seed_archive() {
     name=$(field archive_name)
     size=$(sed -n 's/^[[:space:]]*"archive_size"[[:space:]]*:[[:space:]]*\([0-9][0-9]*\).*$/\1/p' "$lock" | head -n 1)
     sha=$(field archive_sha256)
-    [ -n "$name" ] && [ -n "$size" ] && [ -n "$sha" ] || die "locks/blood.json lacks seed archive fields"
+    [ -n "$name" ] && [ -n "$size" ] && [ -n "$sha" ] || die "$lock lacks seed archive fields"
     [ "$size" = "$seed_archive_expected_size" ] || die "unexpected locked seed size $size"
     [ "$sha" = "$seed_archive_expected_sha256" ] || die "unexpected locked seed SHA-256 $sha"
     archive=$cache/seed/$name
@@ -693,6 +714,10 @@ ws_dir() {
         die "staged workspace missing at $chain/ws (run the closure-ws step first)"
 }
 
+if [ "$method" = Linux ]; then
+    . "$root/scripts/bootstrap-linux.sh"
+fi
+
 case "$step" in
     seed-extract)
         # Verify the locked seed archive already in the isolated cache and extract it.
@@ -704,7 +729,7 @@ case "$step" in
         [ "$bytes" = "$size" ] || die "cached seed size $bytes != locked $size: $archive"
         digest=$(sha256_file "$archive")
         [ "$digest" = "$sha" ] || die "cached seed sha256 $digest != locked $sha: $archive"
-        say "seed archive $archive ($bytes bytes, sha256 $digest) matches locks/blood.json"
+        say "seed archive $archive ($bytes bytes, sha256 $digest) matches ${lock#"$root"/}"
         rm -rf -- "$chain/seed-root"
         mkdir -p -- "$chain/seed-root"
         run_logged "$log" "$root" tar -xzf "$archive" -C "$chain/seed-root"
@@ -737,7 +762,7 @@ case "$step" in
         seed_binary
         rm -f -- "$chain/stage1"
         run_logged "$log" "$chain/ws" "$seed" --db "$chain/db-seed" \
-            build --dev --target aarch64-apple-darwin blood.drive.main -o "$chain/stage1"
+            build --dev --target "$chain_target" blood.drive.main -o "$chain/stage1"
         [ -x "$chain/stage1" ] || die "stage1 compiler missing at $chain/stage1"
         run_logged "$log" "$root" "$chain/stage1" --version
         artifacts "$log" "$chain/stage1"
@@ -831,15 +856,11 @@ case "$step" in
         for compiler in "$chain/stage1" "$chain/k2/blood-stage2" "$chain/stage3" "$chain/stage4"; do
             [ -x "$compiler" ] || die "compiler missing at $compiler (run the earlier chain steps)"
         done
-        note "$log" python3 "$root/scripts/macho-content.py" "$chain/stage1"
-        note "$log" python3 "$root/scripts/macho-content.py" "$chain/k2/blood-stage2"
-        note "$log" python3 "$root/scripts/macho-content.py" "$chain/stage3" "$chain/stage4"
-        note "$log" python3 "$root/scripts/macho-content.py" "$chain/k2/blood-stage2" "$chain/stage3"
+        content_report "$chain/stage1"
+        content_report "$chain/k2/blood-stage2"
+        content_report "$chain/stage3" "$chain/stage4"
         note "$log" shasum -a 256 "$chain/stage1" "$chain/k2/blood-stage2" "$chain/stage3" "$chain/stage4"
-        run_logged "$log" "$root" python3 "$root/scripts/macho-content.py" \
-            --require-identical "$chain/stage3" "$chain/stage4"
-        note "$log" sh "$root/scripts/bootstrap-macho.sh" \
-            "$chain/stage1" "$chain/k2/blood-stage2" "$chain/stage3" "$chain/stage4"
+        content_identical "$chain/stage3" "$chain/stage4"
         ;;
     apps-build)
         # Build the S1 apps from a fresh apps workspace with the stage4 native compiler and

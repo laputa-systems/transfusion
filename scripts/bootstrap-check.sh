@@ -74,6 +74,17 @@ if [ -f "$root/locks/blood.json" ] && [ ! -L "$root/locks/blood.json" ]; then
 EOF
 fi
 
+lock=$root/locks/blood-linux-x86_64.json
+for needle in '"commit": "c28f09053cb2fdabfd3bd6ee6aa8222ad3614309"' '"tree": "dbecf8ad1cf27da25deb273b0ad3eba7e1e518ec"' \
+    '"tag": "v0.0.29"' '"archive_size": 136750597' \
+    '"archive_sha256": "9b79537d6096747979ea1d63d92a14aacd4a041ab8e1b4c6e8e74329ab421083"'; do
+    if grep -Fq -- "$needle" "$lock"; then
+        pass "locks/blood-linux-x86_64.json pins $needle"
+    else
+        fail "locks/blood-linux-x86_64.json is missing $needle"
+    fi
+done
+
 if [ -f "$root/upstream/blood/package.blood" ] && [ ! -L "$root/upstream/blood/package.blood" ]; then
     manifest=$root/provenance/blood-source.manifest.tsv
     exec_list=$root/provenance/blood-source.executable.txt
@@ -113,21 +124,24 @@ else
 fi
 
 cache=${TRANSFUSION_CACHE:-$root/.work/cache}
-seed=$cache/seed/blood-0.0.29-macos-arm64.tar.gz
-if [ -f "$seed" ] && [ ! -L "$seed" ]; then
-    bytes=$(wc -c < "$seed" | tr -d ' ')
-    digest=$(sha256_file "$seed")
-    if [ "$bytes" = 131539117 ] && [ "$digest" = f9d08c66232ecf20ac9b57653e9556fd1f21e956e72cae2ba7cf829e303e7e86 ]; then
-        pass "cached seed archive $seed matches pinned size and SHA-256"
+for lock in "$root/locks/blood.json" "$root/locks/blood-linux-x86_64.json"; do
+    field() { sed -n "s/^[[:space:]]*\"$1\"[[:space:]]*:[[:space:]]*\"\{0,1\}\([^\",]*\)\"\{0,1\},\{0,1\}$/\1/p" "$lock" | head -n 1; }
+    seed=$cache/seed/$(field archive_name)
+    if [ -f "$seed" ] && [ ! -L "$seed" ]; then
+        bytes=$(wc -c < "$seed" | tr -d ' ')
+        digest=$(sha256_file "$seed")
+        if [ "$bytes" = "$(field archive_size)" ] && [ "$digest" = "$(field archive_sha256)" ]; then
+            pass "cached seed archive $seed matches pinned size and SHA-256"
+        else
+            fail "cached seed archive $seed has size $bytes sha256 $digest"
+        fi
     else
-        fail "cached seed archive $seed has size $bytes sha256 $digest"
+        printf 'check: NOTE seed archive not cached at %s (acquire explicitly with bootstrap/acquire)\n' "$seed"
     fi
-else
-    printf 'check: NOTE seed archive not cached at %s (acquire explicitly with bootstrap/acquire)\n' "$seed"
-fi
+done
 
 if [ -d "$root/.git" ]; then
-    if git -C "$root" ls-files | grep -Eq '(^|/)blood-0\.0\.23-macos-arm64\.tar\.gz$|^\.work/'; then
+    if git -C "$root" ls-files | grep -Eq '(^|/)blood-[0-9.]*-[^/]*\.tar\.gz$|^\.work/'; then
         fail "a seed archive or isolated store path is tracked by Git"
     else
         pass "no seed archive or .work store path is tracked by Git"

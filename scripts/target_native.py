@@ -380,11 +380,12 @@ def run_root(root, ids, xsht, xsht_sha, source, run_base, per_test_timeout, watc
     env = tr.base_env(work, wires)
     env["HOME"] = str(base / "home")
     env["TMPDIR"] = str(base / "tmp")
-    command = [
-        "/usr/bin/sandbox-exec", "-f", str(profile_path), str(xsht), "test",
-        "--events-jsonl", str(events), "--exact-ids-file", str(ids_file),
+    tr.give(base)
+    tr.give(work)
+    command = tr.confine([
+        str(xsht), "test", "--events-jsonl", str(events), "--exact-ids-file", str(ids_file),
         "--timeout", "%gs" % per_test_timeout, "-j", str(jobs),
-    ]
+    ], profile_path, [work, base])
     problems = []
     before = tr.snapshot(work, problems)
     staged_problems = list(problems)
@@ -447,9 +448,9 @@ def run_root(root, ids, xsht, xsht_sha, source, run_base, per_test_timeout, watc
         "normalization": NORMALIZATION_ID,
         "tools": tools,
         "confinement": {
-            "kind": "macos-sandbox-exec",
-            "profile_sha256": tr.sha256_bytes(sandbox_profile(work, [base])),
-            "canonical_profile_sha256": tr.sha256_bytes(sandbox_profile("<work>", ["<run>"])),
+            "kind": tr.CONFINEMENT,
+            "profile_sha256": tr.sha256_bytes(tr.profile_bytes(sandbox_profile(work, [base]))),
+            "canonical_profile_sha256": tr.sha256_bytes(tr.profile_bytes(sandbox_profile("<work>", ["<run>"]))),
             "write_roots": ["work", "run"],
             "network": "denied",
             "system_path": tr.SYSTEM_PATH,
@@ -684,9 +685,9 @@ def build_summary(out_dir, inventory_dir, reference_dir, roots_state, pending_fi
         "schema": "transfusion.compat.native-summary/v1",
         "generated_by": "scripts/target_native.py",
         "scope": {
-            "ratchet": "macos-arm64",
-            "note": "Native test-body outcomes recorded from the pinned Rust xsht on native macOS arm64. "
-                    "Linux outcomes are context only and not inherited; no Linux parity is claimed.",
+            "ratchet": tr.HOST_SCOPE,
+            "note": "Native test-body outcomes recorded from the pinned Rust xsht on this host only; "
+                    "no other host's outcomes are inherited or claimed.",
         },
         "host": {
             "system": platform.system(),
@@ -1104,11 +1105,12 @@ def run_candidate(candidate, source, tree, by_file, files, run_base, per_test_ti
     env = tr.base_env(work_tree, wires)
     env["HOME"] = str(base / "home")
     env["TMPDIR"] = str(base / "tmp")
-    command = [
-        "/usr/bin/sandbox-exec", "-f", str(profile_path), str(candidate), "test",
-        "--events-jsonl", str(events), "--exact-ids-file", str(ids_file),
+    tr.give(base)
+    tr.give(work_tree)
+    command = tr.confine([
+        str(candidate), "test", "--events-jsonl", str(events), "--exact-ids-file", str(ids_file),
         "--timeout", "%gs" % per_test_timeout, "-j", str(jobs),
-    ]
+    ], profile_path, [work_tree, base])
     problems = []
     before = tr.snapshot(work_tree, problems)
     child = subprocess.Popen(
