@@ -17,6 +17,8 @@ License flags: `spinualexandru/libwayland-blood` is **review-needed** (GitHub re
 
 Permanent method, adopted 2026-12-24 because GitHub's `language:Blood` classifier is unreliable: combine (1) README/licence references to Blood or `blood-lang`, (2) `.blood` extensions verified from the actual Git tree, (3) `package.blood`/`workspace.blood` manifests, (4) ecosystem topics (`blood`, `blood-lang`, `blood-language`), (5) recent repository activity and (6) the awesome-blood catalogue and direct references to `anomalyco/blood`. Record exact commit pins and per-repo metadata from the Git tree, deduplicate forks, mirrors, vendored upstream source and generated files by origin and content digest, and exclude noisy unrelated projects named Blood. Never rely on `language:Blood` alone, and never run a third-party script to discover or acquire.
 
+Generated census tables from `corpus/blood/*.json` are in [docs/blood-corpus-census.md](blood-corpus-census.md) (`python3 scripts/corpus/census.py`); the JSON data is authoritative.
+
 ## Corpus intake (C10)
 
 Use the BPOZ donor methodology: explicit discovery, provenance, immutable pristine import, then independent build/port/contract commits. Under the 2026-12-24 tiers, start with the P0 BXSH donor candidates (`uq`, `bjsonpath`, `jsonschema-blood`, `bson.blood`, `bproc`), then the P1 compiler-regression workloads and fleet-research repositories, then P2 broader coverage including the earlier seed intake (bloodtop, batatui, diskpulse's BloodCore, bmd/bpip, torrential) and official benchmarks. Use the discovery methodology above rather than GitHub's language classifier alone. Deduplicate forks, mirrors, vendored upstream source and generated files by origin and content digest. Avoid noisy unrelated projects named Blood.
