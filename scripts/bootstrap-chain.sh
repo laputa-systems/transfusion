@@ -587,7 +587,8 @@ apps_build_with() { # compiler std_store
     mkdir -p -- "$chain/apps-ws" "$chain/out"
     cp -R "$root/apps/bxsh" "$chain/apps-ws/bxsh"
     cp -R "$root/apps/bxsht" "$chain/apps-ws/bxsht"
-    apps_members='"bxsh", "bxsht"'
+    cp -R "$root/apps/xsh" "$chain/apps-ws/xsh"
+    apps_members='"bxsh", "bxsht", "xsh"'
     apps_lib_names=
     apps_lib_manifests=
     if [ -d "$root/libs" ] && [ ! -L "$root/libs" ]; then
@@ -617,7 +618,7 @@ apps_build_with() { # compiler std_store
             for apps_lib_name in $apps_lib_names; do
                 cp -R "$root/libs/$apps_lib_name" "$chain/apps-ws/libs/$apps_lib_name"
             done
-            apps_members='"libs/*", "bxsh", "bxsht"'
+            apps_members='"libs/*", "bxsh", "bxsht", "xsh"'
         fi
     fi
     # Stage the pinned upstream XZ package verbatim from the pristine snapshot and apply
@@ -636,11 +637,11 @@ apps_build_with() { # compiler std_store
     mkdir -p -- "$chain/apps-ws/libs/xz"
     cp -R "$apps_xz_pkg/." "$chain/apps-ws/libs/xz/"
     cp "$apps_xz_ext" "$chain/apps-ws/libs/xz/xz/lzma1.blood"
-    apps_members='"libs/*", "bxsh", "bxsht"'
+    apps_members='"libs/*", "bxsh", "bxsht", "xsh"'
     printf 'Workspace { members: [%s] }\n' "$apps_members" > "$chain/apps-ws/workspace.blood"
     note "$log" cat "$chain/apps-ws/workspace.blood"
     # shellcheck disable=SC2086
-    note "$log" shasum -a 256 "$root/apps/bxsh/package.blood" "$root/apps/bxsht/package.blood" \
+    note "$log" shasum -a 256 "$root/apps/bxsh/package.blood" "$root/apps/bxsht/package.blood" "$root/apps/xsh/package.blood" \
         $apps_lib_manifests "$apps_xz_pkg/package.blood" "$apps_xz_ext" \
         "$chain/apps-ws/libs/xz/package.blood" "$chain/apps-ws/libs/xz/xz/lzma1.blood"
     apps_xz_files=$(cd "$chain/apps-ws/libs/xz" &&
@@ -651,7 +652,7 @@ apps_build_with() { # compiler std_store
         printf 'staged-xz-tree-sha256\t%s\n' "$(printf '%s\n' "$apps_xz_files" | sha256_stream)"
     } >> "$log"
     run_logged "$log" "$chain/apps-ws" env BLOOD_STD_STORE="$apps_std_store" BLOOD_OBJ_CACHE=0 \
-        "$apps_compiler" --db "$chain/db-apps" --json build bxsh.main -o "$chain/out/xsh"
+        "$apps_compiler" --db "$chain/db-apps" --json build xsh.main -o "$chain/out/xsh"
     jq -e '.ok == true and .route == "query-v2"' "$log.out" >/dev/null ||
         die "xsh build JSON is not an ok query-v2 receipt"
     run_logged "$log" "$chain/apps-ws" env BLOOD_STD_STORE="$apps_std_store" BLOOD_OBJ_CACHE=0 \
