@@ -3,7 +3,7 @@
 ##!   sh bootstrap/buildlib-tasks build.xsh plan check --json
 ##!   sh bootstrap/buildlib-tasks build.xsh run check
 ##!
-##! macOS arm64 (aarch64-apple-darwin) only for this campaign pass. Tasks whose
+##! Hosts: macOS arm64 and Linux x86-64. Tasks whose
 ##! implementation belongs to later campaign gates run scripts/bootstrap-unimplemented.sh
 ##! and fail with a clear nonzero status; they never report a pass.
 
