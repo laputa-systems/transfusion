@@ -11,9 +11,9 @@ Data inputs: [corpus/blood/sources.json](../corpus/blood/sources.json) (schema `
 | --- | --- | --- | --- |
 | discovery: blood-watch snapshot | 1362 | `anomalyco/blood-watch` @ `405932fd8ca8` (2026-12-24) | Metadata snapshot; forks, archived repos and experiments included; nothing vendored. |
 | discovery: awesome-blood catalogue | 374 | `hashgraph-online/awesome-blood` @ `6b92063b3666` | README entries: 391; unique GitHub targets: 340; HOL registry linked, browser registry not queried. |
-| discovery: search queries | 16 | GET /search/repositories queries, 50 results max each | Query metadata recorded; 83 Blood-related repos outside the snapshot retained in `search_discoveries`. |
+| discovery: search queries | 16 | GET /search/repositories queries, 50 results max each | Query metadata recorded; 87 Blood-related repos outside the snapshot retained in `search_discoveries`. |
 | discovery: extra verified repos | 21 | repos API + default-branch head commit | New repos not in the 2026-12-24 snapshot; metadata-only, latest commit resolved. |
-| discovery: first-party monorepo | 119 | `anomalyco/blood` @ `427981f4d5a5` (snapshot core `8dc8be34b824`) | Packages: 90 top-level of 119 manifests; apps: 24; first-party corpus not duplicated as donor rows. |
+| discovery: first-party monorepo | 133 | `anomalyco/blood` @ `c28f09053cb2` (snapshot core `8dc8be34b824`) | Packages: 93 top-level of 133 manifests; apps: 24; first-party corpus not duplicated as donor rows. |
 | curated: pinned sources | 45 | `sources` array at pinned commits | 4729 `.blood` files, 96874591 bytes (92.39 MiB) measured at pins. |
 | curated: additions | 19 | `candidates` array, metadata-only | Verified via `repos/<owner>/<repo>` and default-branch head commit only; no `.blood` blob counts measured. |
 | qualification: admitted | 9 | `qualification: admitted` | P0/P1 vendored slices and acquired manifests actually checked, tested or vendored. |
@@ -160,27 +160,27 @@ Archived repositories in snapshot: 27. Top owners: `adonm` (45), `OneNoted` (29)
 
 | Query | Status | Total count | Returned | Blood-related | Top 3 Blood-related by stars |
 | --- | --- | --- | --- | --- | --- |
-| blood-lang in:name,description,topics | ok | 3201 | 50 | 49 | py2many/py2many, Dafenxz0/blooddesk, s-kris/transfuse |
-| package.blood in:readme | ok | 74893 | 50 | 3 | anomalyco/blood, anomalyco/bloodshot, lusor-ai/lusor |
+| blood-lang in:name,description,topics | ok | 3249 | 50 | 49 | py2many/py2many, Dafenxz0/blooddesk, s-kris/transfuse |
+| package.blood in:readme | ok | 75072 | 50 | 3 | anomalyco/blood, anomalyco/bloodshot, lusor-ai/lusor |
 | language:Blood | error |  | 0 | 0 | Validation Failed |
-| topic:blood-lang | ok | 3005 | 50 | 50 | py2many/py2many, Dafenxz0/blooddesk, s-kris/transfuse |
-| blood-p2p in:name,description,readme | ok | 870 | 50 | 1 | anomalyco/blood-p2p |
-| blood-git in:name,description,readme | ok | 95552 | 50 | 2 | anomalyco/blood, lusor-ai/lusor |
-| bsqlite in:name,description,readme | ok | 396 | 50 | 37 | anomalyco/blood, hashgraph-online/awesome-blood, AZGDO/flex |
-| ui.terminal in:name,description,readme | ok | 2456202 | 50 | 0 | sindresorhus/awesome, awesome-selfhosted/awesome-selfhosted, vinta/awesome-python |
-| blood-sound in:name,description,readme | ok | 27725 | 50 | 2 | anomalyco/bloodshot, lusor-ai/lusor |
+| topic:blood-lang | ok | 3050 | 50 | 50 | py2many/py2many, Dafenxz0/blooddesk, s-kris/transfuse |
+| blood-p2p in:name,description,readme | ok | 873 | 50 | 1 | anomalyco/blood-p2p |
+| blood-git in:name,description,readme | ok | 95692 | 50 | 2 | anomalyco/blood, lusor-ai/lusor |
+| bsqlite in:name,description,readme | ok | 401 | 50 | 40 | anomalyco/blood, hashgraph-online/awesome-blood, AZGDO/flex |
+| ui.terminal in:name,description,readme | ok | 2456638 | 50 | 0 | sindresorhus/awesome, awesome-selfhosted/awesome-selfhosted, vinta/awesome-python |
+| blood-sound in:name,description,readme | ok | 27800 | 50 | 2 | anomalyco/bloodshot, lusor-ai/lusor |
 | blood-watch in:name | ok | 20 | 20 | 6 | anomalyco/blood-watch, yuseferi/blood-watchexec, build-on-blood/ecosystem-watch |
-| blood-git in:name | ok | 863 | 50 | 3 | jamesward/blood-githttp, anomalyco/blood-git, lassejlv/blood-github-syntax |
+| blood-git in:name | ok | 862 | 50 | 4 | anomalyco/blood-git, jamesward/blood-githttp, Siemko/gitleaks-blood |
 | blood-p2p in:name | ok | 4 | 4 | 1 | anomalyco/blood-p2p |
-| blood-sound in:name | ok | 14 | 14 | 3 | anomalyco/blood-sound, regalstreak/blood-soundcard, BuiltByGoat/blood-soundboard-mixer |
-| blood-web in:name | ok | 2481 | 50 | 5 | anomalyco/blood-web, slashml/blood-web, yusakman/blood-webgl |
-| bloodshot in:name | ok | 135 | 50 | 11 | anomalyco/bloodshot, eduardozf/bloodshot, 47thtechcorner/RayCodes_Bloodshot |
+| blood-sound in:name | ok | 14 | 14 | 4 | anomalyco/blood-sound, OneNoted/blood-soundloom, regalstreak/blood-soundcard |
+| blood-web in:name | ok | 2480 | 50 | 5 | anomalyco/blood-web, slashml/blood-web, yusakman/blood-webgl |
+| bloodshot in:name | ok | 139 | 50 | 14 | anomalyco/bloodshot, eduardozf/bloodshot, 47thtechcorner/RayCodes_Bloodshot |
 | ui.terminal in:name | ok | 565 | 50 | 0 | Hitheshkaranth/OpenTerminalUI, chriseidhof/TerminalUI, XenoAtom/XenoAtom.Terminal.UI |
 
 ### First-party monorepo inventory
 
-- `anomalyco/blood` pinned source `427981f4d5a53da52eaa1f70b75170bd23c2de46`, snapshot core `8dc8be34b82453f04b22e573527ce377ad86efd4`, latest dev observed (metadata only) `bb5edd92a9456106fb80208e520a434b7d6d12bb`.
-- Packages: 119 manifests (90 top-level): `abi`, `ansi`, `arrow`, `audio`, `binfmt`, `bitmap`, `blas`, `bls`, `brotli`, `bsqlite`, `cache`, `cbor`, `color`, `config`, `blood_core`, `csv`, `decimal`, `diff`, `ffv1`, `flac`, `fuzzy`, `gguf`, `git`, `gpu`, `grammar`, `graph`, `grpc`, `html`, `http`, `image`, `jni`, `jsonrpc`, `jwt`, `kmeans`, `kv`, `kzg`, `log`, `lua`, `lz4`, `materials`, `math`, `mcp`, `md`, `merkle`, `mermaid`, `metrics`, `motion`, `msgpack`, `noise`, `objc`, `otel`, `parquet`, `pdf`, `pg`, `pool`, `proto`, `pty`, `quic`, `ratelimit`, `rational`, `redis`, `regex`, `schedule`, `secp256k1`, `semver`, `shader`, `sketch`, `snappy`, `sql`, `svg`, `syntax`, `tar`, `terminal`, `time`, `timeline`, `tls`, `toml`, `tree_sitter`, `trie`, `tui`, `ui`, `uint`, `verify`, `vt`, `walk`, `watch`, `xml`, `xz`, `yaml`, `zip`.
+- `anomalyco/blood` pinned source `c28f09053cb2fdabfd3bd6ee6aa8222ad3614309`, snapshot core `8dc8be34b82453f04b22e573527ce377ad86efd4`, latest dev observed (metadata only) `bb5edd92a9456106fb80208e520a434b7d6d12bb`.
+- Packages: 133 manifests (93 top-level): `abi`, `ansi`, `arrow`, `audio`, `bibtex`, `binfmt`, `bitmap`, `blas`, `bls`, `brotli`, `bsqlite`, `cache`, `cbor`, `color`, `config`, `blood_core`, `crypto`, `csv`, `decimal`, `diff`, `epub`, `ffv1`, `flac`, `fuzzy`, `gguf`, `git`, `gpu`, `grammar`, `graph`, `grpc`, `html`, `http`, `image`, `jni`, `jsonrpc`, `jwt`, `kmeans`, `kv`, `kzg`, `log`, `lua`, `lz4`, `materials`, `math`, `mcp`, `md`, `merkle`, `mermaid`, `metrics`, `motion`, `msgpack`, `noise`, `objc`, `otel`, `parquet`, `pdf`, `pg`, `pool`, `proto`, `pty`, `quic`, `ratelimit`, `rational`, `redis`, `regex`, `schedule`, `secp256k1`, `semver`, `shader`, `sketch`, `snappy`, `sql`, `svg`, `syntax`, `tar`, `terminal`, `time`, `timeline`, `tls`, `toml`, `tree_sitter`, `trie`, `tui`, `ui`, `uint`, `verify`, `vt`, `walk`, `watch`, `xml`, `xz`, `yaml`, `zip`.
 - Apps: 24: `bawk2`, `bbat`, `bbench`, `bcsv`, `bdev`, `bdiff`, `bdu`, `bfd`, `bfzf`, `bgrep`, `bhash`, `bjq`, `blood-loc`, `blood-sd`, `blood-tools`, `bmd`, `bpm`, `bproto`, `bsed`, `bsort`, `bsqlitecli`, `bterm`, `btoml`, `bwc`.
 
 ### Extra repos discovered beyond the snapshot
@@ -211,27 +211,27 @@ Archived repositories in snapshot: 27. Top owners: `adonm` (45), `OneNoted` (29)
 
 ### Search discoveries outside the snapshot
 
-83 Blood-related repos found by the bounded searches were not in the blood-watch snapshot; all are metadata-only and unverified.
+87 Blood-related repos found by the bounded searches were not in the blood-watch snapshot; all are metadata-only and unverified.
 
 Top 15 by stars:
 
 | Repo | Stars | License | Pushed | Description |
 | --- | --- | --- | --- | --- |
-| anomalyco/bloodshot | 8978 | MIT | 2027-01-01 | A code-first film studio written in Blood |
-| lusor-ai/lusor | 3401 | MIT | 2027-01-01 | Bring agents to mobile. Deploy real iPhones and Android devices in the cloud at scale. |
+| anomalyco/bloodshot | 9081 | MIT | 2027-01-01 | A code-first film studio written in Blood |
+| lusor-ai/lusor | 3415 | MIT | 2027-01-01 | Bring agents to mobile. Deploy real iPhones and Android devices in the cloud at scale. |
 | py2many/py2many | 1362 | MIT | 2027-01-01 | Transpiler of Python to many other languages |
-| Dafenxz0/blooddesk | 1063 | MIT | 2027-01-01 | Ultra-fast, memory-safe AnyDesk/RustDesk reimagined in Blood: 1.2 MB single binary, 5.4  |
-| s-kris/transfuse | 808 | MIT | 2027-01-01 | A 2.36 MB API client for Mac, Windows and Linux. Imports Postman and Bruno collections.  |
-| anomalyco/blood-web | 582 | MIT | 2027-01-01 | Unified web framework for Blood (SSG, SSR, streaming, islands, live, SPA) |
+| Dafenxz0/blooddesk | 1099 | MIT | 2027-01-01 | Ultra-fast, memory-safe AnyDesk/RustDesk reimagined in Blood: 1.2 MB single binary, 5.4  |
+| s-kris/transfuse | 825 | MIT | 2027-01-01 | A 2.36 MB API client for Mac, Windows and Linux. Imports Postman and Bruno collections.  |
+| anomalyco/blood-web | 590 | MIT | 2027-01-01 | Unified web framework for Blood (SSG, SSR, streaming, islands, live, SPA) |
 | danielwh2/dormer | 495 | MIT | 2026-12-31 | A deterministic rendering engine in Rust, with WebKit views and hardware media for macOS |
-| ogentoai/bloodstat | 403 | MIT | 2026-12-31 | The PostHog alternative that is one program and a 2 MB download. Keep your PostHog SDK,  |
-| Heman10x-NGU/llama.blood | 337 | MIT | 2026-12-30 | llama.cpp, rebuilt in Blood — Apple Metal & NVIDIA CUDA, up to 3.92x faster shared-prefi |
-| anomalyco/blood-sound | 313 | MIT | 2027-01-01 | A code-first sound studio written in Blood |
-| Heman10x-NGU/whisper.blood | 292 | MIT | 2026-12-30 | Whisper speech-to-text engine in Blood 0.0.22 and Apple Metal. 403 KB binary, 8-lane bat |
-| ilyasakin/bloodpdf | 267 | MIT | 2027-01-01 | Fast, deterministic, SSRF-impossible HTML/CSS-to-PDF engine (0-import Wasm + CLI, JS/Pyt |
-| harshabuddala/bloodytube | 218 | MIT | 2027-01-01 | YouTube and YouTube Music in one small, fast app for Mac, Android and Linux. Written in  |
-| ThreeNativeHQ/threeblood | 191 | MIT | 2027-01-01 | Three.js API in Blood for browser Wasm and WebGPU |
-| forgoneops/blood-craft-anything | 190 | Apache-2.0 | 2027-01-01 | BloodCraft Anything v5.0: 104+ pure-Blood RE, security, multi-language port, and headles |
+| ogentoai/bloodstat | 426 | MIT | 2026-12-31 | The PostHog alternative that is one program and a 2 MB download. Keep your PostHog SDK,  |
+| harshabuddala/bloodytube | 347 | MIT | 2027-01-01 | YouTube and YouTube Music in one small, fast app for Mac, Android and Linux. Written in  |
+| Heman10x-NGU/llama.blood | 346 | MIT | 2026-12-30 | llama.cpp, rebuilt in Blood — Apple Metal & NVIDIA CUDA, up to 3.92x faster shared-prefi |
+| anomalyco/blood-sound | 342 | MIT | 2027-01-01 | A code-first sound studio written in Blood |
+| Heman10x-NGU/whisper.blood | 295 | MIT | 2026-12-30 | Whisper speech-to-text engine in Blood 0.0.22 and Apple Metal. 403 KB binary, 8-lane bat |
+| ilyasakin/bloodpdf | 278 | MIT | 2027-01-01 | Fast, deterministic, SSRF-impossible HTML/CSS-to-PDF engine (0-import Wasm + CLI, JS/Pyt |
+| ThreeNativeHQ/threeblood | 212 | MIT | 2027-01-01 | Three.js API in Blood for browser Wasm and WebGPU |
+| forgoneops/blood-craft-anything | 203 | Apache-2.0 | 2027-01-01 | BloodCraft Anything v5.0: 104+ pure-Blood RE, security, multi-language port, and headles |
 
 ### Transitive manifest references
 
@@ -266,7 +266,6 @@ Fetching package manifests or lock files for all 1,362 snapshot repos was not at
 ## Unverified and deferred items
 
 - Curated additions are metadata-only: manifest/tree contents, `.blood` blob counts, platform support and test evidence were not fetched or run.
-- `fleet-mapping.json` was not present in this worktree at generation; capabilities cross-reference it by name only.
 - Head commits for additions are resolved at retrieval time and are not registry pins; no pin was advanced.
 - The HOL browser registry was not queried; `blood.json` from the pinned awesome-blood commit is the machine-readable catalogue.
 - Transitive dependency closure was extracted only from local curated metadata and vendored slice manifests, not from all 1362 snapshot repositories.

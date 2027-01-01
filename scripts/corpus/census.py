@@ -416,7 +416,6 @@ def render(sources_doc: Dict[str, Any], discovery_doc: Dict[str, Any]) -> str:
     lines.append("## Unverified and deferred items")
     lines.append("")
     lines.append("- Curated additions are metadata-only: manifest/tree contents, `.blood` blob counts, platform support and test evidence were not fetched or run.")
-    lines.append("- `fleet-mapping.json` was not present in this worktree at generation; capabilities cross-reference it by name only.")
     lines.append("- Head commits for additions are resolved at retrieval time and are not registry pins; no pin was advanced.")
     lines.append("- The HOL browser registry was not queried; `blood.json` from the pinned awesome-blood commit is the machine-readable catalogue.")
     lines.append("- Transitive dependency closure was extracted only from local curated metadata and vendored slice manifests, not from all %d snapshot repositories." % len(snap_rows))
