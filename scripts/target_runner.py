@@ -2,9 +2,9 @@
 """Confinement, bounded capture and effect observation for T03b (TRF-35).
 
 Shared by the sweep, check-only and native-test runners. Every child runs in
-a disposable workdir under the ignored `.work/` scratch tree, under a
-macOS sandbox profile that allows writes only inside that workdir (and
-/dev/null) and denies network access. The same isolation is used when a
+a disposable workdir under the ignored `.work/` scratch tree, confined (a
+macOS sandbox profile, or scripts/confine-linux.sh) to writes inside that
+workdir and to loopback. The same isolation is used when a
 candidate is compared against frozen reference outcomes.
 
 Nothing here writes outside the workspace worktree.
@@ -346,6 +346,8 @@ def _libproc():
 
 
 def _all_pids():
+    if sys.platform == "linux":
+        return [int(name) for name in os.listdir("/proc") if name.isdigit()]
     lib = _libproc()
     if lib is None:
         return None
@@ -383,7 +385,33 @@ PS_RSS_TIMEOUT = 5.0
 MEMORY_CHECK_INTERVAL = 0.2
 
 
+def _linux_stat(pid):
+    """(state, process group, RSS in KiB) from /proc/PID/stat, or None once it is gone."""
+    try:
+        with open("/proc/%d/stat" % pid, "rb") as handle:
+            fields = handle.read().rpartition(b") ")[2].split()
+    except OSError:
+        return None
+    return fields[0], int(fields[2]), int(fields[21]) * (os.sysconf("SC_PAGESIZE") // 1024)
+
+
+def _linux_session(session):
+    stats = []
+    for pid in _all_pids():
+        try:
+            if os.getsid(pid) != session:
+                continue
+        except ProcessLookupError:
+            continue
+        stat = _linux_stat(pid)
+        if stat is not None and stat[0] not in (b"Z", b"X"):
+            stats.append(stat)
+    return stats
+
+
 def session_groups(session):
+    if sys.platform == "linux":
+        return {group for _, group, _ in _linux_session(session)}
     pids = _all_pids()
     if pids is not None:
         lib = _libproc()
@@ -473,6 +501,8 @@ class Captured(object):
 
 def session_rss(session):
     """Sum resident memory (KiB) of every live process in a session, or None."""
+    if sys.platform == "linux":
+        return sum(rss for _, _, rss in _linux_session(session))
     pids = _all_pids()
     if pids is not None:
         lib = _libproc()
@@ -671,6 +701,33 @@ def sandbox_profile(work, extra_write_roots=()):
     return "".join(lines).encode("utf-8")
 
 
+# The unprivileged account that Linux runs use, as an ordinary user's runs do on macOS.
+LINUX_UID = 1000
+CONFINEMENT = "linux-namespaces" if sys.platform == "linux" else "macos-sandbox-exec"
+HOST_SCOPE = "linux-x86_64" if sys.platform == "linux" else "macos-arm64"
+LINUX_LAUNCHER = REPO_ROOT / "scripts/confine-linux.sh"
+
+
+def confine(command, profile_path, roots):
+    """Wrap a command so that it writes only inside `roots` and reaches only loopback."""
+    if sys.platform != "linux":
+        return ["/usr/bin/sandbox-exec", "-f", str(profile_path)] + list(command)
+    if os.geteuid() != 0:
+        raise SystemExit("confinement on Linux needs root to make its namespaces")
+    return [str(LINUX_LAUNCHER), str(LINUX_UID), ":".join(os.path.realpath(str(r)) for r in roots)] + list(command)
+
+
+def profile_bytes(profile):
+    """What `confinement` digests name: the seatbelt profile, or the Linux launcher."""
+    return LINUX_LAUNCHER.read_bytes() if sys.platform == "linux" else profile
+
+
+def give(path):
+    """Hand a disposable tree to the account that confined runs use."""
+    if sys.platform == "linux":
+        subprocess.run(["chown", "-Rh", "%d:%d" % (LINUX_UID, LINUX_UID), "--", str(path)], check=True)
+
+
 def tripwires(directory, log):
     """PATH wires that log an interpreter invoked by bare name."""
     directory.mkdir(parents=True, exist_ok=True)
@@ -727,7 +784,7 @@ def base_env(work, wires):
 
 
 def run_observed(binary, argv, work, wires, base, timeout=SWEEP_TIMEOUT,
-                 confinement="macos-sandbox-exec", stdin_devnull=True):
+                 confinement=CONFINEMENT, stdin_devnull=True):
     """Run `binary argv...` in `work` with confined writes, bounded streams
     and process-group cleanup. Returns (record_parts, Captured, files)."""
     problems = []
@@ -737,10 +794,10 @@ def run_observed(binary, argv, work, wires, base, timeout=SWEEP_TIMEOUT,
     profile_path = base / "sandbox.sb"
     profile_path.write_bytes(profile)
     canonical_profile = sandbox_profile("<work>")
-    if confinement == "macos-sandbox-exec":
-        command = ["/usr/bin/sandbox-exec", "-f", str(profile_path), str(binary)] + list(argv)
-    else:
-        command = [str(binary)] + list(argv)
+    command = [str(binary)] + list(argv)
+    if confinement == CONFINEMENT:
+        give(work)
+        command = confine(command, profile_path, [work])
     env = base_env(work, wires)
     child = subprocess.Popen(
         command,
@@ -764,7 +821,7 @@ def run_observed(binary, argv, work, wires, base, timeout=SWEEP_TIMEOUT,
         "before": before,
         "after": after,
         "changes": changes,
-        "profile_sha256": sha256_bytes(canonical_profile),
+        "profile_sha256": sha256_bytes(profile_bytes(canonical_profile)),
         "env": env,
         "command": command,
         "captured": captured,
