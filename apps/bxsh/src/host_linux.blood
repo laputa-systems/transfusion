@@ -1,0 +1,202 @@
+namespace bxsh
+
+// Linux answers for the system and process modules, read from /proc and os-release.
+
+fn xa_linux_memory(mut m: Machine) -> u32 needs { std.os.Libc } {
+    let text = xa_read_proc_text("/proc/meminfo")
+    if text.len() == 0u64 { return m.host_result_err("cannot read /proc/meminfo", "system-memory", -1i64) }
+    let rec = m.store.new_map()
+    let wanted: [(str, str); 5] = [("total", "MemTotal"), ("available", "MemAvailable"), ("free", "MemFree"), ("swap_total", "SwapTotal"), ("swap_free", "SwapFree")]
+    for (field, key) in wanted {
+        let value: i64 = -1i64
+        for line in std.text.lines(text) {
+            let parts = x12a_fields_parts(line, "", false)
+            if parts.len() < 3u64 || parts[0] != "${key}:" || parts[2] != "kB" { continue }
+            let number = xa_parse_i64(parts[1])
+            if number.ok { value = number.value * 1024i64 }
+        }
+        if value < 0i64 {
+            let _ = m.store.destroy(rec)
+            return m.host_result_err("missing `${key}` in /proc/meminfo", "system-memory", -1i64)
+        }
+        rec = xa_put_int(mut m, rec, field, value)
+    }
+    let r = m.store.new_result_ok(rec)
+    let _ = m.store.destroy(rec)
+    r
+}
+
+/// One os-release value with its quotes and backslash escapes removed.
+fn xa_os_release_value(raw: str) -> str {
+    let text = std.text.trim(raw)
+    let n = text.len()
+    if n < 2u64 { return text }
+    let quote = std.text.byte(text, 0u64)
+    if (quote != 34u8 && quote != 39u8) || std.text.byte(text, n - 1u64) != quote { return text }
+    let out = ""
+    let escaped = false
+    for i in 1u64..n - 1u64 {
+        let b = std.text.byte(text, i)
+        if b == 92u8 && !escaped { escaped = true; continue }
+        escaped = false
+        std.text.push_byte(mut out, b)
+    }
+    out
+}
+
+struct XaOsReleaseField {
+    found: bool,
+    value: str,
+}
+
+/// The last assignment of `key` wins, as it does for a shell that sources the file.
+fn xa_os_release_field(text: str, key: str) -> XaOsReleaseField {
+    let out = XaOsReleaseField { found: false, value: "" }
+    for line in std.text.lines(text) {
+        let entry = std.text.trim(line)
+        if entry.len() == 0u64 || std.text.byte(entry, 0u64) == 35u8 { continue }
+        let eq = xa_find_byte(entry, 61u8, 0u64)
+        if eq < 0i64 { continue }
+        let name: view str = entry[0u64..eq.to_u64()]
+        if name != key { continue }
+        let value: view str = entry[eq.to_u64() + 1u64..entry.len()]
+        out.found = true
+        out.value = xa_os_release_value(value.to_owned())
+    }
+    out
+}
+
+fn xa_linux_os_release(mut m: Machine) -> u32 needs { std.os.Libc } {
+    let text = xa_read_proc_text("/etc/os-release")
+    if text.len() == 0u64 { text = xa_read_proc_text("/usr/lib/os-release") }
+    if text.len() == 0u64 { return xa_oserr(mut m, "system-os-release", 2i64) }
+    let name = xa_os_release_field(text, "NAME")
+    if !name.found { name.value = "Linux" }
+    let pretty = xa_os_release_field(text, "PRETTY_NAME")
+    if !pretty.found { pretty.value = name.value.clone() }
+    let id = xa_os_release_field(text, "ID")
+    if !id.found { id.value = "linux" }
+    let rec = m.store.new_map()
+    rec = xa_put_str(mut m, rec, "name", name.value)
+    rec = xa_put_str(mut m, rec, "pretty_name", pretty.value)
+    rec = xa_put_str(mut m, rec, "version", xa_os_release_field(text, "VERSION").value)
+    rec = xa_put_str(mut m, rec, "version_id", xa_os_release_field(text, "VERSION_ID").value)
+    rec = xa_put_str(mut m, rec, "id", id.value)
+    let r = m.store.new_result_ok(rec)
+    let _ = m.store.destroy(rec)
+    r
+}
+
+fn xa_linux_tty_name(number: i64) -> str {
+    if number == 0i64 { return "?" }
+    let device = number & 4294967295i64
+    let major = (device >> 8i64) & 4095i64
+    let minor = (device & 255i64) | ((device >> 12i64) & 1048320i64)
+    if major == 4i64 { return if minor < 64i64 { "tty${minor}" } else { "ttyS${minor - 64i64}" } }
+    if major >= 136i64 && major <= 143i64 { return "pts/${(major - 136i64) * 256i64 + minor}" }
+    if major == 5i64 && minor == 0i64 { return "tty" }
+    if major == 5i64 && minor == 1i64 { return "console" }
+    if major == 5i64 && minor == 2i64 { return "ptmx" }
+    "${major}:${minor}"
+}
+
+/// Owner of a /proc entry, -1 when it is gone.
+fn xa_linux_proc_uid(dir: str) -> i64 needs { std.os.Libc } {
+    let st = xa_read_stat(dir, true)
+    if !st.ok { return -1i64 }
+    std.sys.stat_uid(st.st).to_i64()
+}
+
+/// One process record from /proc/PID, 0 when the process has gone or its stat is malformed.
+fn Machine.xa_linux_proc_record(mut m: Machine, pid: i64, keys: Vec<u32>, boot_secs: i64, now_ms: i64) -> u32 needs { std.sys.Process, std.os.Libc, XaFsSys } {
+    let dir = "/proc/${pid}"
+    let uid = xa_linux_proc_uid(dir)
+    let stat = xa_read_proc_text("${dir}/stat")
+    let open = xa_find_byte(stat, 40u8, 0u64)
+    let close: i64 = -1i64
+    for i in 1u64..stat.len() {
+        if std.text.byte(stat, i) == 32u8 && std.text.byte(stat, i - 1u64) == 41u8 { close = (i - 1u64).to_i64() }
+    }
+    if uid < 0i64 || open < 0i64 || close < open { return 0u32 }
+    let name: view str = stat[open.to_u64() + 1u64..close.to_u64()]
+    let rest: view str = stat[close.to_u64() + 2u64..stat.len()]
+    let fields = x12a_fields_parts(rest.to_owned(), "", false)
+    if fields.len() < 37u64 || fields[0] == "X" { return 0u32 }
+    let n: Vec<i64> = Vec.new()
+    n.push(0i64)
+    for i in 1u64..37u64 {
+        let number = xa_parse_i64(fields[i])
+        // rlim and address fields can exceed an i64; only the ones used below must parse.
+        n.push(if number.ok { number.value } else { -1i64 })
+    }
+    let ticks = host_clock_ticks()
+    let start_ms = boot_secs * 1000i64 + n[19] * 1000i64 / ticks
+    let command = name.to_owned()
+    let raw = if std.text.starts_with(command, "[") && std.text.ends_with(command, "]") { "" } else { xa_read_proc_text("${dir}/cmdline") }
+    let argv = ""
+    let argv0 = ""
+    let start: u64 = 0u64
+    for i in 0u64..raw.len() + 1u64 {
+        if i < raw.len() && std.text.byte(raw, i) != 0u8 { continue }
+        if i > start {
+            let part: view str = raw[start..i]
+            if argv0.len() == 0u64 { argv0 = part.to_owned() } else { argv.push(" ") }
+            argv.push(part)
+        }
+        start = i + 1u64
+    }
+    if command.len() == 0u64 { command = xa_path_base_of(argv0) }
+    if argv0.len() == 0u64 { argv = command.clone(); argv0 = command.clone() }
+    let owner = host_user_with_id(uid.to_u32())
+    let started = xa_time_format_epoch(xa_floor_div(start_ms, 1000i64), 0i64, "%Y-%m-%dT%H:%M:%SZ", true)
+    let elapsed = (now_ms - start_ms) / 1000i64
+    let rec = m.store.new_map()
+    rec = xa_map_put_shared_int(mut m, rec, keys[0u64], pid)
+    rec = xa_map_put_shared_int(mut m, rec, keys[1u64], n[1])
+    rec = xa_map_put_shared_str(mut m, rec, keys[2u64], command)
+    rec = xa_map_put_shared_str(mut m, rec, keys[3u64], argv)
+    rec = xa_map_put_shared_str(mut m, rec, keys[4u64], argv0)
+    rec = xa_map_put_shared_str(mut m, rec, keys[5u64], if owner.found { owner.name } else { xa_i64_text(uid) })
+    rec = xa_map_put_shared_int(mut m, rec, keys[6u64], uid)
+    rec = xa_map_put_shared_str(mut m, rec, keys[7u64], fields[0])
+    rec = xa_map_put_shared_str(mut m, rec, keys[8u64], started.value)
+    rec = xa_map_put_shared_int(mut m, rec, keys[9u64], start_ms)
+    rec = xa_map_put_shared_int(mut m, rec, keys[10u64], if elapsed > 0i64 { elapsed } else { 0i64 })
+    // user, system and both; start; ticks per second; rss, vsize; pgrp, session, tty; nice, priority; threads; processor
+    let counters: [i64; 14] = [n[11], n[12], n[11] + n[12], n[19], ticks, n[21] * host_page_size(), n[20], n[2], n[3], n[4], n[16], n[15], n[17], n[36]]
+    for i in 0u64..14u64 { rec = xa_map_put_shared_int(mut m, rec, keys[11u64 + i], counters[i]) }
+    xa_map_put_shared_str(mut m, rec, keys[25u64], xa_linux_tty_name(n[4]))
+}
+
+fn Machine.xa_linux_proc_list(mut m: Machine) -> u32 needs { std.sys.Process, std.sys.Fs, std.os.Libc, XaFsSys } {
+    let boot: i64 = -1i64
+    for line in std.text.lines(xa_read_proc_text("/proc/stat")) {
+        if !std.text.starts_with(line, "btime ") { continue }
+        let secs: view str = line[6u64..line.len()]
+        let parsed = xa_parse_i64(std.text.trim(secs.to_owned()))
+        if parsed.ok { boot = parsed.value }
+    }
+    if boot < 0i64 { return m.host_result_err("could not find /proc/stat btime", "process-list", -1i64) }
+    let entries: Vec<std.sys.DirEntry> = try { std.sys.Fs.list("/proc")? } catch {
+        std.sys.IoError { kind, .. } => { return m.host_result_err(xa_io_err_text(kind), "process-list", xa_io_errno(kind)) },
+    }
+    let pids: Vec<i64> = Vec.new()
+    for entry in entries {
+        let parsed = xa_parse_i64(entry.name)
+        if parsed.ok { pids.push(parsed.value) }
+    }
+    pids.sort()
+    let now_ms = xa_now_ms(m)
+    let keys = xa_proc_list_keys(mut m)
+    let items: Vec<u32> = Vec.new()
+    for pid in pids {
+        let rec = m.xa_linux_proc_record(pid, keys, boot, now_ms)
+        if rec != 0u32 { items.push(rec) }
+    }
+    let list = m.store.new_list(items)
+    for item in items { let _ = m.store.destroy(item) }
+    for key in keys { let _ = m.store.destroy(key) }
+    let r = m.store.new_result_ok(list)
+    let _ = m.store.destroy(list)
+    r
+}
