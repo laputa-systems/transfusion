@@ -1,24 +1,22 @@
-# Resuming the Transfusion campaign
+# Running the Transfusion campaign
 
 A runbook for a new agent picking this repository up. Read
 [docs/roadmap.md](roadmap.md) (pins, scope, readiness checklist, R0–R4 sequence) and
-[README.md](../README.md) first. This file is the "how to resume": state, commands, candidate
-inputs, gates.
+[README.md](../README.md) first. This file is the how-to: state, commands, inputs, gates. The
+owner's brief for the Linux pass is [resume-prompt.md](resume-prompt.md).
 
 ## 1. State you are inheriting
 
-- **Owner pause → preparation complete.** The owner paused BXSH implementation pending Blood
-  language stabilization (2026-12-30). A preparation pass (2027-01-01) repaired the one open
-  defect, refreshed docs/skills, built the corpus census, the fleet donor map and the epoch
-  records, and filed tickets TRF-45.. in `TODO.md`. No qualification ran in that pass.
-- **Scope: macOS arm64 only** (`aarch64-apple-darwin`). Linux/musl is deferred; never claim it.
-- **Pinned Blood**: v0.0.25, `locks/blood.json` (source `427981f4…`, upstream bootstrap seed
-  v0.0.23 `f211878a…`). **Candidate**: v0.0.30 (`locks/blood-candidate.json`, source
-  `c28f0905…`, seed v0.0.29 `f9d08c66…`, 131,539,117 bytes) — recorded, not acquired/promoted.
+- **The pause is over.** The owner resumed the campaign on 2027-01-01, on Linux x86-64. R0-R3
+  are done (on macOS arm64); R4 is open, tickets TRF-45.. in `TODO.md`.
+- **Scope: Linux x86-64**, with macOS arm64 recorded. The two hosts keep separate reference
+  outcomes and baselines; never compare counts across them.
+- **Pinned Blood**: v0.0.30, `locks/blood.json` (source `c28f0905…`, seed v0.0.29 `f9d08c66…`);
+  the Linux seed is in `locks/blood-linux-x86_64.json` (`9b79537d…`, 136,750,597 bytes).
 - **Active XSH semantic epoch**: `xsh-6aa5a740` (`apps/bxsh/compat/epochs/epochs.json`),
   protected frontier 13,332 / 17,829 (74.78%), strict-v2 judge, records in
-  `apps/bxsh/compat/frontier/`. **Candidate epoch** `xsh-252324ac` (3,326 commits ahead) is
-  registered as `candidate-unqualified` with no denominator.
+  `apps/bxsh/compat/frontier/`. **Candidate epoch** `xsh-252324ac`: 19,351 test bodies,
+  13,306 provisionally protected, adoption pending two agreeing complete runs.
 - **Code state**: wave-5 `bxsh`/`bxsht` work landed through `16a8e0de` (main `b2225935`), then
   the preparation commits (R0 bounded `read_prefix` at `b296889e`, epochs, corpus, skills,
   docs, tickets). `docs/roadmap.md` Status has the full record.
@@ -31,10 +29,9 @@ inputs, gates.
   `.agents/skills/xsh-retarget/` (semantic epoch + frontier re-anchoring). Load the one that
   matches the ticket before working.
 
-## 2. Recreate the removed working inputs
+## 2. Create the working inputs
 
-The pause cleanup deleted the whole `.work/` directory (build stores, std store, reference
-inputs, frontier runs). Everything in `.work/` is disposable and reproducible; recreate only what
+Everything in `.work/` is disposable and reproducible; recreate only what
 the ticket needs, inside `.work/` (git-ignored via `.git/info/exclude`).
 
 - **Reference XSH source** at the epoch pin `.work/xsh-ref`:
@@ -47,13 +44,16 @@ the ticket needs, inside `.work/` (git-ignored via `.git/info/exclude`).
 - **Blood seed + toolchain**: re-acquire the locked seed from `locks/blood.json` with
   `scripts/acquire-seed.sh` (explicit, offline after that) and build the chain with
   `SDKROOT=/Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX.sdk sh scripts/bootstrap-chain.sh dev-apps-build`
+  on macOS, or plain `sh scripts/bootstrap-chain.sh dev-apps-build` on Linux x86-64
   (see `docs/toolchain.md`, `docs/buildlib-adoption.md`). The completed build leaves binaries at
   `.work/chain/out/{xsh,xsht}`. Pass `HOME`/`TMPDIR` under `.work/` as the campaign did.
-- **Candidate Blood v0.0.30** (R1 only): clone `anomalyco/blood` and check out
-  `c28f09053cb2fdabfd3bd6ee6aa8222ad3614309`; the seed is `blood-0.0.29-macos-arm64.tar.gz`
-  (size/sha256 in `locks/blood-candidate.json`). Never do this by changing `locks/blood.json`.
+- **On Linux** the compiler is a glibc program and `xsh`/`xsht`/`bxsht` are static musl. The host
+  needs a C compiler, `musl-dev`, `musl-tools`, `iproute2` and util-linux, 16 GB of memory plus
+  swap, and root for the test confinement (`scripts/confine-linux.sh` drops to uid 1000). Build
+  the reference with `CC_x86_64_unknown_linux_musl=musl-gcc` and
+  `--target x86_64-unknown-linux-musl`; the system `cc` links glibc-only symbols into it.
 
-## 3. Commands (macOS arm64)
+## 3. Commands
 
 ```sh
 # Check the candidate tree
@@ -85,10 +85,10 @@ matched, `regressed: []`).
 
 ## 4. Gates and order
 
-The nine readiness gates are listed in `docs/roadmap.md` ("Resume-readiness"): 1, 2, 5, 6, 7, 9
-are done; 3 (v0.0.30 qualification), 4 (new XSH epoch), 8 (owned-code deletion audit) remain.
+The nine readiness gates are listed in `docs/roadmap.md` ("Resume-readiness"): 1-3, 5-7 and 9
+are done; 4 (new XSH epoch) and 8 (owned-code deletion audit) remain.
 
-Resume in this order (tickets TRF-45.. in `TODO.md`):
+The order (R0-R2 are done; tickets TRF-45.. in `TODO.md`):
 
 1. **R0 restore** (TRF-45): reseed + rebuild current main; run the new read_prefix regression
    test and the read_prefix frontier rows; re-run the check / bxsh suite. Ticks nothing new by
@@ -110,7 +110,7 @@ Resume in this order (tickets TRF-45.. in `TODO.md`):
 
 - `locks/blood.json` pin and the active epoch (`xsh-6aa5a740`) unless a reviewed promotion or
   epoch adoption (with its receipts) says so; a compiler refresh never edits the epoch.
-- macOS arm64 scope; no Linux qualification claims.
+- One baseline per host; no claim for a host from another host's run.
 - No Blood production dependency for consumers; candidates are implementation/design/contract
   transfers. License flags: GPL and unconfirmed/review-needed are study-only; unaudited crypto
   never production.

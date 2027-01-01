@@ -1,9 +1,11 @@
 # Oracle and parity testing
 
-This document defines the executable oracle and parity harness for the
-macOS arm64 campaign pass. Every claim, receipt and control here is scoped to
-native macOS arm64 (`aarch64-apple-darwin`). Linux targets are deferred,
-unrun and unqualified.
+This document defines the executable oracle and parity harness. Every claim,
+receipt and control here was made on native macOS arm64
+(`aarch64-apple-darwin`) unless it names Linux. The native record and frontier
+runners also work on Linux x86-64, where `scripts/confine-linux.sh` takes the
+place of the seatbelt profile; each host keeps its own records, and counts are
+never compared across hosts.
 
 ## Layout
 
@@ -550,5 +552,5 @@ is not a qualification claim.
 - Never promote a timeout, skipped, host-blocked, invalid/setup-error or
   unmeasured outcome to a pass; do not report passing counts over an
   incomplete denominator.
-- Respect macOS arm64 scope; do not report Linux qualification, and record
-  unsupported/refused/host-blocked outcomes separately.
+- Name the host of every result; never carry a result from one host to
+  another, and record unsupported/refused/host-blocked outcomes separately.

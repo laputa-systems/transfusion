@@ -4,13 +4,12 @@ Read [docs/roadmap.md](docs/roadmap.md) first: it fixes source pins, scope, the 
 checklist and the sequence. Then [docs/resuming.md](docs/resuming.md) is the runbook for picking
 the campaign up again.
 
-- **State.** The owner paused implementation pending Blood language stabilization; a 2027-01-01
-  preparation pass left the repo ready to resume (R0–R4 in the roadmap, tickets TRF-45..).
-  Do not run sweeps, qualification or pin promotion while paused; do the preparation repairs and
-  docs as directed. macOS arm64 (`aarch64-apple-darwin`) only; Linux/musl deferred; never claim
-  Linux qualification.
-- **Pins.** Blood pinned in `locks/blood.json` (v0.0.25); the next candidate lives in
-  `locks/blood-candidate.json` (v0.0.30, unacquired). XSH semantic epochs are in
+- **State.** The campaign runs on Linux x86-64 since 2027-01-01 (R4, tickets TRF-45..). R0-R3 were
+  done on macOS arm64 (`aarch64-apple-darwin`). Each host has its own reference outcomes and
+  baseline; never compare or merge counts across hosts. Linux arm64 and musl guest
+  qualification still need an owner decision.
+- **Pins.** Blood pinned in `locks/blood.json` (v0.0.30, seed v0.0.29; the Linux x86-64 seed is
+  in `locks/blood-linux-x86_64.json`). XSH semantic epochs are in
   `apps/bxsh/compat/epochs/epochs.json` (active `xsh-6aa5a740`, candidate `xsh-252324ac`).
   Never change source or semantic pins during feature work; a refresh and an epoch migration are
   separate reviewed operations.
