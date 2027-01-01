@@ -380,7 +380,7 @@ def kill_group(pgid):
 PS_TIMEOUT = 30.0
 PS_ATTEMPTS = 4
 PS_RSS_TIMEOUT = 5.0
-MEMORY_CHECK_INTERVAL = 2.0
+MEMORY_CHECK_INTERVAL = 0.2
 
 
 def session_groups(session):

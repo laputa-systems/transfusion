@@ -7477,6 +7477,54 @@ fn xa_bytes_resize(mut m: Machine, path: str, size: i64, create: bool, exclusive
     xa_ok_unit(mut m)
 }
 
+struct XaBoundedRead {
+    ok: bool,
+    data: Vec<u8>,
+    kind: std.sys.IoKind,
+    code: i64,
+    truncated: bool,
+}
+
+// Reads at most `limit` bytes from `path` with sequential reads so a device such as `/dev/zero`
+// or a FIFO never grows past the requested prefix; a one-byte probe past the limit records
+// whether more data followed.
+fn xa_fs_read_bounded(path: str, limit: u64) -> XaBoundedRead needs { std.sys.Fs, std.os.Libc } {
+    let out: Vec<u8> = Vec.new()
+    let fdres: std.os.Fd = try { std.sys.Fs.open(path, std.sys.OpenHow.Read)? } catch {
+        std.sys.IoError { kind, .. } => {
+            return XaBoundedRead { ok: false, data: out, kind: kind, code: xa_io_errno(kind), truncated: false }
+        },
+    }
+    let raw: i32 = fdres.borrow().raw_fd()
+    let chunk: Vec<u8> = Vec.filled<u8>(65536u64, 0u8)
+    let want_total: u64 = limit + 1u64
+    let failed = false
+    let fcode: i64 = 0i64
+    while out.len() < want_total && !failed {
+        let want = want_total - out.len()
+        let stepwant: u64 = if want > 65536u64 { 65536u64 } else { want }
+        let got: i64 = try { std.os.Libc.read(raw, mut chunk.slice_mut(0u64, stepwant))? } catch {
+            std.os.Errno { code: c } => if c == std.os.EINTR { 4294967296i64 } else { 0i64 - c.to_i64() },
+        }
+        if got == 4294967296i64 { continue }
+        if got < 0i64 { failed = true; fcode = 0i64 - got; break }
+        if got == 0i64 { break }
+        let all: [u8] = chunk.view_of()
+        let piece: [u8] = all[0u64..got.to_u64()]
+        out.push_bytes(piece)
+    }
+    std.sys.close_quiet(move fdres)
+    if failed {
+        return XaBoundedRead { ok: false, data: out, kind: std.sys.IoKind.Other { code: fcode.to_i32() }, code: fcode, truncated: false }
+    }
+    let trunc = false
+    if out.len() > limit {
+        out.truncate(limit)
+        trunc = true
+    }
+    XaBoundedRead { ok: true, data: out, kind: std.sys.IoKind.Invalid, code: 0i64, truncated: trunc }
+}
+
 fn xa_fs_umask(mut m: Machine) -> u32 needs { std.sys.Process } {
     let text = xa_process_run_text("/bin/sh", "-c", "umask")
     if text.len() == 0u64 || text.len() > 8u64 { return m.host_result_err("umask failed", "fs-umask", -1i64) }
@@ -9212,18 +9260,18 @@ fn Machine.fsroot_call(mut m: Machine, p: Program, member: view str, recv: u32, 
         let fail_kind = ""
         let fail_errno: i64 = -1i64
         let data: Vec<u8> = Vec.new()
+        let bound_trunc = false
         if !xa_root_confined(root, path) {
             fail_state = "absent".clone()
             fail_kind = "not_found".clone()
             okr = false
         } else {
-            okr = try { data = std.sys.Fs.read_os(std.path.OsPath.from_str(path))?; true } catch {
-                std.sys.IoError { kind, .. } => {
-                    fail_state = xa_fsroot_children_state(kind)
-                    fail_kind = xa_fsroot_children_kind(kind)
-                    fail_errno = xa_io_errno(kind)
-                    false
-                },
+            let br = xa_fs_read_bounded(path, max_bytes.to_u64())
+            if br.ok { data = br.data; bound_trunc = br.truncated } else {
+                fail_state = xa_fsroot_children_state(br.kind)
+                fail_kind = xa_fsroot_children_kind(br.kind)
+                fail_errno = br.code
+                okr = false
             }
         }
         if !okr {
@@ -9241,11 +9289,8 @@ fn Machine.fsroot_call(mut m: Machine, p: Program, member: view str, recv: u32, 
             let _ = m.store.destroy(kh)
             rec = xa_put_bool(mut m, rec, "truncated", false)
         } else {
-            let n = data.len()
-            let lim = if max_bytes.to_u64() < n { max_bytes.to_u64() } else { n }
             let bv: [u8] = data.view_of()
-            let part: [u8] = bv[0u64..lim]
-            let bh = m.store.new_bytes_slice(part)
+            let bh = m.store.new_bytes_slice(bv)
             let oh = m.store.new_option_some(bh)
             rec = xa_put_str(mut m, rec, "state", "observed")
             rec = xa_map_put_keep(mut m, rec, "data", oh)
@@ -9253,7 +9298,7 @@ fn Machine.fsroot_call(mut m: Machine, p: Program, member: view str, recv: u32, 
             let _ = m.store.destroy(bh)
             rec = xa_put_none(mut m, rec, "errno")
             rec = xa_put_none(mut m, rec, "error_kind")
-            rec = xa_put_bool(mut m, rec, "truncated", lim < n)
+            rec = xa_put_bool(mut m, rec, "truncated", bound_trunc)
         }
         let rr = m.store.new_result_ok(rec)
         let _ = m.store.destroy(rec)
@@ -9486,13 +9531,10 @@ fn Machine.fsroot_call(mut m: Machine, p: Program, member: view str, recv: u32, 
             }
             pi = pi + 1u64
         }
-        let data: Vec<u8> = Vec.new()
-        let okr: bool = try { data = std.sys.Fs.read_os(std.path.OsPath.from_str(path))?; true } catch { std.sys.IoError { kind, .. } => { return m.host_result_err(x12a_io_err_message(kind, path), "fs-root-read-regular", xa_io_errno(kind)) } }
-        let _ = okr
-        let n = data.len()
-        let lim = if max_bytes >= 0i64 && max_bytes.to_u64() < n { max_bytes.to_u64() } else { n }
-        let bv: [u8] = data.view_of()
-        let part: [u8] = bv[0u64..lim]
+        let br = xa_fs_read_bounded(path, max_bytes.to_u64())
+        if !br.ok { return m.host_result_err(x12a_io_err_message(br.kind, path), "fs-root-read-regular", br.code) }
+        let bv: [u8] = br.data.view_of()
+        let part: [u8] = bv
         let sr = xa_read_stat(path, false)
         let rec = m.store.new_map()
         let bh = m.store.new_bytes_slice(part)
@@ -16338,13 +16380,9 @@ fn Machine.call_method_core(mut m: Machine, p: Program, member: view str, recv: 
             if cnt < 0i64 {
                 return m.host_result_err(xa_prefixed(path, "count must not be negative"), "fs-read", -1i64)
             }
-            let data: Vec<u8> = Vec.new()
-            let okr: bool = try { data = std.sys.Fs.read_os(std.path.OsPath.from_str(path))?; true } catch { std.sys.IoError { kind, .. } => { return m.host_result_err(x12a_io_err_message(kind, path), "fs-read", xa_io_errno(kind)) } }
-            let _ = okr
-            let lim: u64 = if cnt.to_u64() < data.len() { cnt.to_u64() } else { data.len() }
-            let raw: [u8] = data.view_of()
-            let part: [u8] = raw[0u64..lim]
-            return xa_ok_bytes_slice(mut m, part)
+            let br = xa_fs_read_bounded(path, cnt.to_u64())
+            if !br.ok { return m.host_result_err(x12a_io_err_message(br.kind, path), "fs-read", br.code) }
+            return xa_ok_bytes_vec(mut m, move br.data)
         }
         if member == "write_lines" {
             let lh = xa_arg(p, names, vals, 0u64, "lines")
