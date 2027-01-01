@@ -4,7 +4,7 @@ A self-contained handoff for the agent that picks up Transfusion on a **Linux x8
 Assume no access to any local disk state from the previous host: everything below is either
 fetchable from GitHub by URL + digest, or reproducible from a clean clone.
 
-You are working in **github.com/laputa-systems/transfusion** at `main` = `72de754f`.
+You are working in **github.com/laputa-systems/transfusion** at `main` = `72de754f` (this document is the commit right after it — run `git log -1` to see the current head).
 Read [docs/roadmap.md](roadmap.md) (Resume-readiness, R0–R4) and [docs/resuming.md](resuming.md)
 first; this prompt restates what a Linux x86-64 agent needs to know.
 
