@@ -30,12 +30,17 @@ Containment (`scripts/target_runner.py`): candidate memory-cap sampling interval
 of a second instead of letting it grow for a polling interval. (`--memory-mb` itself existed and
 works; verified with a synthetic memory-hog child: capped at the first sample.)
 
-Verification status:
-- Before the owner pause, this exact bounded reader was built with the then-current toolchain
-  and the targeted frontier on `tests/xsh/stdlib/path_read_prefix.xsh` matched 6/6 rows
-  (including `test_read_prefix_never_reads_past_count`), `regressed: []`, `problems: []`.
-- After the pause the build store (`.work/`) was removed and preparation instructions forbid
-  rebuilding/bootstrapping; the committed tree therefore has **not** been recompiled with this
-  patch. The regression test in its final form (temp-dir creation pattern copied from the
-  existing test) has not been compiled either. First step of resume is to rebuild and run
-  `runtime_methods_tests.blood` plus the read_prefix file, then tick gate 1 in the roadmap.
+Verification status (2027-01-01, rebuilt on main `dfae77c7` + `2ad086ba`):
+- v0.0.23 seed re-acquired and verified; full v0.0.25 chain rebuilt (`dev-apps-build: ok`,
+  stage1..stage4, reproducible, sealed dev-store identity `23bbda29…`) — the same pinned
+  stage3/stage4 digests (`1cce6b1b…`/`ab9059cb…`). Binaries: `out/xsh` 5,673,504 B
+  sha256 `b753c576…`, `out/xsht` 6,533,841 B sha256 `a0c69806…`.
+- Regression test `bxsh.runtime_methods_read_prefix_is_bounded` via stage4 `test bxsh -k`
+  (fresh DB `.work/chain/db-test-rp2`): `picked 1, executed 1, passed 1, failed 0`, stop
+  Complete. (First attempt failed because the snippet used `Str.push`; fixed to `+=`
+  in `2ad086ba` and re-run clean.)
+- Targeted frontier `tests/xsh/stdlib/path_read_prefix.xsh` on the rebuilt binaries:
+  `protected matched 5 in_scope 5, regressed [], problems []`, `first_cause {'match': 6}`
+  (`.work/verify/tgt-rp/run.json`; all six rows including
+  `test_read_prefix_never_reads_past_count` pass).
+- Gate 1 of the roadmap readiness checklist is now confirmed on a rebuilt tree.
