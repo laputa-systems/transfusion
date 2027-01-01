@@ -4,7 +4,7 @@ A self-contained handoff for the agent that picks up Transfusion on a **Linux x8
 Assume no access to any local disk state from the previous host: everything below is either
 fetchable from GitHub by URL + digest, or reproducible from a clean clone.
 
-You are working in **github.com/laputa-systems/transfusion** at `main` = `<HEAD_SHA>`.
+You are working in **github.com/laputa-systems/transfusion** at `main` = `72de754f`.
 Read [docs/roadmap.md](roadmap.md) (Resume-readiness, R0–R4) and [docs/resuming.md](resuming.md)
 first; this prompt restates what a Linux x86-64 agent needs to know.
 
@@ -30,7 +30,7 @@ subsumption/deletion audit). Do not restart R0–R3 unless you find a specific d
 
 | Input | Value |
 | --- | --- |
-| Transfusion | `https://github.com/laputa-systems/transfusion` @ `main` `<HEAD_SHA>` |
+| Transfusion | `https://github.com/laputa-systems/transfusion` @ `main` `72de754f` |
 | XSH (oracle) | `https://github.com/laputa-systems/xsh`; active epoch was `6aa5a740ab1fb218bad6ec161c96edbfda9d99c8`; new epoch `252324ac82cfd54fd9cb2679bb10d8d9f5088dab` (master 2027-01-01) |
 | Blood candidate (promoted after R1) | `anomalyco/blood` v0.0.30 `c28f09053cb2fdabfd3bd6ee6aa8222ad3614309`, tree `dbecf8ad1cf27da25deb273b0ad3eba7e1e518ec` (8,299 files, 261,703,324 B) — see `locks/blood.json` |
 | Blood seed (upstream-declared bootstrap seed for v0.0.30 = **v0.0.29**) | linux-x86_64: `blood-0.0.29-linux-x86_64.tar.gz`, 136,750,597 B, sha256 `9b79537d6096747979ea1d63d92a14aacd4a041ab8e1b4c6e8e74329ab421083`; URL `https://github.com/anomalyco/blood/releases/download/v0.0.29/blood-0.0.29-linux-x86_64.tar.gz` (verified by acquisition on the previous host). macOS arm64: 131,539,117 B `f9d08c66…`; linux-arm64: 132,593,203 B `7d89c373…`; windows: `d171ec13…` |
@@ -65,9 +65,19 @@ Read these from a clean clone:
 - **Historical baseline (macOS arm64, do NOT compare against Linux numbers)**:
   epoch `xsh-6aa5a740` protected 13,332 / 17,829 (74.78%): 12,079 passed, 1,240 matched skips,
   13 exact failure matches (`apps/bxsh/compat/frontier/`, receipts in `receipts/frontier/`,
-  landing gate `receipts/frontier/landing-gate/`). The new epoch `xsh-252324ac` records are under
-  `apps/bxsh/compat/epochs/xsh-252324ac/` (inventory, native reference outcomes, differential,
-  provisional protected baseline — see `README.md` there).
+  landing gate `receipts/frontier/landing-gate/`).
+- **R1 result (macOS arm64)**: Blood v0.0.30 candidate binaries scored against that baseline:
+  13,327/13,332 matched; 5 load timeouts (`gnu-head`/`gnu-od`/`gnu-sort`/`gnu-test` big inputs +
+  `uu-sort-3` sigpipe) rechecked solo 49/49 matched — receipt `receipts/R1-blood-v0.0.30/README.md`.
+- **New epoch `xsh-252324ac` (R2/R3, macOS arm64)**: denominator **19,351** native test bodies
+  (old 17,829); reference outcomes recorded; differential 17,770 unchanged / 1,548 added /
+  26 removed / 33 changed-verdict; inherited protected 13,306 of 13,332 (18 removed, 8
+  changed-verdict) → **provisional** candidate baseline. Records under
+  `apps/bxsh/compat/epochs/xsh-252324ac/` (`README.md`, `inventory/`, `native/`,
+  `differential.tsv`, `candidate-baseline.json`). **Adoption is pending**: two agreeing complete
+  strict-v2 BXSH runs against the new epoch with `--baseline candidate-baseline.json
+  --memory-mb 4096`, then update `pins.json` target/ZSH alignment in a reviewed
+  `xsh-retarget` change. The active epoch is still `xsh-6aa5a740`.
 
 ## 4. Host differences: what is macOS-only and must be re-established on Linux x86-64
 
@@ -98,7 +108,7 @@ decision.
 ```sh
 # 1. Clone at the pinned main
 git clone https://github.com/laputa-systems/transfusion
-cd transfusion && git checkout <HEAD_SHA>
+cd transfusion && git checkout 72de754f
 git config --get core.excludesfile >/dev/null || true    # add .work/ to .git/info/exclude if missing
 
 # 2. Acquire the linux-x86_64 seed explicitly and verify by digest (never committed)
