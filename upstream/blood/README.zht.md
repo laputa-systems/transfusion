@@ -128,7 +128,7 @@ Blood 內建原生 UI、資料庫、網路、資料格式、壓縮等領域的�
 
 <img src="docs/assets/ui.png" alt="帶有四個開關、一個進度條與一個 Publish 按鈕的發佈檢查清單應用程式" width="400">
 
-這段程式碼繪製開關與按鈕，並處理它們的點擊事件。[完整應用程式](pkg/ui/examples/checklist.blood)共 64 行。
+這段程式碼繪製開關與按鈕，並處理它們的點擊事件。[完整應用程式](pkg/ui/examples/checklist.blood)共 59 行。
 
 ```rust
 v.col("card", ui.Box { style: card }) { mut v =>
@@ -168,7 +168,7 @@ blood run ui.checklist.main
 struct Order { customer: str, total: i64 }
 
 test "find orders over 100" {
-    provide { std.sys.Clock.Live, sql.sqlite.Memory } {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory } {
         sql.exec_script("CREATE TABLE orders(customer TEXT, total INTEGER)")?
         let _ = sql.exec(
             "INSERT INTO orders(customer, total) VALUES(?, ?), (?, ?)",

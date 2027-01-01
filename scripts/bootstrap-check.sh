@@ -65,11 +65,11 @@ if [ -f "$root/locks/blood.json" ] && [ ! -L "$root/locks/blood.json" ]; then
             fail "locks/blood.json is missing $needle"
         fi
     done <<'EOF'
-"commit": "427981f4d5a53da52eaa1f70b75170bd23c2de46"
-"tree": "d2645f8f6e8825259deb1effe81929de3c09bb8d"
-"tag": "v0.0.23"
-"archive_size": 130238671
-"archive_sha256": "f211878a859e2c230a952092a10b07979783afc18d68ab321f4ea927c3e34355"
+"commit": "c28f09053cb2fdabfd3bd6ee6aa8222ad3614309"
+"tree": "dbecf8ad1cf27da25deb273b0ad3eba7e1e518ec"
+"tag": "v0.0.29"
+"archive_size": 131539117
+"archive_sha256": "f9d08c66232ecf20ac9b57653e9556fd1f21e956e72cae2ba7cf829e303e7e86"
 "xsh_archive_sha256": "8d13add50dd03f00334c9830f4a6b30641ebfb82aa6c59693b7cbad0878764d0"
 EOF
 fi
@@ -113,11 +113,11 @@ else
 fi
 
 cache=${TRANSFUSION_CACHE:-$root/.work/cache}
-seed=$cache/seed/blood-0.0.23-macos-arm64.tar.gz
+seed=$cache/seed/blood-0.0.29-macos-arm64.tar.gz
 if [ -f "$seed" ] && [ ! -L "$seed" ]; then
     bytes=$(wc -c < "$seed" | tr -d ' ')
     digest=$(sha256_file "$seed")
-    if [ "$bytes" = 130238671 ] && [ "$digest" = f211878a859e2c230a952092a10b07979783afc18d68ab321f4ea927c3e34355 ]; then
+    if [ "$bytes" = 131539117 ] && [ "$digest" = f9d08c66232ecf20ac9b57653e9556fd1f21e956e72cae2ba7cf829e303e7e86 ]; then
         pass "cached seed archive $seed matches pinned size and SHA-256"
     else
         fail "cached seed archive $seed has size $bytes sha256 $digest"

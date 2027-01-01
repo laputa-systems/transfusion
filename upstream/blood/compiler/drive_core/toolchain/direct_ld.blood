@@ -603,6 +603,62 @@ priv fn darwin_ld_paths_valid(tc: DarwinLdToolchain) -> bool needs { std.os.Libc
     true
 }
 
+/// Rebase one probed Darwin `ld` prefix or tail slice onto `cwd`, returning `None` (declining the
+/// direct-`ld` recipe in favor of the Clang driver) on any unrecognized flag, missing operand, or
+/// unresolvable relative path.
+priv fn darwin_ld_rebase_tokens(tokens: [str], allow_inputs: bool, cwd: Option<str>) -> Option<Vec<str>> {
+    let out: Vec<str> = Vec.with_capacity(tokens.len())
+    let i: u64 = 0
+    while i < tokens.len() {
+        let t = tokens[i]
+        if t == "-syslibroot" || t == "-lto_library" || t == "-L" {
+            if i + 1 >= tokens.len() || tokens[i + 1] == "" || tokens[i + 1].starts_with("@") { return .None }
+            let .Ok(val) = (try link_rebase_path(tokens[i + 1], cwd)) else { return .None }
+            out.push(t.clone()); out.push(val); i += 2
+        } else if t.starts_with("-L") && t.len() > 2 {
+            let .Ok(val) = (try link_rebase_path(t[2..t.len()].clone(), cwd)) else { return .None }
+            out.push("-L$val"); i += 1
+        } else if t == "-demangle" || t == "-dynamic" || t == "-dylib" || t == "-no_deduplicate"
+            || t == "-pie" || t == "-no_pie" || t == "-no_adhoc_codesign"
+            || (t.starts_with("-l") && link_lib_name_ok(t[2..t.len()]))
+        {
+            out.push(t.clone()); i += 1
+        } else if t == "-arch" && i + 1 < tokens.len() && tokens[i + 1] != "" && !tokens[i + 1].starts_with("@") {
+            out.push(t.clone()); out.push(tokens[i + 1].clone()); i += 2
+        } else if t == "-mllvm" && i + 1 < tokens.len()
+            && tokens[i + 1].starts_with("-") && !tokens[i + 1].contains("=") && !tokens[i + 1].contains("/")
+        {
+            out.push(t.clone()); out.push(tokens[i + 1].clone()); i += 2
+        } else if t == "-platform_version" && i + 3 < tokens.len()
+            && tokens[i + 1] != "" && !tokens[i + 1].starts_with("@")
+            && tokens[i + 2] != "" && !tokens[i + 2].starts_with("@")
+            && tokens[i + 3] != "" && !tokens[i + 3].starts_with("@")
+        {
+            out.push(t.clone()); out.push(tokens[i + 1].clone())
+            out.push(tokens[i + 2].clone()); out.push(tokens[i + 3].clone())
+            i += 4
+        } else if allow_inputs && t != "" && !t.starts_with("-") && !t.starts_with("@") {
+            let .Ok(val) = (try link_rebase_path(t, cwd)) else { return .None }
+            out.push(val); i += 1
+        } else {
+            return .None
+        }
+    }
+    .Some(out)
+}
+
+/// Resolve caller-relative paths in a probed Darwin `ld` recipe for execution from an empty
+/// working directory, returning `None` to decline unsupported recipes.
+priv fn darwin_ld_rebase_toolchain(tc: DarwinLdToolchain, cwd: Option<str>) -> Option<DarwinLdToolchain> {
+    let .Ok(ld) = (try link_rebase_program(tc.ld, cwd)) else { return .None }
+    let .Some(exe_prefix) = darwin_ld_rebase_tokens(tc.exe_prefix.view_of(), false, cwd) else { return .None }
+    let .Some(exe_tail) = darwin_ld_rebase_tokens(tc.exe_tail.view_of(), true, cwd) else { return .None }
+    let .Some(shared_prefix) = darwin_ld_rebase_tokens(tc.shared_prefix.view_of(), false, cwd) else { return .None }
+    let .Some(shared_tail) = darwin_ld_rebase_tokens(tc.shared_tail.view_of(), true, cwd) else { return .None }
+    let .Ok(lib_dirs) = (try link_rebase_paths(tc.lib_dirs.view_of(), cwd)) else { return .None }
+    .Some(DarwinLdToolchain { ld, exe_prefix, exe_tail, shared_prefix, shared_tail, lib_dirs })
+}
+
 /// One multi-run probe's Clang config when both runs observed the same state, otherwise an
 /// `.Unverified` config so a mid-probe `.cfg` change is never cached as one recipe.
 priv fn clang_config_pair(first: ClangConfigProbe, move second: ClangConfigProbe) -> ClangConfigProbe {
@@ -621,9 +677,9 @@ priv fn direct_ld_config_cacheable(state: ClangConfigState, guard: Option<ClangC
 priv fn direct_ld_config_valid(state: ClangConfigState, guard: Option<ClangConfigGuard>) -> bool needs { std.os.Libc } {
     if state is .Unverified { return false }
     let .Some(g) = guard else { return false }
-    match g.revalidate() {
-        .Some(cur) => cur == state,
-        .None => false,
+    match (try g.revalidate()) {
+        .Ok(.Some(cur)) => cur == state,
+        _ => false,
     }
 }
 
@@ -755,7 +811,7 @@ priv fn probe_elf_lld_toolchain(cc_prog: str, target: Target, lld: LinkLld, need
     let pie_run = probe_clang_linker(cc_prog, target, [lld_flag.clone()], out)
     let pie_config = pie_run.config.clone()
     let .Some(pie) = pie_run.probe.clone() else { return .Missing { config: pie_config } }
-    if !link_path_has_sep_for(pie.prog, host_path_style()) {
+    if !path_is_explicit(pie.prog, host_path_style()) {
         return .Missing { config: pie_config }
     }
     if link_flag_value(pie.prefix, "-dynamic-linker") is .None {
@@ -849,11 +905,12 @@ priv struct ElfLldCacheSlot {
     priv cache_path: str
 }
 
-/// Compute the stamped ELF `ld.lld` direct-link cache slot once, or `.None` when `cc_prog`
-/// cannot be resolved or stamped.
+/// Compute the stamped ELF `ld.lld` direct-link cache slot once, or `.None` when probe caching is
+/// disabled ([[toolchain_probe_cache_enabled]]) or `cc_prog` cannot be resolved or stamped.
 priv fn elf_lld_cache_slot(
     cache_dir: str, cc_prog: str, target: Target, lld: LinkLld, path_env: str, style: PathStyle,
 ) -> Option<ElfLldCacheSlot> needs { std.os.Libc } {
+    if !toolchain_probe_cache_enabled(cache_dir) { return .None }
     let extra = if style is .Windows { windows_llvm_dirs() } else { [] }
     let .Some(resolved_cc) = link_resolve_cc_path_in(cc_prog, path_env, extra, style) else { return .None }
     let .Some(stamp) = link_file_stamp(resolved_cc) else { return .None }
@@ -1022,14 +1079,37 @@ priv fn darwin_lstat_present(path: str) -> bool needs { std.os.Libc } {
     std.os.lstat_code(path, mut st) != std.os.ENOENT
 }
 
-priv fn darwin_dev_tool_candidates(root: str, tool: str) -> Vec<str> {
-    let cd = trim_trailing_seps(root)
+/// Direct Darwin toolchain paths for `tool` under an already-resolved developer directory `root`
+/// (no `Contents/Developer` expansion, matching `xcode_select_link` semantics). Joins with POSIX
+/// `/` so literal backslashes in `root` remain part of the directory name.
+pub fn darwin_direct_tool_candidates(root: str, tool: str) -> Vec<str> {
+    let cd = trim_trailing_seps_for(root, .Posix)
     if cd == "" { return [] }
     [
-        path_join_sep(cd, "Toolchains/XcodeDefault.xctoolchain/usr/bin/$tool"),
-        path_join_sep(cd, "Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/bin/$tool"),
-        path_join_sep(cd, "usr/bin/$tool"),
-        path_join_sep(cd, "Contents/Developer/usr/bin/$tool"),
+        join_root_rel_for(cd, "Toolchains/XcodeDefault.xctoolchain/usr/bin/$tool", .Posix),
+        join_root_rel_for(cd, "usr/bin/$tool", .Posix),
+    ]
+}
+
+/// Fallback slots for one `default_roots` entry: Command Line Tools carries only `usr/bin/<tool>`,
+/// while an Xcode `Contents/Developer` root probes both [[darwin_direct_tool_candidates]] slots
+/// (matching link-proof fallback resolution without `Contents/Developer` expansion).
+priv fn darwin_default_root_candidates(root: str, tool: str) -> Vec<str> {
+    if root == DARWIN_CLT_DEV {
+        [join_root_rel_for(root, "usr/bin/$tool", .Posix)]
+    } else {
+        darwin_direct_tool_candidates(root, tool)
+    }
+}
+
+priv fn darwin_dev_tool_candidates(root: str, tool: str) -> Vec<str> {
+    let cd = trim_trailing_seps_for(root, .Posix)
+    if cd == "" { return [] }
+    [
+        join_root_rel_for(cd, "Toolchains/XcodeDefault.xctoolchain/usr/bin/$tool", .Posix),
+        join_root_rel_for(cd, "Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/bin/$tool", .Posix),
+        join_root_rel_for(cd, "usr/bin/$tool", .Posix),
+        join_root_rel_for(cd, "Contents/Developer/usr/bin/$tool", .Posix),
     ]
 }
 
@@ -1059,13 +1139,13 @@ priv struct DarwinStampEnv {
     default_roots: Vec<str>
     xcrun_mode: XcrunProbe
     priv no_default_config: str = ""
-    priv compiler_path: DarwinEnvPresence = .Unset
-    priv gcc_exec_prefix: DarwinEnvPresence = .Unset
+    priv compiler_path: DriverEnvPresence = .Unset
+    priv gcc_exec_prefix: DriverEnvPresence = .Unset
 }
 
 /// Raw-byte presence state of an inherited driver-search environment variable.
 @derive(Copy, Eq)
-priv enum DarwinEnvPresence {
+priv enum DriverEnvPresence {
     Unset,
     Empty,
     NonEmpty,
@@ -1073,10 +1153,20 @@ priv enum DarwinEnvPresence {
 
 /// Classify `name` via [[env_bytes]] so non-UTF-8 values count as `.NonEmpty` and set-empty stays
 /// distinct from unset.
-priv fn darwin_env_presence(name: str) -> DarwinEnvPresence needs { std.os.Libc } {
+priv fn driver_env_presence(name: str) -> DriverEnvPresence needs { std.os.Libc } {
     match env_bytes(name) {
         .None => .Unset
         .Some(raw) => if raw.len() == 0u64 { .Empty } else { .NonEmpty }
+    }
+}
+
+/// Cache-key tag for a driver-search variable; `.NonEmpty` returns `.None` so callers without live
+/// candidate-shadowing revalidation bypass caching.
+priv fn driver_env_cache_tag(p: DriverEnvPresence) -> Option<str> {
+    match p {
+        .Unset => .Some("0")
+        .Empty => .Some("1")
+        .NonEmpty => .None
     }
 }
 
@@ -1092,18 +1182,15 @@ priv fn darwin_is_shim_path(resolved: str, shim_ref: str, shim_alt: str, shim_fi
 
 /// Toolchain driver name to resolve behind Apple's `xcrun` shim for invocation basename `base`.
 priv fn darwin_shim_tool_name(base: str) -> str {
-    let low = ascii_lower(base)
-    if low == "clang++" || low.starts_with("clang++-") || low.ends_with("-clang++") || low.contains("-clang++-") || low == "c++" {
-        "clang++"
-    } else {
-        "clang"
-    }
+    if link_cc_is_cxx(base) { "clang++" } else { "clang" }
 }
 
 /// Resolve the real underlying `tool` (`"clang"` or `"ld"`) behind Apple's `xcrun` shim without
 /// spawning `xcrun` on the default-toolchain path. Falls back to `host_probe_xcrun` only when
 /// `TOOLCHAINS` selects a non-default toolchain, and rejects candidates sharing `shim_fid` so a
-/// shim loop or missing CLT fails closed to `None`.
+/// shim loop or missing CLT fails closed to `None`. Only an explicit `DEVELOPER_DIR` expands
+/// `Contents/Developer`; `xcode_select_link` and `default_roots` probe direct slots only so shim
+/// resolution agrees with link proofs.
 priv fn darwin_resolve_shim_tool_for(
     env: DarwinStampEnv, selected_dir: Option<str>, tool: str, shim_fid: Option<std.sys.FileId>,
 ) -> Option<str> needs { std.os.Libc } {
@@ -1116,14 +1203,14 @@ priv fn darwin_resolve_shim_tool_for(
         return darwin_pick_real_tool(darwin_dev_tool_candidates(dev, tool), shim_fid)
     }
     if selected_dir is Option.Some(selected) {
-        return darwin_pick_real_tool(darwin_dev_tool_candidates(selected, tool), shim_fid)
+        return darwin_pick_real_tool(darwin_direct_tool_candidates(selected, tool), shim_fid)
     }
     if darwin_lstat_present(env.select_link) {
         return Option.None
     }
     for root in env.default_roots {
-        if darwin_pick_real_tool(darwin_dev_tool_candidates(root, tool), shim_fid) is Option.Some(found) {
-            return Option.Some(found)
+        if darwin_pick_real_tool(darwin_default_root_candidates(root, tool), shim_fid) is .Some(found) {
+            return .Some(found)
         }
     }
     Option.None
@@ -1141,16 +1228,8 @@ priv fn darwin_cache_key_for(resolved: str, target: Target, env: DarwinStampEnv)
     // Non-empty COMPILER_PATH or GCC_EXEC_PREFIX can redirect Clang's `ld` lookup by cwd (such as
     // `.` or `:`) or by later additions/chmod in the searched directory, and the per-user Darwin
     // cache has no live candidate-shadowing revalidation yet; bypass caching when non-empty.
-    let cp_tag = match env.compiler_path {
-        .Unset => "0"
-        .Empty => "1"
-        .NonEmpty => return .None
-    }
-    let gp_tag = match env.gcc_exec_prefix {
-        .Unset => "0"
-        .Empty => "1"
-        .NonEmpty => return .None
-    }
+    let cp_tag = driver_env_cache_tag(env.compiler_path) ?? return .None
+    let gp_tag = driver_env_cache_tag(env.gcc_exec_prefix) ?? return .None
     let resolved_base = path_basename(resolved)
     let selected_dir = darwin_resolve_existing_opt(env.select_link)
     let cc_stamp = ""
@@ -1202,11 +1281,17 @@ priv fn discover_darwin_ld_toolchain_cached_for(
     let style = host_path_style()
     let extra = if style is PathStyle.Windows { windows_llvm_dirs() } else { [] }
     let resolved = link_resolve_cc_path_in(cc_prog, env.path_env, extra, style)
-    let before: Option<str> = match resolved {
-        Option.Some(p) => darwin_cache_key_for(p, target, env),
-        Option.None => Option.None,
+    let use_cache = toolchain_probe_cache_enabled(cache_dir)
+    let before: Option<str> = if use_cache && resolved is Option.Some(p) {
+        darwin_cache_key_for(p, target, env)
+    } else {
+        Option.None
     }
-    let cache_path = direct_ld_cache_path(cache_dir, DARWIN_LD_CACHE_VERSION, target)
+    let cache_path = if use_cache {
+        direct_ld_cache_path(cache_dir, DARWIN_LD_CACHE_VERSION, target)
+    } else {
+        ""
+    }
     if before is Option.Some(key) {
         match darwin_ld_cache_read(cache_path, key) {
             Option.Some(DarwinLdProbe.Available { tc }) => return Option.Some(tc)
@@ -1254,8 +1339,8 @@ priv fn darwin_live_stamp_env(path_env: str) -> DarwinStampEnv needs { std.os.Li
         default_roots: [DARWIN_XCODE_DEFAULT_DEV.clone(), DARWIN_CLT_DEV.clone()],
         xcrun_mode: if is_macos { .Live } else { .Disabled },
         no_default_config: if clang_default_config_disabled() { "1" } else { "0" },
-        compiler_path: darwin_env_presence("COMPILER_PATH"),
-        gcc_exec_prefix: darwin_env_presence("GCC_EXEC_PREFIX"),
+        compiler_path: driver_env_presence("COMPILER_PATH"),
+        gcc_exec_prefix: driver_env_presence("GCC_EXEC_PREFIX"),
     }
 }
 
@@ -1577,7 +1662,7 @@ priv fn elf_ld_flag_takes_value(tok: str) -> bool {
     if norm == "-u" || norm == "-undefined" || norm == "-e" || norm == "-entry" || norm == "-sysroot" { return true }
     if norm == "-wrap" || norm == "-init" || norm == "-fini" || norm == "-defsym" { return true }
     if norm == "-L" || norm == "-l" || norm == "-F" { return true }
-    if norm == "-version-script" || norm == "-dependency-file" { return true }
+    if norm == "-version-script" || norm == "-dependency-file" || norm == "-symbol-ordering-file" { return true }
     if norm == "-export-dynamic-symbol" || norm == "-export-dynamic-symbol-list" { return true }
     if norm == "-retain-symbols-file" || norm == "-auxiliary" || norm == "-f" || norm == "-filter" { return true }
     if norm == "-plugin" || norm == "-plugin-opt" || norm == "-mllvm" { return true }
@@ -1595,6 +1680,8 @@ priv fn elf_mold_flag_rejected(tok: str) -> bool {
     if norm == "-mllvm" || norm.starts_with("-mllvm=") { return true }
     if norm.starts_with("-plugin") || norm.starts_with("-icf") || norm.starts_with("-version-script") { return true }
     if norm.starts_with("-export-dynamic-symbol-list") || norm.starts_with("-dependency-file") { return true }
+    if norm == "-symbol-ordering-file" || norm.starts_with("-symbol-ordering-file=")
+        || norm == "-no-warn-symbol-ordering" || norm == "-warn-symbol-ordering" { return true }
     if norm.starts_with("-rsp-quoting") { return true }
     if norm == "-no-dependent-libraries" || norm == "-dependent-libraries" { return true }
     if norm == "-threads" || norm.starts_with("-threads=") || norm == "-no-threads" { return true }

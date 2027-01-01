@@ -20,7 +20,7 @@ fn word_scanner() -> regex.Scanner fails { regex.Refused } {
 - `Matcher.compile(pattern, options)`, `Matcher.compile_with_unicode(pattern, tables, options)`, and
   `Matcher.from_parsed(parsed, options) -> Matcher` (configured via `CompileOptions`, or trailing
   labeled args such as `word: true`, `ucp: true`, `unicode: false`, `budget: .Runtime`,
-  `longest: true`, `dialect: .PosixEre`) support **whole-input** `matches`, **presence** `is_match` / `is_match_bytes`,
+  `longest: true`, `dialect: .PosixEre`, `max_ops: .Some(n)`) support **whole-input** `matches`, **presence** `is_match` / `is_match_bytes`,
   **spans** `find`, `find_at`, `find_bytes`, `find_all`, `find_all_bytes`, and **captures**
   `captures`, `captures_at`, `captures_all`, `capture_names`, `capture_index`. Pass
   `CompileOptions {}` for defaults (builtin UCD 16.0.0, ASCII POSIX classes, const-bounded DFA).
@@ -45,8 +45,10 @@ ill-formed UTF-8 byte (e.g. `a(?!b)` returns `false` on `b"a\xff"`); byte mode
 ## How a search runs
 
 `parse_unicode` / `parse_runtime` produce a `Parsed` tree. `Parsed.info()` exposes its
-`PatternInfo`, including `has_lookaround` for callers that reject lookaround. The default
-engine never backtracks.
+`PatternInfo`, including `has_lookaround` for callers that reject lookaround. In the default engine
+(`Matcher`), whole-input, presence, and span searches never backtrack; capture extraction may use
+a bounded, memoized `O(m * n)` bit-state DFS with capture-slot undo before falling back to the
+Pike VM.
 
 - For positive runs such as `a{1000}`, `[a-z]{200}` or `(ab){100}`, `engine/run.blood` can
   store one counted transition instead of a state per copy. A nonmember at the last required

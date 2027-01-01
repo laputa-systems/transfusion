@@ -35,8 +35,8 @@ root=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)
 chain=${TRANSFUSION_CHAIN:-$root/.work/chain}
 cache=${TRANSFUSION_CACHE:-$root/.work/cache}
 tmp=${TRANSFUSION_TMP:-$root/.work/tmp}
-seed_archive_expected_size=130238671
-seed_archive_expected_sha256=f211878a859e2c230a952092a10b07979783afc18d68ab321f4ea927c3e34355
+seed_archive_expected_size=131539117
+seed_archive_expected_sha256=f9d08c66232ecf20ac9b57653e9556fd1f21e956e72cae2ba7cf829e303e7e86
 
 step=${1:-}
 [ -n "$step" ] || die 'usage: scripts/bootstrap-chain.sh STEP'

@@ -315,7 +315,7 @@ test "probe_cc_clang_config_cached re-checks tool_content when caching is bypass
         assert probe_cc_clang_config_cached(s1, mock, c1, "") is .Hashed
         assert !std.os.exists("$s1/$leaf/$CC_IDENTITY_CACHE")?
         let cache2 = "$s2/$leaf/$CC_IDENTITY_CACHE"
-        let p_seed2 = ClangProbe { path: mock.clone(), content: c1, version: "s", target: .None }
+        let p_seed2 = ClangProbe { path: mock.clone(), canon_path: mock.clone(), content: c1, version: "s", target: .None, is_clang: .None }
         let seed2 = ClangProbeCache { probe: .Some(p_seed2) }
         assert blood.drive_core.toolchain_cache_write<ClangProbeCache>(cache2, seed2)
         assert probe_cc_clang_config_cached(s2, mock, c1, "") is .Hashed
@@ -343,7 +343,7 @@ test "probe_cc_clang_config_cached re-checks tool_content when caching is bypass
         let cache5 = "$s5/$leaf/$CC_IDENTITY_CACHE"
         cc_test_write_script(mock, cc_test_swap_sh("5", cfg, vlog, swap), true)?
         let .Some(c5) = tool_content(s5, mock, "clang") else { assert false; return }
-        let p_seed5 = ClangProbe { path: mock.clone(), content: c5, version: "k", target: .None }
+        let p_seed5 = ClangProbe { path: mock.clone(), canon_path: mock.clone(), content: c5, version: "k", target: .None, is_clang: .None }
         let seed5 = ClangProbeCache { probe: .Some(p_seed5) }
         assert blood.drive_core.toolchain_cache_write<ClangProbeCache>(cache5, seed5)
         assert probe_cc_clang_config_cached(s5, mock, c5, "") is .Hashed
@@ -356,5 +356,430 @@ test "probe_cc_clang_config_cached re-checks tool_content when caching is bypass
         assert cc_test_read_log_lines(vlog)?.len() == v_before
         assert probe_cc_clang_config_cached(s5, "clang", c5, "") is .Unverified
         assert cc_test_read_log_lines(vlog)?.len() == v_before
+    }
+}
+
+test "cc_resolve_clang_config and probe_cc_meta_with report unverified config reasons" {
+    if std.os.target() is .Windows | .Wasm { return }
+    provide { std.os.Libc, std.test.TrapChild } {
+        let env = ["HOME", "PATH", "BLOOD_CC", "BLOOD_VERIFY", "CLANG_NO_DEFAULT_CONFIG"]
+        let saved = [
+            (n.clone(), provide { std.sys.SystemEnv } { std.sys.Env.var(n) })
+            for n in env
+        ]
+        defer { cc_test_restore_env_entries(saved) }
+        let dir = blood.drive_core.scratch_work_dir("cc-toolcache-issues")?
+        defer { std.os.remove_all(dir) ?? () }
+        let (bin, store, cfg, vlog) = ("$dir/bin", "$dir/store", "$dir/clang.cfg", "$dir/v.log")
+        std.os.mkdir_all(bin)?
+        std.os.mkdir_all("$dir/home")?
+        blood.drive_core.host_unsetenv("BLOOD_CC")
+        blood.drive_core.host_unsetenv("CLANG_NO_DEFAULT_CONFIG")
+        blood.drive_core.host_setenv("HOME", "$dir/home")
+        blood.drive_core.host_setenv("PATH", bin)
+        blood.drive_core.host_setenv("BLOOD_VERIFY", "")
+
+        let pfx = "blood: cannot verify Clang default config for"
+        let triple = "x86_64-unknown-linux-gnu"
+        let tf = "--target=$triple"
+        let fail_cc = "$bin/clang-fail"
+        let fsh = "#!/bin/sh\ncase \"$$1\" in\n  --version) printf 'clang version 21.0.0\\n' ;;\n"
+        fsh.push("  -dumpmachine) printf '$triple\\n' ;;\n")
+        fsh.push("  -v) if [ \"$$2\" = '$tf' ]; then exit 0; fi; exit 3 ;;\n")
+        fsh.push("  *) exit 1 ;;\nesac\n")
+        cc_test_write_script(fail_cc, fsh, true)?
+        let .Some(fc) = tool_content(store, fail_cc, "clang") else { assert false; return }
+        let q_fail = std.text.fmt_quoted(fail_cc)
+
+        let (st_bare, err_bare) = std.test.child_report({ =>
+            assert probe_cc_clang_config_cached(store, "clang", fc, "") is .Unverified
+        })?
+        assert std.sys.wait_exit(st_bare) is .Code(0)
+        let bare_why = "compiler path has no directory separator"
+        assert err_bare == "$pfx \"clang\" ($bare_why); caching disabled\n"
+
+        let (st_fail, err_fail) = std.test.child_report({ =>
+            assert probe_cc_clang_config_cached(store, fail_cc, fc, "") is .Unverified
+        })?
+        assert std.sys.wait_exit(st_fail) is .Code(0)
+        assert err_fail == "$pfx $q_fail (-v exited with status 3); caching disabled\n"
+
+        let swap_cc = "$bin/clang-swap"
+        let ssh = "#!/bin/sh\nPATH=/usr/bin:/bin\n"
+        ssh.push("printf '#!/bin/sh\\n# swapped\\nexit 0\\n' > \"$$0.tmp\" && ")
+        ssh.push("chmod +x \"$$0.tmp\" && mv -f \"$$0.tmp\" \"$$0\"\nexit 3\n")
+        cc_test_write_script(swap_cc, ssh, true)?
+        let .Some(sc1) = tool_content("$dir/sw1", swap_cc, "clang") else { assert false; return }
+        let sw_slots: Vec<ClangConfigSlot> = []
+        let sw_dirty = false
+        let sw_res = try cc_resolve_clang_config(
+            "$dir/sw1", swap_cc, sc1, "", .Use, mut sw_slots, mut sw_dirty,
+        )
+        assert sw_res is .Err(.CcSpawn)
+
+        cc_test_write_script(swap_cc, ssh, true)?
+        let .Some(sc2) = tool_content("$dir/sw2", swap_cc, "clang") else { assert false; return }
+        let (st_sw, err_sw) = std.test.child_report({ =>
+            assert probe_cc_clang_config_cached("$dir/sw2", swap_cc, sc2, "") is .Unverified
+        })?
+        assert std.sys.wait_exit(st_sw) is .Code(0)
+        let q_swap = std.text.fmt_quoted(swap_cc)
+        assert err_sw == "$pfx $q_swap (compiler changed during probe); caching disabled\n"
+
+        // Cold `need_target: true` runs inside forked children before the parent ever starts
+        // `PoolTasks` worker threads, keeping later `child_report` forks single-threaded.
+        let (st_cdef, err_cdef) = std.test.child_report({ =>
+            let res = try probe_cc_meta_with("$dir/s-def", fail_cc, true, .Explicit { flag: "" })
+            let .Ok((_, _, _, trust)) = res else { assert false; return }
+            assert trust is .Unverified
+        })?
+        assert std.sys.wait_exit(st_cdef) is .Code(0)
+        assert err_cdef == "$pfx $q_fail (-v exited with status 3); compiler caches disabled\n"
+
+        let (st_ctf, err_ctf) = std.test.child_report({ =>
+            let res = try probe_cc_meta_with(
+                "$dir/s-tf", fail_cc, true, .Explicit { flag: tf.clone() },
+            )
+            let .Ok((_, _, _, trust)) = res else { assert false; return }
+            assert trust is .Verified
+        })?
+        assert std.sys.wait_exit(st_ctf) is .Code(0)
+        assert err_ctf == ""
+
+        let sh_head = "#!/bin/sh\ncase \"$$1\" in\n"
+        sh_head.push("  --version) printf 'clang version 21.0.0\\n' ;;\n")
+        sh_head.push("  -dumpmachine) printf '$triple\\n' ;;\n  -v) echo v >> '$vlog'; ")
+        let sh_tail = " ;;\n  *) exit 1 ;;\nesac\n"
+        let print_cfg = "printf 'Configuration file: %s\\n' '$cfg' >&2"
+        let only_emit = "if [ \"$$2\" != '$tf' ]; then $print_cfg; fi"
+        let (only_cc, both_cc) = ("$bin/clang-only", "$bin/clang-both")
+        let (s_only, s_both) = ("$dir/s-only", "$dir/s-both")
+        cc_test_write_script(only_cc, "$sh_head$only_emit$sh_tail", true)?
+        cc_test_write_script(both_cc, "$sh_head$print_cfg$sh_tail", true)?
+        cc_test_write_script(cfg, "x=1\n", false)?
+        // Seed warm stores with `need_target: false` first so the parent skips `PoolTasks`.
+        let _ = probe_cc_meta_with(s_only, only_cc, false, .Explicit { flag: "" })?
+        let _ = probe_cc_meta_with(s_only, only_cc, true, .Explicit { flag: tf.clone() })?
+        let _ = probe_cc_meta_with(s_both, both_cc, false, .Explicit { flag: "" })?
+        let _ = probe_cc_meta_with(s_both, both_cc, true, .Explicit { flag: tf.clone() })?
+        let .Some(only_hash) = tool_content(s_only, only_cc, "clang") else { assert false; return }
+        let spawns = cc_test_read_log_lines(vlog)?.len()
+        write_file_in_place(cfg, "@extra.cfg\n")?
+
+        let q_cfg = std.text.fmt_quoted(cfg)
+        let unsup = "$q_cfg contains an unsupported directive or quote/comment syntax"
+        let (st_otf, err_otf) = std.test.child_report({ =>
+            let res = try probe_cc_meta_with(s_only, only_cc, true, .Explicit { flag: tf.clone() })
+            let .Ok((_, _, _, trust)) = res else { assert false; return }
+            assert trust is .Verified
+        })?
+        assert std.sys.wait_exit(st_otf) is .Code(0)
+        assert err_otf == ""
+        assert cc_test_read_log_lines(vlog)?.len() == spawns
+
+        let (st_odef, err_odef) = std.test.child_report({ =>
+            let res = try probe_cc_meta_with(s_only, only_cc, true, .Explicit { flag: "" })
+            let .Ok((_, _, _, trust)) = res else { assert false; return }
+            assert trust is .Unverified
+        })?
+        assert std.sys.wait_exit(st_odef) is .Code(0)
+        let q_only = std.text.fmt_quoted(only_cc)
+        assert err_odef == "$pfx $q_only ($unsup); compiler caches disabled\n"
+        assert cc_test_read_log_lines(vlog)?.len() == spawns
+
+        let (st_btf, err_btf) = std.test.child_report({ =>
+            let res = try probe_cc_meta_with(s_both, both_cc, true, .Explicit { flag: tf.clone() })
+            let .Ok((_, _, _, trust)) = res else { assert false; return }
+            assert trust is .Unverified
+        })?
+        assert std.sys.wait_exit(st_btf) is .Code(0)
+        let q_both = std.text.fmt_quoted(both_cc)
+        assert err_btf == "$pfx $q_both ($unsup); compiler caches disabled\n"
+        assert cc_test_read_log_lines(vlog)?.len() == spawns
+
+        let leaf = blood.drive_core.TOOLCHAIN_DERIVED_LEAF
+        let only_cache_path = "$s_only/$leaf/$CC_IDENTITY_CACHE"
+        let (st_rv, err_rv) = std.test.child_report({ =>
+            let .Some(cached) = tool_cached<ClangProbeCache>(only_cache_path) else {
+                assert false
+                return
+            }
+            let slots = cached.configs
+            let dirty = false
+            let res = try cc_resolve_clang_config(
+                s_only, only_cc, only_hash, "", .Use, mut slots, mut dirty,
+            )
+            assert res is .Ok(.Err(.UnsupportedDirective))
+        })?
+        assert std.sys.wait_exit(st_rv) is .Code(0)
+        assert err_rv == ""
+        assert cc_test_read_log_lines(vlog)?.len() == spawns
+    }
+}
+
+test "emit_cc_digest_for_build captures Clang 23.1.6 warning before hashing the banner" {
+    let lx = "x86_64-unknown-linux-gnu"
+    let bad_ver = "Ubuntu clang version 23.1.6 (++20261108033755+c47d7823685a)"
+    // Pure boundary checks: effective opt-level precedence, option operands, and unchanged digest.
+    let raw_o3 = CcIdentity { version: bad_ver.clone(), target: lx.clone(), flags: ["-O0", "-O3"] }
+    let info_o3 = emit_cc_digest_from_identity("clang-23", raw_o3.clone())
+    assert (info_o3.warning ?? "").contains("Clang 23.1.6 ")
+    assert info_o3.digest.eq(cc_identity_digest(raw_o3))
+    // Re-digesting a hashed CcIdentity has no banner; the warning must come from the raw identity.
+    let hashed = cc_identity_from_digest(info_o3)
+    assert hashed.version == blood.Hash.hex(info_o3.digest)
+    assert emit_cc_digest_from_identity("clang-23", hashed).warning is .None
+    assert emit_cc_digest_from_identity("clang-23", CcIdentity { version: bad_ver.clone(), target: lx.clone(), flags: ["-O3", "-O0"] }).warning is .None
+    assert emit_cc_digest_from_identity("clang-23", CcIdentity { version: bad_ver.clone(), target: lx.clone(), flags: ["-mllvm", "-O3"] }).warning is .None
+    assert emit_cc_digest_from_identity("clang-23", CcIdentity { version: bad_ver.clone(), target: lx.clone(), flags: ["-Os"] }).warning is .None
+    assert emit_cc_digest_from_identity("clang-23", CcIdentity { version: bad_ver, target: lx.clone(), flags: ["-O3"], backend: CcBackend.LibLlvm }).warning is .None
+
+    // End-to-end probe through emit_cc_digest_for_build with mock POSIX clang drivers.
+    if std.os.target() is .Windows | .Wasm { return }
+    provide { std.os.Libc } {
+        let keys = ["HOME", "XDG_CACHE_HOME", "BLOOD_CACHE_DIR", "BLOOD_CC", "BLOOD_DEV_CC", "BLOOD_RELEASE_CC", "BLOOD_CPU", "BLOOD_LTO", "BLOOD_NO_LTO", "BLOOD_PGO_GENERATE", "BLOOD_PGO_USE"]
+        let saved: Vec<(str, Option<str>)> = []
+        for k in keys {
+            saved.push((k.clone(), provide { std.sys.SystemEnv } { std.sys.Env.var(k) }))
+        }
+        defer { cc_test_restore_env_entries(saved) }
+        let raw_dir = blood.drive_core.scratch_work_dir("emit-cc-ver-warn")?
+        defer { std.os.remove_all(raw_dir) ?? () }
+        let dir = provide { std.sys.SystemFs } { std.sys.Fs.resolve(raw_dir) ?? raw_dir.clone() }
+        let home = "$dir/home"
+        std.os.mkdir_all(home)?
+        let bad_cc = "$dir/clang-23-bad"
+        let ok_cc = "$dir/clang-23-ok"
+        let bad_stub = "#!/bin/sh\ncase \"$$1\" in\n  --version) echo 'Ubuntu clang version 23.1.6' ;;\n  -dumpmachine) echo 'x86_64-unknown-linux-gnu' ;;\nesac\n"
+        let ok_stub = "#!/bin/sh\ncase \"$$1\" in\n  --version) echo 'Ubuntu clang version 23.1.8' ;;\n  -dumpmachine) echo 'x86_64-unknown-linux-gnu' ;;\nesac\n"
+        cc_test_write_script(bad_cc, bad_stub, true)?
+        cc_test_write_script(ok_cc, ok_stub, true)?
+
+        blood.drive_core.host_setenv("HOME", home)
+        blood.drive_core.host_setenv("XDG_CACHE_HOME", "$home/.cache")
+        blood.drive_core.host_unsetenv("BLOOD_CACHE_DIR")
+        blood.drive_core.host_setenv("BLOOD_CC", "")
+        blood.drive_core.host_setenv("BLOOD_DEV_CC", "clang")
+        blood.drive_core.host_setenv("BLOOD_RELEASE_CC", "clang")
+        blood.drive_core.host_setenv("BLOOD_CPU", "")
+        blood.drive_core.host_setenv("BLOOD_LTO", "")
+        blood.drive_core.host_setenv("BLOOD_NO_LTO", "")
+        blood.drive_core.host_setenv("BLOOD_PGO_GENERATE", "")
+        blood.drive_core.host_setenv("BLOOD_PGO_USE", "")
+
+        let rel = blood.drive_core.EmitPurpose.Release
+        let dev = blood.drive_core.EmitPurpose.Dev
+        let exe = blood.drive_core.LinkKind.Executable
+        let no_san = compiler.Sanitizer.None
+        let d_rel = emit_cc_digest_for_build(bad_cc, lx, rel, exe, no_san, blood.drive_core.BuildKnobs {})?
+        assert d_rel.backend is CcBackend.Clang
+        assert (d_rel.warning ?? "").contains("Clang 23.1.6 ")
+        let d_o2 = emit_cc_digest_for_build(bad_cc, lx, rel, exe, no_san, blood.drive_core.BuildKnobs { opt: .Some(.O2) })?
+        assert (d_o2.warning ?? "").contains("Clang 23.1.6 ")
+        let d_san = emit_cc_digest_for_build(bad_cc, lx, rel, exe, compiler.Sanitizer.Address, blood.drive_core.BuildKnobs {})?
+        assert (d_san.warning ?? "").contains("Clang 23.1.6 ")
+        let d_o1 = emit_cc_digest_for_build(bad_cc, lx, rel, exe, no_san, blood.drive_core.BuildKnobs { opt: .Some(.O1) })?
+        assert d_o1.backend is CcBackend.Clang
+        assert d_o1.warning is .None
+        let d_dev = emit_cc_digest_for_build(bad_cc, lx, dev, exe, no_san, blood.drive_core.BuildKnobs {})?
+        assert d_dev.backend is CcBackend.Clang
+        assert d_dev.warning is .None
+        let d_ok = emit_cc_digest_for_build(ok_cc, lx, rel, exe, no_san, blood.drive_core.BuildKnobs {})?
+        assert d_ok.backend is CcBackend.Clang
+        assert d_ok.warning is .None
+
+        // selected_test_objects flushes the captured warning to stderr on Release builds and stays
+        // quiet for an unaffected Clang. The stub driver emits no object, so the later compile step
+        // returns an EmitFault (ignored inside the child).
+        let emitter = BinaryIdentity.from_hash(ed_hash(2316u64), "")?.emitter
+        let sel_unit = fko_stub_unit(2316u64, false, .None)?
+        let sel_dir = "$dir/sel"
+        std.os.mkdir_all(sel_dir)?
+        provide { std.test.TrapChild } {
+            let (st_bad, err_bad) = std.test.child_report({ =>
+                let prog = bfct_closed_with_units([sel_unit.clone()])
+                prog.entry = .Tests { cases: [], dispatch_unit: 0u64 }
+                let _ = try selected_test_objects(move prog, rel, emitter.clone(), Map.new(), sel_dir, bad_cc)
+            })?
+            assert std.sys.wait_exit(st_bad) is .Code(0)
+            assert err_bad.contains("Clang 23.1.6 ")
+
+            let (st_ok, err_ok) = std.test.child_report({ =>
+                let prog = bfct_closed_with_units([sel_unit.clone()])
+                prog.entry = .Tests { cases: [], dispatch_unit: 0u64 }
+                let _ = try selected_test_objects(move prog, rel, emitter.clone(), Map.new(), sel_dir, ok_cc)
+            })?
+            assert std.sys.wait_exit(st_ok) is .Code(0)
+            assert !err_ok.contains("Clang 23.1.")
+        }
+    }
+}
+
+test "cc version probes enforce timeout and preserve cached slot on blank output" {
+    if std.os.target() is .Windows | .Wasm { return }
+    provide { std.os.Libc } {
+        let saved_ver = provide { std.sys.SystemEnv } { std.sys.Env.var("BLOOD_VERIFY") }
+        defer { cc_test_restore_env("BLOOD_VERIFY", saved_ver) }
+        blood.drive_core.host_setenv("BLOOD_VERIFY", "")
+        let raw_dir = blood.drive_core.scratch_work_dir("emit-cc-timeout-blank")?
+        defer { std.os.remove_all(raw_dir) ?? () }
+        let dir = std.os.physical_path(raw_dir)?
+        let leaf = blood.drive_core.TOOLCHAIN_DERIVED_LEAF
+        let host_triple = blood.drive_core.host_target().triple()
+
+        // A driver that prints a partial Clang banner and stalls fails closed without caching.
+        let gate = "$dir/slow-once"
+        let slow_cc = "$dir/slow-cc"
+        cc_test_write_script(
+            slow_cc,
+            "#!/bin/sh\nprintf 'clang version 21.0.0\\n'\nif [ ! -e ${std.os.shell_quote(gate)} ]; then : > ${std.os.shell_quote(gate)}; sleep 5; fi\nexit 0\n",
+            true,
+        )?
+        let slow_store = "$dir/slow-store"
+        let .Some(sh) = tool_content(slow_store, slow_cc, "clang") else { assert false; return }
+        assert probe_cc_is_clang_cached(slow_store, slow_cc, sh, 150_000_000u64) is .None
+        assert !std.os.exists("$slow_store/$leaf/$CC_IDENTITY_CACHE")?
+        assert probe_cc_is_clang_cached(slow_store, slow_cc, sh) == .Some(true)
+
+        std.os.unlink_quiet(gate)
+        match try emit_cc_output(slow_cc, "--version", 150_000_000u64) {
+            .Err(EmitFault.CcFailed { stderr, .. }) => assert stderr == "timed out",
+            _ => assert false,
+        }
+
+        // Blank `--version` reports why caching is disabled and preserves the prior cached slot.
+        let blank_cc = "$dir/blank-cc"
+        cc_test_write_script(
+            blank_cc,
+            "#!/bin/sh\nif [ \"$$1\" = '-dumpmachine' ]; then printf '%s\\n' ${std.os.shell_quote(host_triple)}; exit 0; fi\nprintf '  \\n'\n",
+            true,
+        )?
+        let cache_path = "$slow_store/$leaf/$CC_IDENTITY_CACHE"
+        provide { std.test.TrapChild } {
+            for _ in 0u64..2u64 {
+                let (st, err) = std.test.child_report({ =>
+                    let res = try probe_cc_meta(slow_store, blank_cc)
+                    assert res is .Ok((_, _, _, .Unverified))
+                })?
+                assert std.sys.wait_exit(st) is .Code(0)
+                assert err.contains("--version produced blank output")
+            }
+        }
+        let .Some(after) = tool_cached<ClangProbeCache>(cache_path) else { assert false; return }
+        let .Some(slot) = after.probe else { assert false; return }
+        assert slot.path == slow_cc && slot.is_clang == .Some(true)
+    }
+}
+
+priv fn tc_write_mock_clang(
+    path: str, banner: str, triple: str,
+) needs { std.os.Libc } fails { std.os.Errno } {
+    let body = "#!/bin/sh\ncase \"$$1\" in\n  --version) printf '%s\\n' '$banner' ;;\n"
+    body.push("  -dumpmachine) printf '%s\\n' '$triple' ;;\n  -v) exit 0 ;;\nesac\n")
+    cc_test_write_script(path, body, true)?
+}
+
+test "emit_cc_digest_for_build enforces Clang 18+ / Apple Clang 17+ on non-Windows AArch64" {
+    if std.os.target() is .Windows | .Wasm { return }
+    provide { std.os.Libc } {
+        let keys = [
+            "HOME", "XDG_CACHE_HOME", "BLOOD_CACHE_DIR", "BLOOD_CC", "BLOOD_DEV_CC",
+            "BLOOD_RELEASE_CC", "BLOOD_CPU", "BLOOD_LTO", "BLOOD_NO_LTO",
+            "BLOOD_PGO_GENERATE", "BLOOD_PGO_USE",
+        ]
+        let saved: Vec<(str, Option<str>)> = []
+        for k in keys {
+            saved.push((k.clone(), provide { std.sys.SystemEnv } { std.sys.Env.var(k) }))
+        }
+        defer { cc_test_restore_env_entries(saved) }
+        let raw_dir = blood.drive_core.scratch_work_dir("emit-cc-arm64-floor")?
+        defer { std.os.remove_all(raw_dir) ?? () }
+        let dir = provide { std.sys.SystemFs } { std.sys.Fs.resolve(raw_dir) ?? raw_dir.clone() }
+        let home = "$dir/home"
+        std.os.mkdir_all(home)?
+
+        let lx = "x86_64-unknown-linux-gnu"
+        let la = "aarch64-unknown-linux-gnu"
+        let ma = "arm64-apple-darwin"
+        let wa = "aarch64-pc-windows-msvc"
+        let ws = "wasm32-unknown-unknown"
+        let up16 = "$dir/clang-16"
+        let up17 = "$dir/clang-17"
+        let up18 = "$dir/clang-18"
+        let hb17 = "$dir/brew-clang-17"
+        let hb18 = "$dir/brew-clang-18"
+        let ap16 = "$dir/apple-clang-16"
+        let ap17 = "$dir/apple-clang-17"
+        let ap21 = "$dir/apple-clang-21"
+        let unk = "$dir/custom-clang"
+        tc_write_mock_clang(up16, "clang version 16.0.6", lx)?
+        tc_write_mock_clang(up17, "Ubuntu clang version 17.0.6", lx)?
+        tc_write_mock_clang(up18, "Ubuntu clang version 18.1.3", lx)?
+        tc_write_mock_clang(hb17, "Homebrew clang version 17.0.6", ma)?
+        tc_write_mock_clang(hb18, "Homebrew clang version 18.1.8", ma)?
+        tc_write_mock_clang(ap16, "Apple clang version 16.0.0 (clang-1600.0.26.6)", ma)?
+        tc_write_mock_clang(ap17, "Apple clang version 17.0.0 (clang-1700.0.13.3)", ma)?
+        tc_write_mock_clang(ap21, "Apple clang version 21.0.0 (clang-2100.4.1.1)", ma)?
+        tc_write_mock_clang(unk, "custom wrapper 1.0", la)?
+
+        blood.drive_core.host_setenv("HOME", home)
+        blood.drive_core.host_setenv("XDG_CACHE_HOME", "$home/.cache")
+        blood.drive_core.host_unsetenv("BLOOD_CACHE_DIR")
+        blood.drive_core.host_setenv("BLOOD_CC", "")
+        blood.drive_core.host_setenv("BLOOD_DEV_CC", "clang")
+        blood.drive_core.host_setenv("BLOOD_RELEASE_CC", "clang")
+        blood.drive_core.host_setenv("BLOOD_CPU", "")
+        blood.drive_core.host_setenv("BLOOD_LTO", "")
+        blood.drive_core.host_setenv("BLOOD_NO_LTO", "")
+        blood.drive_core.host_setenv("BLOOD_PGO_GENERATE", "")
+        blood.drive_core.host_setenv("BLOOD_PGO_USE", "")
+
+        let dev = blood.drive_core.EmitPurpose.Dev
+        let rel = blood.drive_core.EmitPurpose.Release
+        let exe = blood.drive_core.LinkKind.Executable
+        let no_san = compiler.Sanitizer.None
+        let knobs = blood.drive_core.BuildKnobs {}
+
+        // Seed the probe cache with an allowed x86_64 probe of Clang 17, then confirm warm
+        // cross-builds (including explicit BLOOD_CC and sanitizer) still fail closed on arm64.
+        assert (try emit_cc_digest_for_build(up17, lx, dev, exe, no_san, knobs)) is .Ok(_)
+        assert (try emit_cc_digest_for_build(up17, wa, dev, exe, no_san, knobs)) is .Ok(_)
+        assert (try emit_cc_digest_for_build(up17, ws, dev, exe, no_san, knobs)) is .Ok(_)
+        assert (try emit_cc_digest_for_build(up16, lx, dev, exe, no_san, knobs)) is .Ok(_)
+
+        blood.drive_core.host_setenv("BLOOD_CC", up17)
+        for _ in 0u64..2u64 {
+            let r = try emit_cc_digest_for_build(up17, la, rel, exe, no_san, knobs)
+            assert r is .Err(EmitFault.BodyGap { item, reason })
+                && item == la && reason.contains("Clang 17") && reason.contains("Clang/LLVM 18+")
+        }
+        let r_san = try emit_cc_digest_for_build(up17, la, dev, exe, .Address, knobs)
+        assert r_san is .Err(EmitFault.BodyGap { .. })
+        // --emit-ir does not compile IR on the host, so it stays allowed with Clang 17.
+        assert (try emit_cc_digest_portable(up17, la, rel)) is .Ok(_)
+        blood.drive_core.host_setenv("BLOOD_CC", "")
+
+        // Cross-build from x86_64 host rejects Clang 16 and unparseable banners on linux-arm64.
+        let r16 = try emit_cc_clang_identity_for_host(
+            up16, "linux-arm64", dev, exe, knobs, blood.drive_core.LINUX_X64,
+        )
+        assert r16 is .Err(EmitFault.BodyGap { reason, .. }) && reason.contains("Clang 16")
+        let r_unk = try emit_cc_digest_for_build(unk, la, dev, exe, no_san, knobs)
+        assert r_unk is .Err(EmitFault.BodyGap { reason, .. })
+            && reason.contains("cannot verify Clang version")
+
+        // macOS arm64: reject Homebrew Clang 17 and Apple Clang 16; accept 18+ and Apple 17/21.
+        for bad in [hb17.clone(), ap16.clone()] {
+            let rm = try emit_cc_digest_for_build(bad, ma, dev, exe, no_san, knobs)
+            assert rm is .Err(EmitFault.BodyGap { .. })
+            let rd = try dev_provider_cc(bad, "aarch64-apple-darwin")
+            assert rd is .Err(EmitFault.BodyGap { .. })
+        }
+        for good in [up18, hb18, ap17, ap21] {
+            assert (try emit_cc_digest_for_build(good, ma, dev, exe, no_san, knobs)) is .Ok(_)
+        }
+        let r18 = try emit_cc_digest_for_build("$dir/clang-18", la, rel, exe, no_san, knobs)
+        assert r18 is .Ok(_)
+        assert (try dev_provider_cc("$dir/apple-clang-17", "aarch64-apple-darwin")) is .Ok(_)
     }
 }

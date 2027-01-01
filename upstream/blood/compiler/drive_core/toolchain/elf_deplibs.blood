@@ -201,10 +201,13 @@ priv fn elf64_push_deplibs_checked(
     elf64_push_deplibs_obj_checked(bytes, mut out, mut seen)
 }
 
-priv const ELF_DEPLIBS_AR_MAX_MEMBERS: u64 = 100_000u64
-priv const ELF_DEPLIBS_AR_MAX_NAME: u64 = 4_096u64
-priv const ELF_DEPLIBS_AR_MAX_TOTAL_NAMES: u64 = 4_194_304u64
 priv const ELF_DEPLIBS_SHDR_CHUNK: u64 = 64u64 * 1024u64
+/// Maximum `.blood.deplibs\0` offsets indexed from a large `.shstrtab` before per-section reads.
+priv const ELF_DEPLIBS_MAX_STRTAB_HITS: u64 = 16u64
+/// Per-section probes required per 64 KiB streaming chunk before indexing a large `.shstrtab`
+/// (one 64 KiB `read_at` plus `std.bytes.find` scan costs roughly 8 to 12 15-byte probes in
+/// warm-cache wall time).
+priv const ELF_DEPLIBS_PROBES_PER_CHUNK: u64 = 16u64
 
 priv fn elf_deplibs_read_exact(fd: std.os.Fd, at: u64, len: u64, mut buf: std.bytes.Bytes) -> bool needs { std.sys.Fs } {
     buf.clear()
@@ -231,13 +234,6 @@ priv fn elf_deplibs_utf8_lossy_len(raw: [u8]) -> u64 {
     if ascii { raw.len } else { std.text.from_utf8_lossy(raw).len }
 }
 
-priv fn elf_deplibs_strict_decimal(raw: [u8]) -> Option<u64> {
-    if raw.len == 0u64 || raw[0] == ' ' || raw[0] == 0u8 || raw[raw.len - 1u64] == ' ' || raw[raw.len - 1u64] == 0u8 {
-        return .None
-    }
-    binfmt.parse_decimal(raw)
-}
-
 /// Outcome of scanning an open ELF64 or `ar` descriptor via `read_at`.
 priv enum ElfFdScan {
     Ok
@@ -246,15 +242,14 @@ priv enum ElfFdScan {
 }
 
 /// Collect `(data_offset, data_size)` spans for all non-table `ar` members using `read_at`,
-/// enforcing the same bounds and member-name rules as `binfmt.parse_ar` before inspecting any
-/// member payload.
+/// sharing [[binfmt.parse_ar_header]], [[binfmt.ar_gnu_name_len]], and `binfmt.AR_*` bounds with
+/// [[binfmt.parse_ar]] before inspecting any member payload.
 priv fn ar_collect_members_fd(fd: std.os.Fd, file_len: u64, mut scratch: std.bytes.Bytes, mut members: Vec<(u64, u64)>) -> ElfFdScan needs { std.sys.Fs } {
     let strtab_off = 0u64
     let strtab_len = 0u64
     let total_name_bytes = 0u64
-    let at = 8u64
+    let at = binfmt.AR_MAGIC_BYTES
     let guard = 0u64
-    let hdr_buf: [u8; 60] = [0u8; 60]
     while at < file_len {
         let rem = file_len - at
         if rem == 1u64 {
@@ -262,86 +257,168 @@ priv fn ar_collect_members_fd(fd: std.os.Fd, file_len: u64, mut scratch: std.byt
             if scratch.view_of()[0] == 10u8 { break }
             return .Msg { text: "malformed ELF archive member header" }
         }
-        if rem < 60u64 { return .Msg { text: "malformed ELF archive member header" } }
-        if !elf_deplibs_read_exact(fd, at, 60u64, mut scratch) { return .Io }
-        let hv = scratch.view_of()
-        if hv[58] != 96u8 || hv[59] != 10u8 { return .Msg { text: "malformed ELF archive member header" } }
-        for k in 0u64..60u64 { hdr_buf[k] = hv[k] }
-        let .Some(size) = binfmt.parse_decimal(hdr_buf[48u64..58u64]) else {
+        if rem < binfmt.AR_HEADER_BYTES { return .Msg { text: "malformed ELF archive member header" } }
+        if !elf_deplibs_read_exact(fd, at, binfmt.AR_HEADER_BYTES, mut scratch) { return .Io }
+        let .Some(hdr) = binfmt.parse_ar_header(scratch.view_of()) else {
             return .Msg { text: "malformed ELF archive member header" }
         }
-        let data_at = at + 60u64
-        let after_hdr = rem - 60u64
-        if size > after_hdr { return .Msg { text: "malformed ELF archive member header" } }
-        let t0 = 0u64
-        let t1 = 16u64
-        while t0 < t1 && (hdr_buf[t0] == 32u8 || hdr_buf[t0] == 0u8) { t0 += 1u64 }
-        while t1 > t0 && (hdr_buf[t1 - 1u64] == 32u8 || hdr_buf[t1 - 1u64] == 0u8) { t1 -= 1u64 }
-        let tlen = t1 - t0
-        let first_slash = tlen > 0u64 && hdr_buf[t0] == 47u8
-        let is_symtab = first_slash && (tlen == 1u64 || (tlen == 7u64 && std.bytes.eq(hdr_buf[t0..t1], "/SYM64/")))
-        let is_strtab = first_slash && tlen == 2u64 && hdr_buf[t0 + 1u64] == 47u8
+        let data_at = at + binfmt.AR_HEADER_BYTES
+        let after_hdr = rem - binfmt.AR_HEADER_BYTES
+        if hdr.size > after_hdr { return .Msg { text: "malformed ELF archive member header" } }
         let data_off = data_at
-        let data_size = size
-        let name_len = 0u64
-        if is_strtab {
-            strtab_off = data_at
-            strtab_len = size
-            name_len = 2u64
-        } else if is_symtab {
-            name_len = if tlen == 1u64 { 1u64 } else { 7u64 }
-        } else if first_slash {
-            let .Some(off) = elf_deplibs_strict_decimal(hdr_buf[t0 + 1u64..t1]) else {
-                return .Msg { text: "malformed ELF archive member header" }
+        let data_size = hdr.size
+        let is_table = false
+        let name_len = match hdr.name {
+            .StringTable => {
+                strtab_off = data_at
+                strtab_len = hdr.size
+                is_table = true
+                2u64
             }
-            if off >= strtab_len { return .Msg { text: "malformed ELF archive member header" } }
-            let want = std.num.min<u64>(strtab_len - off, ELF_DEPLIBS_AR_MAX_NAME + 2u64)
-            if !elf_deplibs_read_exact(fd, strtab_off + off, want, mut scratch) { return .Io }
-            let nv = scratch.view_of()
-            let end = std.bytes.find_byte2(nv, 0u64, want, 10u8, 0u8)
-            if end > 1u64 && nv[end - 1u64] == 47u8 { end -= 1u64 }
-            if end > ELF_DEPLIBS_AR_MAX_NAME { return .Msg { text: "malformed ELF archive member header" } }
-            let dlen = elf_deplibs_utf8_lossy_len(nv[0u64..end])
-            if dlen > ELF_DEPLIBS_AR_MAX_NAME { return .Msg { text: "malformed ELF archive member header" } }
-            name_len = dlen
-        } else if tlen >= 3u64 && hdr_buf[t0] == 35u8 && hdr_buf[t0 + 1u64] == 49u8 && hdr_buf[t0 + 2u64] == 47u8 {
-            let .Some(n) = elf_deplibs_strict_decimal(hdr_buf[t0 + 3u64..t1]) else {
-                return .Msg { text: "malformed ELF archive member header" }
-            }
-            if n > size || n > ELF_DEPLIBS_AR_MAX_NAME { return .Msg { text: "malformed ELF archive member header" } }
-            data_off = data_at + n
-            data_size = size - n
-            if n > 0u64 {
-                if !elf_deplibs_read_exact(fd, data_at, n, mut scratch) { return .Io }
+            .SymbolTable => { is_table = true; 1u64 }
+            .SymbolTable64 => { is_table = true; 7u64 }
+            .GnuLong { offset } => {
+                if offset >= strtab_len { return .Msg { text: "malformed ELF archive member header" } }
+                let want = std.num.min<u64>(strtab_len - offset, binfmt.AR_MAX_NAME_BYTES + 2u64)
+                if !elf_deplibs_read_exact(fd, strtab_off + offset, want, mut scratch) { return .Io }
                 let nv = scratch.view_of()
-                let z = std.bytes.find_byte(nv, 0u64, n, 0u8)
-                let dlen = elf_deplibs_utf8_lossy_len(nv[0u64..z])
-                if dlen > ELF_DEPLIBS_AR_MAX_NAME { return .Msg { text: "malformed ELF archive member header" } }
-                name_len = dlen
+                let .Some(end) = binfmt.ar_gnu_name_len(nv) else {
+                    return .Msg { text: "malformed ELF archive member header" }
+                }
+                let dlen = elf_deplibs_utf8_lossy_len(nv[0u64..end])
+                if dlen > binfmt.AR_MAX_NAME_BYTES { return .Msg { text: "malformed ELF archive member header" } }
+                dlen
             }
-        } else {
-            let ne = if tlen > 1u64 && hdr_buf[t1 - 1u64] == 47u8 { t1 - 1u64 } else { t1 }
-            name_len = elf_deplibs_utf8_lossy_len(hdr_buf[t0..ne])
+            .BsdInline { len } => {
+                data_off = data_at + len
+                data_size = hdr.size - len
+                if len == 0u64 {
+                    0u64
+                } else {
+                    if !elf_deplibs_read_exact(fd, data_at, len, mut scratch) { return .Io }
+                    let nv = scratch.view_of()
+                    let z = std.bytes.find_byte(nv, 0u64, len, 0u8)
+                    let dlen = elf_deplibs_utf8_lossy_len(nv[0u64..z])
+                    if dlen > binfmt.AR_MAX_NAME_BYTES { return .Msg { text: "malformed ELF archive member header" } }
+                    dlen
+                }
+            }
+            .Short { start, end } => {
+                let hv = scratch.view_of()
+                elf_deplibs_utf8_lossy_len(hv[start.to_u64()..end.to_u64()])
+            }
         }
-        if name_len > ELF_DEPLIBS_AR_MAX_TOTAL_NAMES - total_name_bytes {
+        if name_len > binfmt.AR_MAX_TOTAL_NAME_BYTES - total_name_bytes {
             return .Msg { text: "malformed ELF archive member header" }
         }
         total_name_bytes += name_len
-        if !is_symtab && !is_strtab {
+        if !is_table {
             members.push((data_off, data_size))
         }
-        let pad = size & 1u64
-        if pad > after_hdr - size { return .Msg { text: "malformed ELF archive member header" } }
-        at = data_at + size + pad
+        let pad = hdr.size & 1u64
+        if pad > after_hdr - hdr.size { return .Msg { text: "malformed ELF archive member header" } }
+        at = data_at + hdr.size + pad
         guard += 1u64
-        if guard > ELF_DEPLIBS_AR_MAX_MEMBERS { return .Msg { text: "malformed ELF archive member header" } }
+        if guard > binfmt.AR_MAX_MEMBERS { return .Msg { text: "malformed ELF archive member header" } }
     }
     .Ok
 }
 
+/// Lookup strategy for an `ET_REL` object's `.shstrtab` when scanning through a file descriptor.
+priv enum StrtabMode {
+    Absent
+    Cached
+    Lazy { probes: u64, budget: u64 }
+    Indexed { hits: Vec<u64> }
+    PerSection
+}
+
+/// Bounds and active lookup strategy for one ELF64 object's `.shstrtab` inside `fd`.
+priv struct StrtabReader {
+    priv base: u64
+    priv len: u64
+    priv mode: StrtabMode
+}
+
+/// Stream `[st_base, st_base + st_len)` in overlapping `ELF_DEPLIBS_SHDR_CHUNK` windows, returning
+/// `.Some(.Indexed { hits })`, `.Some(.PerSection)` once hits exceed the cap, or `.None` on I/O.
+priv fn elf64_index_blood_deplibs_strtab(
+    fd: std.os.Fd,
+    st_base: u64,
+    st_len: u64,
+    mut strtab_buf: std.bytes.Bytes,
+) -> Option<StrtabMode> needs { std.sys.Fs } {
+    let want = BLOOD_DEPLIBS_SECTION_CSTR.len()
+    let step = ELF_DEPLIBS_SHDR_CHUNK - (want - 1u64)
+    let hits: Vec<u64> = []
+    let pos = 0u64
+    while pos < st_len {
+        let rem = st_len - pos
+        let take = std.num.min<u64>(rem, ELF_DEPLIBS_SHDR_CHUNK)
+        if !elf_deplibs_read_exact(fd, st_base + pos, take, mut strtab_buf) { return .None }
+        let tv = strtab_buf.view_of()
+        let from = if pos == 0u64 { 1u64 } else { 0u64 }
+        while from < take {
+            let k = std.bytes.find(tv, from, take, BLOOD_DEPLIBS_SECTION_CSTR)
+            if k >= take { break }
+            if hits.len() >= ELF_DEPLIBS_MAX_STRTAB_HITS { return .Some(.PerSection) }
+            hits.push(pos + k)
+            from = k + 1u64
+        }
+        if take == rem { break }
+        pos += step
+    }
+    .Some(.Indexed { hits })
+}
+
+/// Check whether `.shstrtab` offset `off` names `.blood.deplibs` on a non-cached table, lazily
+/// indexing once probes reach the `ELF_DEPLIBS_PROBES_PER_CHUNK` budget and more sections remain.
+priv fn elf64_fd_strtab_is_blood_deplibs(
+    fd: std.os.Fd,
+    mut strtab: StrtabReader,
+    off: u64,
+    remaining: u64,
+    mut strtab_buf: std.bytes.Bytes,
+    mut sec_buf: std.bytes.Bytes,
+) -> Result<bool, ElfFdScan> needs { std.sys.Fs } {
+    if off >= strtab.len { return .Err(.Msg { text: "out-of-bounds ELF section name" }) }
+    let want = BLOOD_DEPLIBS_SECTION_CSTR.len()
+    if off == 0u64 || strtab.len - off < want { return .Ok(false) }
+    if strtab.mode is .Lazy { probes, budget } {
+        if budget >= remaining {
+            strtab.mode = .PerSection
+        } else if probes >= budget {
+            let .Some(next) = elf64_index_blood_deplibs_strtab(
+                fd, strtab.base, strtab.len, mut strtab_buf,
+            ) else {
+                return .Err(.Io)
+            }
+            strtab.mode = next
+        } else {
+            strtab.mode = .Lazy { probes: probes + 1u64, budget }
+        }
+    }
+    match strtab.mode {
+        .Indexed { hits } => {
+            for h in hits {
+                if h == off { return .Ok(true) }
+            }
+            .Ok(false)
+        }
+        .Lazy { .. } | .PerSection => {
+            if !elf_deplibs_read_exact(fd, strtab.base + off, want, mut sec_buf) {
+                return .Err(.Io)
+            }
+            .Ok(std.bytes.eq(sec_buf.view_of(), BLOOD_DEPLIBS_SECTION_CSTR))
+        }
+        .Absent | .Cached => .Ok(false)
+    }
+}
+
 /// Inspect one ELF64 image at `[base, base + len)` inside `fd` by reading only its 64-byte header,
 /// section header table (in bounded chunks), `.shstrtab` (cached up to `ELF_DEPLIBS_SHDR_CHUNK`,
-/// otherwise probed per `SHT_PROGBITS` name), and any `SHT_LLVM_DEPENDENT_LIBRARIES` or
+/// otherwise probed lazily up to the `ELF_DEPLIBS_PROBES_PER_CHUNK` budget and streamed once in
+/// overlapping chunks when more sections remain), and any `SHT_LLVM_DEPENDENT_LIBRARIES` or
 /// `.blood.deplibs` sections.
 priv fn elf64_push_deplibs_fd_obj(
     fd: std.os.Fd,
@@ -415,9 +492,7 @@ priv fn elf64_push_deplibs_fd_obj(
     } else {
         e_shstrndx_raw.to_u64()
     }
-    let st_off = 0u64
-    let st_len = 0u64
-    let st_cached = false
+    let strtab = StrtabReader { base: 0u64, len: 0u64, mode: .Absent }
     strtab_buf.clear()
     if shstrndx != 0u64 {
         if shstrndx >= sh_count {
@@ -432,22 +507,33 @@ priv fn elf64_push_deplibs_fd_obj(
         if elf64_check_shstrtab_hdr(st, len) is .Err(err) {
             return .Msg { text: err }
         }
-        st_off = st.sh_offset
-        st_len = st.sh_size
+        let st_base = base + st.sh_offset
+        let st_len = st.sh_size
         if st_len <= ELF_DEPLIBS_SHDR_CHUNK {
-            if !elf_deplibs_read_exact(fd, base + st_off, st_len, mut strtab_buf) { return .Io }
+            if !elf_deplibs_read_exact(fd, st_base, st_len, mut strtab_buf) { return .Io }
             let tv = strtab_buf.view_of()
             if tv[0u64] != 0u8 || tv[st_len - 1u64] != 0u8 {
                 return .Msg { text: "malformed ELF section-header string table" }
             }
-            st_cached = true
+            strtab = StrtabReader { base: st_base, len: st_len, mode: .Cached }
         } else {
-            if !elf_deplibs_read_exact(fd, base + st_off, 1u64, mut scratch) { return .Io }
+            if !elf_deplibs_read_exact(fd, st_base, 1u64, mut scratch) { return .Io }
             let first = scratch.view_of()[0u64]
-            if !elf_deplibs_read_exact(fd, base + st_off + st_len - 1u64, 1u64, mut scratch) { return .Io }
+            if !elf_deplibs_read_exact(fd, st_base + st_len - 1u64, 1u64, mut scratch) {
+                return .Io
+            }
             if first != 0u8 || scratch.view_of()[0u64] != 0u8 {
                 return .Msg { text: "malformed ELF section-header string table" }
             }
+            let want = BLOOD_DEPLIBS_SECTION_CSTR.len()
+            let step = ELF_DEPLIBS_SHDR_CHUNK - (want - 1u64)
+            let chunks = 2u64 + (st_len - ELF_DEPLIBS_SHDR_CHUNK - 1u64) / step
+            let mode = if chunks > sh_count / ELF_DEPLIBS_PROBES_PER_CHUNK {
+                StrtabMode.PerSection
+            } else {
+                StrtabMode.Lazy { probes: 0u64, budget: chunks * ELF_DEPLIBS_PROBES_PER_CHUNK }
+            }
+            strtab = StrtabReader { base: st_base, len: st_len, mode }
         }
     }
 
@@ -468,21 +554,20 @@ priv fn elf64_push_deplibs_fd_obj(
             }
             let is_deplibs = if sh.sh_type == binfmt.SHT_LLVM_DEPENDENT_LIBRARIES {
                 true
-            } else if sh.sh_type == compiler.SHT_PROGBITS && st_len > 0u64 {
+            } else if sh.sh_type == compiler.SHT_PROGBITS && strtab.len > 0u64 {
                 let off = sh.sh_name.to_u64()
-                if st_cached {
+                if strtab.mode is .Cached {
                     match elf64_strtab_is_blood_deplibs(strtab_buf.view_of(), off) {
                         .Ok(hit) => hit
                         .Err(err) => return .Msg { text: err }
                     }
                 } else {
-                    if off >= st_len { return .Msg { text: "out-of-bounds ELF section name" } }
-                    let want = BLOOD_DEPLIBS_SECTION_CSTR.len()
-                    if off == 0u64 || st_len - off < want {
-                        false
-                    } else {
-                        if !elf_deplibs_read_exact(fd, base + st_off + off, want, mut sec_buf) { return .Io }
-                        std.bytes.eq(sec_buf.view_of(), BLOOD_DEPLIBS_SECTION_CSTR)
+                    let remaining = sh_count - (idx + j)
+                    match elf64_fd_strtab_is_blood_deplibs(
+                        fd, mut strtab, off, remaining, mut strtab_buf, mut sec_buf,
+                    ) {
+                        .Ok(hit) => hit
+                        .Err(scan) => return scan
                     }
                 }
             } else {
@@ -514,6 +599,7 @@ priv fn elf64_deplibs_from_system_fd(
     path: str,
     mut scratch: std.bytes.Bytes,
     mut sec_buf: std.bytes.Bytes,
+    mut strtab_buf: std.bytes.Bytes,
     mut out: Vec<str>,
     mut seen: Set<str>,
 ) -> Result<(), str> needs { std.sys.Fs } {
@@ -527,8 +613,7 @@ priv fn elf64_deplibs_from_system_fd(
     if file_len == 0u64 { return .Err("empty ELF link input `${path}`") }
     let local_out: Vec<str> = []
     let local_seen = Set.new<str>()
-    let strtab_buf = std.bytes.Bytes.with_capacity(0u64)
-    let head_len = std.num.min<u64>(file_len, 8u64)
+    let head_len = std.num.min<u64>(file_len, binfmt.AR_MAGIC_BYTES)
     if !elf_deplibs_read_exact(fd, 0u64, head_len, mut scratch) {
         return .Err("unreadable ELF input `${path}`")
     }
@@ -581,12 +666,13 @@ priv fn elf64_deplibs_from_disk_with_buf(
     path: str,
     mut scratch: std.bytes.Bytes,
     mut sec_buf: std.bytes.Bytes,
+    mut strtab_buf: std.bytes.Bytes,
     mut out: Vec<str>,
     mut seen: Set<str>,
 ) -> Result<(), str> {
     if disk.is_system() {
         return provide { std.sys.SystemFs } {
-            elf64_deplibs_from_system_fd(path, mut scratch, mut sec_buf, mut out, mut seen)
+            elf64_deplibs_from_system_fd(path, mut scratch, mut sec_buf, mut strtab_buf, mut out, mut seen)
         }
     }
     let bytes = try { disk_read(mut disk, path)? } catch {
@@ -635,18 +721,25 @@ pub fn link_needs_elf_deplibs(target: Target, lld: LinkLld, cc_path: str, ld_fla
     }
 }
 
-/// Library names passed explicitly as `-l <name>` or `-l<name>` in `ld_flags`.
+/// Plain, non-reserved library names passed explicitly as option-position `-l <name>` or
+/// `-l<name>` in `ld_flags`, skipping operands of two-argument driver flags.
 priv fn link_ld_flag_libs(ld_flags: Vec<str>) -> Set<str> {
     let out = Set.new<str>()
     let k: u64 = 0
     while k < ld_flags.len() {
         let f = ld_flags[k]
-        if f == "-l" && k + 1 < ld_flags.len() {
-            let _ = out.insert_str_view(ld_flags[k + 1])
+        if f == "-l" {
+            if k + 1 < ld_flags.len() && link_lib_name_ok(ld_flags[k + 1]) {
+                let _ = out.insert_str_view(ld_flags[k + 1])
+            }
             k = k + 2
             continue
         }
-        if f.starts_with("-l") && f.len > 2 {
+        if cc_driver_flag_takes_next_arg(f) {
+            k = k + 2
+            continue
+        }
+        if f.starts_with("-l") && f.len > 2 && link_lib_name_ok(f[2u64..f.len]) {
             let _ = out.insert_str_view(f[2u64..f.len])
         }
         k = k + 1
@@ -661,7 +754,7 @@ priv fn link_declared_libs(inputs: LinkInputs) -> Set<str> {
     for l in inputs.libs {
         match link_optional_lib_name(l) {
             .Some(name) => { let _ = declared.insert(name) }
-            .None => { let _ = declared.insert_str_view(l) }
+            .None => if link_lib_name_ok(l) { let _ = declared.insert_str_view(l) }
         }
     }
     declared
@@ -733,10 +826,11 @@ priv fn link_inputs_scan_elf_deplibs(plan: LinkPlan, inputs: LinkInputs, mut dis
     let seen = Set.new<str>()
     let scratch = std.bytes.Bytes.with_capacity(0u64)
     let sec_buf = std.bytes.Bytes.with_capacity(0u64)
+    let strtab_buf = std.bytes.Bytes.with_capacity(0)
     let objs = link_dedup_objects(plan, inputs)
     for o in objs {
         let res = elf64_deplibs_from_disk_with_buf(
-            mut disk, o, mut scratch, mut sec_buf, mut deplibs, mut seen,
+            mut disk, o, mut scratch, mut sec_buf, mut strtab_buf, mut deplibs, mut seen,
         )
         if res is .Err(err) {
             fail LinkFault.Cc { at: "link ${plan.out_path}", exit: 1u32, stderr: err }

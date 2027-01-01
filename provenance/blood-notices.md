@@ -1,7 +1,7 @@
 # Blood notice and license inventory
 
-Scope: pristine `upstream/blood/` snapshot of `anomalyco/blood@8b39d92952b9cbf980d6fa9e0684d8e3df0d76fe`
-(Git tree `e433279a5724ed89b2e9dec4590b3aa63919412c`). macOS arm64 campaign pass.
+Scope: pristine `upstream/blood/` snapshot of `anomalyco/blood@c28f09053cb2fdabfd3bd6ee6aa8222ad3614309`
+(Git tree `dbecf8ad1cf27da25deb273b0ad3eba7e1e518ec`). macOS arm64 campaign pass.
 Every file tracked by the pinned commit is preserved byte-for-byte; no notice text is edited,
 regenerated or stripped. Digests below are SHA-256 of the committed snapshot files.
 
@@ -10,7 +10,7 @@ regenerated or stripped. Digests below are SHA-256 of the committed snapshot fil
 | Path | Bytes | SHA-256 | Role |
 | --- | ---: | --- | --- |
 | `upstream/blood/LICENSE` | 1064 | `b1fe69afe2f6fe0884efc8936dab69bbdf3a319b3828a965ee1304fbd6a60021` | First-party MIT license (Copyright (c) 2026 Anomaly) |
-| `upstream/blood/THIRD-PARTY-NOTICES.md` | 24586 | `c1034ffac4c6c1a9bc11f2fa3f1dde89cc6ab7ffb516014e1257919e4c916266` | Third-party notices and license texts |
+| `upstream/blood/THIRD-PARTY-NOTICES.md` | 28216 | `0be1dcd249c70068ec305d9ce9412d53a1934e66acb0cf0da09eec11f6a68f50` | Third-party notices and license texts |
 | `upstream/blood/UNICODE-LICENSE.txt` | 1995 | `e7a93b009565cfce55919a381437ac4db883e9da2126fa28b91d12732bc53d96` | Unicode License V3 full text |
 | `upstream/blood/editors/textmate/LICENSE` | 1064 | `b1fe69afe2f6fe0884efc8936dab69bbdf3a319b3828a965ee1304fbd6a60021` | TextMate grammar bundle MIT license (same text as root LICENSE) |
 

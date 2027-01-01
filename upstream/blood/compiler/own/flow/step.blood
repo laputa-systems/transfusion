@@ -456,12 +456,12 @@ priv fn flow_call(g: blood.cfg.Cfg, d: BodyDomains, mode: ModeResult, loans: Loa
                     let cut_row = trunc_rows && loans.esc_trunc_rows[oi].contains(ri.to_u32())
                     let into = if cut_row { d.tree.paths[blood.Ordinal.index(into_raw)].up ?? into_raw } else { into_raw }
                     let open = open_rows && loans.esc_open_rows[oi].contains(ri.to_u32())
-                    let store_mode: OpenStoreMode = if (open || cut_row) && row.transfer is .StoreBehind { .Behind } else { .Slot }
+                    let store_mode: OpenStoreMode = if cut_row || (open && row.transfer is .StoreBehind) { .Behind } else { .Slot }
                     let targets: OpenTargets = if cut_row { .Synth } else if open { open_store_targets(g, d, loans, cur.origins, into, store_mode) } else { .Exact { behind: [], synth: [] } }
                     let bare = refless || (oi < loans.esc_bare_rows.len() && loans.esc_bare_rows[oi].contains(ri.to_u32()))
                     // Each place deeper than `into` that `into` folds and the callee stored at.
-                    let folded: Vec<OwnPathId> = if folded_rows {
-                        [at for (fri, at) in loans.esc_folded[oi] if fri.to_u64() == ri]
+                    let folded: Vec<FoldedEsc> = if folded_rows {
+                        [fe for fe in loans.esc_folded[oi] if fe.row.to_u64() == ri]
                     } else { [] }
                     for sri in 0..row.sources.len() {
                         let source = row.sources[sri]
@@ -483,11 +483,14 @@ priv fn flow_call(g: blood.cfg.Cfg, d: BodyDomains, mode: ModeResult, loans: Loa
                                 g, d, loans, mut cur, into, targets, bits, store_kind,
                                 store_mode, mut staged,
                             )
-                            for at in folded {
+                            for fe in folded {
+                                let is_synth = fe.trunc is .Synth
                                 let plan = flow_plan_store_backing(
-                                    g, d, loans, mut cur, at, bits, cut_row, store_kind,
+                                    g, d, loans, mut cur, fe.path, bits, cut_row || is_synth,
+                                    store_kind,
                                 )
-                                push_staged_store(plan, store_mode, mut staged)
+                                let fmode: OpenStoreMode = if is_synth { .Behind } else { store_mode }
+                                push_staged_store(plan, fmode, mut staged)
                             }
                         } else {
                             flow_store_backing_at(
@@ -616,6 +619,14 @@ priv fn flow_intrinsic(g: blood.cfg.Cfg, d: BodyDomains, loans: LoanTable, oracl
             && flow_child(d, source, blood.PathStep.Element) is .Some(elements)
             && flow_child(d, base, blood.PathStep.Element) is .Some(into) {
             flow_store_paths(g, d, loans, mut cur, flow_read_path(d, elements), into)
+        }
+    } else if row is .ForkSeal {
+        let oi = blood.Ordinal.index(id)
+        if oi < loans.task_rewrap_src.len() && loans.task_rewrap_src[oi] is .Some(raw_src)
+            && flow_root(d, blood.cfg.Root.Temp { temp: dst }) is .Some(into)
+            && flow_path_any(d, cur.origins, raw_src, true)
+        {
+            flow_path_add(d, mut cur.origins, into, flow_path_words(d, cur.origins, raw_src, true))
         }
     } else if row is blood.intrinsics.IntrinsicId.AtomicIntoInner {
         let arg_own = d.type_own[blood.Ordinal.index(sg_arg_ty(g, args[0]))]
@@ -756,12 +767,14 @@ priv fn flow_intrinsic(g: blood.cfg.Cfg, d: BodyDomains, loans: LoanTable, oracl
     }
 }
 /// Whether a reference made of `base` reads a handle it holds through itself (`flow_lend_held`'s
-/// rows): a slot strictly under `base`, or `base`'s own when the reference derefs to it. A
-/// `base` under a collapsed nested container is read at the slot its loans are stored on
-/// (`flow_read_path`): `outer[0][0]` of `[[[[u64]; 1]; 1]; 1]` holds the slices at `outer[]`.
+/// rows): a slot strictly under `base`, or `base`'s own when the reference derefs to it or when
+/// `base` is a collapsed/folded/cut slot whose own loans `flow_lend_held` forwards through
+/// `flow_folded_rows`. A `base` under a collapsed nested container is read at the slot its loans
+/// are stored on (`flow_read_path`): `outer[0][0]` of `[[[[u64]; 1]; 1]; 1]` holds the slices at
+/// `outer[]`.
 priv fn flow_lends_held(d: BodyDomains, base_place: OwnPathId, deref: bool) -> bool {
     let base = flow_read_path(d, base_place)
-    let holds_own = flow_holds_own(d, base)
+    let holds_own = flow_holds_own(d, base) || flow_slot_folded(d, base) || flow_path_is_cut(d, base)
     for sp in d.view_slots {
         if own_path_covers(d.tree, base, sp) && (deref || holds_own || sp != base) { return true }
     }
@@ -783,7 +796,8 @@ priv fn flow_holds_own(d: BodyDomains, base: OwnPathId) -> bool {
 /// lives. Each is lent as it stands, a `mut` one too; a read-only reference's bound
 /// (`flow_lends_held`, minted in `flow_loans`) is what keeps a write through it refused.
 priv fn flow_lend_held(g: blood.cfg.Cfg, d: BodyDomains, loans: LoanTable, mut sc: OriginScratch, base_place: OwnPathId, into: OwnPathId, deref: bool) {
-    let base = flow_read_path(d, base_place)
+    let col = flow_read_collapsed(d, base_place)
+    let base = flow_walk_base(d, col)
     // A `Storage` base's own slot is no borrow the reference makes: it is where a collapsed
     // container keeps the handles it holds (`a[]` of `[[[u64]; 1]; 1]`), lent on behind `into`.
     let holds_own = flow_holds_own(d, base)
@@ -794,11 +808,12 @@ priv fn flow_lend_held(g: blood.cfg.Cfg, d: BodyDomains, loans: LoanTable, mut s
     let start = if holds_own && !deref { flow_child(d, into, blood.PathStep.Element) ?? into } else { into }
     // What `base` holds with no slot of its own (a collapsed element, a catch-all above it) lands
     // on every slot behind `into` it stands for (`flow_folded_rows`): `s1[0]` of `[[[u64]]]` lent
-    // as `view [[u64]]` fills `v.Deref` and `v.Deref[]`. A reference that does not deref keeps
+    // as `view [[u64]]` fills `v.Deref` and `v.Deref[]`. Project from `col` so a fold-slot jump
+    // does not let `base`'s own child slots shadow its folded loans. A non-deref reference keeps
     // `into`'s own slot for the borrow it makes.
     let behind = if deref { flow_child(d, into, blood.PathStep.Deref) } else { Option.Some(start) }
     let borrow = if deref || holds_own { Option<OwnPathId>.None } else { Option.Some(into) }
-    let folded = if behind is Option.Some(b) { flow_folded_rows(g, d, loans, sc, base, b, borrow) } else { Vec.new<(OwnPathId, Vec<u64>)>() }
+    let folded = if behind is Option.Some(b) { flow_folded_rows(g, d, loans, sc, col, b, borrow) } else { Vec.new<(OwnPathId, Vec<u64>)>() }
     let prefix = d.tree.paths[blood.Ordinal.index(base)].steps.len()
     let rows: Vec<(OwnPathId, bool, Vec<u64>)> = []
     for v in sc.touched {
@@ -1202,13 +1217,6 @@ priv fn flow_step_value_op(ctx: FlowStepCtx, mut cur: StateCursor, oi: u64) {
                         }
                     }
                 }
-                if oi < ctx.loans.task_rewrap_src.len() {
-                    if ctx.loans.task_rewrap_src[oi] is Option.Some(raw_src) {
-                        if flow_path_any(ctx.d, cur.origins, raw_src, true) {
-                            flow_path_add(ctx.d, mut cur.origins, into, flow_path_words(ctx.d, cur.origins, raw_src, true))
-                        }
-                    }
-                }
             }
         }
         blood.cfg.Op.Closure { dst, captures, .. } => {
@@ -1306,6 +1314,7 @@ priv fn flow_step(g: blood.cfg.Cfg, d: BodyDomains, m: ModeResult, oracle: Calle
             flow_task_joined(d, loans, mut cur, oi)
             flow_call(g, d, m, loans, oracle, mut cur, id, dst, oracle_call_args(oracle, oi, args))
             flow_task_holders(g, d, loans, mut cur, id, dst, args)
+            flow_scope_exited(g, d, oracle, loans, mut cur, oi, args)
         }
         blood.cfg.Op.Intrinsic { dst, row, args, .. } => {
             // `flow_intrinsic` owns `SliceSplitAtMut`, `BufSlice`, and `BufSliceMut`: it clears
