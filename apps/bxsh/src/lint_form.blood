@@ -1,0 +1,367 @@
+namespace bxsh
+
+// ---------------------------------------------------------------------------
+// Rules that offer a shorter form for several statements that say one thing:
+// `guard let`, a local `try`, the implicit item, a `tempdir` scope, one
+// `match`, a text pattern.
+// ---------------------------------------------------------------------------
+
+// How often `word` stands whole in `text`, in code or not.
+fn xs_word_count(text: view str, word: view str) -> u64 {
+    let n: u64 = 0
+    let at = std.text.find_from(text, word, 0) ?? text.len()
+    while at < text.len() {
+        let end = at + word.len()
+        if (at == 0 || !is_ident_char(std.text.byte(text, at - 1))) && (end >= text.len() || !is_ident_char(std.text.byte(text, end))) { n += 1 }
+        at = std.text.find_from(text, word, end) ?? text.len()
+    }
+    n
+}
+
+// A name or a field path: reading it runs nothing.
+fn xs_stable_path(p: Program, n: u32) -> bool {
+    p.xk(n) == NK_IDENT || (p.xk(n) == NK_DOT && !p.flag(n, 8) && xs_stable_path(p, p.xc(n, 0)))
+}
+
+// The side of `A op null` that is not `null`, or NONE.
+fn xs_null_tested(p: Program, n: u32, op: i64) -> u32 {
+    if !p.op(n, op) { return NONE }
+    let a = p.xc(n, 0)
+    let b = p.xc(n, 1)
+    if (p.xk(a) == NK_NULL) == (p.xk(b) == NK_NULL) { NONE } else if p.xk(b) == NK_NULL { a } else { b }
+}
+
+// A null test that leaves the block, then a binding that names the tested
+// optional again.
+fn xs_lint_null_test(mut l: XsLint, mut p: Program, leave: u32, decl: u32) {
+    let name = xs_bound(p, decl)
+    let k = p.xk(leave)
+    let value = p.xc(decl, 0)
+    if name == "" || name == "_" || xs_is_var_stmt(p, decl) || !xs_stable_path(p, value) { return }
+    let subject = NONE
+    if k == NK_GUARD && p.xa(leave) == NONE { subject = xs_null_tested(p, p.xc(leave, 0), SYM_NEQ) }
+    let out = p.xc(leave, 0)
+    if k == NK_WHEN && (p.xk(out) == NK_RETURN || p.xk(out) == NK_BREAK || p.xk(out) == NK_CONTINUE) {
+        subject = xs_null_tested(p, p.xc(leave, 1), if p.xa(leave) == 1 { SYM_NEQ } else { SYM_EQQ })
+    }
+    if subject == NONE || !xs_stable_path(p, subject) || p.src(subject) != p.src(value) { return }
+    let bound = p.xtk(value)
+    if bound == TY_OPTION || bound == TY_ANY || bound == TY_ERROR || bound == TY_INFER { return }
+    let note = p.ast_b[decl.to_u64()]
+    let kept = ""
+    if note != NONE && note != 0 {
+        if xs_is_type(p, note, TYK_OPTION) { return }
+        // The type the binding gets anyway says nothing; a record's own name
+        // is not how its type reads.
+        if p.src(note) != p.ty_name(p.xt(value)) || bound == TY_RECORD { kept = ": ${p.src(note)}" }
+    }
+    let text = p.src(subject)
+    let s = p.xs(leave)
+    let e = p.xe(value)
+    let head = "guard let $name$kept = $text else "
+    let help = "bind the optional with `guard let`"
+    l.warn(mut p, "lint.prefer-optional-binding", "bind `$name` with `guard let` instead of testing `$text` for null and naming it again", s, e, "`guard let` tests the optional and binds its value in one step")
+    let bs = s
+    let be = s
+    if k == NK_GUARD { bs = p.xs(p.xc(leave, 1)); be = p.xe(p.xc(leave, 1)) }
+    if xs_may_comment(l.text[s..bs]) || xs_may_comment(l.text[be..e]) { l.note("a comment between the null test and the binding needs a manual rewrite"); return }
+    if k == NK_GUARD {
+        l.edit(mut p, s, bs, help, head)
+        l.edit(mut p, be, e, help, "")
+    } else {
+        let pad = xs_indent(l.text, s)
+        l.edit(mut p, s, e, help, "$head{\n$pad  ${p.src(out)}\n$pad}")
+    }
+}
+
+// Whether the expression runs nothing but reads and parses of literals and
+// the named locals. `budget` bounds the nodes looked at.
+fn xs_closed_scalar(p: Program, n: u32, locals: Set<str>, mut budget: u64, mut propagates: bool) -> bool {
+    if budget == 0 { return false }
+    budget -= 1
+    let k = p.xk(n)
+    if k == NK_INT || k == NK_STR || k == NK_BOOL || k == NK_FLOAT || k == NK_DURATION || k == NK_PATH { return true }
+    if k == NK_IDENT { return locals.contains(p.xname(n)) }
+    if k == NK_QUESTION { propagates = true; return xs_closed_scalar(p, p.xc(n, 0), locals, mut budget, mut propagates) }
+    let c = p.xc(n, 0)
+    if k != NK_CALL || p.xk(c) != NK_DOT || p.flag(c, 8) { return false }
+    let on = p.xtk(p.xc(c, 0))
+    let name = p.xname(c)
+    if !(on == TY_PATH && name == "read_text") && !(on == TY_STR && (name == "trim" || name == "parse_int")) { return false }
+    if !xs_closed_scalar(p, p.xc(c, 0), locals, mut budget, mut propagates) { return false }
+    for i in 1u32..p.xn(n) {
+        let v = p.xc(p.xc(n, i), 0)
+        if p.xk(p.xc(n, i)) != NK_ARG || p.xk(v) == NK_SPREAD || !xs_closed_scalar(p, v, locals, mut budget, mut propagates) { return false }
+    }
+    true
+}
+
+// A private helper whose one use is the eager fallback in the next statement.
+fn xs_lint_try_capture(mut l: XsLint, mut p: Program, func: u32, user: u32) {
+    if p.xk(func) != NK_FN || p.flag(func, FN_PURE) || p.flag(func, FN_CLI) || xs_params(p, func).len() > 0 || p.returns(func) == NONE || p.xname(func) == "main" { return }
+    let name = p.xname(func)
+    let init = p.xc(user, 0)
+    let call = p.xc(init, 0)
+    let other = p.xk(p.xc(init, 1))
+    if xs_bound(p, user) == "" || xs_is_var_stmt(p, user) || !p.op(init, SYM_QQ) || p.xk(call) != NK_CALL || p.xn(call) != 1 || !p.ident(p.xc(call, 0), name) { return }
+    if other != NK_INT && other != NK_STR && other != NK_BOOL && other != NK_FLOAT && other != NK_DURATION { return }
+    let s = p.xs(func)
+    let e = p.xe(func)
+    let above = std.text.trim(l.text[0..s])
+    if !fn_clause_redundant(p, p.ast_aux[func.to_u64()]) || p.xtk(call) != TY_RESULT || xs_has(l.text[s..e], "#") || xs_word_count(l.text, name) != 2 { return }
+    if std.text.starts_with(std.text.trim(above[xs_line_start(above, above.len())..above.len()]), "#") { return }
+    let ok = xs_tk(p, p.ty_a[p.xt(call).to_u64()])
+    if (ok != TY_INT && ok != TY_STR && ok != TY_BOOL) || p.ty_name(p.ty_b[p.xt(call).to_u64()]) != "Error" { return }
+    let body = p.body(func)
+    let locals: Set<str> = Set.new()
+    let budget: u64 = 128
+    let propagates = false
+    for i in 0u32..p.xn(body) {
+        let st = p.xc(body, i)
+        let tail = i + 1 == p.xn(body)
+        let bound = xs_bound(p, st)
+        if !tail && (bound == "" || bound == "_" || xs_is_var_stmt(p, st) || (p.ast_b[st.to_u64()] != NONE && p.ast_b[st.to_u64()] != 0)) { return }
+        let v = if tail { p.stmt_expr(st) } else { p.xc(st, 0) }
+        if v == NONE || !xs_closed_scalar(p, v, locals, mut budget, mut propagates) { return }
+        if !tail && !locals.insert(bound) { return }
+    }
+    if !propagates { return }
+    l.warn(mut p, "lint.prefer-try-capture", "use a local Result capture for this single-use closed helper", s, e, "the body stays at its eager fallback use; the helper trace and traceback frame are removed")
+    l.edit(mut p, p.xs(call), p.xe(call), "capture the fallible body locally", "try ${p.src(body)}")
+    l.edit(mut p, s, e, "remove the private helper with no remaining references", "")
+    let i = l.out.len() - 1
+    l.out[i].proof = 1
+}
+
+// Collect the reads of `name`; false where one cannot be written as `.`.
+fn xs_item_reads(p: Program, n: u32, name: view str, nested: bool, mut reads: Vec<u32>) -> bool {
+    if n == NONE { return true }
+    if p.ident(n, name) { reads.push(n); return !nested }
+    if p.xk(n) == NK_ARM && !xs_item_reads(p, p.ast_b[n.to_u64()], name, nested, mut reads) { return false }
+    for i in 0u32..p.xn(n) {
+        let own = (p.xk(n) == NK_PIPE && i == 1) || (p.op(n, SYM_QQ) && i == 1 && p.xk(p.xc(n, 1)) == NK_BLOCK)
+        if !xs_item_reads(p, p.xc(n, i), name, nested || own, mut reads) { return false }
+    }
+    true
+}
+
+// A callback that reads its one parameter through its fields.
+fn xs_lint_item(mut l: XsLint, mut p: Program, block: u32, handler: bool) {
+    let param = p.xc(block, 0)
+    if p.xk(block) != NK_BLOCK || p.xk(param) != NK_PARAM || p.xk(p.xc(block, 1)) == NK_PARAM { return }
+    let name = p.xname(param)
+    if name == "" || name == "_" { return }
+    let s = p.xs(block)
+    let e = p.xe(block)
+    // `.Name` in a handler is an inferred variant until the item is implicit.
+    if handler && (p.holds(block, NK_PLACEHOLDER) || p.holds(block, NK_ENUM)) { return }
+    let reads: Vec<u32> = []
+    for i in 1u32..p.xn(block) { if !xs_item_reads(p, p.xc(block, i), name, false, mut reads) { return } }
+    if reads.len() == 0 || reads.len() + 1 != xs_word_count(l.text[s..e], name) { return }
+    let text = ""
+    let at = p.xs(param)
+    while at > s && std.text.byte(l.text, at - 1) != '|' { at -= 1 }
+    let close = p.xe(param)
+    while close < e && std.text.byte(l.text, close) != '|' { close += 1 }
+    if at == s || close >= e { return }
+    let gap = std.text.byte(l.text, close + 1) == 32
+    text.push(l.text[s..if gap { at - 1 } else { xs_back_spaces(l.text, at - 1) }])
+    at = if gap { close + 2 } else { close + 1 }
+    let fields = false
+    for r in reads {
+        let from = p.xs(r)
+        if from > s && std.text.byte(l.text, from - 1) == '$' { return }
+        text.push(l.text[at..from])
+        at = p.xe(r)
+        if at < e && std.text.byte(l.text, at) == '.' { fields = true } else { text.push(".") }
+    }
+    if !fields { return }
+    text.push(l.text[at..e])
+    let only = p.stmt_expr(p.xc(block, 1))
+    let k = p.xk(only)
+    if !handler && p.xn(block) == 2 && only != NONE && k != NK_IF && k != NK_IFLET && k != NK_MATCH && k != NK_RECORD && !xs_has(text, "\n") && !xs_has(text, "#") {
+        let rest = std.text.trim_start(l.text[e..l.text.len()])
+        let next = if rest.len() == 0 { ' ' } else { std.text.byte(l.text, l.text.len() - rest.len()) }
+        let ends = rest.len() == 0 || xs_has(l.text[e..l.text.len() - rest.len()], "\n") || next == ')' || next == ']' || next == '}' || next == ',' || std.text.starts_with(rest, "|>")
+        if ends { text = std.text.trim(text[1..text.len() - 1]) }
+    }
+    l.warn(mut p, "lint.prefer-item-shorthand", "`$name` is only read through its fields; leave the parameter implicit and write `.`", p.xs(param), p.xe(param), "this parameter can be the item `.`")
+    l.primary()
+    l.edit(mut p, s, e, "rewrite this callback with an implicit item", text)
+    let i = l.out.len() - 1
+    l.out[i].proof = 1
+}
+fn xs_lint_stage_item(mut l: XsLint, mut p: Program, stage: u32) {
+    if p.xk(stage) != NK_CALL || p.ident(p.xc(stage, 0), "fold") || p.ident(p.xc(stage, 0), "reduce") { return }
+    let last = p.xc(stage, p.xn(stage) - 1)
+    if p.xk(last) == NK_ARG { xs_lint_item(mut l, mut p, p.xc(last, 0), false) }
+}
+
+fn xs_called(p: Program, n: u32, root: view str, name: view str) -> bool { p.method(n, name, 0) && p.ident(p.recv(n), root) }
+
+// `root.host_path()?` in the scope's body, in source order.
+fn xs_path_reads(p: Program, n: u32, root: view str, mut out: Vec<u32>) {
+    if n == NONE { return }
+    if p.xk(n) == NK_QUESTION && xs_called(p, p.xc(n, 0), root, "host_path") { out.push(n); return }
+    if p.xk(n) == NK_ARM { xs_path_reads(p, p.ast_b[n.to_u64()], root, mut out) }
+    for i in 0u32..p.xn(n) { xs_path_reads(p, p.xc(n, i), root, mut out) }
+}
+
+// A temporary directory opened, closed by `defer`, and used for its path.
+fn xs_lint_tempdir_scope(mut l: XsLint, mut p: Program, seq: u32, i: u32) {
+    let open = p.xc(seq, i)
+    let root = xs_bound(p, open)
+    let made = p.xc(p.xc(open, 0), 0)
+    if root == "" || xs_is_var_stmt(p, open) || p.xk(p.xc(open, 0)) != NK_QUESTION || !l.api(p, made, "fs", "tempdir") || p.xn(made) != 1 || p.ast_b[open.to_u64()] != NONE && p.ast_b[open.to_u64()] != 0 { return }
+    let close = p.xc(seq, i + 1)
+    if p.xk(close) != NK_DEFER || p.xa(close) != 0 { return }
+    let shut = p.xc(close, 0)
+    if p.xk(shut) == NK_EXPRSTMT { shut = p.xc(shut, 0) }
+    if p.xk(shut) != NK_QUESTION || !xs_called(p, p.xc(shut, 0), root, "close") { return }
+    let from = i + 2
+    let binder = root.clone()
+    let named = p.xc(seq, from)
+    if xs_bound(p, named) != "" && !xs_is_var_stmt(p, named) && p.xk(p.xc(named, 0)) == NK_QUESTION && xs_called(p, p.xc(p.xc(named, 0), 0), root, "host_path") {
+        binder = xs_bound(p, named)
+        if binder == "_" { return }
+        from += 1
+    }
+    let n = p.xn(seq)
+    if from >= n { return }
+    let first = p.xs(p.xc(seq, from))
+    let last = p.xe(p.xc(seq, n - 1))
+    let spelled = xs_word_count(l.text[first..last], root)
+    let reads: Vec<u32> = []
+    let script = p.xk(seq) == NK_PROGRAM
+    let moved: Vec<str> = []
+    for j in from..n {
+        let s = p.xc(seq, j)
+        let k = p.xk(s)
+        if k == NK_USE || k == NK_TYPEDECL || k == NK_ENUMDECL || k == NK_ERRORFAM || k == NK_FN || k == NK_TEST || (script && k == NK_CONST) { return }
+        if script && k == NK_LET { moved.push(p.xname(s)) }
+        xs_path_reads(p, s, root, mut reads)
+    }
+    if (binder != root && spelled != 0) || spelled != reads.len() { return }
+    let tail = p.xk(p.xc(seq, n - 1))
+    if tail == NK_RETURN || tail == NK_BREAK || tail == NK_CONTINUE { return }
+    for name in moved { for j in 0u32..i { if p.refs(p.xc(seq, j), name) { return } } }
+    let s = p.xs(open)
+    l.warn(mut p, "lint.prefer-tempdir-scope", "this temporary directory is used only through its path; a `tempdir` scope binds the path and removes the directory", s, p.xe(open), "`tempdir $binder { ... }` scopes the rest of this block")
+    l.primary()
+    let pad = xs_indent(l.text, s)
+    let body = xs_line_start(l.text, first)
+    if xs_line_start(l.text, s) + pad.len() != s || body <= s || xs_has(l.text[s..body], "#") || xs_has(l.text[body..last], "\"\"\"") { return }
+    let text = "tempdir $binder {\n"
+    let at = body
+    let fresh = ""
+    for r in reads { fresh.push("${l.text[at..p.xs(r)]}$binder"); at = p.xe(r) }
+    fresh.push(l.text[at..last])
+    for line in fresh.split("\n") {
+        if std.text.trim(line).len() > 0 { if !std.text.starts_with(line, pad) { return }; text.push("  ") }
+        text.push("$line\n")
+    }
+    l.edit(mut p, s, last, "move the rest of the block into a `tempdir` scope", "$text$pad}")
+    let d = l.out.len() - 1
+    l.out[d].proof = 1
+}
+fn xs_lint_tempdir_scopes(mut l: XsLint, mut p: Program, seq: u32) {
+    let owner = l.parent(1)
+    let k = p.xk(owner)
+    if p.xk(seq) != NK_PROGRAM && k != NK_FOR && k != NK_WHILE && !(k == NK_FN && (xs_returns_unit(p, owner) || xs_is_type(p, p.returns(owner), TYK_UNIT))) { return }
+    for i in 0u32..p.xn(seq) { xs_lint_tempdir_scope(mut l, mut p, seq, i) }
+}
+
+// The value a condition tests against a pattern, or NONE.
+fn xs_pattern_tested(p: Program, n: u32) -> u32 {
+    let c = if p.xk(n) == NK_IF { p.xc(n, 0) } else { n }
+    while p.not(c) { c = p.xc(c, 0) }
+    let v = if p.xk(c) == NK_IS || p.xk(c) == NK_IFLET { p.xc(c, 0) } else { NONE }
+    if p.xk(v) == NK_IDENT && p.xtk(v) == TY_FAMILY { v } else { NONE }
+}
+
+// Pattern tests of one enum value, one after the other.
+fn xs_lint_enum_tests(mut l: XsLint, mut p: Program, seq: u32) {
+    let chain = ""
+    let told = false
+    for i in 0u32..p.xn(seq) {
+        let n = p.xc(seq, i)
+        if p.xk(n) == NK_EXPRSTMT { n = p.xc(n, 0) }
+        let tested = NONE
+        let again = NONE
+        while p.xk(n) == NK_IF || p.xk(n) == NK_IFLET {
+            let v = xs_pattern_tested(p, n)
+            if v == NONE || (tested != NONE && p.xname(v) != p.xname(tested)) { break }
+            if tested == NONE { tested = v } else if again == NONE { again = v }
+            n = p.xc(n, 2)
+            if p.xk(n) == NK_BLOCK { break }
+        }
+        let name = p.xname(tested)
+        if again != NONE { xs_lint_enum_test(mut l, mut p, again, chain == name); chain = ""; told = false }
+        else if tested == NONE { chain = ""; told = false }
+        else if chain != name { chain = name; told = false }
+        else if !told { xs_lint_enum_test(mut l, mut p, tested, true); told = true }
+    }
+}
+fn xs_lint_enum_test(mut l: XsLint, mut p: Program, v: u32, before: bool) {
+    let name = p.xname(v)
+    let detail = if before { "previous statements test the same value" } else { "an earlier branch tests the same value" }
+    l.warn(mut p, "lint.enum-test-chain", "test `$name` with one `match` instead of separate pattern tests", p.xs(v), p.xe(v), "$detail; each failed test copies the enum value and its payload — use `match $name { ... }`")
+    l.note("one `match` over the enum dispatches once and binds the payload once")
+}
+
+// The text of a plain string literal without an escape, or "".
+fn xs_plain_text(p: Program, n: u32) -> str {
+    let t = p.src(n)
+    if p.xk(n) != NK_STR || t.len() < 3 || std.text.starts_with(t, "\"\"") || !std.text.starts_with(t, "\"") || xs_has(t, "\\") || xs_has(t, "{") || xs_has(t, "}") { "" } else { t[1..t.len() - 1].clone() }
+}
+// The reads of `name[N]` and the calls `name.byte_slice(N, ...)` under `n`,
+// up to where the name is bound again.
+fn xs_positions(p: Program, n: u32, name: view str, sliced: bool, mut out: Vec<str>) {
+    if n == NONE { return }
+    let k = p.xk(n)
+    if k == NK_BLOCK {
+        for i in 0u32..p.xn(n) { if xs_bound(p, p.xc(n, i)) == name { return }; xs_positions(p, p.xc(n, i), name, sliced, mut out) }
+        return
+    }
+    let at = if sliced { p.arg(n, 0) } else { p.xc(n, 1) }
+    let hit = if sliced { k == NK_CALL && p.dot(p.xc(n, 0), "byte_slice") && p.ident(p.recv(n), name) } else { k == NK_INDEX && p.ident(p.xc(n, 0), name) }
+    if hit && p.xk(at) == NK_INT && !out.contains(p.src(at)) { out.push(p.src(at)) }
+    if k == NK_ARM { xs_positions(p, p.ast_b[n.to_u64()], name, sliced, mut out) }
+    for i in 0u32..p.xn(n) { xs_positions(p, p.xc(n, i), name, sliced, mut out) }
+}
+
+// Text taken apart by position, where a text pattern names the pieces.
+fn xs_lint_text_parts(mut l: XsLint, mut p: Program, seq: u32) {
+    for i in 0u32..p.xn(seq) {
+        let s = p.xc(seq, i)
+        let init = p.xc(s, 0)
+        let name = xs_bound(p, s)
+        let sep = if name != "" && !xs_is_var_stmt(p, s) && p.method(init, "split", 1) && p.xtk(p.recv(init)) == TY_STR { xs_plain_text(p, p.arg(init, 0)) } else { "" }
+        if sep != "" {
+            let at: Vec<str> = []
+            for j in i + 1..p.xn(seq) { xs_positions(p, p.xc(seq, j), name, false, mut at) }
+            let most: u64 = 0
+            for x in at { let v: u64 = 0; for b in 0u64..x.len() { v = v * 10 + (std.text.byte(x, b) - 48).to_u64() }; if v > most { most = v } }
+            if at.len() > 1 {
+                let holes: Vec<str> = []
+                for h in 0u64..most + 1 { holes.push("{${"abcdefghijklmnopqrstuvwxyz"[h % 26..h % 26 + 1]}}") }
+                l.add(mut p, 2, "lint.prefer-text-pattern", "pieces of a split are read by position; a text pattern names them", p.xs(s), p.xe(s), "`$name[N]` is read below; consider `if let f\"${std.text.join(holes, sep)}\" = ...`")
+                l.note("the pattern must match the whole text, and its last hole takes the rest, including any further separator")
+            }
+        }
+        xs_lint_prefix_slice(mut l, mut p, s, s)
+    }
+}
+fn xs_lint_prefix_slice(mut l: XsLint, mut p: Program, s: u32, n: u32) {
+    if n == NONE || p.xk(n) == NK_BLOCK || p.xk(n) == NK_RECORD || p.xk(n) == NK_MATCH { return }
+    if p.method(n, "starts_with", 1) && p.xk(p.recv(n)) == NK_IDENT && l.decl(p, p.xname(p.recv(n))) != NONE {
+        let pre = xs_plain_text(p, p.arg(n, 0))
+        let name = p.xname(p.recv(n))
+        let at: Vec<str> = []
+        xs_positions(p, s, name, true, mut at)
+        if pre != "" && at.contains("${pre.len()}") {
+            l.add(mut p, 2, "lint.prefer-text-pattern", "a prefix test and a slice at its length say one thing twice; a text pattern says it once", p.xs(n), p.xe(n), "`$name.byte_slice(${pre.len()}, ...)` follows; consider `if let f\"$pre{rest}\" = $name`")
+        }
+    }
+    for i in 0u32..p.xn(n) { xs_lint_prefix_slice(mut l, mut p, s, p.xc(n, i)) }
+}
