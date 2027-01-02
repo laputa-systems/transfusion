@@ -1,0 +1,475 @@
+namespace bxsh
+
+// `fs.scan` holds every entry below a directory with the totals of each subtree; `FsTree` methods
+// read it and `fs.remove_scanned` deletes entries of it that are still what was scanned.
+
+const XA_NODE_COMPLETE: u8 = 0;
+const XA_NODE_INCOMPLETE: u8 = 1;
+const XA_NODE_MOUNT: u8 = 2;
+const XA_NODE_ALIAS: u8 = 3;
+const XA_NODE_STALE: u8 = 4;
+const XA_NODE_REMOVED: u8 = 5;
+
+fn xa_node_state_name(state: u8) -> str {
+    let names = ["complete", "incomplete", "mount", "alias", "stale", "removed"]
+    names[state.to_u64()].clone()
+}
+
+pub struct XaNode {
+    parent: i64,
+    name: Vec<u8>,
+    kind: str,
+    dev: u64,
+    ino: u64,
+    nlink: i64,
+    modified: i64,
+    apparent: i64,
+    allocated: i64,
+    descendants: i64,
+    state: u8,
+    error: str,
+    children: Vec<u64>,
+}
+
+pub struct XaTree { location: str, nodes: Vec<XaNode> }
+
+fn xa_stat_kind_name(mode: u16) -> str {
+    let kind = mode & 61440u16
+    if kind == 16384u16 { "dir" } else if kind == 32768u16 { "file" } else if kind == 40960u16 { "symlink" } else { "other" }
+}
+
+fn xa_node_of(parent: i64, name: Vec<u8>, kind: str, st: std.sys.CStat) -> XaNode {
+    let sized = kind != "dir" && kind != "root"
+    XaNode {
+        parent: parent, name: name.clone(), kind: kind.clone(), dev: std.sys.stat_dev(st), ino: std.sys.stat_ino(st), nlink: std.sys.stat_nlink(st).to_i64(),
+        modified: std.sys.stat_mtime(st).sec, apparent: if sized { std.sys.stat_size(st) } else { 0i64 }, allocated: if sized { std.sys.stat_blocks(st) * 512i64 } else { 0i64 },
+        descendants: 0i64, state: XA_NODE_COMPLETE, error: "", children: Vec.new(),
+    }
+}
+
+/// Opens the directory `name` below `dir`, never through a link; answers the errno negated.
+fn xa_open_dir_at(dir: i32, name: Vec<u8>, follow: bool) -> i64 needs { XaFsSys } {
+    let path = name.clone()
+    path.push(0u8)
+    let flags: i32 = std.os.O_RDONLY | std.os.o_directory() | std.os.O_CLOEXEC | (if follow { 0i32 } else { std.os.o_nofollow() })
+    loop {
+        let fd: i64 = try { XaFsSys.openat(dir, path.view_of(), flags, 0u32)?.to_i64() } catch { std.os.Errno { code: c } => -c.to_i64() }
+        if fd != -std.os.EINTR.to_i64() { return fd }
+    }
+}
+
+struct XaDirNames { names: Vec<Vec<u8>>, code: i64 }
+
+/// The entry names of an open directory, without `.` and `..`.
+fn xa_dir_names(fd: i32) -> XaDirNames needs { XaFsSys } {
+    let out = XaDirNames { names: Vec.new(), code: 0i64 }
+    let buf: Vec<u8> = std.Vec.filled(65536u64, 0u8)
+    while std.os.target() is .Linux {
+        let got: i64 = try { XaFsSys.getdents(217i64, fd.to_i64(), mut buf.slice_mut(0u64, 65536u64), 65536i64)? } catch { std.os.Errno { code: c } => -c.to_i64() }
+        if got == -std.os.EINTR.to_i64() { continue }
+        if got <= 0i64 { out.code = -got; break }
+        let raw: [u8] = buf.view_of()
+        // struct linux_dirent64: ino, off, reclen at 16, type at 18, name at 19.
+        let at: u64 = 0u64
+        while at < got.to_u64() {
+            let size = raw[at + 16u64].to_u64() + raw[at + 17u64].to_u64() * 256u64
+            let name: Vec<u8> = Vec.new()
+            let from = at + 19u64
+            while raw[from] != 0u8 { name.push(raw[from]); from = from + 1u64 }
+            let dots = raw[at + 19u64] == 46u8 && (name.len() == 1u64 || (name.len() == 2u64 && raw[at + 20u64] == 46u8))
+            if !dots { out.names.push(move name) }
+            at = at + size
+        }
+    }
+    out
+}
+
+fn xa_stat_at(dir: i32, name: Vec<u8>) -> XaStatRead needs { XaFsSys } {
+    let path = name.clone()
+    path.push(0u8)
+    let st = std.sys.zero_stat()
+    // AT_SYMLINK_NOFOLLOW
+    let code: i64 = try { let _ = XaFsSys.fstatat(dir, path.view_of(), mut st, if std.os.linux() { 256i32 } else { 32i32 })?; 0i64 } catch { std.os.Errno { code: c } => c.to_i64() }
+    XaStatRead { ok: code == 0i64, code: code, st: st }
+}
+
+fn XaTree.mark(mut t: XaTree, from: i64, state: u8) {
+    let at = from
+    while at >= 0i64 {
+        let i = at.to_u64()
+        if state == XA_NODE_STALE { if t.nodes[i].state != XA_NODE_REMOVED { t.nodes[i].state = state } }
+        else if t.nodes[i].state == XA_NODE_COMPLETE { t.nodes[i].state = state }
+        at = t.nodes[i].parent
+    }
+}
+
+/// Lists the directory `id`, open as `fd`, and everything below it. `skip` holds the paths left out,
+/// relative to this directory.
+fn XaTree.read(mut t: XaTree, id: u64, fd: i32, skip: Vec<str>, mut seen: std.Map<str, bool>) needs { XaFsSys, std.os.Libc } {
+    let listed = xa_dir_names(fd)
+    for name in listed.names {
+        let text = raw_text(name.view_of())
+        let inner: Vec<str> = Vec.new()
+        let left_out = false
+        for path in skip {
+            if path == text { left_out = true }
+            if std.text.starts_with(path, "${text}/") { inner.push(path[text.len() + 1u64..path.len()].clone()) }
+        }
+        if left_out { t.mark(id.to_i64(), XA_NODE_INCOMPLETE); continue }
+        let st = xa_stat_at(fd, name)
+        let node = xa_node_of(id.to_i64(), name, if st.ok { xa_stat_kind_name(std.sys.stat_mode(st.st)) } else { "other" }, st.st)
+        let code = st.code
+        let child: i32 = -1i32
+        if st.ok && node.kind == "dir" {
+            if node.dev != t.nodes[0].dev { node.state = XA_NODE_MOUNT }
+            else {
+                let opened = xa_open_dir_at(fd, name, false)
+                if opened < 0i64 { code = -opened } else { child = opened.to_i32() }
+            }
+            let key = "${node.dev}:${node.ino}"
+            if child >= 0i32 && seen.contains(key) { node.state = XA_NODE_ALIAS; let _ = xa_libc_close_raw(child); child = -1i32 }
+            if child >= 0i32 { let _ = seen.insert(key, true) }
+        }
+        if code != 0i64 { node.state = XA_NODE_INCOMPLETE; node.error = xa_oserr_text(code) }
+        let at = t.nodes.len()
+        let size = (node.apparent, node.allocated)
+        let whole = node.state == XA_NODE_COMPLETE
+        t.nodes.push(move node)
+        t.nodes[id].children.push(at)
+        if !whole { t.mark(id.to_i64(), XA_NODE_INCOMPLETE) }
+        let above = id.to_i64()
+        while above >= 0i64 {
+            let i = above.to_u64()
+            t.nodes[i].descendants = t.nodes[i].descendants + 1i64
+            t.nodes[i].apparent = t.nodes[i].apparent + size.0
+            t.nodes[i].allocated = t.nodes[i].allocated + size.1
+            above = t.nodes[i].parent
+        }
+        if child >= 0i32 {
+            t.read(at, child, inner, mut seen)
+            let _ = xa_libc_close_raw(child)
+        }
+    }
+    if listed.code != 0i64 { t.nodes[id].error = xa_oserr_text(listed.code); t.mark(id.to_i64(), XA_NODE_INCOMPLETE) }
+}
+
+fn Machine.xa_tree_value(mut m: Machine, tree: XaTree) -> u32 {
+    m.fs_trees.push(tree.clone())
+    let empty = m.store.new_map()
+    xa_put_int(mut m, empty, "__x12a_fstree", m.fs_trees.len().to_i64())
+}
+
+/// The index of an `FsTree` in the machine, or -1.
+fn xa_tree_slot(m: Machine, h: u32) -> i64 {
+    if h == 0u32 || m.store.kind(h) != VK_MAP { return -1i64 }
+    xa_map_int_or(m, h, "__x12a_fstree", 0i64) - 1i64
+}
+
+fn Machine.xa_fs_scan(mut m: Machine, location: str, exclude: Vec<str>) -> u32 needs { XaFsSys, std.os.Libc } {
+    let skip: Vec<str> = Vec.new()
+    for path in exclude {
+        if std.text.starts_with(path, "/") { return m.host_result_err("exclude paths must be relative to the scan root", "fs-scan", -1i64) }
+        let joined = ""
+        for part in std.text.split(path, "/") {
+            if part == ".." { return m.host_result_err("exclude paths cannot traverse above the scan root", "fs-scan", -1i64) }
+            if part != "" && part != "." { joined = if joined == "" { part.clone() } else { "${joined}/${part}" } }
+        }
+        if joined == "" { return m.host_result_err("exclude paths must name an entry below the scan root", "fs-scan", -1i64) }
+        skip.push(joined)
+    }
+    let fd = xa_open_dir_at(if std.os.linux() { -100i32 } else { -2i32 }, raw_bytes(location), true)
+    if fd < 0i64 { return xa_oserr(mut m, "fs-scan", -fd) }
+    let st = xa_fs_fstat_fd(fd.to_i32())
+    let tree = XaTree { location: location.clone(), nodes: Vec.new() }
+    tree.nodes.push(xa_node_of(-1i64, raw_bytes(location), "root", st.st))
+    let seen: std.Map<str, bool> = std.Map.new()
+    let _ = seen.insert("${tree.nodes[0].dev}:${tree.nodes[0].ino}", true)
+    tree.read(0u64, fd.to_i32(), skip, mut seen)
+    let _ = xa_libc_close_raw(fd.to_i32())
+    let value = m.xa_tree_value(tree)
+    xa_ok_handle(mut m, value)
+}
+
+/// Node numbers from a list argument; raises for one outside the tree.
+fn Machine.xa_tree_ids(mut m: Machine, tree: XaTree, h: u32) -> Vec<u64> {
+    let out: Vec<u64> = Vec.new()
+    for i in 0u32..m.store.list_len(h) {
+        let id = xa_int_of(m, m.store.list_at(h, i))
+        if id < 0i64 || id >= tree.nodes.len().to_i64() { m.xa_net_raise("index-out-of-range", "the tree has no node ${id}"); return out }
+        out.push(id.to_u64())
+    }
+    out
+}
+
+fn xa_id_list(mut m: Machine, ids: Vec<u64>) -> u32 {
+    let numbers: Vec<i64> = Vec.new()
+    for id in ids { numbers.push(id.to_i64()) }
+    xa_int_list(mut m, numbers)
+}
+
+fn xa_put_maybe(mut m: Machine, rec: u32, key: view str, present: bool, h: u32) -> u32 {
+    if !present { let _ = m.store.destroy(h); return xa_put_none(mut m, rec, key) }
+    let some = xa_some_owned(mut m, h)
+    xa_put_owned(mut m, rec, key, some)
+}
+
+fn xa_tree_node_value(mut m: Machine, tree: XaTree, id: u64) -> u32 {
+    let node = tree.nodes[id]
+    let empty = m.store.new_map()
+    let rec = xa_put_int(mut m, empty, "allocated", node.allocated)
+    rec = xa_put_int(mut m, rec, "apparent", node.apparent)
+    rec = xa_put_int(mut m, rec, "descendants", node.descendants)
+    let error = m.store.new_str(node.error)
+    rec = xa_put_maybe(mut m, rec, "error", node.error != "", error)
+    rec = xa_put_int(mut m, rec, "id", id.to_i64())
+    rec = xa_put_str(mut m, rec, "kind", node.kind.clone())
+    let modified = m.store.new_int(node.modified)
+    rec = xa_put_maybe(mut m, rec, "modified", node.ino != 0u64, modified)
+    let name = m.store.new_bytes_slice(node.name.view_of())
+    rec = xa_put_owned(mut m, rec, "name", name)
+    rec = xa_put_int(mut m, rec, "nlink", node.nlink)
+    let parent = m.store.new_int(node.parent)
+    rec = xa_put_maybe(mut m, rec, "parent", node.parent >= 0i64, parent)
+    xa_put_str(mut m, rec, "state", xa_node_state_name(node.state))
+}
+
+fn XaTree.live_children(t: XaTree, id: u64) -> Vec<u64> {
+    let out: Vec<u64> = Vec.new()
+    for child in t.nodes[id].children { if t.nodes[child].state != XA_NODE_REMOVED { out.push(child) } }
+    out
+}
+
+fn Machine.xa_tree_children(mut m: Machine, tree: XaTree, id: u64, by: str, filter: str) -> u32 {
+    if by != "name" && by != "allocated" && by != "apparent" && by != "modified" {
+        m.xa_net_raise("invalid-argument", "FsTree.children cannot order by \"${by}\"; use name, allocated, apparent or modified")
+        return 0u32
+    }
+    let wanted = x12a_lower_text(filter)
+    let rows: Vec<(i64, str, u64)> = Vec.new()
+    for child in tree.live_children(id) {
+        let node = tree.nodes[child]
+        if wanted != "" && !std.text.contains(x12a_lower_text(std.sys.decode_utf8_lossy(node.name)), wanted) { continue }
+        rows.push((if by == "allocated" { -node.allocated } else if by == "apparent" { -node.apparent } else if by == "modified" { -node.modified } else { 0i64 }, raw_text(node.name.view_of()), child))
+    }
+    rows.sort()
+    let ids: Vec<u64> = Vec.new()
+    for row in rows { ids.push(row.2) }
+    xa_id_list(mut m, ids)
+}
+
+// --- Removal ---
+
+const XA_PLAN_KEEP: u8 = 0;
+const XA_PLAN_ENTER: u8 = 1;
+const XA_PLAN_REMOVE: u8 = 2;
+const XA_PLAN_FAILED: u8 = 3;
+const XA_PLAN_REMOVED: u8 = 4;
+
+struct XaRemoval {
+    roots: Vec<u64>,
+    actions: Vec<u8>,
+    entries: i64,
+    apparent: i64,
+    allocated: i64,
+    skipped: Vec<u64>,
+    removed: i64,
+    failed: Vec<u64>,
+    failure: str,
+}
+
+/// Plans the subtree of `id`; whether all of it goes.
+fn XaRemoval.add(mut r: XaRemoval, t: XaTree, id: u64) -> bool {
+    let before = r.skipped.len()
+    let whole = t.nodes[id].state == XA_NODE_COMPLETE
+    if t.nodes[id].kind == "dir" && t.nodes[id].state <= XA_NODE_INCOMPLETE {
+        for child in t.live_children(id) {
+            if !r.add(t, child) { whole = false }
+            if r.actions[child] != XA_PLAN_KEEP { r.actions[id] = XA_PLAN_ENTER }
+        }
+    }
+    if whole { r.entries = r.entries + 1i64; r.actions[id] = XA_PLAN_REMOVE }
+    else if r.actions[id] != XA_PLAN_ENTER {
+        while r.skipped.len() > before { r.skipped.truncate(r.skipped.len() - 1u64) }
+        r.skipped.push(id)
+    }
+    whole
+}
+
+fn xa_plan_removal(t: XaTree, chosen: Vec<u64>) -> XaRemoval {
+    let r = XaRemoval { roots: Vec.new(), actions: std.Vec.filled(t.nodes.len(), XA_PLAN_KEEP), entries: 0i64, apparent: 0i64, allocated: 0i64, skipped: Vec.new(), removed: 0i64, failed: Vec.new(), failure: "" }
+    let wanted: Vec<bool> = std.Vec.filled(t.nodes.len(), false)
+    for id in chosen { if id != 0u64 { wanted[id] = true } }
+    for id in chosen {
+        if !wanted[id] { continue }
+        let covered = false
+        let above = t.nodes[id].parent
+        while above >= 0i64 { if wanted[above.to_u64()] { covered = true }; above = t.nodes[above.to_u64()].parent }
+        if covered || r.roots.contains(id) || r.skipped.contains(id) { continue }
+        let _ = r.add(t, id)
+        if r.actions[id] != XA_PLAN_KEEP { r.roots.push(id) }
+    }
+    for id in 0u64..t.nodes.len() {
+        let parent = t.nodes[id].parent
+        if r.actions[id] == XA_PLAN_REMOVE && !(parent >= 0i64 && r.actions[parent.to_u64()] == XA_PLAN_REMOVE) {
+            r.apparent = r.apparent + t.nodes[id].apparent
+            r.allocated = r.allocated + t.nodes[id].allocated
+        }
+    }
+    r
+}
+
+fn XaTree.path(t: XaTree, id: u64) -> str {
+    if t.nodes[id].parent < 0i64 { return t.location.clone() }
+    xa_path_join(t.path(t.nodes[id].parent.to_u64()), raw_text(t.nodes[id].name.view_of()))
+}
+
+fn XaRemoval.fail(mut r: XaRemoval, t: XaTree, id: u64, message: str, deep: bool) {
+    if r.actions[id] == XA_PLAN_REMOVE {
+        r.actions[id] = XA_PLAN_FAILED
+        r.failed.push(id)
+        if r.failure == "" { r.failure = "${raw_lossy(t.path(id))}: ${message}" }
+    }
+    if deep { for child in t.live_children(id) { r.fail(t, child, message, true) } }
+}
+
+fn xa_dir_replaced() -> str { "directory was replaced after the scan" }
+
+/// Opens the scanned directory `id` by name below `dir`, or says why not.
+fn xa_open_scanned(t: XaTree, dir: i32, id: u64, mut why: str) -> i32 needs { XaFsSys, std.os.Libc } {
+    let root = t.nodes[id].parent < 0i64
+    let fd = if root { xa_open_dir_at(if std.os.linux() { -100i32 } else { -2i32 }, raw_bytes(t.location), true) } else { xa_open_dir_at(dir, t.nodes[id].name, false) }
+    if fd < 0i64 { why = xa_oserr_text(-fd); return -1i32 }
+    let st = xa_fs_fstat_fd(fd.to_i32())
+    if st.ok && std.sys.stat_dev(st.st) == t.nodes[id].dev && std.sys.stat_ino(st.st) == t.nodes[id].ino { return fd.to_i32() }
+    let _ = xa_libc_close_raw(fd.to_i32())
+    why = if st.ok { xa_dir_replaced() } else { xa_oserr_text(st.code) }
+    -1i32
+}
+
+fn XaRemoval.unlink(mut r: XaRemoval, t: XaTree, dir: i32, id: u64) needs { XaFsSys } {
+    let name = t.nodes[id].name.clone()
+    name.push(0u8)
+    // AT_REMOVEDIR
+    let flags: i32 = if t.nodes[id].kind != "dir" { 0i32 } else if std.os.linux() { 512i32 } else { 128i32 }
+    let code: i64 = try { let _ = XaFsSys.unlinkat(dir, name.view_of(), flags)?; 0i64 } catch { std.os.Errno { code: c } => c.to_i64() }
+    if code == 0i64 { r.actions[id] = XA_PLAN_REMOVED; r.removed = r.removed + 1i64 } else { r.fail(t, id, xa_oserr_text(code), false) }
+}
+
+fn XaRemoval.remove(mut r: XaRemoval, t: XaTree, dir: i32, id: u64) needs { XaFsSys, std.os.Libc } {
+    if t.nodes[id].kind == "dir" {
+        let why = ""
+        let fd = xa_open_scanned(t, dir, id, mut why)
+        if fd < 0i32 { r.fail(t, id, why, true); return }
+        for child in t.live_children(id) {
+            if r.actions[child] == XA_PLAN_REMOVE || r.actions[child] == XA_PLAN_ENTER { r.remove(t, fd, child) }
+        }
+        let _ = xa_libc_close_raw(fd)
+    }
+    if r.actions[id] == XA_PLAN_REMOVE { r.unlink(t, dir, id) }
+}
+
+/// Opens the directory `id` from the scan root down, checking each step.
+fn XaTree.open_from_root(t: XaTree, id: u64, mut why: str) -> i32 needs { XaFsSys, std.os.Libc } {
+    if t.nodes[id].parent < 0i64 { return xa_open_scanned(t, -1i32, id, mut why) }
+    let above = t.open_from_root(t.nodes[id].parent.to_u64(), mut why)
+    if above < 0i32 { return above }
+    let fd = xa_open_scanned(t, above, id, mut why)
+    let _ = xa_libc_close_raw(above)
+    fd
+}
+
+/// Takes the removed subtree of `id` out of the totals above it.
+fn XaTree.bury(mut t: XaTree, id: u64) {
+    let node = (t.nodes[id].apparent, t.nodes[id].allocated, t.nodes[id].descendants + 1i64)
+    let above = t.nodes[id].parent
+    while above >= 0i64 {
+        let i = above.to_u64()
+        t.nodes[i].apparent = t.nodes[i].apparent - node.0
+        t.nodes[i].allocated = t.nodes[i].allocated - node.1
+        t.nodes[i].descendants = t.nodes[i].descendants - node.2
+        above = t.nodes[i].parent
+    }
+    let work: Vec<u64> = std.Vec.filled(1u64, id)
+    while work.len() > 0u64 {
+        let at = work[work.len() - 1u64]
+        work.truncate(work.len() - 1u64)
+        for child in t.live_children(at) { work.push(child) }
+        t.nodes[at].state = XA_NODE_REMOVED
+    }
+}
+
+fn Machine.xa_fs_remove_scanned(mut m: Machine, slot: i64, ids_h: u32) -> u32 needs { XaFsSys, std.os.Libc } {
+    let tree = m.fs_trees[slot.to_u64()].clone()
+    let chosen = m.xa_tree_ids(tree, ids_h)
+    if m.code != EVAL_OK { return 0u32 }
+    let r = xa_plan_removal(tree, chosen)
+    for root in r.roots.clone() {
+        let why = ""
+        let dir = tree.open_from_root(tree.nodes[root].parent.to_u64(), mut why)
+        if dir < 0i32 { r.fail(tree, root, why, true); continue }
+        r.remove(tree, dir, root)
+        let _ = xa_libc_close_raw(dir)
+    }
+    let pending = r.roots.clone()
+    while pending.len() > 0u64 {
+        let id = pending[pending.len() - 1u64]
+        pending.truncate(pending.len() - 1u64)
+        if r.actions[id] == XA_PLAN_REMOVED { tree.bury(id) }
+        else if r.actions[id] != XA_PLAN_KEEP { for child in tree.live_children(id) { pending.push(child) } }
+    }
+    for id in r.failed { tree.mark(id.to_i64(), XA_NODE_STALE) }
+    let empty = m.store.new_map()
+    let rec = xa_put_int(mut m, empty, "failed", r.failed.len().to_i64())
+    let failure = m.store.new_str(r.failure)
+    rec = xa_put_maybe(mut m, rec, "failure", r.failure != "", failure)
+    rec = xa_put_int(mut m, rec, "removed", r.removed)
+    rec = xa_put_int(mut m, rec, "skipped", r.skipped.len().to_i64())
+    let next = m.xa_tree_value(tree)
+    rec = xa_put_owned(mut m, rec, "tree", next)
+    xa_ok_handle(mut m, rec)
+}
+
+fn Machine.xa_tree_call(mut m: Machine, p: Program, member: view str, recv: u32, names: Vec<u32>, vals: Vec<u32>) -> u32 {
+    let tree = m.fs_trees[xa_tree_slot(m, recv).to_u64()]
+    if member == "summary" {
+        let aliases: i64 = 0i64
+        let mounts: i64 = 0i64
+        let unread: i64 = 0i64
+        let entries: i64 = -1i64
+        for node in tree.nodes {
+            if node.state == XA_NODE_ALIAS { aliases = aliases + 1i64 }
+            if node.state == XA_NODE_MOUNT { mounts = mounts + 1i64 }
+            if node.state != XA_NODE_REMOVED { entries = entries + 1i64 }
+            if node.error != "" && node.state != XA_NODE_ALIAS && node.state != XA_NODE_MOUNT { unread = unread + 1i64 }
+        }
+        let empty = m.store.new_map()
+        let rec = xa_put_int(mut m, empty, "aliases", aliases)
+        rec = xa_put_int(mut m, rec, "entries", entries)
+        rec = xa_put_int(mut m, rec, "mounts", mounts)
+        return xa_put_int(mut m, rec, "unread", unread)
+    }
+    if member == "nodes" || member == "removal" {
+        let ids = m.xa_tree_ids(tree, xa_arg(p, names, vals, 0u64, "ids"))
+        if m.code != EVAL_OK { return 0u32 }
+        if member == "nodes" {
+            let items: Vec<u32> = Vec.new()
+            for id in ids { items.push(xa_tree_node_value(mut m, tree, id)) }
+            return xa_owned_list(mut m, items)
+        }
+        let r = xa_plan_removal(tree, ids)
+        let empty = m.store.new_map()
+        let rec = xa_put_int(mut m, empty, "allocated", r.allocated)
+        rec = xa_put_int(mut m, rec, "apparent", r.apparent)
+        rec = xa_put_int(mut m, rec, "entries", r.entries)
+        let skipped = xa_id_list(mut m, r.skipped)
+        return xa_put_owned(mut m, rec, "skipped", skipped)
+    }
+    if member != "children" && member != "ancestors" { return 0u32 }
+    let id = xa_int_of(m, xa_arg(p, names, vals, 0u64, "id"))
+    if id < 0i64 || id >= tree.nodes.len().to_i64() { m.xa_net_raise("index-out-of-range", "the tree has no node ${id}"); return 0u32 }
+    if member == "children" { return m.xa_tree_children(tree, id.to_u64(), xa_text_of(m, xa_arg(p, names, vals, 1u64, "by")), xa_text_of(m, xa_arg(p, names, vals, 2u64, "filter"))) }
+    let above: Vec<u64> = Vec.new()
+    let at = tree.nodes[id.to_u64()].parent
+    while at >= 0i64 { above.push(at.to_u64()); at = tree.nodes[at.to_u64()].parent }
+    xa_id_list(mut m, above)
+}

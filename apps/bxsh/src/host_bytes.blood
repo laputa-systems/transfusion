@@ -1,0 +1,349 @@
+namespace bxsh
+
+// Fixed-width integers and floats in byte data, sample mixing and 64-bit word operations.
+
+fn xa_width_ok(width: i64) -> bool { width == 1i64 || width == 2i64 || width == 4i64 || width == 8i64 }
+
+/// The `width` bytes at `at` as an unsigned word.
+fn xa_word_at(raw: [u8], at: u64, width: u64, little: bool) -> u64 {
+    let word: u64 = 0u64
+    for i in 0u64..width { word = (word << 8u64) | raw[if little { at + width - 1u64 - i } else { at + i }].to_u64() }
+    word
+}
+
+fn xa_word_push(mut out: Vec<u8>, word: u64, width: u64, little: bool) {
+    for i in 0u64..width { out.push(((word >> ((if little { i } else { width - 1u64 - i }) * 8u64)) & 255u64).to_u8()) }
+}
+
+/// Reads the low `width` bytes of a word as a two's complement integer.
+fn xa_sign_extend(word: u64, width: u64) -> i64 {
+    let shift = 64u64 - width * 8u64
+    (word << shift).to_i64() >> shift.to_i64()
+}
+
+struct XaWordRead { failure: str, word: u64 }
+
+fn xa_word_read(data: [u8], offset: i64, width: i64, little: bool) -> XaWordRead {
+    if !xa_width_ok(width) { return XaWordRead { failure: "width must be 1, 2, 4, or 8", word: 0u64 } }
+    if offset < 0i64 { return XaWordRead { failure: "offset cannot be negative", word: 0u64 } }
+    if offset > data.len().to_i64() - width { return XaWordRead { failure: "requested integer extends past end of byte data", word: 0u64 } }
+    XaWordRead { failure: "", word: xa_word_at(data, offset.to_u64(), width.to_u64(), little) }
+}
+
+fn xa_some_owned(mut m: Machine, h: u32) -> u32 {
+    let some = m.store.new_option_some(h)
+    let _ = m.store.destroy(h)
+    some
+}
+
+const XA_BAD_ENDIAN: str = "endian must be little or big"
+
+/// Rounds a binary64 to a 16-bit format with `fraction` fraction bits, ties to even. Going
+/// through binary32 first would round some values twice.
+fn xa_float_narrow(value: f64, fraction: u64) -> u64 {
+    let bits = std.f64.to_bits(value)
+    let sign = (bits >> 48u64) & 32768u64
+    let infinity = (32767u64 >> fraction) << fraction
+    if value != value { return infinity | (1u64 << (fraction - 1u64)) }
+    let bias = (1u64 << (14u64 - fraction)) - 1u64
+    let exponent = ((bits >> 52u64) & 2047u64) + bias
+    if exponent > 1023u64 + 2u64 * bias { return sign | infinity }
+    if exponent + fraction < 1023u64 { return sign }
+    let significand = (bits & 4503599627370495u64) | 4503599627370496u64
+    let shift = 52u64 - fraction + (if exponent < 1024u64 { 1024u64 - exponent } else { 0u64 })
+    let retained = significand >> shift
+    let rest = significand & ((1u64 << shift) - 1u64)
+    let half = 1u64 << (shift - 1u64)
+    let up: u64 = if rest > half || (rest == half && retained & 1u64 == 1u64) { 1u64 } else { 0u64 }
+    sign | (((if exponent > 1024u64 { exponent - 1024u64 } else { 0u64 }) << fraction) + retained + up)
+}
+
+fn xa_float_widen(bits: u64, exponent_bits: u64, fraction: u64) -> f64 {
+    let top = (1u64 << exponent_bits) - 1u64
+    let sign = ((bits >> (exponent_bits + fraction)) & 1u64) << 63u64
+    let exponent = (bits >> fraction) & top
+    let tail = bits & ((1u64 << fraction) - 1u64)
+    if exponent == top { return std.f64.from_bits(if tail != 0u64 { 9221120237041090560u64 } else { sign | 9218868437227405312u64 }) }
+    let bias = (1u64 << (exponent_bits - 1u64)) - 1u64
+    if exponent == 0u64 {
+        // A subnormal: the fraction scaled by the smallest step.
+        let step = std.f64.from_bits((1024u64 - bias - fraction) << 52u64)
+        let value = tail.to_f64() * step
+        return if sign != 0u64 { -value } else { value }
+    }
+    std.f64.from_bits(sign | ((exponent + 1023u64 - bias) << 52u64) | (tail << (52u64 - fraction)))
+}
+
+struct XaFloatLayout { failure: str, width: u64, exponent: u64, fraction: u64, little: bool }
+
+fn xa_float_layout(format: str, endian: str) -> XaFloatLayout {
+    let out = XaFloatLayout { failure: "", width: 2u64, exponent: 5u64, fraction: 10u64, little: endian == "little" }
+    if format == "bfloat16" { out.exponent = 8u64; out.fraction = 7u64 }
+    else if format == "binary32" { out.width = 4u64; out.exponent = 8u64; out.fraction = 23u64 }
+    else if format == "binary64" { out.width = 8u64; out.exponent = 11u64; out.fraction = 52u64 }
+    else if format != "binary16" { out.failure = "format must be binary16, bfloat16, binary32, or binary64"; return out }
+    if !out.little && endian != "big" { out.failure = XA_BAD_ENDIAN }
+    out
+}
+
+fn xa_float_bits(value: f64, layout: XaFloatLayout) -> u64 {
+    if layout.width == 2u64 { return xa_float_narrow(value, layout.fraction) }
+    if layout.width == 4u64 { return if value != value { 2143289344u64 } else { std.f32.to_bits(value.to_f32()).to_u64() } }
+    if value != value { 9221120237041090560u64 } else { std.f64.to_bits(value) }
+}
+
+fn xa_bytes_mix(mut m: Machine, blocks: u32, gain: f64, width_in: i64, endian: str) -> u32 {
+    let kind = "bytes-mix"
+    if width_in != 1i64 && width_in != 2i64 && width_in != 4i64 { return m.host_result_err("sample width must be 1, 2, or 4 bytes", kind, -1i64) }
+    let little = endian == "little"
+    if !little && endian != "big" { return m.host_result_err(XA_BAD_ENDIAN, kind, -1i64) }
+    if !std.f64.is_finite(gain) { return m.host_result_err("gain must be finite", kind, -1i64) }
+    let width = width_in.to_u64()
+    let count = if blocks == 0u32 { 0u32 } else { m.store.list_len(blocks) }
+    let size: u64 = if count == 0u32 { 0u64 } else { m.store.byte_len(m.store.list_at(blocks, 0u32)) }
+    for i in 0u32..count { if m.store.byte_len(m.store.list_at(blocks, i)) != size { return m.host_result_err("blocks must have the same length", kind, -1i64) } }
+    if size % width != 0u64 { return m.host_result_err("blocks must hold whole samples", kind, -1i64) }
+    let most = (1i64 << (width * 8u64 - 1u64).to_i64()) - 1i64
+    let sums: Vec<i64> = Vec.filled<i64>(size / width, 0i64)
+    for i in 0u32..count {
+        let raw: [u8] = m.store.byte_view(m.store.list_at(blocks, i))
+        for at in 0u64..sums.len() { sums[at] = sums[at] + xa_sign_extend(xa_word_at(raw, at * width, width, little), width) }
+    }
+    let out: Vec<u8> = Vec.new()
+    for sum in sums {
+        let scaled = std.f64.round(sum.to_f64() * gain)
+        let sample = if scaled >= most.to_f64() { most } else if scaled <= (-1i64 - most).to_f64() { -1i64 - most } else { scaled.to_i64() }
+        xa_word_push(mut out, sample.to_u64(), width, little)
+    }
+    xa_ok_bytes_vec(mut m, move out)
+}
+
+/// 0 when this file has no such bytes function.
+fn xa_bytes_call(p: Program, mut m: Machine, member: view str, names: Vec<u32>, vals: Vec<u32>) -> u32 needs { std.os.Libc, XaFsSys } {
+    let first = xa_arg(p, names, vals, 0u64, "data")
+    if member == "read_le" || member == "read_be" {
+        let data = m.store.byte_owned(first)
+        let read = xa_word_read(data.view_of(), xa_int_of(m, xa_arg(p, names, vals, 2u64, "offset")), xa_int_of(m, xa_arg(p, names, vals, 1u64, "width")), member == "read_le")
+        // The top bit of eight bytes has no place in Int.
+        if read.failure.len() > 0u64 || read.word > 9223372036854775807u64 { return m.store.new_option_none() }
+        return xa_some_owned(mut m, m.store.new_int(read.word.to_i64()))
+    }
+    if member == "read_signed" || member == "unpack_signed" {
+        let width = xa_int_of(m, xa_arg(p, names, vals, 2u64, "width"))
+        let endian = xa_text_of(m, xa_arg(p, names, vals, 3u64, "endian"))
+        let data = m.store.byte_owned(first)
+        let read = xa_word_read(data.view_of(), xa_int_of(m, xa_arg(p, names, vals, 1u64, "offset")), width, endian == "little")
+        if endian != "little" && endian != "big" { read.failure = XA_BAD_ENDIAN }
+        if member == "unpack_signed" {
+            if read.failure.len() > 0u64 { return m.host_result_err(read.failure, "bytes-unpack", -1i64) }
+            return xa_ok_int(mut m, xa_sign_extend(read.word, width.to_u64()))
+        }
+        if read.failure.len() > 0u64 { return m.store.new_option_none() }
+        return xa_some_owned(mut m, m.store.new_int(xa_sign_extend(read.word, width.to_u64())))
+    }
+    if member == "with_le" || member == "with_be" || member == "with_bytes" {
+        let patch: Vec<u8> = Vec.new()
+        let offset = xa_int_of(m, xa_arg(p, names, vals, if member == "with_bytes" { 1u64 } else { 3u64 }, "offset"))
+        if member == "with_bytes" { patch = xa_byte_data(m, xa_arg(p, names, vals, 2u64, "patch")) } else {
+            let value = xa_int_of(m, xa_arg(p, names, vals, 1u64, "value"))
+            let width = xa_int_of(m, xa_arg(p, names, vals, 2u64, "width"))
+            if !xa_width_ok(width) || value < 0i64 || (width < 8i64 && value >> (width * 8i64) != 0i64) { return m.store.new_option_none() }
+            xa_word_push(mut patch, value.to_u64(), width.to_u64(), member == "with_le")
+        }
+        let size = m.store.byte_len(first).to_i64()
+        if offset < 0i64 || offset > size - patch.len().to_i64() { return m.store.new_option_none() }
+        let out = m.store.byte_owned(first)
+        for i in 0u64..patch.len() { out[offset.to_u64() + i] = patch[i] }
+        return xa_some_owned(mut m, m.store.new_bytes_vec(move out))
+    }
+    if member == "pack_signed" {
+        let value = xa_int_of(m, xa_arg(p, names, vals, 0u64, "value"))
+        let width = xa_int_of(m, xa_arg(p, names, vals, 1u64, "width"))
+        let endian = xa_text_of(m, xa_arg(p, names, vals, 2u64, "endian"))
+        if !xa_width_ok(width) { return m.host_result_err("width must be 1, 2, 4, or 8", "bytes-pack", -1i64) }
+        if endian != "little" && endian != "big" { return m.host_result_err(XA_BAD_ENDIAN, "bytes-pack", -1i64) }
+        let word = value.to_u64()
+        if xa_sign_extend(word, width.to_u64()) != value { return m.host_result_err("signed value does not fit in requested width", "bytes-pack", -1i64) }
+        let out: Vec<u8> = Vec.new()
+        xa_word_push(mut out, word, width.to_u64(), endian == "little")
+        return xa_ok_bytes_vec(mut m, move out)
+    }
+    if member == "pack_float" {
+        let layout = xa_float_layout(xa_text_of(m, xa_arg(p, names, vals, 1u64, "format")), xa_text_of(m, xa_arg(p, names, vals, 2u64, "endian")))
+        if layout.failure.len() > 0u64 { return m.host_result_err(layout.failure, "bytes-pack-float", -1i64) }
+        let out: Vec<u8> = Vec.new()
+        xa_word_push(mut out, xa_float_bits(m.store.float(xa_arg(p, names, vals, 0u64, "value")), layout), layout.width, layout.little)
+        return xa_ok_bytes_vec(mut m, move out)
+    }
+    if member == "unpack_float" {
+        let layout = xa_float_layout(xa_text_of(m, xa_arg(p, names, vals, 2u64, "format")), xa_text_of(m, xa_arg(p, names, vals, 3u64, "endian")))
+        let offset = xa_int_of(m, xa_arg(p, names, vals, 1u64, "offset"))
+        if layout.failure.len() == 0u64 && offset < 0i64 { layout.failure = "offset cannot be negative" }
+        if layout.failure.len() == 0u64 && offset > m.store.byte_len(first).to_i64() - layout.width.to_i64() { layout.failure = "requested float extends past end of byte data" }
+        if layout.failure.len() > 0u64 { return m.host_result_err(layout.failure, "bytes-unpack-float", -1i64) }
+        let bits = xa_word_at(m.store.byte_view(first), offset.to_u64(), layout.width, layout.little)
+        let value = m.store.new_float(if layout.width == 8u64 { std.f64.from_bits(bits) } else { xa_float_widen(bits, layout.exponent, layout.fraction) })
+        return xa_ok_handle(mut m, value)
+    }
+    if member == "copy" { return xa_bytes_copy(p, mut m, names, vals) }
+    if member == "mix_signed" {
+        return xa_bytes_mix(mut m, xa_arg(p, names, vals, 0u64, "blocks"), m.store.float(xa_arg(p, names, vals, 1u64, "gain")), xa_int_of(m, xa_arg(p, names, vals, 2u64, "width")), xa_text_of(m, xa_arg(p, names, vals, 3u64, "endian")))
+    }
+    0u32
+}
+
+fn xa_int_word_method(mut m: Machine, member: view str, base: i64, other: i64) -> u32 {
+    let shift = member == "word_shl" || member == "word_shr" || member == "word_sar"
+    if shift && (other < 0i64 || other > 63i64) {
+        m.xa_net_raise("integer-bitset", "word shift count must be between 0 and 63")
+        return 0u32
+    }
+    let word = base.to_u64()
+    let value = if member == "word_and" { base & other } else if member == "word_or" { base | other } else if member == "word_xor" { base ^ other } else if member == "word_shl" { (word << other.to_u64()).to_i64() } else if member == "word_shr" { (word >> other.to_u64()).to_i64() } else { base >> other }
+    m.store.new_int(value)
+}
+
+// A request above this fails as the reference's allocator fails it.
+const XA_MAX_ALLOCATION: i64 = 17592186044416
+
+fn xa_not_utf8(at: u64) -> str { "file is not valid UTF-8 at byte ${at}" }
+
+fn xa_repeat(mut m: Machine, recv: u32, count: i64) -> u32 {
+    let text = m.store.kind(recv) == VK_STR
+    let unit = if text { m.store.text(recv).len() } else { m.store.byte_len(recv) }
+    let times = if count < 0i64 || unit == 0u64 { 0u64 } else { count.to_u64() }
+    if times > 0u64 && unit > XA_MAX_ALLOCATION.to_u64() / times { return m.host_result_err("repeated value exceeds available capacity", if text { "str-repeat" } else { "bytes-repeat" }, -1i64) }
+    if text {
+        let word = m.store.text(recv).to_owned()
+        let out = ""
+        for _ in 0u64..times { out.push(word) }
+        return xa_ok_str(mut m, out)
+    }
+    let data = m.store.byte_owned(recv)
+    let out: Vec<u8> = Vec.with_capacity_u8(unit * times)
+    for _ in 0u64..times { out.push_bytes(data.view_of()) }
+    xa_ok_bytes_vec(mut m, move out)
+}
+
+/// The runs of at least `least` printable characters.
+fn xa_bytes_strings(mut m: Machine, recv: u32, least: i64) -> u32 {
+    if least <= 0i64 { m.set_status(EVAL_TRAP, "min_len must be positive"); return 0u32 }
+    let out: Vec<str> = Vec.new()
+    let run = ""
+    for b in m.store.byte_owned(recv) {
+        if b >= 32u8 && b < 127u8 { std.text.push_byte(mut run, b); continue }
+        if run.len() >= least.to_u64() { out.push(run) }
+        run = ""
+    }
+    if run.len() >= least.to_u64() { out.push(run) }
+    m.store.x12a_list_of_strs(out)
+}
+
+/// The value of a base 32 or base 64 digit, or 255.
+fn xa_base_digit(b: u8, bits: u64) -> u8 {
+    if b >= 65u8 && b <= 90u8 { return b - 65u8 }
+    if bits == 5u64 { return if b >= 50u8 && b <= 55u8 { b - 24u8 } else { 255u8 } }
+    if b >= 97u8 && b <= 122u8 { return b - 71u8 }
+    if b >= 48u8 && b <= 57u8 { return b + 4u8 }
+    if b == 43u8 { 62u8 } else if b == 47u8 { 63u8 } else { 255u8 }
+}
+
+/// Decoded text, or what is `wrong` with it and where.
+struct XaBaseText { bytes: Vec<u8>, wrong: str, at: u64 }
+
+fn xa_base_text(mut m: Machine, text: str, bits: u64) -> u32 {
+    let got = xa_base_decode(text, bits)
+    if got.wrong == "" { return xa_ok_bytes_vec(mut m, move got.bytes) }
+    let name = if bits == 5u64 { "base32" } else { "base64" }
+    m.host_result_err("invalid ${name}: ${got.wrong} at ${got.at}", "invalid-${name}", -1i64)
+}
+
+/// Decodes base 32 or base 64 text, padded or not.
+fn xa_base_decode(text: str, bits: u64) -> XaBaseText {
+    let data: Vec<u8> = Vec.new()
+    let padded = false
+    for b in std.bytes.of_str(text) {
+        if b == 32u8 || (b >= 9u8 && b <= 13u8 && b != 11u8) { continue }
+        if b == 61u8 { padded = true }
+        data.push(if bits == 5u64 && b >= 97u8 && b <= 122u8 { b - 32u8 } else { b })
+    }
+    let size: u64 = if bits == 5u64 { 8u64 } else { 4u64 }
+    let whole = data.len() / size * size
+    let tail = data.len() - whole
+    while tail > 0u64 && (padded || tail * bits % 8u64 >= bits) { tail = tail - 1u64 }
+    let wrong = ""
+    let at = whole + tail
+    if at != data.len() { wrong = "invalid length" }
+    let out: Vec<u8> = Vec.new()
+    let start: u64 = 0u64
+    while wrong == "" && start < data.len() {
+        let end = if start + size > data.len() { data.len() } else { start + size }
+        while padded && end > start && data[end - 1u64] == 61u8 { end = end - 1u64 }
+        let count = end - start
+        if count == 0u64 || count * bits % 8u64 >= bits { wrong = "invalid padding length"; at = end; break }
+        let word: u64 = 0u64
+        for i in start..end {
+            let digit = xa_base_digit(data[i], bits)
+            if digit == 255u8 { wrong = "invalid symbol"; at = i; break }
+            word = (word << bits) | digit.to_u64()
+        }
+        if wrong != "" { break }
+        let spare = count * bits % 8u64
+        if word & ((1u64 << spare) - 1u64) != 0u64 { wrong = "non-zero trailing bits"; at = end - 1u64; break }
+        word = word >> spare
+        let bytes = count * bits / 8u64
+        for i in 0u64..bytes { out.push(((word >> ((bytes - 1u64 - i) * 8u64)) & 255u64).to_u8()) }
+        start = start + size
+    }
+    XaBaseText { bytes: out, wrong: wrong, at: at }
+}
+
+fn xa_bytes_copy(p: Program, mut m: Machine, names: Vec<u32>, vals: Vec<u32>) -> u32 needs { std.os.Libc, XaFsSys } {
+    let kind = "bytes-copy"
+    let source = m.abs_path(xa_text_of(m, xa_arg(p, names, vals, 0u64, "source")))
+    let dest = m.abs_path(xa_text_of(m, xa_arg(p, names, vals, 1u64, "dest")))
+    let size = xa_int_default(m, xa_arg(p, names, vals, 2u64, "block_size"), 512i64)
+    let count = xa_opt_int(m, xa_arg(p, names, vals, 3u64, "count"))
+    let skip = xa_int_default(m, xa_arg(p, names, vals, 4u64, "skip"), 0i64)
+    let seek = xa_int_default(m, xa_arg(p, names, vals, 5u64, "seek"), 0i64)
+    let overwrite = xa_bool_default(m, xa_arg(p, names, vals, 6u64, "overwrite"), false)
+    if size <= 0i64 { return m.host_result_err("block_size must be positive", kind, -1i64) }
+    if count.has && count.value < 0i64 { return m.host_result_err("count cannot be negative", kind, -1i64) }
+    if skip < 0i64 { return m.host_result_err("skip cannot be negative", kind, -1i64) }
+    if seek < 0i64 { return m.host_result_err("seek cannot be negative", kind, -1i64) }
+    let from = xa_read_stat(source, false)
+    if !from.ok { return xa_oserr(mut m, kind, from.code) }
+    if xa_stat_kind(std.sys.stat_mode(from.st).to_i64()) != "file" { return m.host_result_err("source is not a regular file", kind, -1i64) }
+    let to = xa_read_stat(dest, false)
+    if to.ok && xa_stat_kind(std.sys.stat_mode(to.st).to_i64()) == "symlink" { return m.host_result_err("destination is a symlink", kind, -1i64) }
+    if to.ok && !overwrite { return m.host_result_err("destination exists", kind, -1i64) }
+    let input = xa_libc_open_raw(source, std.os.O_RDONLY | std.os.O_CLOEXEC, 0u32)
+    if input < 0i64 { return xa_oserr(mut m, kind, -input) }
+    let output = xa_libc_open_raw(dest, std.os.O_WRONLY | std.os.O_CREAT | std.os.O_CLOEXEC | (if overwrite { std.os.O_TRUNC } else { std.os.O_EXCL }), 438u32)
+    if output < 0i64 { let _ = xa_libc_close_raw(input.to_i32()); return xa_oserr(mut m, kind, -output) }
+    let code: i64 = try {
+        let _ = XaFsSys.lseek(input.to_i32(), skip * size, 0i32)?
+        let _ = XaFsSys.lseek(output.to_i32(), seek * size, 0i32)?
+        0i64
+    } catch { std.os.Errno { code: c } => c.to_i64() }
+    let block: Vec<u8> = std.Vec.filled(size.to_u64(), 0u8)
+    let copied: i64 = 0i64
+    let blocks: i64 = 0i64
+    while code == 0i64 && (!count.has || blocks < count.value) {
+        let got: i64 = try { std.os.Libc.read(input.to_i32(), mut block.slice_mut(0u64, size.to_u64()))? } catch { std.os.Errno { code: c } => -c.to_i64() }
+        if got == -std.os.EINTR.to_i64() { continue }
+        if got < 0i64 { code = -got }
+        if got <= 0i64 { break }
+        code = xa_write_all_fd(output.to_i32(), block.view_of()[0u64..got.to_u64()])
+        copied = copied + got
+        blocks = blocks + 1i64
+        if got < size { break }
+    }
+    let _ = xa_libc_close_raw(input.to_i32())
+    let _ = xa_libc_close_raw(output.to_i32())
+    if code != 0i64 { return xa_oserr(mut m, kind, code) }
+    let empty = m.store.new_map()
+    let rec = xa_put_int(mut m, empty, "blocks", blocks)
+    rec = xa_put_int(mut m, rec, "bytes", copied)
+    xa_ok_handle(mut m, rec)
+}
