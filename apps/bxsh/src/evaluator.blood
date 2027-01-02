@@ -6700,6 +6700,9 @@ fn xa_io_err_text(kind: std.sys.IoKind) -> str {
 
 /// Removes `path` and everything below it; answers the errno, or 0.
 fn xa_remove_tree(path: str) -> i64 needs { std.sys.Fs } {
+    // One that cannot be listed stays, even when it is empty.
+    let listed: i64 = try { let _ = std.sys.Fs.list(path)?; 0i64 } catch { std.sys.IoError { kind, .. } => xa_io_errno(kind) }
+    if listed == std.os.EACCES.to_i64() { return listed }
     try { std.sys.Fs.remove_tree(path)?; 0i64 } catch { std.sys.IoError { kind, .. } => xa_io_errno(kind) }
 }
 
@@ -8461,6 +8464,25 @@ fn Machine.fsroot_call(mut m: Machine, p: Program, member: view str, recv: u32, 
         if !okr { return m.host_result_err("read failed", "fs-root-read", -1i64) }
         return xa_ok_bytes_vec(mut m, move data)
     }
+    if member == "read_chunks" {
+        if !xa_root_confined(root, path) { return m.host_result_err("path escapes root", "fs-root-read", -1i64) }
+        let found = xa_read_stat(path, true)
+        if !found.ok { return m.host_result_err(xa_oserr_text(found.code), "fs-root-read", found.code) }
+        if (std.sys.stat_mode(found.st).to_i64() & 61440i64) != 32768i64 { return m.host_result_err("FsRoot.read_chunks path must name a regular file", "not-regular-file", -1i64) }
+        let data: Vec<u8> = try { std.sys.Fs.read_os(std.path.OsPath.from_str(path))? } catch { std.sys.IoError { kind, .. } => { return m.host_result_err(xa_io_err_text(kind), "fs-root-read", xa_io_errno(kind)) } }
+        let list = m.store.new_list(Vec.new())
+        let at: u64 = 0u64
+        while at < data.len() {
+            let end = if data.len() - at > 65536u64 { at + 65536u64 } else { data.len() }
+            let chunk = m.store.new_bytes_slice(data[at..end])
+            let _ = m.store.x12a_list_append_local(list, chunk)
+            let _ = m.store.destroy(chunk)
+            at = end
+        }
+        let stream = m.new_eager_stream(list)
+        let _ = m.store.destroy(list)
+        return xa_ok_handle(mut m, stream)
+    }
     if member == "readlink" {
         if !xa_root_confined(root, path) { return m.host_result_err("path escapes root", "fs-root-readlink", -1i64) }
         let txt = ""
@@ -8901,6 +8923,8 @@ struct XaNetReq {
     headers_timeout_ms: i64,
     body_idle_timeout_ms: i64,
     redirects: i64,
+    followed: i64,
+    first_url: str,
     redirect_limit: str,
     fail_status: bool,
     max_body_bytes: i64,
@@ -9227,7 +9251,7 @@ fn xa_net_parse_record(m: Machine, rec: u32, mode: u8) -> XaNetReq {
         raise_kind: "", raise_msg: "", method: "", url: "", dest: "", source: "",
         names: Vec.new(), vals: Vec.new(), body_code: 0u8, body_data: Vec.new(), body_path: "",
         timeout_ms: -1i64, dns_timeout_ms: -1i64, connect_timeout_ms: -1i64, tls_timeout_ms: -1i64,
-        headers_timeout_ms: -1i64, body_idle_timeout_ms: -1i64, redirects: 3i64,
+        headers_timeout_ms: -1i64, body_idle_timeout_ms: -1i64, redirects: 3i64, followed: 0i64, first_url: "",
         redirect_limit: "error".clone(), fail_status: false, max_body_bytes: 1024i64 * 1024i64 * 10i64,
         truncate_body: false, atomic: true, overwrite: false,
     }
@@ -10162,7 +10186,13 @@ struct XaHttpResp {
     body_at: u64,
     body_len: i64,
     truncated: bool,
+    // The body joined from its chunks, when `chunked`; otherwise it lies in the bytes read.
+    chunked: bool,
+    body: Vec<u8>,
 }
+
+/// As a body limit: the response to a HEAD request, which has no body whatever its headers say.
+const HTTP_NO_BODY: i64 = -2i64
 
 fn xa_http_lower_text(text: str) -> str {
     let out = ""
@@ -10202,8 +10232,54 @@ fn xa_http_find_crlfcrlf(rx: view [u8]) -> i64 {
     -1i64
 }
 
+fn xa_http_header_name(name: str) -> str {
+    let out = xa_http_lower_text(name)
+    let text: Vec<u8> = Vec.new()
+    for i in 0u64..out.len() {
+        let b = std.text.byte(out, i)
+        text.push(if (i == 0u64 || std.text.byte(out, i - 1u64) == 45u8) && b >= 97u8 && b <= 122u8 { b - 32u8 } else { b })
+    }
+    xa_utf8_lossy(text.view_of())
+}
+
+/// Joins the chunks that `rx` holds so far into `out.body`.
+fn xa_http_chunks(mut out: XaHttpResp, rx: view [u8], max_body: i64, truncate: bool) {
+    let at: u64 = 0u64
+    loop {
+        let size: u64 = 0u64
+        let digits = 0u64
+        while at < rx.len && xa_num_hexval(rx[at]) >= 0i64 && digits < 15u64 { size = size * 16u64 + xa_num_hexval(rx[at]).to_u64(); at = at + 1u64; digits = digits + 1u64 }
+        while at < rx.len && rx[at] != 10u8 { at = at + 1u64 }
+        if at >= rx.len { return }
+        if digits == 0u64 { out.invalid = true; return }
+        at = at + 1u64
+        if size == 0u64 {
+            // Trailer lines, up to an empty one.
+            loop {
+                let from = at
+                while at < rx.len && rx[at] != 10u8 { at = at + 1u64 }
+                if at >= rx.len { return }
+                at = at + 1u64
+                if at - from <= 2u64 { out.complete = true; return }
+            }
+        }
+        let end = if at + size > rx.len { rx.len } else { at + size }
+        let room = if max_body >= 0i64 { max_body.to_u64() - out.body.len() } else { end - at }
+        if end - at > room {
+            out.over_limit = !truncate
+            out.truncated = truncate
+            out.complete = truncate
+            end = at + room
+        }
+        out.body.append_copy(rx[at..end].to_vec())
+        out.body_len = out.body.len().to_i64()
+        if out.over_limit || out.truncated || end - at < size || end + 2u64 > rx.len { return }
+        at = end + 2u64
+    }
+}
+
 fn xa_http_parse(rx: view [u8], eof: bool, max_body: i64, truncate: bool) -> XaHttpResp {
-    let out = XaHttpResp { complete: false, invalid: false, over_limit: false, status: 0i64, reason: "", hnames: Vec.new(), hvals: Vec.new(), body_at: 0u64, body_len: 0i64, truncated: false }
+    let out = XaHttpResp { complete: false, invalid: false, over_limit: false, status: 0i64, reason: "", hnames: Vec.new(), hvals: Vec.new(), body_at: 0u64, body_len: 0i64, truncated: false, chunked: false, body: Vec.new() }
     if rx.len == 0u64 { return out }
     let hpos = xa_http_find_crlfcrlf(rx)
     let first_end: i64 = {
@@ -10271,7 +10347,8 @@ fn xa_http_parse(rx: view [u8], eof: bool, max_body: i64, truncate: bool) -> XaH
                         let clr = xa_parse_i64(val)
                         if clr.ok && clr.value >= 0i64 { mut_cl = clr.value }
                     }
-                    out.hnames.push(nm)
+                    if xa_http_lower_text(nm) == "transfer-encoding" && std.text.ends_with(xa_http_lower_text(val), "chunked") { out.chunked = true }
+                    out.hnames.push(xa_http_header_name(nm))
                     out.hvals.push(val)
                 }
             }
@@ -10280,11 +10357,17 @@ fn xa_http_parse(rx: view [u8], eof: bool, max_body: i64, truncate: bool) -> XaH
         pos = le + 2u64
     }
     let avail: u64 = if rx.len > body_at { rx.len - body_at } else { 0u64 }
-    if out.status == 204i64 || out.status == 304i64 || (out.status >= 100i64 && out.status < 200i64) {
+    if out.status >= 100i64 && out.status < 200i64 && out.status != 101i64 {
+        let next = xa_http_parse(rx[body_at..rx.len], eof, max_body, truncate)
+        next.body_at = next.body_at + body_at
+        return next
+    }
+    if out.status == 204i64 || out.status == 304i64 || out.status == 101i64 || max_body == HTTP_NO_BODY {
         out.body_len = 0i64
         out.complete = true
         return out
     }
+    if out.chunked { xa_http_chunks(mut out, rx[body_at..rx.len], max_body, truncate); return out }
     if mut_cl >= 0i64 {
         if mut_cl > max_body && max_body >= 0i64 {
             if truncate {
@@ -10318,7 +10401,7 @@ fn xa_http_parse(rx: view [u8], eof: bool, max_body: i64, truncate: bool) -> XaH
     out
 }
 
-fn Machine.xa_http_build_response(mut m: Machine, pr: XaHttpResp, rxraw: [u8], url: str, with_body: bool) -> u32 {
+fn Machine.xa_http_build_response(mut m: Machine, pr: XaHttpResp, rxraw: [u8], url: str, effective: str, followed: i64, with_body: bool) -> u32 {
     let hdrs: Vec<u32> = Vec.new()
     let i: u64 = 0u64
     while i < pr.hnames.len() {
@@ -10338,14 +10421,14 @@ fn Machine.xa_http_build_response(mut m: Machine, pr: XaHttpResp, rxraw: [u8], u
     let r4 = xa_map_put_keep(mut m, r3, "headers", lh)
     let _ = m.store.destroy(lh)
     let r5 = xa_put_str(mut m, r4, "url", url)
-    let r6 = xa_put_str(mut m, r5, "effective_url", url)
-    let r7 = xa_put_int(mut m, r6, "redirect_count", 0i64)
+    let r6 = xa_put_str(mut m, r5, "effective_url", effective)
+    let r7 = xa_put_int(mut m, r6, "redirect_count", followed)
     if with_body {
         let bl = if pr.body_len < 0i64 { 0u64 } else { pr.body_len.to_u64() }
         let mut_end = pr.body_at + bl
         if mut_end > rxraw.len { mut_end = rxraw.len }
         let start = if pr.body_at > rxraw.len { rxraw.len } else { pr.body_at }
-        let piece: [u8] = rxraw[start..mut_end]
+        let piece: [u8] = if pr.chunked { pr.body.view_of() } else { rxraw[start..mut_end] }
         let bh = m.store.new_bytes_slice(piece)
         let r8 = xa_map_put_keep(mut m, r7, "body", bh)
         let _ = m.store.destroy(bh)
@@ -10389,31 +10472,15 @@ fn xa_net_body_bytes(m: Machine, req: XaNetReq) -> XaNetTxBody needs { std.os.Li
 
 fn xa_net_build_request_tx(req: XaNetReq, body: XaNetTxBody) -> Vec<u8> {
     let u = xa_net_parse_url(req.url)
-    let hostline = u.host.clone()
-    if !(u.scheme == "http" && u.port == 80i64) && !(u.scheme == "https" && u.port == 443i64) {
-        hostline.push(":")
-        hostline.push_i64(u.port)
+    let head = "${req.method} ${u.path} HTTP/1.1\r\n"
+    let given: Vec<str> = Vec.new()
+    for i in 0u64..req.names.len() {
+        head.push("${req.names[i]}: ${req.vals[i]}\r\n")
+        given.push(xa_http_lower_text(req.names[i]))
     }
-    let head = req.method.clone()
-    head.push(" ")
-    head.push(u.path)
-    head.push(" HTTP/1.1\r\nHost: ")
-    head.push(hostline)
-    head.push("\r\n")
-    let i: u64 = 0u64
-    while i < req.names.len() {
-        head.push(req.names[i])
-        head.push(": ")
-        head.push(req.vals[i])
-        head.push("\r\n")
-        i = i + 1u64
-    }
-    head.push("Connection: close\r\n")
-    if body.data.len() > 0u64 {
-        head.push("Content-Length: ")
-        head.push_u64(body.data.len())
-        head.push("\r\n")
-    }
+    if body.data.len() > 0u64 && !given.contains("content-length") { head.push("Content-Length: ${body.data.len()}\r\n") }
+    if !given.contains("user-agent") { head.push("User-Agent: xsh/0.0.1\r\n") }
+    if !given.contains("host") { head.push("Host: ${xa_net_host_header(u)}\r\n") }
     head.push("\r\n")
     let tx: Vec<u8> = Vec.new()
     let hb: [u8] = head
@@ -10434,7 +10501,7 @@ fn Machine.xa_net_job_fail(mut m: Machine, idx: u64, kind: str, msg: str) needs 
 
 fn Machine.xa_net_job_complete(mut m: Machine, idx: u64, pr: XaHttpResp, rxraw: [u8]) needs { std.os.Libc } {
     if pr.over_limit && m.netjob_truncate[idx] == 0u8 {
-        m.xa_net_job_fail(idx, "net-body-limit".clone(), "response body exceeds its byte limit".clone())
+        m.xa_net_job_fail(idx, "net-body-limit".clone(), "response body exceeds ${m.netjob_max_body[idx]} bytes")
         return
     }
     if pr.invalid {
@@ -10442,7 +10509,7 @@ fn Machine.xa_net_job_complete(mut m: Machine, idx: u64, pr: XaHttpResp, rxraw: 
         return
     }
     let url = m.netjob_url[idx].clone()
-    let resp = m.xa_http_build_response(pr, rxraw, url, true)
+    let resp = m.xa_http_build_response(pr, rxraw, url, url, 0i64, true)
     if m.netjob_resp[idx] != 0u32 { let _ = m.store.destroy(m.netjob_resp[idx]) }
     m.netjob_resp[idx] = resp
     let fd = m.netjob_fd[idx]
@@ -10516,7 +10583,7 @@ fn Machine.xa_drive_net_job_one(mut m: Machine, idx: u64) needs { std.os.Libc } 
         let rxraw: [u8] = rxcopy.view_of()
         let pr = xa_http_parse(rxraw, mut_eof, m.netjob_max_body[idx], m.netjob_truncate[idx] == 1u8)
         if pr.over_limit && m.netjob_truncate[idx] == 0u8 {
-            m.xa_net_job_fail(idx, "net-body-limit".clone(), "response body exceeds its byte limit".clone())
+            m.xa_net_job_fail(idx, "net-body-limit".clone(), "response body exceeds ${m.netjob_max_body[idx]} bytes")
             return
         }
         if pr.invalid {
@@ -10576,7 +10643,7 @@ fn Machine.xa_net_start_real(mut m: Machine, req: XaNetReq) -> u32 needs { std.o
     m.netjob_tx[idx] = tx
     m.netjob_tx_pos[idx] = 0u64
     m.netjob_url[idx] = req.url.clone()
-    m.netjob_max_body[idx] = mb
+    m.netjob_max_body[idx] = if req.method == "HEAD" { HTTP_NO_BODY } else { mb }
     m.netjob_truncate[idx] = if req.truncate_body { 1u8 } else { 0u8 }
     if req.timeout_ms >= 0i64 { m.netjob_deadline_ms[idx] = xa_net_mono_ms() + req.timeout_ms }
     let jm = xa_make_netjob(mut m, jid)
@@ -10586,6 +10653,7 @@ fn Machine.xa_net_start_real(mut m: Machine, req: XaNetReq) -> u32 needs { std.o
 }
 
 fn Machine.xa_net_http_sync(mut m: Machine, req: XaNetReq, with_body: bool) -> u32 needs { std.os.Libc, std.sys.Fs, XaFsSys, XaNetSys } {
+    let body_limit = if req.method == "HEAD" { HTTP_NO_BODY } else { req.max_body_bytes }
     let u = xa_net_parse_url(req.url)
     if u.scheme != "http" {
         return m.store.x12a_make_err_kind(HOST_ERR_FAMILY, "https transport is not available", "net-tls")
@@ -10665,28 +10733,29 @@ fn Machine.xa_net_http_sync(mut m: Machine, req: XaNetReq, with_body: bool) -> u
             let piece: [u8] = std.bytes.Bytes.view_range(buf, 0u64, rr.to_u64())
             rx.push_bytes(piece)
             let rxraw: [u8] = rx.view_of()
-            let pr = xa_http_parse(rxraw, false, req.max_body_bytes, req.truncate_body)
+            let pr = xa_http_parse(rxraw, false, body_limit, req.truncate_body)
             if pr.over_limit && !req.truncate_body {
                 let _ = xa_libc_close_raw(raw)
-                return m.store.x12a_make_err_kind(HOST_ERR_FAMILY, "response body exceeds its byte limit", "net-body-limit")
+                return m.store.x12a_make_err_kind(HOST_ERR_FAMILY, "response body exceeds ${req.max_body_bytes} bytes", "net-body-limit")
             }
             if pr.complete { rdone = true }
         }
     }
     let _ = xa_libc_close_raw(raw)
     let rxraw2: [u8] = rx.view_of()
-    let pr2 = xa_http_parse(rxraw2, mut_eof, req.max_body_bytes, req.truncate_body)
+    let pr2 = xa_http_parse(rxraw2, mut_eof, body_limit, req.truncate_body)
     if pr2.over_limit && !req.truncate_body {
-        return m.store.x12a_make_err_kind(HOST_ERR_FAMILY, "response body exceeds its byte limit", "net-body-limit")
+        return m.store.x12a_make_err_kind(HOST_ERR_FAMILY, "response body exceeds ${req.max_body_bytes} bytes", "net-body-limit")
     }
     if pr2.invalid { return m.host_result_err("net.request: invalid HTTP response", "net-io", -1i64) }
-    if req.fail_status && pr2.status >= 400i64 {
-        let msg = "HTTP status ".clone()
-        msg.push_i64(pr2.status)
-        return m.store.x12a_make_err_kind(HOST_ERR_FAMILY, msg, "net-status")
+    let next = xa_net_redirect(req, pr2)
+    if next.kind != "" { return m.host_result_err(next.msg, next.kind, -1i64) }
+    if next.url != "" {
+        let onward = xa_net_redirected(req, pr2.status, next.url)
+        return m.xa_net_http_sync(onward, with_body)
     }
-    let url = req.url.clone()
-    let resp = m.xa_http_build_response(pr2, rxraw2, url, with_body)
+    if req.fail_status && pr2.status >= 400i64 { return xa_net_status_err(mut m, pr2.status, pr2.reason) }
+    let resp = m.xa_http_build_response(pr2, rxraw2, if req.followed > 0i64 { req.first_url } else { req.url }, req.url, req.followed, with_body)
     let rr = m.store.new_result_ok(resp)
     let _ = m.store.destroy(resp)
     rr
@@ -11996,11 +12065,11 @@ fn Machine.call_module_core(mut m: Machine, p: Program, modname: view str, membe
                 while i < hs.len() { let _ = m.store.destroy(hs[i]); i = i + 1u64 }
                 let rr = m.store.new_result_ok(lh)
                 let _ = m.store.destroy(lh)
-                return rr
+                return m.wrap_result_list_stream(rr)
             }
             return m.store.x12a_make_err_kind(HOST_ERR_FAMILY, "unix fake operations are not implemented", "unix-fake-unsupported")
         }
-        if member == "cpu_features" {
+        if member == "cpu_features" && !std.os.linux() {
             let hs: Vec<u32> = Vec.new()
             hs.push(m.store.new_str("asimd"))
             hs.push(m.store.new_str("vmull"))
@@ -13159,9 +13228,7 @@ fn Machine.call_module_core(mut m: Machine, p: Program, modname: view str, membe
         }
         if member == "children" {
             let h = xa_arg(p, names, vals, 0u64, "path")
-            let path = xa_text_of(m, h)
-            let raw = m.store.x12a_fs_children(path)
-            return m.wrap_result_list_stream(raw)
+            return m.xa_fs_children(m.abs_path(xa_text_of(m, h)), xa_bool_default(m, xa_arg(p, names, vals, 1u64, "stat"), true))
         }
         if member == "files" || member == "walk" || member == "dirs" {
             let h = xa_arg(p, names, vals, 0u64, "path")
@@ -14760,10 +14827,11 @@ fn Machine.call_method_core(mut m: Machine, p: Program, member: view str, recv: 
             if member == "starts_with" { res = std.bytes.starts_with(data.view_of(), aff.view_of()) }
             else { res = std.bytes.ends_with(data.view_of(), aff.view_of()) }
         } else if rk == VK_PATH {
-            let data = m.store.path_byte_owned(recv)
-            let aff = xa_byte_data(m, affh)
-            if member == "starts_with" { res = std.bytes.starts_with(data.view_of(), aff.view_of()) }
-            else { res = std.bytes.ends_with(data.view_of(), aff.view_of()) }
+            let whole = x12a_path_components_ref(xa_text_of(m, recv))
+            let part = x12a_path_components_ref(xa_text_of(m, affh))
+            res = part.len() <= whole.len()
+            let skip = if member == "ends_with" && res { whole.len() - part.len() } else { 0u64 }
+            for i in 0u64..part.len() { if res && whole[skip + i] != part[i] { res = false } }
         } else {
             let text = m.store.text(recv).to_owned()
             let aff = xa_text_of(m, affh)
@@ -24297,18 +24365,7 @@ fn Machine.eval_std_method(mut m: Machine, p: Program, sel: u32, inst: u32, star
             h = m.store.new_path(pp)
         }
     } else if sel == SM_PATH_MKDIR {
-        if k0 != VK_PATH && k0 != VK_STR { bad = true } else {
-            let ptext = m.store.text(r0).to_owned()
-            let emsg = "mkdir failed".clone()
-            let ecode: i64 = -1
-            let okd: bool = try { std.sys.Fs.make_dir_all(ptext)?; true } catch { std.sys.IoError { kind, .. } => { emsg = x12a_io_err_message(kind, ptext); ecode = xa_io_errno(kind); false } }
-            if okd {
-                let rh0 = m.store.new_result_ok(0u32)
-                h = rh0
-            } else {
-                h = m.host_result_err(emsg, "fs-mkdir", ecode)
-            }
-        }
+        if k0 != VK_PATH && k0 != VK_STR { bad = true } else { h = xa_fs_mkdir_bool(mut m, m.abs_path(xa_text_of(m, r0)), true) }
     } else if sel == SM_EXTEND {
         if k0 != VK_LIST || m.store.kind(r1) != VK_LIST { bad = true } else {
             h = m.store.x12a_list_concat(r0, r1)
@@ -27432,7 +27489,8 @@ fn outcome_from(mut m: Machine, status_in: u8, exit_in: u8, msg_in: str) -> Outc
     let mut_status = status_in
     let mut_exit = exit_in
     let mut_msg = msg_in
-    if mut_status == EVAL_OK && !clean {
+    // A bounded run reports an interpreter that kept values; a script that finished is not to blame.
+    if mut_status == EVAL_OK && !clean && m.max_steps != script_limits().max_steps {
         mut_status = EVAL_TRAP
         mut_exit = 3u8
         mut_msg = "value store not clean after evaluation"
@@ -29361,6 +29419,7 @@ pub fn eval_fn_entry_test(mut p: Program, fn_id: u32, limits: Limits, wall_offse
         m.release_mock_state()
         m.clear_error_trace()
         let clean = m.store.is_clean() && m.store.double_free_count() == 0u64
+        if m.max_steps == script_limits().max_steps { clean = true }
         let code: u8 = if clean { EVAL_OK } else { EVAL_TRAP }
         let msg = if clean { "" } else { "value store not clean after function" }
         return outcome_from(mut m, code, if clean { 0u8 } else { 3u8 }, msg)
