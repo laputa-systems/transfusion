@@ -1,8 +1,9 @@
 namespace bxsh
 
-// The `yaml` module, and the formats that `codec` names.
+// The `yaml` and `toml` modules, and the formats that `codec` names.
 
-struct CodecText { value: u32, kind: str, msg: str }
+/// What a reader made of a text: a value, or the CodecError `kind` with the byte it is at and the value it concerns.
+struct CodecText { value: u32 = 0u32, kind: str = "", msg: str = "", offset: i64 = -1i64, place: str = "" }
 
 const YAML_TAG: str = "tag:yaml.org,2002:"
 // How many events aliases may repeat in one document.
@@ -167,10 +168,10 @@ fn yaml_other_version(text: view str) -> bool {
 }
 
 fn yaml_decode(mut m: Machine, text: view str) -> CodecText {
-    if yaml_other_version(text) { return CodecText { value: 0u32, kind: "Syntax", msg: "only YAML 1.2 is supported" } }
+    if yaml_other_version(text) { return CodecText { kind: "Syntax", msg: "only YAML 1.2 is supported" } }
     let bytes: [u8] = text
     let doc: yaml.Doc = try { yaml.Doc.parse(bytes, yaml.Options { allow_duplicate_keys: false, validate_aliases: true })? } catch { failure => { return yaml_failure(failure) } }
-    let .Some(root) = doc.root_id() else { return CodecText { value: m.store.new_option_none(), kind: "", msg: "" } }
+    let .Some(root) = doc.root_id() else { return CodecText { value: m.store.new_option_none() } }
     let y = YamlRead { doc: doc, open: Vec.new(), replaying: false, left: YAML_REPLAYS, kind: "", msg: "" }
     let value = yaml_value(mut m, mut y, root)
     CodecText { value: value, kind: y.kind, msg: y.msg }
@@ -184,7 +185,7 @@ fn yaml_failure(failure: yaml.Error) -> CodecText {
         _ => "Syntax",
     }
     let msg = if kind == "Syntax" { "syntax error: ${failure.msg}" } else { failure.msg.clone() }
-    CodecText { value: 0u32, kind: kind, msg: msg }
+    CodecText { kind: kind, msg: msg, offset: failure.offset.to_i64() }
 }
 
 /// Whether a reader of any YAML version takes `text`, written plainly, for text and for one value.
@@ -305,15 +306,299 @@ fn yaml_under(m: Machine, value: u32, depth: u64, mut out: str) -> str {
     yaml_write(m, held, depth + 1u64, false, mut out)
 }
 
-/// A CodecError as the program declares it, or one of the host's own where it declares none.
-fn codec_failure(p: Program, mut m: Machine, format: str, path: str, kind: str, msg: str) -> u32 {
-    let family = arch_find_family(p, "CodecError")
-    let variant = if family == NONE_U32 { NONE_U32 } else { arch_find_variant(p, family, kind) }
-    if variant == NONE_U32 { return m.host_result_err(msg, "CodecError.${kind}", -1i64) }
+/// A value of a TOML document; "" or why it has none goes to `refused`.
+fn toml_value(mut s: Store, value: toml.Value, mut refused: str) -> u32 {
+    match value {
+        toml.Value.Str { v } => s.new_str(v),
+        toml.Value.Int { v } => s.new_int(v),
+        toml.Value.Bool { v } => s.new_bool(v),
+        toml.Value.Float { v } => { if v - v != 0.0 { refused = "non-finite number" }; s.new_float(v) },
+        toml.Value.DateTime { raw, .. } => s.new_str(toml_moment(raw)),
+        toml.Value.Array { items } => {
+            let out = s.new_list(Vec.new())
+            for item in items { let held = toml_value(mut s, item, mut refused); let _ = s.x12a_list_append_local(out, held); let _ = s.destroy(held) }
+            out
+        },
+        toml.Value.Table { entries } => {
+            let out = s.new_map()
+            for entry in entries { let held = toml_value(mut s, entry.value, mut refused); out = s.map_add(out, entry.key, held); let _ = s.destroy(held) }
+            out
+        },
+    }
+}
+
+/// A date or time as text: `T` between the two, and `Z` in capitals.
+fn toml_moment(raw: str) -> str {
+    let out = ""
+    for c in raw.chars() { if c == ' ' || c == 't' { out.push("T") } else if c == 'z' { out.push("Z") } else { out.push_char(c) } }
+    out
+}
+
+fn toml_failure(failure: toml.Error) -> CodecText {
+    let kind = if failure.msg.contains("duplicate") || failure.msg.contains("redefine") || failure.msg.contains("already-defined") { "DuplicateKey" }
+        else if failure.msg.contains("out of range for i64") { "Overflow" } else if failure.msg.contains("nests deeper") { "Limit" } else { "Syntax" }
+    CodecText { kind: kind, msg: failure.msg.clone(), offset: failure.offset.to_i64() }
+}
+
+fn toml_decode(mut s: Store, text: str) -> CodecText {
+    let tree: toml.Value = try { toml.parse(text)? } catch { failure => { return toml_failure(failure) } }
+    let refused = ""
+    let value = toml_value(mut s, tree, mut refused)
+    if refused == "" { return CodecText { value: value } }
+    let _ = s.destroy(value)
+    // A number too large for a Float reads as infinity.
+    CodecText { kind: if text.contains("inf") || text.contains("nan") { "Syntax" } else { "Overflow" }, msg: refused }
+}
+
+fn toml_push_key(mut out: str, key: str) { if toml.is_valid_bare_key(key) { out.push(key) } else { toml_push_text(mut out, key, false) } }
+
+/// Writes text in the shortest of TOML's forms that needs no escapes; `lines` allows one over several lines.
+fn toml_push_text(mut out: str, text: str, lines: bool) {
+    let control = false
+    for c in text.chars() { let code: u32 = c; if (code < 32u32 && c != '\n') || code == 127u32 { control = true } }
+    let broken = text.contains("\n")
+    if !control && !broken && (text.contains("\"") || text.contains("\\")) && !text.contains("'") { out.push("'${text}'"); return }
+    if !broken || !lines { out.push(toml.format_toml_string(text)); return }
+    out.push("\"\"\"\n")
+    let first = true
+    for line in std.text.split(text, "\n") {
+        if !first { out.push("\n") }
+        first = false
+        let quoted = toml.format_toml_string(line)
+        out.push(quoted[1u64..quoted.len() - 1u64])
+    }
+    out.push("\"\"\"")
+}
+
+/// The map an entry holds, or 0; a present optional is its value.
+fn codec_present(m: Machine, value: u32) -> u32 {
+    let held = value
+    while m.store.kind(held) == VK_OPTION && m.store.option_tag(held) == 1u32 { held = m.store.result_payload(held) }
+    held
+}
+
+fn toml_rows(m: Machine, value: u32) -> bool {
+    if m.store.kind(value) != VK_LIST || m.store.list_len(value) == 0u32 { return false }
+    for at in 0u32..m.store.list_len(value) { if m.store.kind(codec_present(m, m.store.list_at(value, at))) != VK_MAP { return false } }
+    true
+}
+
+/// Writes a value on one line; answers why it cannot.
+fn toml_inline(m: Machine, value: u32, mut out: str, lines: bool) -> str {
+    let held = codec_present(m, value)
+    let refused = ""
+    match m.store.kind(held) {
+        VK_STR => toml_push_text(mut out, m.store.text(held).to_owned(), lines),
+        VK_BOOL => out.push(if m.store.flag_bool(held) { "true" } else { "false" }),
+        VK_INT => out.push_i64(m.store.int(held)),
+        VK_FLOAT => { let number = m.store.float(held); if number - number != 0.0 { return "non-finite Float" }; out.push(json_float_text(number)) },
+        VK_LIST => {
+            out.push("[")
+            for at in 0u32..m.store.list_len(held) {
+                if at > 0u32 { out.push(", ") }
+                refused = toml_inline(m, m.store.list_at(held, at), mut out, false)
+                if refused != "" { break }
+            }
+            out.push("]")
+        },
+        VK_MAP => {
+            if m.store.map_len(held) == 0u32 { out.push("{}"); return "" }
+            out.push("{ ")
+            let order = m.xa_map_order(held)
+            for at in 0u64..order.len() {
+                if at > 0u64 { out.push(", ") }
+                toml_push_key(mut out, m.store.text(m.store.map_key(held, order[at])).to_owned())
+                out.push(" = ")
+                refused = toml_inline(m, m.store.map_val(held, order[at]), mut out, false)
+                if refused != "" { break }
+            }
+            out.push(" }")
+        },
+        VK_OPTION => { refused = "TOML cannot represent Null or Bytes" },
+        VK_BYTES => { refused = "Bytes is not representable in toml" },
+        _ => { refused = "value is not representable in TOML" },
+    }
+    refused
+}
+
+/// Writes a table's own values, then the tables under it, each with its header.
+fn toml_table(m: Machine, table: u32, path: str, row: bool, mut out: str) -> str {
+    let order = m.xa_map_order(table)
+    let own: Vec<u32> = Vec.new()
+    let under: Vec<u32> = Vec.new()
+    for at in order {
+        let held = codec_present(m, m.store.map_val(table, at))
+        if m.store.kind(held) == VK_MAP || toml_rows(m, held) { under.push(at) } else { own.push(at) }
+    }
+    if path != "" && (row || own.len() > 0u64 || under.len() == 0u64) {
+        if out != "" { out.push("\n") }
+        out.push(if row { "[[${path}]]\n" } else { "[${path}]\n" })
+    }
+    for at in own {
+        toml_push_key(mut out, m.store.text(m.store.map_key(table, at)).to_owned())
+        out.push(" = ")
+        let refused = toml_inline(m, m.store.map_val(table, at), mut out, true)
+        if refused != "" { return refused }
+        out.push("\n")
+    }
+    for at in under {
+        let name = if path == "" { "" } else { "${path}." }
+        toml_push_key(mut name, m.store.text(m.store.map_key(table, at)).to_owned())
+        let held = codec_present(m, m.store.map_val(table, at))
+        let refused = ""
+        if m.store.kind(held) == VK_MAP { refused = toml_table(m, held, name, false, mut out) }
+        else { for row_at in 0u32..m.store.list_len(held) { if refused == "" { refused = toml_table(m, codec_present(m, m.store.list_at(held, row_at)), name, true, mut out) } } }
+        if refused != "" { return refused }
+    }
+    ""
+}
+
+/// Collects the edits that turn `from` into `to`, both read from TOML.
+fn toml_edits(m: Machine, from: u32, to: u32, path: str, mut edits: Vec<toml.EditOp>) -> str {
+    let kind = m.store.kind(from)
+    if kind != m.store.kind(to) || (kind != VK_MAP && kind != VK_LIST) {
+        if m.value_eq(from, to) { return "" }
+        let raw = ""
+        let refused = toml_inline(m, to, mut raw, false)
+        edits.push(toml.EditOp.Set { path: path.clone(), raw_value: raw, as_string: false })
+        return refused
+    }
+    if kind == VK_LIST {
+        let have = m.store.list_len(from)
+        let want = m.store.list_len(to)
+        for back in want..have { edits.push(toml.EditOp.Del { path: "${path}[${have - 1u32 - (back - want)}]", if_exists: false }) }
+        for at in 0u32..want {
+            let refused = ""
+            if at < have { refused = toml_edits(m, m.store.list_at(from, at), m.store.list_at(to, at), "${path}[${at}]", mut edits) }
+            else {
+                let raw = ""
+                refused = toml_inline(m, m.store.list_at(to, at), mut raw, false)
+                edits.push(toml.EditOp.Set { path: "${path}[${at}]", raw_value: raw, as_string: false })
+            }
+            if refused != "" { return refused }
+        }
+        return ""
+    }
+    for (one, other, gone) in [(from, to, true), (to, from, false)] {
+        for at in m.xa_map_order(one) {
+            let name = m.store.text(m.store.map_key(one, at)).to_owned()
+            let place = if path == "" { "" } else { "${path}." }
+            place.push(toml.format_toml_string(name))
+            let slot = x12a_map_lookup(m.store, other, name)
+            if gone && slot < 0 { edits.push(toml.EditOp.Del { path: place, if_exists: false }); continue }
+            if gone { continue }
+            let refused = ""
+            if slot >= 0 { refused = toml_edits(m, m.store.map_val(other, slot.to_u32()), m.store.map_val(one, at), place, mut edits) }
+            else {
+                let raw = ""
+                refused = toml_inline(m, m.store.map_val(one, at), mut raw, false)
+                edits.push(toml.EditOp.Set { path: place, raw_value: raw, as_string: false })
+            }
+            if refused != "" { return refused }
+        }
+    }
+    ""
+}
+
+/// The text of `value` with the comments and the order of `source`.
+fn toml_encode_over(mut m: Machine, encoded: str, source: str) -> XaCodecWrite {
+    let from = toml_decode(mut m.store, source)
+    if from.kind != "" { return XaCodecWrite { failed: from } }
+    let to = toml_decode(mut m.store, encoded)
+    let edits: Vec<toml.EditOp> = Vec.new()
+    let refused = toml_edits(m, from.value, to.value, "", mut edits)
+    let text: str = if refused != "" || edits.len() == 0u64 { source.clone() } else { try { toml.edit(source, edits.view_of())? } catch { _ => "" } }
+    let back = toml_decode(mut m.store, text)
+    let same = back.kind == "" && m.value_eq(back.value, to.value)
+    for held in [from.value, to.value, back.value] { if held != 0u32 { let _ = m.store.destroy(held) } }
+    if same { return XaCodecWrite { text: text } }
+    XaCodecWrite { failed: CodecText { kind: "Schema", msg: "source-preserving encoding could not represent the requested edits" } }
+}
+
+struct TomlKeys { names: Vec<str>, failed: CodecText = CodecText {} }
+
+/// The keys of the table at `path`, in the order the document defines them.
+fn toml_keys(text: str, path: Vec<str>) -> TomlKeys {
+    let out = TomlKeys { names: Vec.new() }
+    let tree: toml.Value = try { toml.parse(text)? } catch { failure => { out.failed = toml_failure(failure); return out } }
+    let trail = ""
+    for name in path {
+        if trail != "" { trail.push(".") }
+        trail.push(name)
+        let next = tree.get(name)
+        if next is .Some(held) {
+            if held is toml.Value.Table { .. } { tree = held.clone(); continue }
+            out.failed = CodecText { kind: "Schema", msg: "TOML key `${trail}` is not a table", place: trail }
+        } else { out.failed = CodecText { kind: "Schema", msg: "TOML table has no key `${trail}`", place: trail } }
+        return out
+    }
+    if tree is toml.Value.Table { entries } { for entry in entries { out.names.push(entry.key.clone()) } }
+    out
+}
+
+fn toml_declared_keys(p: Program, mut m: Machine, text: str, path: Vec<str>) -> u32 {
+    let keys = toml_keys(text, path)
+    if keys.failed.kind != "" { return codec_failure(p, mut m, "toml", text, "", keys.failed) }
+    let list = m.store.x12a_list_of_strs(keys.names)
+    xa_ok_handle(mut m, list)
+}
+
+fn json_decode(mut m: Machine, text: view str) -> CodecText {
+    let json = JParse { text: text, pos: 0u64, depth: 0u32, ok: true, msg: "", rule: JSON_TEXT }
+    let value = m.store.parse_json_value(mut json)
+    json.skip_ws()
+    if json.pos < text.len() { json.fail("garbage after input") }
+    if json.ok { return CodecText { value: value } }
+    if value != 0u32 { let _ = m.store.destroy(value) }
+    CodecText { kind: json_error_kind(json.msg)[11u64..].clone(), msg: json.msg.clone(), offset: json.pos.to_i64() }
+}
+
+fn codec_decode(mut m: Machine, format: view str, text: str) -> CodecText {
+    if format == "json" { return json_decode(mut m, text) }
+    if format == "yaml" { return yaml_decode(mut m, text) }
+    if format == "toml" { return toml_decode(mut m.store, text) }
+    CodecText { kind: "UnsupportedFormat", msg: "unknown codec format: ${format}" }
+}
+
+struct XaCodecWrite { text: str = "", failed: CodecText = CodecText {} }
+
+fn codec_encode(mut m: Machine, format: view str, value: u32, source: u32) -> XaCodecWrite {
+    let out = ""
+    let refused = ""
+    if format == "json" { if !xa_json_encode_into(m, value, mut out, false, 0u32, false, false) { refused = "JSON encoding does not support this value" } }
+    else if format == "yaml" { refused = yaml_write(m, value, 0u64, false, mut out); out.push("\n") }
+    else if format == "toml" { refused = if m.store.kind(codec_present(m, value)) == VK_MAP { toml_table(m, codec_present(m, value), "", false, mut out) } else { "TOML documents must be tables" } }
+    else { return XaCodecWrite { failed: CodecText { kind: "UnsupportedFormat", msg: "unknown codec format: ${format}" } } }
+    if refused != "" { return XaCodecWrite { failed: CodecText { kind: "UnsupportedValue", msg: refused } } }
+    let given = if source == 0u32 { 0u32 } else { codec_present(m, source) }
+    if given == 0u32 || m.store.kind(given) != VK_STR { return XaCodecWrite { text: out } }
+    if format != "toml" { return XaCodecWrite { failed: CodecText { kind: "UnsupportedFormat", msg: "${format} cannot keep the layout of a source" } } }
+    toml_encode_over(mut m, out, m.store.text(given).to_owned())
+}
+
+/// A CodecError as the program sees it, with the line and column of its byte in `text`.
+fn codec_failure(p: Program, mut m: Machine, format: str, text: view str, path: str, failed: CodecText) -> u32 {
+    let family = xa_find_err_family(p, "CodecError")
+    let variant = if family == NONE_U32 { NONE_U32 } else { xa_find_err_variant(p, family, failed.kind) }
+    if variant == NONE_U32 { return m.host_result_err(failed.msg, "CodecError.${failed.kind}", -1i64) }
+    let line: i64 = 1i64
+    let column: i64 = 1i64
+    if failed.offset >= 0i64 {
+        for at in 0u64..failed.offset.to_u64() {
+            if at >= text.len() { break }
+            let b = std.text.byte(text, at)
+            if b == 10u8 { line += 1i64; column = 1i64 } else if b < 128u8 || b >= 192u8 { column += 1i64 }
+        }
+    }
     let fields: Vec<u32> = Vec.new()
     for at in 0u32..p.var_field_len[variant.to_u64()] {
         let name = p.text(p.field_name[(p.var_field_start[variant.to_u64()] + at).to_u64()])
-        fields.push(if name == "message" { m.store.new_str(msg) } else if name == "format" { m.store.new_str(format) } else if name == "input_path" && path != "" { let held = m.store.new_path(path); m.store.new_option_some(held) } else { m.store.new_option_none() })
+        if name == "message" { fields.push(m.store.new_str(failed.msg)); continue }
+        if name == "format" { fields.push(m.store.new_str(format)); continue }
+        let held: u32 = if name == "input_path" && path != "" { m.store.new_path(path) } else if name == "value_path" && failed.place != "" { m.store.new_str(failed.place) }
+            else if failed.offset < 0i64 { 0u32 } else if name == "line" { m.store.new_int(line) } else if name == "column" { m.store.new_int(column) } else if name == "offset" { m.store.new_int(failed.offset) } else { 0u32 }
+        fields.push(if held == 0u32 { m.store.new_option_none() } else { m.store.new_option_some(held) })
+        if held != 0u32 { let _ = m.store.destroy(held) }
     }
     let error = m.store.new_variant(family, variant, fields)
     for field in fields { let _ = m.store.destroy(field) }
@@ -322,28 +607,43 @@ fn codec_failure(p: Program, mut m: Machine, format: str, path: str, kind: str, 
     out
 }
 
-fn yaml_result(p: Program, mut m: Machine, text: view str, path: str) -> u32 {
-    let got = yaml_decode(mut m, text)
-    if got.kind != "" { return codec_failure(p, mut m, "yaml", path, got.kind, got.msg) }
+fn codec_result(p: Program, mut m: Machine, format: str, text: str, path: str) -> u32 {
+    let got = codec_decode(mut m, format, text)
+    if got.kind != "" { return codec_failure(p, mut m, format, text, path, got) }
     xa_ok_handle(mut m, got.value)
 }
 
-fn xa_yaml(p: Program, mut m: Machine, member: view str, names: Vec<u32>, vals: Vec<u32>) -> u32 needs { std.sys.Fs, std.os.Libc } {
-    let first = xa_arg(p, names, vals, 0u64, if member == "decode" { "text" } else if member == "encode" { "value" } else { "path" })
-    if member == "decode" { return yaml_result(p, mut m, xa_text_of(m, first), "") }
-    let path = if member == "encode" { "" } else { m.abs_path(xa_text_of(m, first)) }
+/// `yaml`, `toml` and `codec`, and the reading half of `json`.
+fn xa_codec(p: Program, mut m: Machine, module: view str, member: view str, names: Vec<u32>, vals: Vec<u32>) -> u32 needs { std.sys.Fs, std.os.Libc } {
+    let named: u64 = if module == "codec" { 1u64 } else { 0u64 }
+    let format = if named == 1u64 { xa_text_of(m, xa_arg(p, names, vals, 0u64, "format")) } else { module.to_owned() }
+    let first = xa_arg(p, names, vals, named, if member == "decode" || member == "declared_keys" { "text" } else if member == "decode_bytes" { "bytes" } else if member == "encode" || member == "encode_bytes" { "value" } else { "path" })
+    if member == "declared_keys" { return toml_declared_keys(p, mut m, xa_text_of(m, first), xa_str_list_of(m, xa_arg(p, names, vals, 1u64, "path"))) }
+    if member == "decode" { return codec_result(p, mut m, format, xa_text_of(m, first), "") }
+    if member == "decode_bytes" {
+        let data = xa_handle_byte_vec(m, first)
+        let sound: bool = try { let _ = std.bytes.validate_utf8(data.view_of())?; true } catch { _ => false }
+        if !sound { return codec_failure(p, mut m, format, "", "", CodecText { kind: "Encoding", msg: "input is not UTF-8" }) }
+        return codec_result(p, mut m, format, raw_text(data.view_of()), "")
+    }
+    if member == "encode" || member == "encode_bytes" {
+        let wrote = codec_encode(mut m, format, first, xa_arg(p, names, vals, named + 1u64, "source"))
+        if wrote.failed.kind != "" { return codec_failure(p, mut m, format, "", "", wrote.failed) }
+        if member == "encode" { return xa_ok_str(mut m, wrote.text) }
+        let bytes: [u8] = wrote.text
+        let held = m.store.new_bytes_slice(bytes)
+        return xa_ok_handle(mut m, held)
+    }
+    let path = m.abs_path(xa_text_of(m, first))
     if member == "read" {
         let text: str = try { std.sys.Fs.read_text(path)? } catch {
             std.sys.IoError { kind, .. } => { return m.host_result_err(x12a_io_err_message(kind, path), "fs-read", xa_io_errno(kind)) },
-            std.Malformed { .. } => { return codec_failure(p, mut m, "yaml", path, "Encoding", "input is not UTF-8") },
+            std.Malformed { .. } => { return codec_failure(p, mut m, format, "", path, CodecText { kind: "Encoding", msg: "input is not UTF-8" }) },
         }
-        return yaml_result(p, mut m, text, path)
+        return codec_result(p, mut m, format, text, path)
     }
-    let out = ""
-    let refused = yaml_write(m, if member == "encode" { first } else { xa_arg(p, names, vals, 1u64, "value") }, 0u64, false, mut out)
-    if refused != "" { return codec_failure(p, mut m, "yaml", path, "UnsupportedValue", refused) }
-    out.push("\n")
-    if member == "encode" { return xa_ok_str(mut m, out) }
-    if !xa_bool_default(m, xa_arg(p, names, vals, 2u64, "overwrite"), false) && xa_read_stat(path, false).ok { return m.host_result_err("File exists (os error 17)", "fs-write", 17i64) }
-    if host_fs_write_plain(path, out) == 0i64 { xa_ok_unit(mut m) } else { m.host_result_err("write failed", "fs-write", -1i64) }
+    let wrote = codec_encode(mut m, format, xa_arg(p, names, vals, named + 1u64, "value"), 0u32)
+    if wrote.failed.kind != "" { return codec_failure(p, mut m, format, "", path, wrote.failed) }
+    if !xa_bool_default(m, xa_arg(p, names, vals, named + 2u64, "overwrite"), false) && xa_read_stat(path, false).ok { return m.host_result_err("File exists (os error 17)", "fs-write", 17i64) }
+    if host_fs_write_plain(path, wrote.text) == 0i64 { xa_ok_unit(mut m) } else { m.host_result_err("write failed", "fs-write", -1i64) }
 }

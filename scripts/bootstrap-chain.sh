@@ -659,20 +659,24 @@ apps_build_with() { # compiler std_store
     mkdir -p -- "$chain/apps-ws/libs/xz"
     cp -R "$apps_xz_pkg/." "$chain/apps-ws/libs/xz/"
     cp "$apps_xz_ext" "$chain/apps-ws/libs/xz/xz/lzma1.blood"
-    # YAML is the pinned upstream package as it stands, without its tests.
-    apps_yaml_pkg=$root/upstream/blood/pkg/yaml
-    [ -f "$apps_yaml_pkg/package.blood" ] && [ ! -L "$apps_yaml_pkg/package.blood" ] ||
-        die "missing pristine upstream yaml package at $apps_yaml_pkg"
-    [ -z "$(find "$apps_yaml_pkg" -type l -print 2>/dev/null)" ] || die "upstream yaml package contains a symlink"
-    mkdir -p -- "$chain/apps-ws/libs/yaml"
-    cp -R "$apps_yaml_pkg/." "$chain/apps-ws/libs/yaml/"
-    find "$chain/apps-ws/libs/yaml" -name '*_tests.blood' -type f -exec rm -f -- {} +
+    # TOML and YAML are the pinned upstream packages as they stand, without their tests.
+    apps_codec_manifests=
+    for apps_codec in toml yaml; do
+        apps_codec_pkg=$root/upstream/blood/pkg/$apps_codec
+        [ -f "$apps_codec_pkg/package.blood" ] && [ ! -L "$apps_codec_pkg/package.blood" ] ||
+            die "missing pristine upstream $apps_codec package at $apps_codec_pkg"
+        [ -z "$(find "$apps_codec_pkg" -type l -print 2>/dev/null)" ] || die "upstream $apps_codec package contains a symlink"
+        mkdir -p -- "$chain/apps-ws/libs/$apps_codec"
+        cp -R "$apps_codec_pkg/." "$chain/apps-ws/libs/$apps_codec/"
+        find "$chain/apps-ws/libs/$apps_codec" -name '*_tests.blood' -type f -exec rm -f -- {} +
+        apps_codec_manifests="$apps_codec_manifests $apps_codec_pkg/package.blood"
+    done
     apps_members='"libs/*", "bxsh", "bxsht", "xsh"'
     printf 'Workspace { members: [%s] }\n' "$apps_members" > "$chain/apps-ws/workspace.blood"
     note "$log" cat "$chain/apps-ws/workspace.blood"
     # shellcheck disable=SC2086
     note "$log" shasum -a 256 "$root/apps/bxsh/package.blood" "$root/apps/bxsht/package.blood" "$root/apps/xsh/package.blood" \
-        $apps_lib_manifests "$apps_xz_pkg/package.blood" "$apps_xz_ext" "$apps_yaml_pkg/package.blood" \
+        $apps_lib_manifests "$apps_xz_pkg/package.blood" "$apps_xz_ext" $apps_codec_manifests \
         "$chain/apps-ws/libs/xz/package.blood" "$chain/apps-ws/libs/xz/xz/lzma1.blood"
     apps_xz_files=$(cd "$chain/apps-ws/libs/xz" &&
         find . -type f -exec shasum -a 256 {} + | LC_ALL=C sort -k 2) ||
