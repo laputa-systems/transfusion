@@ -811,10 +811,23 @@ def read_rows(path):
     return rows
 
 
+def mark_unsteady(rows_bytes, test_ids):
+    """Gives the rows whose match differed between runs a verdict of their own."""
+    lines = rows_bytes.decode("utf-8").splitlines(keepends=True)
+    verdict = lines[0].rstrip("\n").split("\t").index("verdict")
+    for at, line in enumerate(lines):
+        cells = line.split("\t")
+        if cells[0] in test_ids:
+            cells[verdict] = "unsteady"
+            lines[at] = "\t".join(cells)
+    return "".join(lines).encode("utf-8")
+
+
 def cmd_ratchet(args):
     run_paths = [Path(p).resolve() for p in args.run]
-    if len(run_paths) != 2:
-        raise SystemExit("ratchet requires exactly two run.json files")
+    every = args.in_every_run
+    if len(run_paths) < 3 if every else len(run_paths) != 2:
+        raise SystemExit("ratchet requires two run.json files that agree, or --in-every-run and at least three")
     runs = [json.loads(path.read_text(encoding="utf-8")) for path in run_paths]
     problems = []
     for path, run in zip(run_paths, runs):
@@ -831,13 +844,13 @@ def cmd_ratchet(args):
             problems.append("%s: missing rows file" % path.name)
         elif sha256_file(rows_path) != run.get("rows", {}).get("sha256"):
             problems.append("%s: rows digest mismatch" % path.name)
-    if runs[0]["candidate"] != runs[1]["candidate"]:
+    if any(run["candidate"] != runs[0]["candidate"] for run in runs):
         problems.append("runs used different candidate artifacts")
-    if runs[0]["reference"]["inputs_sha256"] != runs[1]["reference"]["inputs_sha256"]:
+    if any(run["reference"]["inputs_sha256"] != runs[0]["reference"]["inputs_sha256"] for run in runs):
         problems.append("runs used different reference inputs")
     if runs[0]["reference"]["inputs_sha256"] != reference_inputs(args.reference_dir)[1]:
         problems.append("reference receipts on disk differ from recorded runs")
-    if runs[0]["matched_sha256"] != runs[1]["matched_sha256"]:
+    if not every and runs[0]["matched_sha256"] != runs[1]["matched_sha256"]:
         problems.append("runs disagree on matched outcome set")
     if problems:
         print(json.dumps({"ratchet": "refused", "problems": problems}, indent=2, sort_keys=True))
@@ -869,8 +882,17 @@ def cmd_ratchet(args):
         if sha256_bytes(canonical_bytes(sorted(match_map.items()))) != run["matched_sha256"]:
             problems.append("%s: matched map digest does not match rows" % path.name)
         matched_maps.append(match_map)
-    if matched_maps[0] != matched_maps[1]:
+    unsteady = []
+    for test_id in sorted(set().union(*matched_maps)):
+        entries = [match_map.get(test_id) for match_map in matched_maps]
+        if all(entry == entries[0] for entry in entries):
+            continue
+        unsteady.append({"test_id": test_id, "matched": sum(entry is not None for entry in entries), "runs": len(runs)})
+    if unsteady and not every:
         problems.append("runs disagree on matched outcomes")
+    for item in unsteady:
+        for match_map in matched_maps:
+            match_map.pop(item["test_id"], None)
     baseline_path = Path(args.out_dir) / "baseline.json"
     old_map = {}
     if baseline_path.exists():
@@ -881,8 +903,11 @@ def cmd_ratchet(args):
     classification_lists = [classification_only_entries(reference, rows) for rows in rows_by_run]
     host_flakes = load_host_flakes()
     classification_maps = [{item["test_id"]: item for item in items} for items in classification_lists]
-    cl_differing = sorted(test_id for test_id in set(classification_maps[0]) | set(classification_maps[1])
-                          if classification_maps[0].get(test_id) != classification_maps[1].get(test_id))
+    cl_differing = sorted(test_id for test_id in set().union(*classification_maps)
+                          if any(one.get(test_id) != classification_maps[0].get(test_id) for one in classification_maps))
+    if every:
+        classification_lists[0] = [item for item in classification_lists[0] if item["test_id"] not in cl_differing]
+        cl_differing = []
     waived = []
     unwaived = []
     for test_id in cl_differing:
@@ -939,6 +964,8 @@ def cmd_ratchet(args):
     passing = "".join(item["test_id"] + "\n" for item in protected)
     (out_dir / "passing.txt").write_text(passing, encoding="utf-8")
     rows_bytes = (run_paths[0].parent / runs[0]["rows"]["frontier_tsv"]).read_bytes()
+    if unsteady:
+        rows_bytes = mark_unsteady(rows_bytes, {item["test_id"] for item in unsteady})
     plain_rows = out_dir / "frontier.tsv"
     if plain_rows.exists():
         plain_rows.unlink()
@@ -951,6 +978,10 @@ def cmd_ratchet(args):
         "strict": True,
         "classification_only": classification_only,
         "host_flake_waivers": waived,
+        "agreement": {"runs": len(runs),
+                      "identical_matched_sets": max(Counter(run["matched_sha256"] for run in runs).values()),
+                      "protected": "matched in every run" if every else "matched in both runs"},
+        "unsteady": unsteady,
         "scope": "native-test-body:all",
         "reference": {
             "inputs": runs[0]["reference"]["inputs"],
@@ -997,9 +1028,10 @@ def cmd_ratchet(args):
             "reference_tests": baseline["reference"]["tests"],
             "matched": len(protected),
             "matched_by_outcome": {name: protection.get(name, 0) for name in REFERENCE_OUTCOMES},
-            "unmatched": runs[0]["counts"]["unmatched"],
+            "unsteady": len(unsteady),
+            "unmatched": baseline["reference"]["tests"] - len(protected) - len(unsteady),
             "refused": runs[0]["counts"]["refused"],
-            "differ": runs[0]["counts"]["differ"],
+            "differ": baseline["reference"]["tests"] - len(protected) - len(unsteady) - runs[0]["counts"]["refused"],
         },
         "first_cause": runs[0]["first_cause"],
         "by_root": runs[0]["by_root"],
@@ -1018,6 +1050,8 @@ def cmd_ratchet(args):
             "frontier_tsv_gz_bytes": baseline["frontier_tsv_gz_bytes"],
         },
         "confirmed_by": baseline["confirmed_by"],
+        "agreement": baseline["agreement"],
+        "unsteady": unsteady,
     }
     (out_dir / "summary.json").write_text(json.dumps(summary, indent=2, sort_keys=True) + "\n", encoding="utf-8")
     print(json.dumps({
@@ -1099,7 +1133,10 @@ def cmd_verify(args):
         if len(rows) != baseline["reference"]["tests"]:
             problems.append("frontier.tsv row count differs from reference test count")
         verdict_counts = Counter(row["verdict"] for row in rows)
-        if verdict_counts.get("refused", 0) + verdict_counts.get("differ", 0) != len(rows) - len(protected):
+        unsteady = {item["test_id"] for item in baseline.get("unsteady", [])}
+        if {row["test_id"] for row in rows if row["verdict"] == "unsteady"} != unsteady:
+            problems.append("frontier.tsv unsteady rows differ from baseline")
+        if verdict_counts["refused"] + verdict_counts["differ"] + len(unsteady) != len(rows) - len(protected):
             problems.append("frontier.tsv verdict counts inconsistent")
     summary_path = out_dir / "summary.json"
     if not summary_path.is_file():
@@ -1618,6 +1655,34 @@ def cmd_self_test(args):
                   == ["tests/s/t.xsh::t_pass"],
             "detail": [item["test_id"] for item in timeout_baseline["protected"]],
         })
+        # Of three runs, one loses a match: only what matched in all of them is protected.
+        odd_run = scratch / "odd-run"
+        shutil.copytree(srun1, odd_run)
+        odd_rows = (odd_run / "frontier.tsv").read_text(encoding="utf-8").splitlines(keepends=True)
+        odd_at = next(at for at, line in enumerate(odd_rows) if "\tmatch\tmatch\t" in line)
+        odd_id = odd_rows[odd_at].split("\t")[0]
+        odd_rows[odd_at] = odd_rows[odd_at].replace("\tmatch\tmatch\t", "\tdiffer\tself-test\t")
+        (odd_run / "frontier.tsv").write_text("".join(odd_rows), encoding="utf-8")
+        odd = json.loads((odd_run / "run.json").read_text())
+        odd["rows"]["sha256"] = sha256_file(odd_run / "frontier.tsv")
+        odd_reference = load_reference(strict_ref)
+        odd["matched_sha256"] = sha256_bytes(canonical_bytes(sorted(
+            (row["test_id"], matched_entry(odd_reference["by_id"][row["test_id"]], row))
+            for row in read_rows(odd_run / "frontier.tsv") if row["verdict"] == "match")))
+        (odd_run / "run.json").write_text(json.dumps(odd))
+        odd_runs = [srun1 / "run.json", srun2 / "run.json", odd_run / "run.json"]
+        odd_out = scratch / "odd-baseline"
+        refused = _ratchet(scratch, [odd_runs[0], odd_runs[2]], odd_out, strict_ref)
+        kept = _ratchet(scratch, odd_runs, odd_out, strict_ref, in_every_run=True)
+        odd_baseline = json.loads((odd_out / "baseline.json").read_text()) if kept == 0 else {}
+        checks.append({
+            "name": "ratchet/in-every-run-lists-the-rest-as-unsteady",
+            "ok": refused == 1 and kept == 0
+                  and odd_baseline["unsteady"] == [{"test_id": odd_id, "matched": 2, "runs": 3}]
+                  and odd_id not in [item["test_id"] for item in odd_baseline["protected"]]
+                  and cmd_verify(argparse.Namespace(out_dir=str(odd_out), reference_dir=str(strict_ref))) == 0,
+            "detail": odd_baseline.get("unsteady"),
+        })
         # A row whose candidate reason was not independently recorded (or was
         # copied from the reference) can never be judged a strict match.
         no_reason_row = {"test_id": "tests/s/c.xsh::t_gmatch", "reference_outcome": "failed",
@@ -1678,9 +1743,9 @@ def cmd_self_test(args):
     return 0 if passed else 1
 
 
-def _ratchet(scratch, run_paths, out_dir, reference_dir):
+def _ratchet(scratch, run_paths, out_dir, reference_dir, in_every_run=False):
     ns = argparse.Namespace(run=[str(p) for p in run_paths], out_dir=str(out_dir),
-                            reference_dir=str(reference_dir))
+                            reference_dir=str(reference_dir), in_every_run=in_every_run)
     return cmd_ratchet(ns)
 
 
@@ -1712,6 +1777,8 @@ def build_parser():
 
     ratchet = sub.add_parser("ratchet", help="confirm two agreeing complete runs and update the protected baseline")
     ratchet.add_argument("--run", action="append", required=True, help="run.json from a complete run (twice)")
+    ratchet.add_argument("--in-every-run", action="store_true",
+                         help="with three or more runs: protect only what matched in all of them and list the rest as unsteady")
     ratchet.add_argument("--reference-dir", default=str(DEFAULT_REFERENCE))
     ratchet.add_argument("--out-dir", default=str(DEFAULT_OUT))
     ratchet.set_defaults(func=cmd_ratchet)
