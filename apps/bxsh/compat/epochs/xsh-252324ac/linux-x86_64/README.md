@@ -37,7 +37,7 @@ holds only what all five agree on. `baseline.json` lists the nine others under `
 | `core/tests/test-procps.xsh::test_killall_signal_shorthand_and_default_term` | 1 of 5 | the same |
 | `core/tests/test-procps.xsh::test_pkill_sends_term_by_default_and_honours_signal_option` | 1 of 5 | the same |
 | `tests/xsh/errdefer.xsh::test_errdefer_runs_on_cancellation` | 4 of 5 | BXSH could start a child before it watched for signals |
-| `tests/xsh/signal-hooks.xsh::test_signal_recorded_while_its_hook_is_armed_takes_the_unhooked_path` | 4 of 5 | open; treated as a race in BXSH until repeated runs show otherwise |
+| `tests/xsh/signal-hooks.xsh::test_signal_recorded_while_its_hook_is_armed_takes_the_unhooked_path` | 4 of 5 | BXSH missed a signal that came before the hook was armed |
 | `core/tests/test-gnu-head.xsh::test_gnu_head_head_pos_log` | 4 of 5 | timed out on a busy machine |
 | `dev/tests/test-bench.xsh::test_preflight_reports_missing_product_for_each_consumer` | 4 of 5 | a `/proc` entry vanished while it was listed; the reference has the same race |
 | `dev/tests/test-performance-worker-dag.xsh::test_the_row_policy_is_applied_whatever_the_caller_sets` | 4 of 5 | the same |
@@ -46,6 +46,19 @@ The first four need SIGHUP to end a child. A program started with SIGHUP ignored
 its children. The shell that started the first four runs ignored SIGHUP, and the fifth's did not.
 XSH matches either way, so this is a difference in BXSH and not chance: run alone, each test
 fails with SIGHUP ignored and matches with its default.
+
+The other five ran 60 more times each on both programs, one at a time. XSH matched every time:
+
+| Test | BXSH matched |
+| --- | --- |
+| `test_errdefer_runs_on_cancellation` | 35 of 60 |
+| `test_signal_recorded_while_its_hook_is_armed_takes_the_unhooked_path` | 39 of 60 |
+| `test_gnu_head_head_pos_log` | 56 of 60 |
+| `test_preflight_reports_missing_product_for_each_consumer` | 60 of 60 |
+| `test_the_row_policy_is_applied_whatever_the_caller_sets` | 60 of 60 |
+
+So the first two are faults in BXSH, like the four kill tests. All six are fixed since this baseline:
+the two ran 20 times each without a failure, and the four match with SIGHUP ignored or not.
 
 ## Matches lost on the way here
 
