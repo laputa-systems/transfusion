@@ -387,6 +387,8 @@ pub const EVAL_CANCELLED: u8 = 3u8;
 pub const EVAL_WITHIN: u8 = 4u8;
 pub const EVAL_INVALID_IR: u8 = 4u8;
 pub const EVAL_SKIP: u8 = 5u8;
+// The consumer of this producer has left: only cleanups still run.
+pub const EVAL_DROPPED: u8 = 6u8;
 
 pub struct Outcome {
     status: u8,
@@ -494,7 +496,7 @@ struct XaStreamFrame {
     deleg_idx: u32,
     deleg_active: bool,
     queue_state: u8,
-    cancel_target: u32,
+    held: XaHeld,
     range_next: i64,
     range_remaining: u64,
     range_descending: bool,
@@ -571,7 +573,15 @@ struct XaSignalHook {
 }
 
 /// A block whose errors go to `target`, and the scopes open where it starts.
-struct XaTry { target: u32, depth: u32, kind: u32, pars: u64, scopes: u64, stages: u64, cwd: u64, env: u64, within: u64 }
+struct XaTry { target: u32, depth: u32, kind: u32, pars: u64, scopes: u64, stages: u64, guards: u64, cwd: u64, env: u64, within: u64 }
+
+/// How high the stacks of blocks, limits, scopes and sources stand when a frame starts.
+struct XaBase { tries: u64, pars: u64, scopes: u64, stages: u64, guards: u64, cwd: u64, env: u64, within: u64 }
+
+/// What a paused producer has open, with the heights of its blocks counted from its own start.
+struct XaHeld { tries: Vec<XaTry>, scopes: Vec<u64>, guards: Vec<u32>, limits: Vec<i64> }
+
+fn xa_held_none() -> XaHeld { XaHeld { tries: Vec.new(), scopes: Vec.new(), guards: Vec.new(), limits: Vec.new() } }
 
 /// A fault that waits for a cleanup; `error` is what the cleanup passes on.
 struct XaFault { error: u32, code: u8, message: str, text: str, span: u32, prog: u32, limit: u64, deadline: i64 }
@@ -641,6 +651,7 @@ pub struct Machine {
     stdin_data: Vec<u8>,
     columns_width: i64,
     guard_streams: Vec<u32>,
+    guard_floor: u64,
     par_bases: Vec<u64>,
     scope_stack: Vec<u64>,
     scope_next: u64,
@@ -822,6 +833,7 @@ fn machine_new(limits: Limits) -> Machine {
         stdin_data: Vec.new(),
         columns_width: 0i64,
         guard_streams: Vec.new(),
+        guard_floor: 0u64,
         par_bases: Vec.new(),
         scope_stack: Vec.new(),
         scope_next: 0u64,
@@ -1315,7 +1327,7 @@ fn trace_stage_label(code: u32) -> str {
     ""
 }
 
-fn Machine.stream_new_frame(mut m: Machine, fn_id: u32, argv: Vec<u32>, cancel_target: u32) -> u32 {
+fn Machine.stream_new_frame(mut m: Machine, fn_id: u32, argv: Vec<u32>) -> u32 {
     let args: Vec<u32> = Vec.new()
     let i: u64 = 0u64
     while i < argv.len() {
@@ -1342,7 +1354,7 @@ fn Machine.stream_new_frame(mut m: Machine, fn_id: u32, argv: Vec<u32>, cancel_t
         deleg_idx: 0u32,
         deleg_active: false,
         queue_state: 0u8,
-        cancel_target: cancel_target,
+        held: xa_held_none(),
         range_next: 0i64,
         range_remaining: 0u64,
         range_descending: false,
@@ -1376,7 +1388,7 @@ fn Machine.new_eager_stream(mut m: Machine, list_h: u32) -> u32 {
         deleg_idx: 0u32,
         deleg_active: false,
         queue_state: 0u8,
-        cancel_target: NONE_U32,
+        held: xa_held_none(),
         range_next: 0i64,
         range_remaining: 0u64,
         range_descending: false,
@@ -1433,7 +1445,7 @@ fn Machine.new_range_stream(mut m: Machine, start: i64, end: i64) -> u32 {
         deleg_idx: 0u32,
         deleg_active: false,
         queue_state: 0u8,
-        cancel_target: NONE_U32,
+        held: xa_held_none(),
         range_next: start,
         range_remaining: remaining,
         range_descending: descending,
@@ -1867,6 +1879,8 @@ fn Machine.cancel_error_host(mut m: Machine, p: Program, handle: u32) needs { Xa
     let sw = m.stage_err_wrapped
     let ssf = m.stream_failed_sig
     let ssp = m.stream_paused
+    let exited = m.exited
+    m.exited = false
     m.code = 0u8
     m.unwind = 0u32
     m.raise_eh = 0u32
@@ -1883,6 +1897,7 @@ fn Machine.cancel_error_host(mut m: Machine, p: Program, handle: u32) needs { Xa
     m.unwind = sunw
     m.raise_eh = sre
     m.raising = sr
+    m.exited = m.exited || exited
     m.stage_err_wrapped = sw
     m.stream_failed_sig = ssf
     m.stream_paused = ssp
@@ -1947,13 +1962,6 @@ fn Machine.stream_cancel_host(mut m: Machine, p: Program, stream_h: u32) needs {
         m.release_stream_frame(fid)
         return
     }
-    let ct = m.stream_frames[fni].cancel_target
-    if ct == NONE_U32 || ct == 0u32 {
-        m.stream_frames[fni].finished = true
-        m.release_stream_frame(fid)
-        return
-    }
-    m.stream_frames[fni].inst = ct
     let frame_fn = m.stream_frames[fni].fn_id
     m.stream_paused = false
     m.stream_failed_sig = false
@@ -14713,7 +14721,7 @@ fn Machine.call_method_core(mut m: Machine, p: Program, member: view str, recv: 
             deleg_idx: 0u32,
             deleg_active: false,
             queue_state: 1u8,
-            cancel_target: NONE_U32,
+            held: xa_held_none(),
             range_next: 0i64,
             range_remaining: 0u64,
             range_descending: false,
@@ -21019,7 +21027,7 @@ fn Machine.new_live_stream(mut m: Machine, pidx: u32) -> u32 {
         deleg_idx: 0u32,
         deleg_active: false,
         queue_state: 0u8,
-        cancel_target: NONE_U32,
+        held: xa_held_none(),
         range_next: 0i64,
         range_remaining: 0u64,
         range_descending: false,
@@ -21413,7 +21421,7 @@ fn Machine.new_rows_stream(mut m: Machine, list_h: u32, end_err: u32) -> u32 {
         deleg_idx: 0u32,
         deleg_active: false,
         queue_state: 0u8,
-        cancel_target: NONE_U32,
+        held: xa_held_none(),
         range_next: 0i64,
         range_remaining: 0u64,
         range_descending: false,
@@ -21581,7 +21589,7 @@ fn Machine.catches_here(m: Machine) -> bool {
 fn Machine.push_try(mut m: Machine, kind: u32, target: u32) {
     m.tries.push(XaTry {
         target: target, depth: m.depth, kind: kind, pars: m.par_bases.len(), scopes: m.scope_stack.len(),
-        stages: m.stage_err_names.len(), cwd: m.cwd_stack.len(), env: m.env_stack.len(), within: m.within_deadlines.len(),
+        stages: m.stage_err_names.len(), guards: m.guard_streams.len(), cwd: m.cwd_stack.len(), env: m.env_stack.len(), within: m.within_deadlines.len(),
     })
 }
 
@@ -21593,9 +21601,77 @@ fn Machine.leave_to(mut m: Machine, at: u64) -> u32 {
     m.stream_scope_unwind(handler.scopes)
     m.stage_err_names.truncate(handler.stages)
     m.stage_err_items.truncate(handler.stages)
+    m.guard_floor = handler.guards
     m.leave_scopes(handler.cwd, handler.env)
     if m.within_deadlines.len() > handler.within { m.within_deadlines.truncate(handler.within) }
     handler.target
+}
+
+fn Machine.base(m: Machine) -> XaBase {
+    XaBase {
+        tries: m.tries.len(), pars: m.par_bases.len(), scopes: m.scope_stack.len(), stages: m.stage_err_names.len(),
+        guards: m.guard_streams.len(), cwd: m.cwd_stack.len(), env: m.env_stack.len(), within: m.within_deadlines.len(),
+    }
+}
+
+/// Puts away what the producer `csu` has open while its consumer runs.
+fn Machine.hold_open(mut m: Machine, base: XaBase, csu: u64) {
+    m.stream_save_ctx(base.env, base.cwd, csu)
+    let held = xa_held_none()
+    for i in base.tries..m.tries.len() {
+        let t = m.tries[i].clone()
+        t.pars -= base.pars
+        t.scopes -= base.scopes
+        t.stages = if t.stages > base.stages { t.stages - base.stages } else { 0u64 }
+        t.guards -= base.guards
+        t.cwd -= base.cwd
+        t.env -= base.env
+        t.within -= base.within
+        held.tries.push(t)
+    }
+    for i in base.scopes..m.scope_stack.len() { held.scopes.push(m.scope_stack[i]) }
+    for i in base.guards..m.guard_streams.len() { held.guards.push(m.guard_streams[i]) }
+    for i in base.within..m.within_deadlines.len() { held.limits.push(m.within_deadlines[i]) }
+    m.scope_stack.truncate(base.scopes)
+    m.guard_streams.truncate(base.guards)
+    m.stream_frames[csu].held = held
+}
+
+/// Opens it again, above what is open now.
+fn Machine.open_held(mut m: Machine, base: XaBase, csu: u64) {
+    m.stream_restore_saved(csu.to_u32())
+    let held = m.stream_frames[csu].held.clone()
+    m.stream_frames[csu].held = xa_held_none()
+    for kept in held.tries {
+        let t = kept.clone()
+        t.depth = m.depth
+        t.pars += base.pars
+        t.scopes += base.scopes
+        t.stages += base.stages
+        t.guards += base.guards
+        t.cwd += base.cwd
+        t.env += base.env
+        t.within += base.within
+        m.tries.push(t)
+    }
+    for id in held.scopes { m.scope_stack.push(id) }
+    for h in held.guards { m.guard_streams.push(h) }
+    for d in held.limits { m.within_deadlines.push(d) }
+}
+
+/// Ends the producer that runs in this frame, if one does, with the error `eh`, which its consumer gets.
+fn Machine.stream_fails(mut m: Machine, cur_stream: u32, eh: u32) -> bool {
+    if cur_stream == NONE_U32 { return false }
+    m.stream_frames[cur_stream.to_u64()].failed = true
+    m.stream_frames[cur_stream.to_u64()].error = eh
+    m.stream_failed_sig = true
+    true
+}
+
+/// Whether the block that is being left counts as failed: not when its producer is dropped or the script exits with 0.
+fn Machine.leaves_failed(m: Machine, cur_stream: u32) -> bool {
+    if cur_stream != NONE_U32 && m.stream_frames[cur_stream.to_u64()].cancelled { return false }
+    !m.exit_unwind || m.exit_code != 0u8
 }
 
 /// Goes back to the working directory and the environment of an outer block.
@@ -21615,7 +21691,7 @@ fn Machine.leave_scopes(mut m: Machine, cwd: u64, env: u64) {
 /// item of a `par-map` that settles, or after the `within` whose time is up. A `try` takes errors, not faults. NONE
 /// when the frame ends.
 fn Machine.take_fault(mut m: Machine, try_entry: u64) -> u32 {
-    if (m.code != EVAL_TRAP && m.code != EVAL_WITHIN) || m.exited || m.hook_shutdown || m.xa_abort_due() { return NONE }
+    if (m.code != EVAL_TRAP && m.code != EVAL_WITHIN && m.code != EVAL_DROPPED) || m.exited || m.hook_shutdown || m.xa_abort_due() { return NONE }
     let late = m.code == EVAL_WITHIN
     let due = if late { m.within_nearest_due() } else { -1i64 }
     if late && due < 0i64 { return NONE }
@@ -21626,7 +21702,7 @@ fn Machine.take_fault(mut m: Machine, try_entry: u64) -> u32 {
         let kind = m.tries[at].kind
         if kind == TRY_LIMITS { taken = m.tries[at].within.to_i64() == due }
         else if kind == TRY_CLEANS { taken = m.unwind == 0u32 }
-        else if kind == TRY_HOLDS { taken = !late }
+        else if kind == TRY_HOLDS { taken = m.code == EVAL_TRAP }
     }
     if !taken { return NONE }
     let kind = m.tries[at].kind
@@ -23229,55 +23305,6 @@ fn Machine.fail_result_value(mut m: Machine, mh: u32) -> u32 {
     rh
 }
 
-fn Machine.vec_snapshot_u32(mut m: Machine, src: Vec<u32>) -> Vec<u32> {
-    let out: Vec<u32> = Vec.new()
-    let i: u64 = 0u64
-    while i < src.len() {
-        out.push(src[i])
-        i = i + 1u64
-    }
-    out
-}
-
-fn Machine.vec_snapshot_u64(mut m: Machine, src: Vec<u64>) -> Vec<u64> {
-    let out: Vec<u64> = Vec.new()
-    let i: u64 = 0u64
-    while i < src.len() {
-        out.push(src[i])
-        i = i + 1u64
-    }
-    out
-}
-
-fn Machine.fail_suspend_stream(mut m: Machine, cur_stream: u32, eh: u32, inst: u32, locals: Vec<u32>, vals: Vec<u32>, seq: Vec<u64>, env_entry: u64, scope_entry: u64) -> bool {
-    if cur_stream == 4294967295u32 { return false }
-    let csu = cur_stream.to_u64()
-    if m.stream_frames[csu].deleg_mode != 6u8 { return false }
-    m.stream_frames[csu].failed = true
-    m.stream_frames[csu].error = eh
-    m.stream_failed_sig = true
-    m.stream_frames[csu].locals = m.vec_snapshot_u32(locals)
-    m.stream_frames[csu].vals = m.vec_snapshot_u32(vals)
-    m.stream_frames[csu].seq = m.vec_snapshot_u64(seq)
-    m.stream_frames[csu].inst = inst
-    m.stream_save_ctx(env_entry, scope_entry, csu)
-    true
-}
-
-fn Machine.stream_suspend_fail(mut m: Machine, cur_stream: u32, eh: u32, inst: u32, locals: Vec<u32>, vals: Vec<u32>, seq: Vec<u64>, env_entry: u64, scope_entry: u64) -> bool {
-    if cur_stream == 4294967295u32 { return false }
-    let csu = cur_stream.to_u64()
-    m.stream_frames[csu].failed = true
-    m.stream_frames[csu].error = eh
-    m.stream_failed_sig = true
-    m.stream_frames[csu].locals = m.vec_snapshot_u32(locals)
-    m.stream_frames[csu].vals = m.vec_snapshot_u32(vals)
-    m.stream_frames[csu].seq = m.vec_snapshot_u64(seq)
-    m.stream_frames[csu].inst = inst
-    m.stream_save_ctx(env_entry, scope_entry, csu)
-    true
-}
-
 fn Machine.map_reduce_dyn_op(mut m: Machine, p: Program, inst: u32, start: u32, vals: Vec<u32>) -> u32 {
     let v0 = vals[(p.ir_arg_at(inst, 0u32) - start).to_u64()]
     let v1 = vals[(p.ir_arg_at(inst, 1u32) - start).to_u64()]
@@ -23319,7 +23346,7 @@ fn Machine.make_stage_stream(mut m: Machine, fn_id: u32, locals: Vec<u32>, len: 
         deleg_idx: 0u32,
         deleg_active: false,
         queue_state: 0u8,
-        cancel_target: NONE_U32,
+        held: xa_held_none(),
         range_next: 0i64,
         range_remaining: 0u64,
         range_descending: false,
@@ -23638,19 +23665,17 @@ fn Machine.eval_fn_host(mut m: Machine, p: Program, prog: u32, fn_id: u32, argv:
     m.call_stack.push(fn_id)
     m.call_spans.push(caller_span)
     if p.str_is(p.fn_name[fn_id.to_u64()], "main") { m.main_called = true }
-    let scope_entry = m.cwd_stack.len()
-    let env_entry = m.env_stack.len()
-    let try_entry = m.tries.len()
-    let within_entry = m.within_deadlines.len()
+    let base = m.base()
+    let scope_entry = base.cwd
+    let env_entry = base.env
+    let try_entry = base.tries
     let fi = fn_id.to_u64()
     let start = p.fn_ir_off[fi]
     let len = p.fn_ir_len[fi]
     let end = start + len
     let nlocals = p.fn_loc_len[fi].to_u64()
     let nregs = len.to_u64()
-    let guard_entry = m.guard_streams.len()
-    let par_entry = m.par_bases.len()
-    let scope_frame_entry = m.scope_stack.len()
+    let guard_entry = base.guards
     // The enclosing frame's exit unwind must survive helper calls made by its
     // exit epilogue, so each frame consumes only the unwind it started.
     let outer_exit_unwind = m.exit_unwind
@@ -23660,7 +23685,10 @@ fn Machine.eval_fn_host(mut m: Machine, p: Program, prog: u32, fn_id: u32, argv:
     if resume_id != 4294967295u32 { m.resume_frame = 4294967295u32 }
     let cur_stream = resume_id
     let resuming = cur_stream != 4294967295u32
-    if resuming { m.stream_restore_saved(cur_stream) }
+    if resuming {
+        m.open_held(base, cur_stream.to_u64())
+        if m.stream_frames[cur_stream.to_u64()].cancelled { m.code = EVAL_DROPPED }
+    }
     let mut_inst = start
     let locals: Vec<u32> = Vec.new()
     let vals: Vec<u32> = Vec.new()
@@ -24247,8 +24275,7 @@ fn Machine.eval_fn_host(mut m: Machine, p: Program, prog: u32, fn_id: u32, argv:
                     k = k + 1u64
                 }
                 if (p.fn_flags[callee.to_u64()] & FN_STREAM) != 0u8 {
-                    let ct = p.fn_stream_off[callee.to_u64()]
-                    let sfid = m.stream_new_frame(callee, argv, ct)
+                    let sfid = m.stream_new_frame(callee, argv)
                     let h = m.store.new_stream(sfid)
                     vals[ri] = h
                     seq[ri] = m.steps
@@ -24856,21 +24883,7 @@ fn Machine.eval_fn_host(mut m: Machine, p: Program, prog: u32, fn_id: u32, argv:
                     }
                     if cur_stream != 4294967295u32 {
                         let eh = m.store.result_payload(vh)
-                        let csu = cur_stream.to_u64()
-                        m.stream_frames[csu].failed = true
-                        m.stream_frames[csu].error = if eh == 0u32 { 0u32 } else { m.store.alias(eh) }
-                        m.stream_failed_sig = true
-                        let ct = p.fn_stream_off[fi]
-                        if ct != 4294967295u32 {
-                            inst = ct
-                            continue
-                        }
-                        m.stream_frames[csu].locals = locals.clone()
-                        m.stream_frames[csu].vals = vals.clone()
-                        m.stream_frames[csu].seq = seq.clone()
-                        m.stream_frames[csu].inst = inst
-                        m.stream_save_ctx(env_entry, scope_entry, csu)
-                        suspended = true
+                        let _ = m.stream_fails(cur_stream, if eh == 0u32 { 0u32 } else { m.store.alias(eh) })
                         stopped = true
                         break
                     }
@@ -25490,8 +25503,8 @@ fn Machine.eval_fn_host(mut m: Machine, p: Program, prog: u32, fn_id: u32, argv:
                     }
                     if m.code != 0u8 { break }
                     m.capture_error_trace(eh)
-                    if m.fail_suspend_stream(cur_stream, eh, inst, locals, vals, seq, env_entry, scope_entry) {
-                        suspended = true
+                    let in_stage = cur_stream != NONE_U32 && m.stream_frames[cur_stream.to_u64()].deleg_mode == 6u8
+                    if in_stage && !m.catches_here() && m.stream_fails(cur_stream, eh) {
                         stopped = true
                         break
                     }
@@ -25960,9 +25973,14 @@ fn Machine.eval_fn_host(mut m: Machine, p: Program, prog: u32, fn_id: u32, argv:
                 vals[ri] = 0u32
                 seq[ri] = m.steps
                 inst = inst + 1u32
+            } else if op == OP_LEAVES_FAILED {
+                vals[ri] = m.store.new_bool(m.leaves_failed(cur_stream))
+                seq[ri] = m.steps
+                inst = inst + 1u32
             } else if op == OP_TRY_RESULT {
                 let eh = m.try_err
                 m.try_err = 0u32
+                m.stage_guard_unwind_host_op(p, m.guard_floor)
                 let h: u32 = if eh == 0u32 {
                     m.store.x12a_make_err_kind(HOST_ERR_FAMILY, "uncaught error", "validation")
                 } else if m.store.kind(eh) == VK_VARIANT {
@@ -26412,8 +26430,7 @@ fn Machine.eval_fn_host(mut m: Machine, p: Program, prog: u32, fn_id: u32, argv:
                         inst = t
                         continue
                     }
-                    if m.stream_suspend_fail(cur_stream, eh, inst, locals, vals, seq, env_entry, scope_entry) {
-                        suspended = true
+                    if m.stream_fails(cur_stream, eh) {
                         stopped = true
                         break
                     }
@@ -26479,20 +26496,7 @@ fn Machine.eval_fn_host(mut m: Machine, p: Program, prog: u32, fn_id: u32, argv:
                         inst = t2
                         continue
                     }
-                    m.stream_frames[csu].failed = true
-                    m.stream_frames[csu].error = ys.err
-                    m.stream_failed_sig = true
-                    let so2 = p.fn_stream_off[fi]
-                    if so2 != 4294967295u32 {
-                        inst = so2
-                        continue
-                    }
-                    m.stream_frames[csu].locals = locals.clone()
-                    m.stream_frames[csu].vals = vals.clone()
-                    m.stream_frames[csu].seq = seq.clone()
-                    m.stream_frames[csu].inst = inst
-                    m.stream_save_ctx(env_entry, scope_entry, csu)
-                    suspended = true
+                    let _ = m.stream_fails(cur_stream, ys.err)
                     stopped = true
                     break
                 }
@@ -26505,7 +26509,7 @@ fn Machine.eval_fn_host(mut m: Machine, p: Program, prog: u32, fn_id: u32, argv:
                     m.stream_frames[csu].vals = vals.clone()
                     m.stream_frames[csu].seq = seq.clone()
                     if ys.advance { m.stream_frames[csu].inst = inst + 1u32 } else { m.stream_frames[csu].inst = inst }
-                    m.stream_save_ctx(env_entry, scope_entry, csu)
+                    m.hold_open(base, csu)
                     m.stream_paused = true
                     suspended = true
                     stopped = true
@@ -26529,7 +26533,8 @@ fn Machine.eval_fn_host(mut m: Machine, p: Program, prog: u32, fn_id: u32, argv:
 
     m.leave_scopes(scope_entry, env_entry)
     if m.tries.len() > try_entry { m.tries.truncate(try_entry) }
-    if m.within_deadlines.len() > within_entry { m.within_deadlines.truncate(within_entry) }
+    if m.within_deadlines.len() > base.within { m.within_deadlines.truncate(base.within) }
+    if m.code == EVAL_DROPPED { m.code = 0u8 }
     if !suspended {
         let ci: u64 = 0u64
         while ci < vals.len() {
@@ -26548,8 +26553,8 @@ fn Machine.eval_fn_host(mut m: Machine, p: Program, prog: u32, fn_id: u32, argv:
             lj = lj + 1u64
         }
     }
-    m.par_bases_unwind(par_entry)
-    m.stream_scope_unwind(scope_frame_entry)
+    m.par_bases_unwind(base.pars)
+    m.stream_scope_unwind(base.scopes)
     m.drain_pending_cancels()
     m.stage_guard_unwind_host_op(p, guard_entry)
     m.release_dead_streams()
