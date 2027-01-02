@@ -1,6 +1,7 @@
 # Semantic epoch `xsh-252324ac` — census, differential and provisional baseline (R2/R3)
 
-Status: **candidate epoch, baseline provisional** (2027-01-01, macOS arm64 only). Frozen XSH
+Status: **candidate epoch** (2027-01-01). The counts below are macOS arm64, whose baseline is provisional;
+Linux x86-64 has its [own records](linux-x86_64/README.md). Frozen XSH
 commit `252324ac82cfd54fd9cb2679bb10d8d9f5088dab` (master, 2027-01-01; 3,326 commits ahead of
 the active epoch `xsh-6aa5a740`). This directory holds the epoch's own records; the active
 epoch's records (`apps/bxsh/compat/frontier/`, `apps/bxsh/compat/reference/`) stay untouched and

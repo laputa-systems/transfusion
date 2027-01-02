@@ -12,14 +12,15 @@ epoch accounts for the change explicitly instead of silently mutating 17,829 int
 
 ## Current epochs
 
-| id | XSH commit | state | denominator | protected |
-| --- | --- | --- | --- | --- |
-| `xsh-6aa5a740` | `6aa5a740ab1fb218bad6ec161c96edbfda9d99c8` | active | 17,829 | 13,332 (74.78%) |
-| `xsh-252324ac` | `252324ac82cfd54fd9cb2679bb10d8d9f5088dab` | candidate-unqualified | — | — |
+| id | XSH commit | state | denominator | protected, macOS arm64 | protected, Linux x86-64 |
+| --- | --- | --- | --- | --- | --- |
+| `xsh-6aa5a740` | `6aa5a740ab1fb218bad6ec161c96edbfda9d99c8` | active | 17,829 | 13,332 (74.78%) | — |
+| `xsh-252324ac` | `252324ac82cfd54fd9cb2679bb10d8d9f5088dab` | candidate | 19,351 | 13,306, provisional | 16,559, matched in all five runs; no two agreed exactly |
 
-`xsh-252324ac` is 3,326 commits ahead of the active epoch. It has no denominator, outcomes or
-baseline yet: those are the R2/R3 work in `docs/roadmap.md`, gated before any BXSH row is
-scored against it.
+`xsh-252324ac` is 3,326 commits ahead of the active epoch. Each host has its own reference
+outcomes and protected set: [macOS](xsh-252324ac/README.md),
+[Linux](xsh-252324ac/linux-x86_64/README.md). Never compare or merge the two. The epoch stays a
+candidate until `xsh-retarget` adopts it.
 
 ## Rules
 

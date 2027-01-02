@@ -5,8 +5,8 @@ checklist and the sequence. Then [docs/resuming.md](docs/resuming.md) is the run
 the campaign up again.
 
 - **State.** The campaign runs on Linux x86-64 since 2027-01-01 (R4; open tickets are typed files in `work/tickets/`). R0-R2 were
-  done on macOS arm64 (`aarch64-apple-darwin`); R3 (TRF-48) has its macOS census but stays open
-  until two complete runs agree on a host. Each host has its own reference outcomes and
+  done on macOS arm64 (`aarch64-apple-darwin`); R3 (TRF-48) has its Linux baseline and
+  stays open until the epoch is adopted. Each host has its own reference outcomes and
   baseline; never compare or merge counts across hosts. Linux arm64 and musl guest
   qualification still need an owner decision.
 - **Pins.** Blood pinned in `locks/blood.json` (v0.0.30, seed v0.0.29; the Linux x86-64 seed is
