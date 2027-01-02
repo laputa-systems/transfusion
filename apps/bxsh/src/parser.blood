@@ -84,6 +84,8 @@ pub const NK_TRY: u8 = 81u8
 pub const NK_WAIT: u8 = 82u8
 pub const NK_WITH: u8 = 83u8
 pub const NK_PLACEHOLDER: u8 = 84u8
+// Set on a statement that names a command and gives it words.
+pub const COMMAND_FORM: u8 = 16u8
 
 pub const PAREN_FLAG: u8 = 128u8
 pub const NK_WAIT_UNTIL: u8 = 85u8
@@ -172,7 +174,11 @@ pub const PK_RECORD: u32 = 15u32
 pub const FPART_TEXT: u8 = 1u8
 pub const FPART_EXPR: u8 = 2u8
 
-struct Parser { file: u32, off: u32, len: u32, pos: u32, head: bool, stmt_head: bool, adj_calls: bool, parens: Map<u32, u64> }
+struct Parser {
+    file: u32, off: u32, len: u32, pos: u32, head: bool, stmt_head: bool, adj_calls: bool, parens: Map<u32, u64>,
+    // The token where a statement starts.
+    statement_at: u32,
+}
 
 fn Parser.in_range(ps: Parser) -> bool {
     ps.pos < ps.len
@@ -469,7 +475,7 @@ pub fn Program.parse_file(mut p: Program, file: u32) -> u32 {
     let root = p.node(NK_PROGRAM, 0u32, 0u32, 0u32, 0u32, 0u32)
     let off = p.file_tok_off[file.to_u64()]
     let len = p.file_tok_len[file.to_u64()]
-    let ps = Parser { file: file, off: off, len: len, pos: 0u32, head: false, stmt_head: false, adj_calls: false, parens: Map.new() }
+    let ps = Parser { file: file, off: off, len: len, pos: 0u32, head: false, stmt_head: false, adj_calls: false, parens: Map.new(), statement_at: NONE }
     ps.parse_items(mut p, root, true)
     root
 }
@@ -480,12 +486,31 @@ fn Parser.parse_items(mut ps: Parser, mut p: Program, root: u32, top: bool) {
         let before = ps.pos
         let item = ps.parse_item(mut p, top)
         if item != NONE { p.push_child(root, item) }
+        ps.end_statement(mut p, item)
         if ps.pos == before {
             // recover: skip one token to guarantee progress
             ps.adv(p)
         }
         ps.skip_newlines(p)
     }
+}
+
+/// Reads what is left of a line after its statement: the words of a command that XSH doesn't have, or a mistake.
+fn Parser.end_statement(mut ps: Parser, mut p: Program, item: u32) {
+    if item == NONE || ps.statement_ended(p) || ps.peek_back_sym(p) == SYM_RBRACE { return }
+    let name = if p.ast_kind[item.to_u64()] == NK_EXPRSTMT { p.child(item, 0u32) } else { NONE }
+    while name != NONE && p.ast_kind[name.to_u64()] == NK_DOT { name = p.child(name, 0u32) }
+    let command = name != NONE && p.ast_kind[name.to_u64()] == NK_IDENT
+    if !command { ps.p_diag(mut p, "parse.expected-terminator", "expected statement terminator") }
+    while !ps.statement_ended(p) { ps.adv(p) }
+    if command {
+        p.set_flags(item, COMMAND_FORM)
+        p.set_span(item, p.add_span(ps.file, ps.node_start(p, item).to_u32(), ps.prev_end(p).to_u32()))
+    }
+}
+
+fn Parser.statement_ended(ps: Parser, p: Program) -> bool {
+    ps.at_end(p) || ps.kind(p) == TK_NEWLINE || ps.close_brace(p) || (ps.pos > 0u32 && p.tok_kind[(ps.tok(p) - 1u32).to_u64()] == TK_NEWLINE) || (ps.kind(p) == TK_SYM && (ps.sym(p) == SYM_SEMI || ps.sym(p) == SYM_COMMA || ps.sym(p) == SYM_RPAREN))
 }
 
 /// Whether the parentheses that open after the current word are followed by a block.
@@ -849,6 +874,7 @@ fn Parser.stmt_command_arg_bad(ps: Parser, p: Program) -> u32 {
 }
 
 fn Parser.parse_item(mut ps: Parser, mut p: Program, top: bool) -> u32 {
+    ps.statement_at = ps.pos
     if ps.is_word(p, "export") {
         ps.adv(p)
         if ps.peek_word(p, 0u32) != 0u32 && p.str_is(ps.peek_word(p, 0u32), "optional") { ps.adv(p) }
@@ -1042,21 +1068,10 @@ fn Parser.parse_item(mut ps: Parser, mut p: Program, top: bool) -> u32 {
         let start_off = ps.tok_start(p)
         ps.adv(p)
         if ps.is_word(p, "let") {
-            ps.adv(p)
-            ps.skip_newlines(p)
-            let pat = ps.parse_pattern(mut p)
-            ps.skip_newlines(p)
-            if ps.sym(p) == SYM_COLON {
-                ps.adv(p)
-                let _ = ps.parse_type(mut p)
-                ps.skip_newlines(p)
-            }
-            let _ = ps.expect_sym(mut p, SYM_EQ, "'='")
-            ps.skip_newlines(p)
-            let scrut = ps.parse_head_expr(mut p)
+            let (pat, scrut, span) = ps.let_condition(mut p)
             ps.reject_then(mut p)
             let body = ps.parse_block(mut p)
-            let node = p.node(NK_WHILE, 0u32, 2u32, pat, 0u32, 0u32)
+            let node = p.node(NK_WHILE, 0u32, 2u32, pat, span, 0u32)
             if scrut != NONE { p.push_child(node, scrut) }
             p.push_child(node, body)
             p.set_span(node, p.add_span(ps.file, start_off.to_u32(), ps.prev_end(p).to_u32()))
@@ -1581,21 +1596,18 @@ fn Parser.parse_enum(mut ps: Parser, mut p: Program, exported: bool) -> u32 {
             ps.skip_newlines(p)
             let idx: u32 = 0u32
             while ps.sym(p) != SYM_RPAREN && !ps.at_end(p) {
-                let named = ps.kind(p) == TK_IDENT && ps.peek_sym(p, 1u32) == SYM_COLON
-                let fname: u32 = if named {
-                    let id = ps.word_id(p)
-                    ps.adv(p)
-                    ps.adv(p)
-                    id
-                } else { p.add_str("_") }
                 let fty = ps.parse_type(mut p)
-                let fnode = p.node(NK_FIELDDECL, 0u32, fname, fty, idx, 0u32)
+                let fnode = p.node(NK_FIELDDECL, 0u32, p.add_str("_"), fty, idx, 0u32)
                 p.push_child(vnode, fnode)
                 idx = idx + 1u32
                 ps.skip_newlines(p)
                 if ps.sym(p) == SYM_COMMA { ps.adv(p); ps.skip_newlines(p) } else { break }
             }
-            let _ = ps.expect_sym(mut p, SYM_RPAREN, "')'")
+            if ps.sym(p) == SYM_RPAREN { ps.adv(p) } else {
+                ps.p_diag(mut p, "parse.expected-token", "expected `)` after enum payload types")
+                while !ps.at_end(p) && ps.sym(p) != SYM_RPAREN { ps.adv(p) }
+                ps.adv(p)
+            }
         }
         if ps.sym(p) == SYM_EQ {
             ps.adv(p)
@@ -1606,6 +1618,10 @@ fn Parser.parse_enum(mut ps: Parser, mut p: Program, exported: bool) -> u32 {
         p.push_child(node, vnode)
         ps.skip_newlines(p)
         if ps.sym(p) == SYM_COMMA { ps.adv(p); ps.skip_newlines(p) }
+        else if ps.sym(p) != SYM_RBRACE {
+            ps.p_diag(mut p, "parse.expected-token", "expected `}` after enum variants")
+            while !ps.at_end(p) && ps.sym(p) != SYM_RBRACE { ps.adv(p) }
+        }
         if ps.pos == arm_pos {
             ps.p_diag(mut p, "parse.unexpected-token", "expected enum variant")
             ps.adv(p)
@@ -1640,7 +1656,7 @@ fn Parser.parse_typedecl(mut ps: Parser, mut p: Program, exported: bool) -> u32 
     let _ = ps.expect_sym(mut p, SYM_EQ, "'='")
     if ps.legacy_union(mut p, start_off) { return NONE }
     ps.skip_newlines(p)
-    let ty = ps.parse_type(mut p)
+    let ty = if ps.sym(p) == SYM_LBRACE { ps.parse_record_type(mut p) } else { ps.parse_type(mut p) }
     if ty != NONE && p.ast_a[ty.to_u64()] != TYK_RECORD && ps.is_word(p, "range") { ty = ps.parse_range(mut p, ty, name_id, params.len() > 0u64) }
     if ty != NONE { p.push_child(node, ty) }
     let pi: u64 = 0u64
@@ -2047,7 +2063,7 @@ fn Parser.parse_let(mut ps: Parser, mut p: Program, mutable: u8) -> u32 {
     ps.adv(p) // let / export let / var
     let name_id: u32 = 0u32
     let pat: u32 = NONE
-    if ps.kind(p) == TK_SYM && (ps.sym(p) == SYM_LBRACE || ps.sym(p) == SYM_LBRACKET) {
+    if ps.kind(p) == TK_SYM && ps.sym(p) == SYM_LBRACE {
         pat = ps.parse_pattern(mut p)
     } else if ps.kind(p) == TK_IDENT {
         let hy = ps.hyphen_ident_len(p)
@@ -2279,6 +2295,32 @@ pub fn text_slice_of(p: Program, file: u32, start: u64, end: u64) -> str {
 // Types
 // ---------------------------------------------------------------------------
 
+/// Reads the shape `{field: T, ...}` that a `type` declaration names.
+fn Parser.parse_record_type(mut ps: Parser, mut p: Program) -> u32 {
+    let start_off = ps.tok_start(p)
+    ps.adv(p)
+    let rnode = p.node(NK_TYPE, 0u32, TYK_RECORD, 0u32, 0u32, 0u32)
+    ps.skip_newlines(p)
+    while ps.kind(p) == TK_IDENT && !ps.at_end(p) {
+        let fname = ps.word_id(p)
+        ps.adv(p)
+        let _ = ps.expect_sym(mut p, SYM_COLON, "':'")
+        let fty = ps.parse_type(mut p)
+        let fnode = p.node(NK_FIELDDECL, 0u32, fname, fty, 0u32, 0u32)
+        if ps.sym(p) == SYM_EQ {
+            ps.adv(p)
+            let dflt = ps.parse_expr(mut p, 0u32)
+            if dflt != NONE { p.push_child(fnode, dflt) }
+        }
+        p.push_child(rnode, fnode)
+        ps.skip_newlines(p)
+        if ps.sym(p) == SYM_COMMA { ps.adv(p); ps.skip_newlines(p) } else { break }
+    }
+    let _ = ps.expect_sym(mut p, SYM_RBRACE, "'}'")
+    p.set_span(rnode, p.add_span(ps.file, start_off.to_u32(), ps.prev_end(p).to_u32()))
+    rnode
+}
+
 fn Parser.parse_type(mut ps: Parser, mut p: Program) -> u32 {
     let start_off = ps.tok_start(p)
     if ps.kind(p) == TK_IDENT && ps.is_word(p, "exact") {
@@ -2341,28 +2383,11 @@ fn Parser.parse_type(mut ps: Parser, mut p: Program) -> u32 {
         return node
     }
     if ps.sym(p) == SYM_LBRACE {
-        // Inline record type `{field: T, ...}`.
-        ps.adv(p)
-        let rnode = p.node(NK_TYPE, 0u32, TYK_RECORD, 0u32, 0u32, 0u32)
-        ps.skip_newlines(p)
-        while ps.kind(p) == TK_IDENT && !ps.at_end(p) {
-            let fname = ps.word_id(p)
-            ps.adv(p)
-            let _ = ps.expect_sym(mut p, SYM_COLON, "':'")
-            let fty = ps.parse_type(mut p)
-            let fnode = p.node(NK_FIELDDECL, 0u32, fname, fty, 0u32, 0u32)
-            if ps.sym(p) == SYM_EQ {
-                ps.adv(p)
-                let dflt = ps.parse_expr(mut p, 0u32)
-                if dflt != NONE { p.push_child(fnode, dflt) }
-            }
-            p.push_child(rnode, fnode)
-            ps.skip_newlines(p)
-            if ps.sym(p) == SYM_COMMA { ps.adv(p); ps.skip_newlines(p) } else { break }
-        }
-        let _ = ps.expect_sym(mut p, SYM_RBRACE, "'}'")
-        p.set_span(rnode, p.add_span(ps.file, start_off.to_u32(), ps.prev_end(p).to_u32()))
-        return rnode
+        let shape = ps.parse_record_type(mut p)
+        let written = p.node_text(shape)
+        let shown = if std.text.contains(written, "\n") || std.text.contains(written[1u64..written.len()], "{") { "{...}" } else { written }
+        p.diag_with_help("parse.expected-ident", "a record type needs a name before it can be used here", p.ast_span[shape.to_u64()], "expected type name", "declare the record on its own line, `type Row = ${shown}`, then write `Row` here")
+        return shape
     }
     if ps.kind(p) != TK_IDENT {
         ps.p_diag(mut p, "parse.expected-ident", "expected type name")
@@ -2542,7 +2567,7 @@ fn Parser.parse_block_body(mut ps: Parser, mut p: Program) -> u32 {
                 break
             }
         }
-        let _ = ps.expect_sym(mut p, SYM_PIPE, "'|'")
+        if ps.sym(p) == SYM_PIPE { ps.adv(p) } else { ps.p_diag(mut p, "parse.expected-token", "expected `|` after block parameters") }
         ps.skip_newlines(p)
     }
     let closed = false
@@ -2563,6 +2588,7 @@ fn Parser.parse_block_body(mut ps: Parser, mut p: Program) -> u32 {
                 }
             }
         }
+        ps.end_statement(mut p, item)
         if ps.pos == before { ps.adv(p) }
         ps.skip_newlines(p)
     }
@@ -3587,6 +3613,9 @@ fn Parser.parse_primary(mut ps: Parser, mut p: Program) -> u32 {
     }
     if k == TK_STR {
         let id = p.tok_text[ps.tok(p).to_u64()]
+        if p.tok_i[ps.tok(p).to_u64()] != 0i64 {
+            p.diag_with_note("parse.expr-string-interpolation", "expression string literals do not interpolate; use raw strings for literal `$` or formatted strings for interpolation", ps.span_here(mut p), "interpolation is only valid in command words", "use `r\"\"\"...\"\"\"` for literal `$` characters, or `f\"\"\"...\"\"\"` for intentional interpolation")
+        }
         let n = p.node(NK_STR, 0u32, id, 0u32, 0u32, 0u32)
         p.set_span(n, ps.span_here(mut p))
         ps.adv(p)
@@ -3677,7 +3706,11 @@ fn Parser.parse_primary(mut ps: Parser, mut p: Program) -> u32 {
     }
     if k == TK_IDENT {
         if ps.is_word(p, "if") {
-            return ps.parse_if(mut p)
+            let whole = ps.parse_if(mut p)
+            let last = whole
+            while last != NONE && (p.ast_kind[last.to_u64()] == NK_IF || p.ast_kind[last.to_u64()] == NK_IFLET) { last = if (p.ast_flags[last.to_u64()] & 1u8) == 0u8 { NONE } else { p.child(last, 2u32) } }
+            if last == NONE { ps.p_diag(mut p, "parse.if-expression-else", "if expressions require an `else` branch") }
+            return whole
         }
         if ps.is_word(p, "match") {
             return ps.parse_match(mut p)
@@ -4136,25 +4169,32 @@ fn Parser.brace_scan_colon(ps: Parser, p: Program, off0: u32) -> bool {
     false
 }
 
+/// Reads `let PATTERN = VALUE` where a condition stands: the pattern, the value and the span of both.
+fn Parser.let_condition(mut ps: Parser, mut p: Program) -> (u32, u32, u32) {
+    let start = ps.tok_start(p)
+    ps.adv(p)
+    ps.skip_newlines(p)
+    let pat = ps.parse_pattern(mut p)
+    ps.skip_newlines(p)
+    if ps.sym(p) == SYM_COLON {
+        ps.adv(p)
+        let _ = ps.parse_type(mut p)
+        ps.skip_newlines(p)
+    }
+    let _ = ps.expect_sym(mut p, SYM_EQ, "'='")
+    ps.skip_newlines(p)
+    let value = ps.parse_head_expr(mut p)
+    (pat, value, p.add_span(ps.file, start.to_u32(), ps.prev_end(p).to_u32()))
+}
+
 fn Parser.parse_if(mut ps: Parser, mut p: Program) -> u32 {
     let start_off = ps.tok_start(p)
     ps.adv(p) // if
     if ps.is_word(p, "let") {
-        ps.adv(p)
-        ps.skip_newlines(p)
-        let pat = ps.parse_pattern(mut p)
-        ps.skip_newlines(p)
-        if ps.sym(p) == SYM_COLON {
-            ps.adv(p)
-            let _ = ps.parse_type(mut p)
-            ps.skip_newlines(p)
-        }
-        let _ = ps.expect_sym(mut p, SYM_EQ, "'='")
-        ps.skip_newlines(p)
-        let scrut = ps.parse_head_expr(mut p)
+        let (pat, scrut, span) = ps.let_condition(mut p)
         ps.reject_then(mut p)
         let then_block = ps.parse_block(mut p)
-        let node = p.node(NK_IFLET, 0u32, pat, 0u32, 0u32, 0u32)
+        let node = p.node(NK_IFLET, 0u32, pat, span, 0u32, 0u32)
         if scrut != NONE { p.push_child(node, scrut) }
         p.push_child(node, then_block)
         let save_else = ps.pos
@@ -4267,52 +4307,76 @@ fn Parser.parse_pattern_alias(mut ps: Parser, mut p: Program) -> u32 {
     base
 }
 
+/// Reads `{name, name: pattern, ...rest}` into `node`, the cursor on the brace.
+fn Parser.pattern_fields(mut ps: Parser, mut p: Program, node: u32) {
+    ps.adv(p)
+    ps.skip_newlines(p)
+    while !ps.at_end(p) && ps.sym(p) != SYM_RBRACE {
+        if ps.sym(p) == SYM_DOTDOT || ps.sym(p) == SYM_DOTDOTDOT {
+            ps.adv(p)
+            let rest = p.node(NK_PAT, 0u32, PK_REST, 0u32, 0u32, 0u32)
+            if ps.kind(p) == TK_IDENT && !ps.is_word(p, "if") {
+                let b = p.node(NK_PAT, 0u32, PK_BIND, ps.word_id(p), 0u32, 0u32)
+                p.set_span(b, ps.span_here(mut p))
+                ps.adv(p)
+                p.push_child(rest, b)
+            }
+            p.push_child(node, rest)
+        } else if ps.kind(p) == TK_IDENT {
+            ps.pattern_field(mut p, node)
+        } else {
+            break
+        }
+        ps.skip_newlines(p)
+        if ps.sym(p) == SYM_COMMA { ps.adv(p); ps.skip_newlines(p) } else { break }
+    }
+    let _ = ps.expect_sym(mut p, SYM_RBRACE, "'}'")
+}
+
+/// Reads `name` or `name: pattern` into `node`.
+fn Parser.pattern_field(mut ps: Parser, mut p: Program, node: u32) {
+    let start = ps.tok_start(p)
+    let name = ps.word_id(p)
+    let span = ps.span_here(mut p)
+    ps.adv(p)
+    let colon = ps.sym(p) == SYM_COLON
+    if colon { ps.adv(p); ps.skip_newlines(p) }
+    let sub = if colon && ps.sym(p) != SYM_RPAREN && ps.sym(p) != SYM_COMMA {
+        ps.parse_pattern(mut p)
+    } else {
+        if parser_reserved_word(p, name) { ps.keyword_label_diag(mut p, span) }
+        let bind = p.node(NK_PAT, 0u32, PK_BIND, name, 0u32, 0u32)
+        p.set_span(bind, span)
+        bind
+    }
+    let field = p.node(NK_PATFIELD, 0u32, name, 0u32, 0u32, 0u32)
+    p.set_span(field, p.add_span(ps.file, start.to_u32(), ps.prev_end(p).to_u32()))
+    if sub != NONE { p.push_child(field, sub) }
+    p.push_child(node, field)
+}
+
+/// Reads `(pattern, name: pattern)` into `node`, the cursor on the parenthesis.
+fn Parser.pattern_arguments(mut ps: Parser, mut p: Program, node: u32) {
+    ps.adv(p)
+    ps.skip_newlines(p)
+    while ps.sym(p) != SYM_RPAREN && !ps.at_end(p) {
+        if ps.kind(p) == TK_IDENT && ps.peek_sym(p, 1u32) == SYM_COLON {
+            ps.pattern_field(mut p, node)
+        } else {
+            let sub = ps.parse_pattern(mut p)
+            if sub != NONE { p.push_child(node, sub) }
+        }
+        ps.skip_newlines(p)
+        if ps.sym(p) == SYM_COMMA { ps.adv(p); ps.skip_newlines(p) } else { break }
+    }
+    let _ = ps.expect_sym(mut p, SYM_RPAREN, "')'")
+}
+
 fn Parser.parse_pattern_base(mut ps: Parser, mut p: Program) -> u32 {
     let start_off = ps.tok_start(p)
     if ps.kind(p) == TK_SYM && ps.sym(p) == SYM_LBRACE {
-        ps.adv(p)
         let node = p.node(NK_PAT, 0u32, PK_RECORD, 0u32, 0u32, 0u32)
-        ps.skip_newlines(p)
-        while !ps.at_end(p) && ps.sym(p) != SYM_RBRACE {
-            if ps.sym(p) == SYM_DOTDOT || ps.sym(p) == SYM_DOTDOTDOT {
-                ps.adv(p)
-                let rest = p.node(NK_PAT, 0u32, PK_REST, 0u32, 0u32, 0u32)
-                if ps.kind(p) == TK_IDENT && !ps.is_word(p, "if") {
-                    let b = p.node(NK_PAT, 0u32, PK_BIND, ps.word_id(p), 0u32, 0u32)
-                    p.set_span(b, ps.span_here(mut p))
-                    ps.adv(p)
-                    p.push_child(rest, b)
-                }
-                p.push_child(node, rest)
-            } else if ps.kind(p) == TK_IDENT {
-                let fname = ps.word_id(p)
-                let fspan = ps.span_here(mut p)
-                ps.adv(p)
-                let sub: u32 = if ps.sym(p) == SYM_COLON {
-                    ps.adv(p)
-                    ps.skip_newlines(p)
-                    ps.parse_pattern(mut p)
-                } else {
-                    if parser_reserved_word(p, fname) { ps.keyword_label_diag(mut p, fspan) }
-                    let idn = p.node(NK_PAT, 0u32, PK_BIND, fname, 0u32, 0u32)
-                    p.set_span(idn, fspan)
-                    idn
-                }
-                let fnode = p.node(NK_PATFIELD, 0u32, fname, 0u32, 0u32, 0u32)
-                if sub != NONE { p.push_child(fnode, sub) }
-                p.push_child(node, fnode)
-            } else {
-                ps.adv(p)
-            }
-            ps.skip_newlines(p)
-            if ps.sym(p) == SYM_COMMA {
-                ps.adv(p)
-                ps.skip_newlines(p)
-            } else {
-                break
-            }
-        }
-        let _ = ps.expect_sym(mut p, SYM_RBRACE, "'}'")
+        ps.pattern_fields(mut p, node)
         p.set_span(node, p.add_span(ps.file, start_off.to_u32(), ps.prev_end(p).to_u32()))
         return node
     }
@@ -4351,63 +4415,9 @@ fn Parser.parse_pattern_old(mut ps: Parser, mut p: Program) -> u32 {
         let name_id = ps.expect_ident(mut p, "variant name")
         let node = p.node(NK_PAT, 0u32, PK_VARIANT, name_id, 0u32, 0u32)
         if ps.sym(p) == SYM_LPAREN {
-            ps.adv(p)
-            ps.skip_newlines(p)
-            while ps.sym(p) != SYM_RPAREN && !ps.at_end(p) {
-                if ps.kind(p) == TK_IDENT && ps.peek_sym(p, 1u32) == SYM_COLON {
-                    let fname = ps.word_id(p)
-                    ps.adv(p)
-                    ps.adv(p)
-                    ps.skip_newlines(p)
-                    let sub: u32 = if ps.sym(p) == SYM_RPAREN || ps.sym(p) == SYM_COMMA {
-                        let idn = p.node(NK_PAT, 0u32, PK_BIND, fname, 0u32, 0u32)
-                        p.set_span(idn, ps.span_here(mut p))
-                        idn
-                    } else {
-                        ps.parse_pattern(mut p)
-                    }
-                    let fnode = p.node(NK_PATFIELD, 0u32, fname, 0u32, 0u32, 0u32)
-                    if sub != NONE { p.push_child(fnode, sub) }
-                    p.push_child(node, fnode)
-                } else {
-                    let sub = ps.parse_pattern(mut p)
-                    if sub != NONE { p.push_child(node, sub) }
-                }
-                ps.skip_newlines(p)
-                if ps.sym(p) == SYM_COMMA { ps.adv(p); ps.skip_newlines(p) } else { break }
-            }
-            let _ = ps.expect_sym(mut p, SYM_RPAREN, "')'")
+            ps.pattern_arguments(mut p, node)
         } else if ps.sym(p) == SYM_LBRACE && (ps.pattern_brace_fields_at(p, 0u32) || (!ps.head && ((ps.peek_kind(p, 1u32) == TK_IDENT && (ps.peek_sym(p, 2u32) == SYM_RBRACE || ps.peek_sym(p, 2u32) == SYM_COMMA || ps.peek_sym(p, 2u32) == SYM_COLON)) || ps.peek_sym(p, 1u32) == SYM_RBRACE || ps.peek_sym(p, 1u32) == SYM_DOTDOT || ps.peek_sym(p, 1u32) == SYM_DOTDOTDOT))) {
-            ps.adv(p)
-            ps.skip_newlines(p)
-            while !ps.at_end(p) {
-                if ps.sym(p) == SYM_DOTDOT || ps.sym(p) == SYM_DOTDOTDOT {
-                    ps.adv(p)
-                    let rest = p.node(NK_PAT, 0u32, PK_REST, 0u32, 0u32, 0u32)
-                    p.push_child(node, rest)
-                } else if ps.kind(p) == TK_IDENT {
-                    let fname = ps.word_id(p)
-                    let fspan = ps.span_here(mut p)
-                    ps.adv(p)
-                    let sub: u32 = if ps.sym(p) == SYM_COLON {
-                        ps.adv(p)
-                        ps.parse_pattern(mut p)
-                    } else {
-                        if parser_reserved_word(p, fname) { ps.keyword_label_diag(mut p, fspan) }
-                        let idn = p.node(NK_PAT, 0u32, PK_BIND, fname, 0u32, 0u32)
-                        p.set_span(idn, fspan)
-                        idn
-                    }
-                    let fnode = p.node(NK_PATFIELD, 0u32, fname, 0u32, 0u32, 0u32)
-                    if sub != NONE { p.push_child(fnode, sub) }
-                    p.push_child(node, fnode)
-                } else {
-                    break
-                }
-                ps.skip_newlines(p)
-                if ps.sym(p) == SYM_COMMA { ps.adv(p); ps.skip_newlines(p) } else { break }
-            }
-            let _ = ps.expect_sym(mut p, SYM_RBRACE, "'}'")
+            ps.pattern_fields(mut p, node)
         }
         p.set_span(node, p.add_span(ps.file, start_off.to_u32(), ps.prev_end(p).to_u32()))
         return node
@@ -4448,17 +4458,15 @@ fn Parser.parse_pattern_old(mut ps: Parser, mut p: Program) -> u32 {
         return node
     }
     if ps.kind(p) == TK_STR {
-        let id = p.tok_text[ps.tok(p).to_u64()]
+        let n = p.node(NK_PAT, ps.span_here(mut p), PK_LIT, p.tok_text[ps.tok(p).to_u64()], 0u32, 0u32)
         ps.adv(p)
-        let n = p.node(NK_PAT, ps.span_here(mut p), PK_LIT, id, 0u32, 0u32)
         return n
     }
     if ps.kind(p) == TK_BYTES {
         let tok = ps.tok(p)
         let id = p.tok_text[tok.to_u64()]
-        let len = p.tok_i[tok.to_u64()].to_u32()
+        let n = p.node(NK_PAT, ps.span_here(mut p), PK_LIT, id, 1u32, p.tok_i[tok.to_u64()].to_u32())
         ps.adv(p)
-        let n = p.node(NK_PAT, ps.span_here(mut p), PK_LIT, id, 1u32, len)
         return n
     }
     if ps.kind(p) == TK_INT {
@@ -4570,44 +4578,9 @@ fn Parser.parse_pattern_old(mut ps: Parser, mut p: Program) -> u32 {
             }
             let node = p.node(NK_PAT, 0u32, PK_FAMILY, fam_id, vname, 0u32)
             if ps.sym(p) == SYM_LBRACE && ps.pattern_brace_fields_at(p, 0u32) {
-                ps.adv(p)
-                ps.skip_newlines(p)
-                while !ps.at_end(p) {
-                    if ps.sym(p) == SYM_DOTDOT || ps.sym(p) == SYM_DOTDOTDOT {
-                        ps.adv(p)
-                        let rest = p.node(NK_PAT, 0u32, PK_REST, 0u32, 0u32, 0u32)
-                        p.push_child(node, rest)
-                    } else if ps.kind(p) == TK_IDENT {
-                        let fname = ps.word_id(p)
-                        ps.adv(p)
-                        let sub: u32 = if ps.sym(p) == SYM_COLON {
-                            ps.adv(p)
-                            ps.parse_pattern(mut p)
-                        } else {
-                            let idn = p.node(NK_PAT, 0u32, PK_BIND, fname, 0u32, 0u32)
-                            p.set_span(idn, ps.span_here(mut p))
-                            idn
-                        }
-                        let fnode = p.node(NK_PATFIELD, 0u32, fname, 0u32, 0u32, 0u32)
-                        if sub != NONE { p.push_child(fnode, sub) }
-                        p.push_child(node, fnode)
-                    } else {
-                        break
-                    }
-                    ps.skip_newlines(p)
-                    if ps.sym(p) == SYM_COMMA { ps.adv(p); ps.skip_newlines(p) } else { break }
-                }
-                let _ = ps.expect_sym(mut p, SYM_RBRACE, "'}'")
+                ps.pattern_fields(mut p, node)
             } else if ps.sym(p) == SYM_LPAREN {
-                ps.adv(p)
-                ps.skip_newlines(p)
-                while ps.sym(p) != SYM_RPAREN && !ps.at_end(p) {
-                    let sub = ps.parse_pattern(mut p)
-                    if sub != NONE { p.push_child(node, sub) }
-                    ps.skip_newlines(p)
-                    if ps.sym(p) == SYM_COMMA { ps.adv(p); ps.skip_newlines(p) } else { break }
-                }
-                let _ = ps.expect_sym(mut p, SYM_RPAREN, "')'")
+                ps.pattern_arguments(mut p, node)
             }
             p.set_span(node, p.add_span(ps.file, start_off.to_u32(), ps.prev_end(p).to_u32()))
             return node
@@ -4615,63 +4588,16 @@ fn Parser.parse_pattern_old(mut ps: Parser, mut p: Program) -> u32 {
         if nxt_sym == SYM_LPAREN {
             // Constructor pattern: Variant(p, ...) or Payload(x: pat, ...)
             ps.adv(p)
-            ps.adv(p)
-            ps.skip_newlines(p)
             let node = p.node(NK_PAT, 0u32, PK_VARIANT, name_id, 0u32, 0u32)
-            while ps.sym(p) != SYM_RPAREN && !ps.at_end(p) {
-                if ps.kind(p) == TK_IDENT && ps.peek_sym(p, 1u32) == SYM_COLON {
-                    let fname = ps.word_id(p)
-                    ps.adv(p)
-                    ps.adv(p)
-                    let sub = ps.parse_pattern(mut p)
-                    let fnode = p.node(NK_PATFIELD, 0u32, fname, 0u32, 0u32, 0u32)
-                    if sub != NONE { p.push_child(fnode, sub) }
-                    p.push_child(node, fnode)
-                } else {
-                    let sub = ps.parse_pattern(mut p)
-                    if sub != NONE { p.push_child(node, sub) }
-                }
-                ps.skip_newlines(p)
-                if ps.sym(p) == SYM_COMMA { ps.adv(p); ps.skip_newlines(p) } else { break }
-            }
-            let _ = ps.expect_sym(mut p, SYM_RPAREN, "')'")
+            ps.pattern_arguments(mut p, node)
             p.set_span(node, p.add_span(ps.file, start_off.to_u32(), ps.prev_end(p).to_u32()))
             return node
         }
         if nxt_sym == SYM_LBRACE && ps.pattern_brace_fields_at(p, 1u32) {
             // Variant {field: pat, ...} or record destructuring pattern.
             ps.adv(p)
-            ps.adv(p)
-            ps.skip_newlines(p)
             let node = p.node(NK_PAT, 0u32, PK_VARIANT, name_id, 0u32, 0u32)
-            while !ps.at_end(p) {
-                if ps.sym(p) == SYM_DOTDOT || ps.sym(p) == SYM_DOTDOTDOT {
-                    ps.adv(p)
-                    let rest = p.node(NK_PAT, 0u32, PK_REST, 0u32, 0u32, 0u32)
-                    p.push_child(node, rest)
-                } else if ps.kind(p) == TK_IDENT {
-                    let fname = ps.word_id(p)
-                    let fspan = ps.span_here(mut p)
-                    ps.adv(p)
-                    let sub: u32 = if ps.sym(p) == SYM_COLON {
-                        ps.adv(p)
-                        ps.parse_pattern(mut p)
-                    } else {
-                        if parser_reserved_word(p, fname) { ps.keyword_label_diag(mut p, fspan) }
-                        let idn = p.node(NK_PAT, 0u32, PK_BIND, fname, 0u32, 0u32)
-                        p.set_span(idn, fspan)
-                        idn
-                    }
-                    let fnode = p.node(NK_PATFIELD, 0u32, fname, 0u32, 0u32, 0u32)
-                    if sub != NONE { p.push_child(fnode, sub) }
-                    p.push_child(node, fnode)
-                } else {
-                    break
-                }
-                ps.skip_newlines(p)
-                if ps.sym(p) == SYM_COMMA { ps.adv(p); ps.skip_newlines(p) } else { break }
-            }
-            let _ = ps.expect_sym(mut p, SYM_RBRACE, "'}'")
+            ps.pattern_fields(mut p, node)
             p.set_span(node, p.add_span(ps.file, start_off.to_u32(), ps.prev_end(p).to_u32()))
             return node
         }
@@ -5141,10 +5067,12 @@ fn Parser.starts_arm_stmt(ps: Parser, p: Program) -> bool {
 }
 
 fn Parser.parse_match(mut ps: Parser, mut p: Program) -> u32 {
+    let statement = ps.statement_at == ps.pos
     let start_off = ps.tok_start(p)
     ps.adv(p) // match
     let scrut = ps.parse_head_expr(mut p)
     let node = p.node(NK_MATCH, 0u32, 0u32, 0u32, 0u32, 0u32)
+    let closed = false
     if scrut != NONE { p.push_child(node, scrut) }
     let _ = ps.expect_sym(mut p, SYM_LBRACE, "'{'")
     ps.skip_newlines(p)
@@ -5152,10 +5080,14 @@ fn Parser.parse_match(mut ps: Parser, mut p: Program) -> u32 {
         let arm_pos = ps.pos
         let arm_start = ps.tok_start(p)
         let else_arm = false
+        if closed { ps.p_diag(mut p, "parse.match-else-arm", "`else` must be the last match arm; this arm is unreachable") }
+        let head = ps.span_here(mut p)
         let pat: u32 = NONE
         if ps.is_word(p, "else") {
             ps.adv(p)
             else_arm = true
+            closed = true
+            if ps.is_word(p, "if") { ps.p_diag(mut p, "parse.match-else-arm", "an `else` match arm takes no guard; write `_ if COND =>` for a guarded arm") }
         } else {
             pat = ps.parse_pattern(mut p)
         }
@@ -5170,6 +5102,9 @@ fn Parser.parse_match(mut ps: Parser, mut p: Program) -> u32 {
             guard = ps.parse_expr(mut p, 0u32)
         }
         let _ = ps.expect_sym(mut p, SYM_FATARROW, "' =>'")
+        if guard == NONE && pat != NONE && p.ast_kind[pat.to_u64()] == NK_PAT && p.ast_a[pat.to_u64()] == PK_WILD {
+            p.diag("parse.match-wildcard-arm", "an unguarded `_` match arm is written `else =>`", head, "write `else` for the catch-all arm")
+        }
         ps.skip_newlines(p)
         let body: u32 = NONE
         let empty_brace = false
@@ -5182,7 +5117,11 @@ fn Parser.parse_match(mut ps: Parser, mut p: Program) -> u32 {
             body = ps.parse_block(mut p)
         } else if ps.starts_arm_stmt(p) || ps.looks_like_assignment(p) {
             body = ps.parse_item(mut p, false)
+        } else if statement && ps.is_word(p, "if") {
+            // Only an `if` whose value is used needs an `else`.
+            body = ps.parse_if(mut p)
         } else {
+            if statement { ps.statement_at = ps.pos }
             body = ps.parse_expr(mut p, 0u32)
         }
         let arm = p.node(NK_ARM, 0u32, pat, guard, 0u32, 0u32)
@@ -5713,7 +5652,7 @@ fn Parser.parse_command_word_string(mut ps: Parser, mut p: Program, node_kind: u
                 let from_off = ps.file.to_u64()
                 let _ = from_off
                 let frag = p.lex_span(ps.file, expr_from, expr_to)
-                let sub = Parser { file: ps.file, off: frag.off, len: frag.len, pos: 0u32, head: false, stmt_head: false, adj_calls: false, parens: Map.new() }
+                let sub = Parser { file: ps.file, off: frag.off, len: frag.len, pos: 0u32, head: false, stmt_head: false, adj_calls: false, parens: Map.new(), statement_at: NONE }
                 let expr = sub.parse_expr(mut p, 0u32)
                 if expr != NONE {
                     part_kinds.push(FPART_EXPR)
@@ -5891,7 +5830,7 @@ fn Parser.parse_fstring(mut ps: Parser, mut p: Program, prefix_len: u64, node_ki
             let from = raw_start + i + 1u64
             let to = raw_start + expr_end
             let frag = p.lex_span(ps.file, from, to)
-            let sub = Parser { file: ps.file, off: frag.off, len: frag.len, pos: 0u32, head: false, stmt_head: false, adj_calls: false, parens: Map.new() }
+            let sub = Parser { file: ps.file, off: frag.off, len: frag.len, pos: 0u32, head: false, stmt_head: false, adj_calls: false, parens: Map.new(), statement_at: NONE }
             let expr = sub.parse_expr(mut p, 0u32)
             if expr != NONE {
                 part_kinds.push(FPART_EXPR)

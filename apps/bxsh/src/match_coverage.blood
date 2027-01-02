@@ -1,0 +1,163 @@
+namespace bxsh
+
+// Which values the patterns of a `match` leave out.
+
+/// Whether a pattern takes every value of the type it is matched against.
+fn pattern_always(p: Program, pat: u32, ty: u32, depth: u32) -> bool {
+    if pat == NONE || depth > 32u32 { return true }
+    let at = pat.to_u64()
+    if p.ast_kind[at] == NK_PATFIELD { return p.child_count(pat) == 0u32 || pattern_always(p, p.child(pat, 0u32), NONE, depth + 1u32) }
+    match p.ast_a[at] {
+        PK_WILD => true,
+        PK_REST => true,
+        PK_BIND => !p.str_is(p.ast_b[at], "null"),
+        PK_ALIAS => p.child_count(pat) == 0u32 || pattern_always(p, p.child(pat, 0u32), ty, depth + 1u32),
+        PK_IS => ty != NONE && p.ast_aux2[at] != 0u32 && p.ast_aux2[at] != NONE && ty_eq(p, p.ast_aux2[at], ty),
+        PK_ALT => {
+            for i in 0u32..p.child_count(pat) { if pattern_always(p, p.child(pat, i), ty, depth + 1u32) { return true } }
+            false
+        },
+        PK_RECORD => {
+            for i in 0u32..p.child_count(pat) {
+                let sub = p.child(pat, i)
+                if p.ast_kind[sub.to_u64()] == NK_PAT && p.ast_a[sub.to_u64()] == PK_REST { continue }
+                if !pattern_always(p, sub, NONE, depth + 1u32) { return false }
+            }
+            true
+        },
+        _ => false,
+    }
+}
+
+/// Adds `pat`, or each alternative of it, to `out`.
+fn pattern_choices(p: Program, pat: u32, mut out: Vec<u32>) {
+    let at = pat.to_u64()
+    if p.ast_a[at] == PK_ALT { for i in 0u32..p.child_count(pat) { pattern_choices(p, p.child(pat, i), mut out) } }
+    else if p.ast_a[at] == PK_ALIAS && p.child_count(pat) > 0u32 { pattern_choices(p, p.child(pat, 0u32), mut out) }
+    else { out.push(pat) }
+}
+
+/// Whether every payload field of a variant's pattern takes any value.
+fn payload_always(p: Program, pat: u32) -> bool {
+    for i in 0u32..p.child_count(pat) { if !pattern_always(p, p.child(pat, i), NONE, 0u32) { return false } }
+    true
+}
+
+/// Whether `pat` takes every value of the variant `v`: it names the variant, or an error facet the variant has.
+fn variant_taken(p: Program, pat: u32, v: u64) -> bool {
+    let kind = p.ast_a[pat.to_u64()]
+    if kind == PK_IS && p.child_count(pat) > 0u32 {
+        let named = p.child(pat, p.child_count(pat) - 1u32).to_u64()
+        let code = if p.ast_kind[named] == NK_TYPE && p.ast_a[named] == TYK_NAMED { p.facet_of(p.ast_b[named]) } else { 0u32 }
+        return code != 0u32 && code < 32u32 && ((p.var_facet_mask[v] & (1u32 << (code - 1u32))) != 0u32 || xa_variant_facets(p.text(p.err_name[p.var_owner[v].to_u64()]), p.text(p.var_name[v])) == code)
+    }
+    (kind == PK_VARIANT || kind == PK_FAMILY) && p.ast_aux[pat.to_u64()] == v.to_u32() && payload_always(p, pat)
+}
+
+fn match_missing_result(p: Program, pats: Vec<u32>) -> str {
+    let missing = ""
+    for name in [PK_OK, PK_ERR] {
+        let found = false
+        for pat in pats { if p.ast_a[pat.to_u64()] == name && payload_always(p, pat) { found = true } }
+        if !found { if missing != "" { missing.push(", ") }; missing.push(if name == PK_OK { "Ok" } else { "Err" }) }
+    }
+    missing
+}
+
+/// The names of what `pats` leave out of an enum, an error family, a Result or a union, or "" when nothing is left.
+fn match_missing(p: Program, ty: u32, pats: Vec<u32>) -> str {
+    let at = ty.to_u64()
+    let kind = p.ty_kind[at]
+    let missing = ""
+    if kind == TY_RESULT { return match_missing_result(p, pats) }
+    if kind == TY_FAMILY {
+        for v in 0u64..p.var_owner.len() {
+            if p.var_owner[v] != p.ty_a[at] { continue }
+            let found = false
+            for pat in pats { if variant_taken(p, pat, v) { found = true } }
+            if !found { if missing != "" { missing.push(", ") }; missing.push(p.text(p.var_name[v])) }
+        }
+    } else if kind == TY_UNION {
+        for i in 0u32..union_member_count(p, ty) {
+            let member = union_member_at(p, ty, i)
+            if !match_covers(p, member, pats) { if missing != "" { missing.push(", ") }; missing.push(p.ty_name(member)) }
+        }
+    }
+    missing
+}
+
+/// Whether list patterns take lists of every length.
+fn lengths_covered(p: Program, pats: Vec<u32>) -> bool {
+    let open = NONE
+    let fixed: Vec<u32> = Vec.new()
+    for pat in pats {
+        if p.ast_a[pat.to_u64()] != PK_LIST { continue }
+        let count = 0u32
+        let rest = false
+        let always = true
+        for i in 0u32..p.child_count(pat) {
+            let item = p.child(pat, i)
+            if p.ast_a[item.to_u64()] == PK_REST { rest = true } else { count = count + 1u32; if !pattern_always(p, item, NONE, 0u32) { always = false } }
+        }
+        if !always { continue }
+        if !rest { fixed.push(count) } else if open == NONE || count < open { open = count }
+    }
+    if open == NONE { return false }
+    for n in 0u32..open { if !fixed.contains(n) { return false } }
+    true
+}
+
+/// Whether `pats` leave no value of type `ty` out.
+fn match_covers(p: Program, ty: u32, pats: Vec<u32>) -> bool {
+    for pat in pats { if pattern_always(p, pat, ty, 0u32) { return p.ast_a[pat.to_u64()] != PK_RECORD || ty_kind_is(p, ty, TY_RECORD) } }
+    let at = ty.to_u64()
+    match p.ty_kind[at] {
+        TY_BOOL => {
+            let yes = false
+            let no = false
+            for pat in pats { if p.ast_a[pat.to_u64()] == PK_BOOL { if p.ast_b[pat.to_u64()] != 0u32 { yes = true } else { no = true } } }
+            yes && no
+        },
+        TY_OPTION => {
+            let null = false
+            let rest: Vec<u32> = Vec.new()
+            for pat in pats { if p.ast_a[pat.to_u64()] == PK_NONE { null = true } else { rest.push(pat) } }
+            null && match_covers(p, p.ty_a[at], rest)
+        },
+        TY_LIST => lengths_covered(p, pats),
+        TY_RESULT => match_missing(p, ty, pats) == "",
+        TY_FAMILY => match_missing(p, ty, pats) == "",
+        TY_UNION => match_missing(p, ty, pats) == "",
+        // To a pattern, a value that is no Result is `Ok`.
+        _ => match_missing_result(p, pats) == "",
+    }
+}
+
+/// Reports a `match` whose arms leave values out. One that gives a value must cover them all; a
+/// statement must cover an enum, an error family, a union or the lengths of a list.
+fn Checker.match_coverage(mut c: Checker, mut p: Program, node: u32, gives_value: bool) {
+    let subject = p.child(node, 0u32)
+    let ty = p.ast_ty[subject.to_u64()]
+    let kind = p.ty_kind[ty.to_u64()]
+    if kind == TY_ERROR || kind == TY_INFER { return }
+    let pats: Vec<u32> = Vec.new()
+    for i in 1u32..p.child_count(node) {
+        let arm = p.child(node, i).to_u64()
+        if p.ast_b[arm] != NONE { continue }
+        if (p.ast_flags[arm] & 1u8) != 0u8 || p.ast_a[arm] == NONE { return }
+        pattern_choices(p, p.ast_a[arm], mut pats)
+    }
+    if match_covers(p, ty, pats) { return }
+    let missing = match_missing(p, ty, pats)
+    let what = if kind == TY_UNION { "member(s)" } else { "variant(s)" }
+    if gives_value {
+        let msg = if missing == "" { "value-producing match must be exhaustive" } else { "value-producing match must be exhaustive: missing ${what} `${missing}`" }
+        c.reject(mut p, "check.match-value-exhaustive", msg, p.ast_span[node.to_u64()], msg)
+    } else if kind == TY_LIST {
+        let msg = "list match requires a catchall or complete length partition"
+        c.reject(mut p, "check.non-exhaustive-match", msg, p.ast_span[subject.to_u64()], msg)
+    } else if (kind == TY_UNION || kind == TY_FAMILY) && missing != "" {
+        let label = if kind == TY_UNION { "not every member of ${p.ty_name(ty)} is handled" } else if p.err_is_error[p.ty_a[ty.to_u64()].to_u64()] != 0u8 { "not every variant of this error family is handled" } else { "not every variant of this enum is handled" }
+        c.reject(mut p, "check.non-exhaustive-match", "non-exhaustive match: missing ${what} `${missing}`", p.ast_span[subject.to_u64()], label)
+    }
+}

@@ -1966,6 +1966,12 @@ fn Machine.stream_cancel_host(mut m: Machine, p: Program, stream_h: u32) needs {
         return
     }
     let frame_fn = m.stream_frames[fni].fn_id
+    // A source without a body of its own, like a range, has no cleanups to run.
+    if frame_fn == NONE_U32 {
+        m.stream_frames[fni].finished = true
+        m.release_stream_frame(fid)
+        return
+    }
     m.stream_paused = false
     m.stream_failed_sig = false
     m.resume_frame = fid
@@ -15137,11 +15143,7 @@ fn Machine.call_method_core(mut m: Machine, p: Program, member: view str, recv: 
         if member == "strip_prefix" {
             let bh = xa_arg(p, names, vals, 0u64, "prefix")
             let base = xa_text_of(m, bh)
-            let stripped = x12a_path_strip_prefix_str(path, base)
-            if stripped.len() == 0u64 {
-                return xa_err(mut m, "path does not start with prefix")
-            }
-            return xa_ok_path(mut m, stripped)
+            return match path_beneath(path, base) { .Ok(rest) => xa_ok_path(mut m, rest), .Err(why) => xa_err(mut m, why) }
         }
         if member == "glob" {
             let ph = xa_arg(p, names, vals, 0u64, "pattern")
@@ -15222,22 +15224,7 @@ fn Machine.call_method_core(mut m: Machine, p: Program, member: view str, recv: 
                 i = i + 1u32
             }
             if !found {
-                let msg = "map has no key "
-                if m.store.kind(kh) == VK_STR {
-                    msg.push("Str(\"")
-                    msg.push(m.store.text(kh))
-                    msg.push("\")")
-                } else if m.store.kind(kh) == VK_INT {
-                    msg.push("Int(")
-                    msg.push_i64(m.store.int(kh))
-                    msg.push(")")
-                } else if m.store.kind(kh) == VK_BOOL {
-                    msg.push("Bool(")
-                    if m.store.flag_bool(kh) { msg.push("true)") } else { msg.push("false)") }
-                } else {
-                    msg.push("<value>")
-                }
-                return m.store.x12a_make_err_kind(HOST_ERR_FAMILY, msg, "map-missing")
+                return m.store.x12a_make_err_kind(HOST_ERR_FAMILY, "map has no key ${m.key_shown(kh)}", "map-missing")
             }
             let vh = m.store.map_val(recv, slot)
             return m.store.new_result_ok(vh)
@@ -20147,6 +20134,25 @@ fn Machine.xa_unhooked_shutdown(mut m: Machine, num: i64) needs { std.os.Libc, X
     m.xa_end_children()
 }
 
+fn xa_hook_released(path: str) -> bool needs { std.sys.Fs } {
+    try { let _ = std.sys.Fs.stat(path)?; true } catch { std.sys.IoError { .. } => false }
+}
+
+fn xa_hook_gate(directory: str, name: str) -> str {
+    if std.text.ends_with(directory, "/") { "${directory}${name}" } else { "${directory}/${name}" }
+}
+
+/// Notes the watched signals that have come, up to eight.
+fn Machine.xa_hook_record(mut m: Machine, p: Program) needs { std.os.Libc } {
+    for _ in 0u32..8u32 {
+        let number = m.xa_hook_poll(p)
+        if number <= 0i64 { return }
+        let bit = xa_hook_number_bit(number)
+        if bit == 0u8 || (m.hook_watch_mask & bit) == 0u8 { continue }
+        if m.hook_primary == 0i64 { m.hook_primary = number } else if m.hook_escalation == 0i64 { m.hook_escalation = number }
+    }
+}
+
 /// Collects SIGINT and SIGTERM while this program waits for its children, when neither a hook nor the
 /// caller decided on them, so that the children are told too and deferred calls run.
 fn Machine.xa_shutdown_watch(mut m: Machine) -> bool needs { std.os.Libc } {
@@ -21417,6 +21423,21 @@ fn Machine.xa_proc_run_value(mut m: Machine, plan_h: u32, umask: XaOptInt) -> u3
 /// does not return a Result.
 fn Machine.xa_try_catches(m: Machine, p: Program, fi: u64) -> bool {
     m.catcher() >= 0i64 && (m.catches_here() || !ty_kind_is(p, p.fn_ret[fi], TY_RESULT))
+}
+
+/// A map key as an error names it.
+fn Machine.key_shown(m: Machine, key: u32) -> str {
+    match m.store.kind(key) {
+        VK_STR => "Str(${xa_quoted(m.store.text(key).to_owned())})",
+        VK_INT => "Int(${m.store.int(key)})",
+        VK_BOOL => "Bool(${if m.store.flag_bool(key) { "true" } else { "false" }})",
+        VK_PATH => {
+            let shown = ""
+            for b in m.store.path_byte_owned(key) { shown.push(if shown == "" { "${b}" } else { ", ${b}" }) }
+            "Path([${shown}])"
+        },
+        _ => "<value>",
+    }
 }
 
 /// The error kind and text that a fault has as a value.
@@ -24224,7 +24245,7 @@ fn Machine.eval_fn_host(mut m: Machine, p: Program, prog: u32, fn_id: u32, argv:
                 let h: u32 = if found {
                     m.store.new_result_ok(vh)
                 } else {
-                    m.store.x12a_make_err_kind(HOST_ERR_FAMILY, "map has no key", "map-missing")
+                    m.store.x12a_make_err_kind(HOST_ERR_FAMILY, "map has no key ${m.key_shown(kh)}", "map-missing")
                 }
                 vals[ri] = h
                 seq[ri] = m.steps
@@ -24565,11 +24586,13 @@ fn Machine.eval_fn_host(mut m: Machine, p: Program, prog: u32, fn_id: u32, argv:
                 }
             } else if op == OP_JMP_IF_ERR || op == OP_JMP_IF_OK {
                 let vh = vals[(ia - start).to_u64()]
-                if m.store.kind(vh) != VK_RESULT {
+                let plain = m.store.kind(vh) != VK_RESULT
+                if plain && ib != 1u32 {
                     m.set_status(EVAL_TRAP, "branch condition is not a Result")
                     break
                 }
-                let is_err = m.store.result_tag(vh) == 1u32
+                // To a pattern, a value that is no Result is `Ok`.
+                let is_err = !plain && m.store.result_tag(vh) == 1u32
                 let take: bool = if op == OP_JMP_IF_ERR { is_err } else { !is_err }
                 if take {
                     if iv < 0 {
@@ -24595,17 +24618,13 @@ fn Machine.eval_fn_host(mut m: Machine, p: Program, prog: u32, fn_id: u32, argv:
             } else if op == OP_RESULT_OK_PAYLOAD || op == OP_RESULT_ERR_PAYLOAD {
                 let arg = p.ir_arg_at(inst, 0u32)
                 let vh = vals[(arg - start).to_u64()]
-                if m.store.kind(vh) != VK_RESULT {
-                    m.set_status(EVAL_TRAP, "payload extraction on non-Result value")
-                    break
-                }
-                let tag = m.store.result_tag(vh)
                 let want_ok = op == OP_RESULT_OK_PAYLOAD
-                if want_ok && tag != 0u32 || !want_ok && tag != 1u32 {
+                let plain = m.store.kind(vh) != VK_RESULT
+                if if plain { !want_ok } else { (m.store.result_tag(vh) == 0u32) != want_ok } {
                     m.set_status(EVAL_TRAP, "Result payload kind mismatch")
                     break
                 }
-                let ph = m.store.result_payload(vh)
+                let ph = if plain { vh } else { m.store.result_payload(vh) }
                 let h: u32 = if ph == 0u32 { 0u32 } else { m.store.alias(ph) }
                 vals[ri] = h
                 seq[ri] = m.steps
@@ -24819,7 +24838,7 @@ fn Machine.eval_fn_host(mut m: Machine, p: Program, prog: u32, fn_id: u32, argv:
                     ii = ii + 1u32
                 }
                 if !fnd {
-                    m.set_status(EVAL_TRAP, "map-missing: map has no key")
+                    m.set_status(EVAL_TRAP, "map-missing: map has no key ${m.key_shown(kh)}")
                     break
                 }
                 let hh: u32 = if fv == 0u32 { 0u32 } else { m.store.alias(fv) }
@@ -24844,7 +24863,7 @@ fn Machine.eval_fn_host(mut m: Machine, p: Program, prog: u32, fn_id: u32, argv:
                         ii = ii + 1u32
                     }
                     if !fnd {
-                        m.set_status(EVAL_TRAP, "map-missing: map has no key")
+                        m.set_status(EVAL_TRAP, "map-missing: map has no key ${m.key_shown(ih)}")
                         break
                     }
                     let hh: u32 = if fv == 0u32 { 0u32 } else { m.store.alias(fv) }
@@ -25310,7 +25329,7 @@ fn Machine.eval_fn_host(mut m: Machine, p: Program, prog: u32, fn_id: u32, argv:
                 }
                 let code = m.store.int(vh)
                 if code < 0 || code > 255 {
-                    m.set_status(EVAL_TRAP, "exit code out of range")
+                    m.set_status(EVAL_TRAP, "exit-status: script exit status must be an integer from 0 to 255")
                     break
                 }
                 m.exit_code = code.to_u8()
@@ -25704,7 +25723,7 @@ fn Machine.eval_fn_host(mut m: Machine, p: Program, prog: u32, fn_id: u32, argv:
                 }
                 if ch != 0u32 && p.ty_validated(ia) {
                     let flaw = m.store.validated_flaw(p, ia, ch)
-                    if flaw != "" { fail_msg = "schema check failed at $: expected ${p.ty_name(ia)}, found ${flaw}"; fail_kind = "schema" }
+                    if flaw != "" { let _ = m.store.destroy(ch); ch = 0u32; fail_msg = "schema check failed at $: expected ${p.ty_name(ia)}, found ${flaw}"; fail_kind = "schema" }
                 }
                 if fail_msg.len() > 0u64 { raised = m.store.x12a_make_err_value(HOST_ERR_FAMILY, fail_msg, fail_kind) }
                 if raised != 0u32 {
@@ -25976,48 +25995,18 @@ fn Machine.eval_fn_host(mut m: Machine, p: Program, prog: u32, fn_id: u32, argv:
                 } else {
                     let num = xa_hook_number(canon)
                     let roots = m.xa_hook_snapshot()
-                    let ev = m.env_lookup("XSH_INTERNAL_TEST_SIGNAL_HOOK_ARMING")
-                    if ev.found && ev.value.len() > 0u64 {
-                        let ready = ev.value.clone()
-                        if std.text.byte(ready, ready.len() - 1u64) != 47u8 { ready.push("/") }
-                        ready.push("ready")
-                        let _ = host_fs_write_plain(ready, "")
-                        let release = ev.value.clone()
-                        if std.text.byte(release, release.len() - 1u64) != 47u8 { release.push("/") }
-                        release.push("release")
+                    let gate = m.env_lookup("XSH_INTERNAL_TEST_SIGNAL_HOOK_ARMING")
+                    if gate.found && gate.value != "" {
+                        let _ = host_fs_write_plain(xa_hook_gate(gate.value, "ready"), "")
+                        let release = xa_hook_gate(gate.value, "release")
                         let wait_start = xa_mono_ms()
-                        let released = false
-                        while !released {
-                            let seen = false
-                            let okst: bool = try {
-                                let st = std.sys.Fs.stat(release)?
-                                seen = true
-                                true
-                            } catch {
-                                std.sys.IoError { .. } => false,
-                            }
-                            if okst && seen { released = true; break }
-                            let guard: u32 = 0u32
-                            while guard < 8u32 {
-                                let n0 = m.xa_hook_poll(p)
-                                if n0 <= 0i64 { break }
-                                let b0 = xa_hook_number_bit(n0)
-                                if b0 != 0u8 && (m.hook_watch_mask & b0) != 0u8 {
-                                    if m.hook_primary == 0i64 {
-                                        m.hook_primary = n0
-                                    } else if m.hook_escalation == 0i64 {
-                                        m.hook_escalation = n0
-                                    }
-                                }
-                                guard = guard + 1u32
-                            }
-                            if xa_mono_ms() - wait_start > 30000i64 {
-                                released = true
-                                break
-                            }
+                        while !xa_hook_released(release) && xa_mono_ms() - wait_start <= 30000i64 {
+                            m.xa_hook_record(p)
                             xa_proc_pause_ms(1i64)
                         }
                     }
+                    // A signal that came before this point is not the hook's.
+                    m.xa_hook_record(p)
                     let ignore_pending = m.hook_primary == num
                     m.hooks.push(XaSignalHook { sig: num, fn_id: ib, roots: roots, pre_cancel_ms: iv, ignore_pending: ignore_pending })
                     m.hook_armed_mask = m.hook_armed_mask | bit
@@ -27436,18 +27425,20 @@ fn x12a_nested_error_report(mut m: Machine, p: Program, err: str) -> str {
         }
     }
     let diag = ""
+    let fault = XaOsText { kind: "runtime", text: m0.clone() }
     if m.code == EVAL_TRAP && m.unwind != 0u32 && mut_arch_leaf.len() > 0u64 {
         let dmsg = mut_arch_leaf.clone()
         dmsg.push(": ")
         dmsg.push(mut_arch_body.clone())
         diag = xa_runtime_diag(lp, dmsg, mut_sp)
     } else if m.code == EVAL_TRAP && m.unwind == 0u32 {
-        if std.text.starts_with(m0, "stream stage `") { diag = xa_runtime_diag(lp, m0, sp0) }
-        else if m0 == "integer overflow" { diag = xa_runtime_diag(lp, "integer overflow", sp0) }
-        else if m0 == "division error" { diag = xa_runtime_diag(lp, "division by zero", sp0) }
-        else if m0 == "index-out-of-range" { diag = xa_runtime_diag(lp, "list index", sp0) }
-        else if std.text.starts_with(m0, "map-missing") { diag = xa_runtime_diag(lp, "map has no key", sp0) }
-        else if m0 == "call depth exceeded" { diag = xa_runtime_diag(lp, m.overflow_message(), sp0) }
+        fault = fault_parts(m, m0.clone())
+        if std.text.starts_with(m0, "stream stage `") {
+            let parts = std.text.split(m0, ": ")
+            fault.kind = if std.text.contains(m0, "more than 100000 calls are open") { "stack-overflow" } else if std.text.ends_with(m0, ": list index") { "index-out-of-range" } else { fault_parts(m, parts[parts.len() - 1u64].clone()).kind }
+            fault.text = m0.clone()
+        }
+        if fault.kind != "runtime" && fault.kind != "canceled" { diag = xa_runtime_diag(lp, fault.text, sp0) }
     }
     let out = diag
     out.push(err)
@@ -27497,36 +27488,8 @@ fn x12a_nested_error_report(mut m: Machine, p: Program, err: str) -> str {
     } else if std.text.starts_with(msg, "assertion failed") {
         out.push("err: AssertionError.Failed: ")
         out.push(msg)
-    } else if msg == "integer overflow" {
-        out.push("err: integer-overflow: integer overflow")
-    } else if msg == "division by zero" {
-        out.push("err: division-by-zero: division by zero")
-    } else if std.text.starts_with(msg, "stream stage `") && std.text.ends_with(msg, ": division by zero") {
-        out.push("err: division-by-zero: ")
-        out.push(msg)
-    } else if std.text.starts_with(msg, "stream stage `") && std.text.ends_with(msg, ": integer overflow") {
-        out.push("err: integer-overflow: ")
-        out.push(msg)
-    } else if std.text.starts_with(msg, "stream stage `") && std.text.ends_with(msg, ": list index") {
-        out.push("err: index-out-of-range: ")
-        out.push(msg)
-    } else if std.text.starts_with(msg, "stream stage `") && std.text.contains(msg, "more than 100000 calls are open") {
-        out.push("err: stack-overflow: ")
-        out.push(msg)
-    } else if msg == "index-out-of-range" {
-        out.push("err: index-out-of-range: list index")
-    } else if std.text.starts_with(msg, "parse-int") {
-        out.push("err: ")
-        out.push(msg)
-    } else if std.text.starts_with(msg, "map-missing") {
-        out.push("err: ")
-        out.push(msg)
-    } else if msg == "call depth exceeded" {
-        out.push("err: stack-overflow: ")
-        out.push(m.overflow_message())
     } else {
-        out.push("err: ")
-        out.push(msg)
+        out.push(if fault.kind == "runtime" { "err: ${msg}" } else { "err: ${fault.kind}: ${fault.text}" })
     }
     let sp = mut_sp
     if sp != 4294967295u32 && sp.to_u64() < lp.span_file.len() {
@@ -28150,8 +28113,9 @@ fn Machine.end_test_on_signal(mut m: Machine) needs { std.os.Libc } {
     let nums: Vec<i64> = [15i64, 2i64]
     for num in nums {
         let was = x12a_sigaction_get(num)
-        // A kqueue sees only what the process does not act on itself; elsewhere a script would inherit it.
-        if !std.os.linux() { let _ = x12a_sigaction_install_action(num, x12a_sigact(std.os.SIG_IGN)) }
+        // A kqueue sees only what the process does not act on itself; elsewhere a script would inherit
+        // the runner's own disregard for the signal.
+        let _ = x12a_sigaction_install_action(num, x12a_sigact(if std.os.linux() { std.os.SIG_DFL } else { std.os.SIG_IGN }))
         m.hook_saved_nums.push(num)
         m.hook_saved_acts.push(was.act)
     }
