@@ -1,0 +1,454 @@
+namespace bxsh
+
+// ---------------------------------------------------------------------------
+// Rules about statements: propagation, results read twice, and values whose
+// uses give their type away.
+// ---------------------------------------------------------------------------
+
+fn XsLint.primary(mut l: XsLint) { let i = l.out.len() - 1; l.out[i].primary = true }
+
+// Whether the statement at `back` levels up keeps no value and a `Result[Unit]`
+// there fails to the same boundary as `?`.
+fn XsLint.dropped(l: XsLint, p: Program, back0: u64) -> bool {
+    let back = back0
+    loop {
+        let s = l.parent(back)
+        let b = l.parent(back + 1)
+        let bk = p.xk(b)
+        if bk == NK_PROGRAM { return true }
+        if bk != NK_BLOCK { return false }
+        let owner = l.parent(back + 2)
+        let k = p.xk(owner)
+        if p.last(b) != s || k == NK_FOR || k == NK_WHILE || k == NK_DEFER || k == NK_TEST { return true }
+        if k == NK_FN { return xs_returns_unit(p, owner) || xs_is_type(p, p.returns(owner), TYK_UNIT) }
+        back += 2
+        if k == NK_ARM { back += 1 }
+        let held = l.parent(back)
+        if p.xk(held) != NK_IF && p.xk(held) != NK_MATCH && p.xk(held) != NK_IFLET { return false }
+        if p.xk(l.parent(back + 1)) == NK_EXPRSTMT { back += 1 }
+    }
+}
+
+fn xs_unit_result(p: Program, n: u32) -> bool { p.xtk(n) == TY_RESULT && xs_tk(p, p.ty_a[p.xt(n).to_u64()]) == TY_UNIT }
+
+// `OPERAND?` where the place it stands already propagates.
+fn xs_lint_propagation(mut l: XsLint, mut p: Program, n: u32) {
+    let x = p.xc(n, 0)
+    let up = l.parent(1)
+    let uk = p.xk(up)
+    let k = p.xk(x)
+    let s = p.xe(x)
+    if s >= p.xe(n) || std.text.trim(l.text[s..p.xe(n)]) != "?" {
+        if k != NK_RUN { return }
+    }
+    let code = "lint.redundant-propagation"
+    let msg = ""
+    let label = "a statement-position `Result[Unit]` propagates without `?`"
+    if k == NK_RUN {
+        let form = p.xa(x)
+        if form == RUN_STATUS { return }
+        if form == RUN_PLAIN {
+            if uk != NK_EXPRSTMT || !l.dropped(p, 1) { return }
+            msg = "`?` on a `run` statement that already fails with its command"
+            label = "a plain `run` statement propagates a failed command without `?`"
+        } else {
+            let whole = uk == NK_EXPRSTMT || uk == NK_LET || uk == NK_CONST || uk == NK_ASSIGN || uk == NK_RETURN || uk == NK_YIELD || uk == NK_GUARD || uk == NK_DEFER || uk == NK_IFLET
+            let rest = std.text.trim(l.text[p.xe(n)..xs_line_end(l.text, p.xe(n))])
+            let ends = rest == "" || rest[0..1] == ";" || rest[0..1] == "}" || rest[0..1] == "#"
+            if !(whole && ends) && !p.paren(n) { return }
+            msg = "`?` on a run form that already fails with its command"
+            label = "a capturing run form propagates a failed command without `?`; `try run...` keeps the failure as a value"
+        }
+    } else {
+        if !xs_unit_result(p, x) { return }
+        if uk == NK_DEFER {
+            if k != NK_CALL { return }
+            msg = "`?` on a deferred action that already fails with its `Result`"
+            label = "a deferred `Result[Unit]` fails its action without `?`"
+        } else {
+            if uk != NK_EXPRSTMT || !l.dropped(p, 1) { return }
+            if k == NK_TRY || (k == NK_SCOPE && p.xa(x) < 2) {
+                code = "lint.redundant-scope-propagation"
+                msg = "`?` on a statement scope that already propagates its failure"
+            } else if k == NK_CALL { msg = "`?` on a statement that already propagates its failure" } else { return }
+        }
+    }
+    if !l.has(code) { return }
+    l.warn(mut p, code, msg, s, p.xe(n), label)
+    l.edit(mut p, s, p.xe(n), "remove `?`", "")
+}
+
+// `match f() { Ok(_) => {} Err(e) => return Err(e) }` is `f()?`.
+fn xs_lint_repropagation(mut l: XsLint, mut p: Program, n: u32, st: u32) {
+    if p.xn(n) != 3 { return }
+    let ok = NONE
+    let bad = NONE
+    for i in 1u32..3 {
+        let a = p.xc(n, i)
+        let pat = p.xa(a)
+        if p.ast_b[a.to_u64()] != NONE || p.xk(pat) != NK_PAT || p.xn(pat) != 1 { return }
+        if p.xa(pat) == PK_OK { ok = a }
+        if p.xa(pat) == PK_ERR { bad = a }
+    }
+    if ok == NONE || bad == NONE { return }
+    let take = p.xc(p.xa(ok), 0)
+    let kept = p.xc(ok, 0)
+    let target = ""
+    if p.xa(take) == PK_BIND {
+        let s = if p.xk(kept) == NK_BLOCK { if p.xn(kept) == 1 { p.xc(kept, 0) } else { NONE } } else { kept }
+        let name = p.text(p.ast_b[take.to_u64()]).to_owned()
+        if p.xk(s) != NK_ASSIGN || p.xa(s).to_i64() != SYM_EQ || p.xk(p.xc(s, 0)) != NK_IDENT || p.ident(p.xc(s, 0), name) || !p.ident(p.xc(s, 1), name) { return }
+        target = p.xname(p.xc(s, 0))
+    } else if p.xa(take) != PK_WILD || p.xn(kept) != 0 { return }
+    let caught = p.xc(p.xa(bad), 0)
+    let out = p.xc(bad, 0)
+    if p.xk(out) == NK_BLOCK { out = if p.xn(out) == 1 { p.xc(out, 0) } else { NONE } }
+    let back = p.xc(out, 0)
+    if p.xa(caught) != PK_BIND || p.xk(out) != NK_RETURN || p.xk(back) != NK_CALL || !p.ident(p.xc(back, 0), "Err") || !p.ident(p.arg(back, 0), p.text(p.ast_b[caught.to_u64()])) { return }
+    let x = p.xc(n, 0)
+    // Only statement blocks may stand between the match and its function.
+    let f = l.func(p)
+    for u in l.up { if p.xk(u) == NK_TRY || p.xk(u) == NK_DEFER || p.xk(u) == NK_ARG || p.xk(u) == NK_SCOPE { return } }
+    if p.xtk(x) != TY_RESULT || f == NONE || p.xk(f) != NK_FN || p.flag(f, FN_STREAM) || !l.statement_at(p, st) { return }
+    l.warn(mut p, "lint.prefer-propagation", "this `match` only returns the `Err` it was given", p.xs(x), p.xe(x), "`?` continues on `Ok` and propagates the same `Err`")
+    let id = xs_fn_id(p, f)
+    let allowed = p.flag(f, FN_PURE) || (id != NONE && (xs_effects_of(p, id) & 16) != 0)
+    if !allowed || p.xk(x) != NK_CALL || xs_has(l.text[p.xs(n)..p.xs(x)], "#") || xs_has(l.text[p.xe(x)..p.xe(n)], "#") { return }
+    let call = p.src(x)
+    l.edit(mut p, p.xs(n), p.xe(n), "propagate with `?`", if target != "" { "$target = $call?" } else if xs_unit_result(p, x) { "$call?" } else { "let _ = $call?" })
+}
+fn XsLint.statement_at(l: XsLint, p: Program, st: u32) -> bool {
+    for i in 0u64..l.up.len() { if l.parent(i) == st { return l.dropped(p, i) } }
+    false
+}
+
+// The call a `try` block ends with, when its own Result is kept inside `Ok`.
+fn xs_nested_try_call(p: Program, n: u32) -> u32 {
+    let b = p.xc(n, 0)
+    if p.xk(n) != NK_TRY || p.xa(n) != 0 || p.xk(b) != NK_BLOCK || p.xtk(n) != TY_RESULT || xs_tk(p, p.ty_a[p.xt(n).to_u64()]) != TY_RESULT { return NONE }
+    let call = p.stmt_expr(p.last(b))
+    if p.xk(call) != NK_CALL || p.xtk(call) != TY_RESULT || p.ident(p.xc(call, 0), "Ok") || p.ident(p.xc(call, 0), "Err") { NONE } else { call }
+}
+fn xs_lint_try_arms(mut l: XsLint, mut p: Program, n: u32, value: u32) {
+    let call = xs_nested_try_call(p, value)
+    if call == NONE || p.xn(n) != 3 { return }
+    let drops = false
+    let handles = false
+    for i in 1u32..3 {
+        let a = p.xc(n, i)
+        let pat = p.xa(a)
+        if p.ast_b[a.to_u64()] != NONE || p.xk(pat) != NK_PAT || p.xn(pat) != 1 { return }
+        if p.xa(pat) == PK_OK && p.xa(p.xc(pat, 0)) == PK_WILD { drops = true }
+        if p.xa(pat) == PK_ERR { handles = true }
+    }
+    if !drops || !handles { return }
+    l.add(mut p, 2, "lint.try-result-match", "this `Ok(_)` arm discards the final call's Result", p.xs(call), p.xe(call), "a returned Err reaches this match inside Ok")
+    l.primary()
+    l.note("to send the call's error to the `Err` arm, add `?` to the call inside `try`")
+}
+fn xs_lint_try_test(mut l: XsLint, mut p: Program, pat: u32, value: u32) {
+    if p.xk(pat) != NK_PAT { return }
+    let k = p.xa(pat)
+    if k != PK_ERR && !(k == PK_OK && (p.xn(pat) == 0 || p.xa(p.xc(pat, 0)) == PK_WILD)) { return }
+    let call = xs_nested_try_call(p, value)
+    if call == NONE { return }
+    l.add(mut p, 2, "lint.try-result-match", "this `${if k == PK_OK { "Ok" } else { "Err" }}` test reads the outer Result, not the final call's Result", p.xs(call), p.xe(call), "a returned Err reaches this test inside Ok")
+    l.primary()
+    l.note("to test the call's error, add `?` to the call inside `try`, or test the call without `try`")
+}
+fn xs_stripped(p: Program, n0: u32) -> u32 {
+    let n = n0
+    while p.not(n) { n = p.xc(n, 0) }
+    n
+}
+// A `try` bound by one statement and taken apart only by the next.
+fn xs_lint_bound_try(mut l: XsLint, mut p: Program, seq: u32, i: u32) {
+    let decl = p.xc(seq, i)
+    let name = xs_bound(p, decl)
+    if p.xk(decl) != NK_LET || name == "" || xs_is_var_stmt(p, decl) || (p.ast_b[decl.to_u64()] != NONE && p.ast_b[decl.to_u64()] != 0) { return }
+    let init = p.xc(decl, 0)
+    if p.xk(init) != NK_TRY { return }
+    let next = p.xc(seq, i + 1)
+    let n = if p.xk(next) == NK_EXPRSTMT { p.xc(next, 0) } else { next }
+    let uses: u64 = 0
+    for j in i + 1..p.xn(seq) { uses += p.count_refs(p.xc(seq, j), name) }
+    if uses != 1 { return }
+    if p.xk(n) == NK_MATCH && p.ident(p.xc(n, 0), name) { xs_lint_try_arms(mut l, mut p, n, init); return }
+    if p.xk(n) == NK_IFLET && p.ident(p.xc(n, 0), name) { xs_lint_try_test(mut l, mut p, p.xa(n), init); return }
+    if p.xk(n) != NK_IF && p.xk(n) != NK_ASSERT { return }
+    let c = xs_stripped(p, p.xc(n, 0))
+    if p.xk(c) == NK_IS && p.ident(p.xc(c, 0), name) { xs_lint_try_test(mut l, mut p, p.xc(c, 1), init) }
+}
+
+fn xs_lint_stage(mut l: XsLint, mut p: Program, n: u32) {
+    let stage = p.xc(n, 1)
+    if p.xk(stage) != NK_CALL || p.xn(stage) != 2 { return }
+    let v = p.xc(p.xc(stage, 1), 0)
+    if p.xk(v) == NK_BLOCK { v = p.block_value(v) }
+    let what = if p.ident(p.xc(stage, 0), "where") && p.xk(v) == NK_BOOL && p.src(v) == "true" { "where true" }
+        else if p.ident(p.xc(stage, 0), "map") && p.xk(v) == NK_PLACEHOLDER && p.src(v) == "." { "map ." } else { return }
+    let s = xs_back_spaces(l.text, p.xs(stage))
+    l.warn(mut p, "lint.redundant-pipeline-stage", "redundant `$what` pipeline stage", p.xs(stage), p.xe(stage), "this stage does not change items")
+    if s >= 2 && l.text[s - 2..s] == "|>" { s = xs_back_spaces(l.text, s - 2) }
+    l.edit(mut p, s, p.xe(stage), "remove redundant pipeline stage", "")
+}
+
+// Reading it has no effect and reads the same twice in a row.
+fn xs_reads_same(p: Program, n: u32) -> bool {
+    let k = p.xk(n)
+    if k == NK_IDENT || k == NK_STR || k == NK_PATH { return true }
+    if k != NK_DOT && k != NK_FSTR && k != NK_PATHFMT { return false }
+    for i in 0u32..p.xn(n) { if !xs_reads_same(p, p.xc(n, i)) { return false } }
+    true
+}
+fn xs_lint_write_mode(mut l: XsLint, mut p: Program, first: u32, second: u32) {
+    let a = p.stmt_expr(first)
+    let b = p.stmt_expr(second)
+    let tried = p.xk(a) == NK_QUESTION
+    if tried != (p.xk(b) == NK_QUESTION) { return }
+    if tried { a = p.xc(a, 0); b = p.xc(b, 0) }
+    if !p.method(a, "write", 1) || !p.method(b, "chmod", 1) || p.xtk(p.recv(a)) != TY_PATH { return }
+    let data = p.arg(a, 0)
+    let mode = p.arg(b, 0)
+    if data == NONE || mode == NONE || !xs_reads_same(p, p.recv(a)) || p.src(p.recv(a)) != p.src(p.recv(b)) { return }
+    if p.xk(mode) == NK_INT { if p.ast_i[mode.to_u64()] < 0 || p.ast_i[mode.to_u64()] > 4095 { return } } else if (p.xk(mode) != NK_IDENT && p.xk(mode) != NK_DOT) || !xs_reads_same(p, mode) { return }
+    let e = l.send(p, second)
+    l.warn(mut p, "lint.prefer-write-mode", "a file is written and then given its mode", p.xs(first), e, "`write(..., mode: M)` sets the mode before any data is in the file")
+    let tail = l.cut(p.xe(data), l.send(p, first))
+    if xs_has(tail, "#") || xs_has(l.text[p.xe(first)..e], "#") { return }
+    l.edit(mut p, p.xs(first), e, "write the file with its mode", "${l.text[p.xs(first)..p.xe(data)]}, mode: ${p.src(mode)}$tail")
+}
+
+// `?? ""` whose binding a later statement tests for `""`.
+fn xs_lint_sentinel(mut l: XsLint, mut p: Program, seq: u32, i: u32) {
+    let decl = p.xc(seq, i)
+    let name = xs_bound(p, decl)
+    let init = p.xc(decl, 0)
+    if p.xk(decl) != NK_LET || name == "" || !p.op(init, SYM_QQ) || p.xk(p.xc(init, 1)) != NK_STR || p.src(p.xc(init, 1)) != "\"\"" { return }
+    let from = p.xc(init, 0)
+    let k = p.xtk(from)
+    if (k != TY_OPTION && k != TY_RESULT) || xs_tk(p, p.ty_a[p.xt(from).to_u64()]) != TY_STR { return }
+    let tested = NONE
+    for j in i + 1..p.xn(seq) { tested = xs_empty_test(p, p.xc(seq, j), name); if tested != NONE { break } }
+    if tested == NONE { return }
+    let text = p.src(from)
+    let pat = if k == TY_OPTION { name.clone() } else { "Ok($name)" }
+    let bind = if xs_has(text, "\n") { "if let $pat = ..." } else { "if let $pat = $text" }
+    let lit = p.xc(init, 1)
+    l.add(mut p, 2, "lint.empty-sentinel", "`$name` is `\"\"` both when there is no value and when the value is empty", p.xs(lit), p.xe(lit), "a missing value becomes the empty string here")
+    l.primary()
+    l.label(mut p, p.xs(tested), p.xe(tested), "and is tested here; `$bind { ... }` keeps the missing case apart")
+    l.note("not rewritten: the value may itself be `\"\"`, and an optional binding would then take the present branch")
+}
+fn xs_empty_test(p: Program, n: u32, name: view str) -> u32 {
+    if n == NONE { return NONE }
+    let k = p.xk(n)
+    if k == NK_LET && p.xname(n) == name { return NONE }
+    if p.method(n, "is_empty", 0) && p.ident(p.recv(n), name) { return n }
+    if p.op(n, SYM_EQQ) || p.op(n, SYM_NEQ) {
+        let a = p.xc(n, 0)
+        let b = p.xc(n, 1)
+        if (p.ident(a, name) && p.xk(b) == NK_STR && p.src(b) == "\"\"") || (p.ident(b, name) && p.xk(a) == NK_STR && p.src(a) == "\"\"") { return n }
+    }
+    if k == NK_ARM && p.ast_b[n.to_u64()] != NONE { let g = xs_empty_test(p, p.ast_b[n.to_u64()], name); if g != NONE { return g } }
+    for i in 0u32..p.xn(n) { let t = xs_empty_test(p, p.xc(n, i), name); if t != NONE { return t } }
+    NONE
+}
+
+// `let _ = CALL?` whose value the statement may drop by itself.
+fn xs_lint_discard(mut l: XsLint, mut p: Program, n: u32) {
+    let v = p.xc(n, 0)
+    if p.src(n).len() < 5 || v == NONE || (p.ast_b[n.to_u64()] != NONE && p.ast_b[n.to_u64()] != 0) || !expr_discardable_statement(p, v) { return }
+    if std.text.trim(l.text[p.xs(n) + 3..p.xs(v)]) != "_ =" || !l.dropped(p, 0) { return }
+    l.warn(mut p, "lint.redundant-discard", "`let _ =` discards a value that the statement may drop by itself", p.xs(n), p.xs(v), "the call's value is discardable once its failure is propagated")
+    l.edit(mut p, p.xs(n), p.xe(v), "remove `let _ =`", l.laid_out(p.src(v), p.xs(n), p.xe(v)))
+}
+
+// ---------------------------------------------------------------------------
+// A `List[Any]` whose every element comes from a typed literal
+// ---------------------------------------------------------------------------
+
+fn xs_lint_list_any(mut l: XsLint, mut p: Program, n: u32) {
+    let ann = p.ast_b[n.to_u64()]
+    if p.xa(n) == 0 || ann == NONE || ann == 0 || !xs_is_type(p, ann, TYK_LIST) || p.src(p.xc(ann, 0)) != "Any" { return }
+    let name = p.xname(n)
+    let found: Vec<str> = []
+    if !xs_list_members(l, p, p.xc(n, 0), "", mut found) || !xs_list_writes(l, p, l.parent(1), name, mut found) { return }
+    if found.len() < 2 || found.len() > 4 { return }
+    let members = ""
+    for rank in 0u64..9 { for f in found { if xs_member_rank(f) == rank { if members != "" { members.push(", ") }; members.push(f) } } }
+    l.warn(mut p, "lint.list-any-union", "every element of this `List[Any]` is one of ${found.len()} types", p.xs(ann), p.xe(ann), "the closed type is `List[Union[$members]]`")
+    l.primary()
+    l.note("a union keeps the element types checked: reads narrow with `is` or a type pattern, and a value of any other type is rejected. Uses that pass this list where `List[Any]` is expected need the same union type")
+}
+fn xs_member_rank(name: view str) -> u64 {
+    match name { "Str" => 0, "Path" => 1, "Int" => 2, "UInt" => 3, "Float" => 4, "Bool" => 5, "Duration" => 6, "Bytes" => 7, _ => 8 }
+}
+fn xs_spelled(l: XsLint, p: Program, n: u32, ty: u32) -> str {
+    let k = xs_tk(p, ty)
+    if k == TY_INT { let name = l.number(p, n); return if name == "" { "Int" } else { name } }
+    if k == TY_STR || k == TY_PATH || k == TY_BOOL || k == TY_BYTES { return p.ty_name(ty) }
+    if k == TY_LIST || k == TY_MAP {
+        let inner = xs_spelled(l, p, NONE, if k == TY_LIST { p.ty_a[ty.to_u64()] } else { p.ty_b[ty.to_u64()] })
+        return if inner == "" { "" } else if k == TY_LIST { "List[$inner]" } else { "Map[$inner]" }
+    }
+    ""
+}
+fn xs_list_members(l: XsLint, p: Program, v: u32, own: view str, mut found: Vec<str>) -> bool {
+    if p.xk(v) != NK_LIST || p.flag(v, 2) { return false }
+    for i in 0u32..p.xn(v) {
+        let e = p.xc(v, i)
+        let name = ""
+        if p.xk(e) == NK_SPREAD {
+            let from = p.xc(e, 0)
+            if own != "" && p.ident(from, own) { continue }
+            if p.xtk(from) != TY_LIST { return false }
+            name = xs_spelled(l, p, NONE, p.ty_a[p.xt(from).to_u64()])
+        } else { name = xs_spelled(l, p, e, p.xt(e)) }
+        if name == "" { return false }
+        if !xs_lint_in_strs(found, name) { found.push(name) }
+    }
+    true
+}
+fn xs_list_writes(l: XsLint, p: Program, n: u32, name: view str, mut found: Vec<str>) -> bool {
+    if n == NONE { return true }
+    if p.xk(n) == NK_ASSIGN {
+        let t = p.xc(n, 0)
+        while p.xk(t) == NK_DOT || p.xk(t) == NK_INDEX { t = p.xc(t, 0) }
+        if p.ident(t, name) {
+            let op = p.xa(n).to_i64()
+            return t == p.xc(n, 0) && (op == SYM_EQ || op == SYM_PLUSEQ) && xs_list_members(l, p, p.xc(n, 1), name, mut found)
+        }
+    }
+    for i in 0u32..p.xn(n) { if !xs_list_writes(l, p, p.xc(n, i), name, mut found) { return false } }
+    true
+}
+
+// ---------------------------------------------------------------------------
+// A `Map[Bool]` that only ever stores `true`
+// ---------------------------------------------------------------------------
+
+struct XsSetUse { name: str, uses: u64, edits: Vec<XsLintEdit>, sound: bool }
+
+// The key type of `Map[Bool]` or `Map[K, Bool]` as written, or "".
+fn xs_bool_map(p: Program, ty: u32) -> str {
+    if ty == NONE || ty == 0 || !xs_is_type(p, ty, TYK_MAP) { return "" }
+    let text = p.src(ty)
+    if text.len() < 5 { return "" }
+    let inner = text[4..text.len() - 1]
+    let at = std.text.rfind(inner, ",") ?? inner.len()
+    if std.text.trim(inner[if at < inner.len() { at + 1 } else { 0 }..inner.len()]) != "Bool" { return "" }
+    if at < inner.len() { std.text.trim(inner[0..at]).clone() } else { "Str" }
+}
+
+// Every occurrence of `name` in `s..e` that could be a use of a binding.
+fn xs_occurrences(p: Program, file: u32, text: view str, s: u64, e: u64, name: view str) -> u64 {
+    let out: u64 = 0
+    let first = p.file_tok_off[file.to_u64()].to_u64()
+    for i in first..first + p.file_tok_len[file.to_u64()].to_u64() {
+        let a = p.tok_start[i].to_u64()
+        let b = p.tok_end[i].to_u64()
+        if a < s || b > e { continue }
+        if p.tok_kind[i] == TK_IDENT {
+            if text[a..b] == name && !(i > first && p.tok_kind[i - 1] == TK_SYM && p.tok_i[i - 1] == SYM_DOT) { out += 1 }
+        } else if p.tok_kind[i] != TK_SYM && p.tok_kind[i] != TK_NEWLINE && (xs_has(text[a..b], "$") || xs_has(text[a..b], "{")) {
+            let at = a
+            while at + name.len() <= b {
+                at = std.text.find_from(text, name, at) ?? b
+                if at + name.len() > b { break }
+                let end = at + name.len()
+                if !is_ident_char(std.text.byte(text, at - 1)) && std.text.byte(text, at - 1) != '-' && std.text.byte(text, at - 1) != '.' && !is_ident_char(std.text.byte(text, end)) && std.text.byte(text, end) != '-' { out += 1 }
+                at = end
+            }
+        }
+    }
+    out
+}
+
+// Count the uses a set could stand in for, and how each is spelled on one.
+fn xs_set_uses(l: XsLint, p: Program, n: u32, decl: u32, mut c: XsSetUse) {
+    if n == NONE || n == decl { return }
+    let k = p.xk(n)
+    if k == NK_IDENT { if p.text(p.xa(n)) == c.name { c.sound = false }; return }
+    if k == NK_ASSIGN {
+        let t = p.xc(n, 0)
+        let v = p.xc(n, 1)
+        let root = t
+        while p.xk(root) == NK_DOT || p.xk(root) == NK_INDEX { root = p.xc(root, 0) }
+        if p.ident(root, c.name) {
+            let set = p.xa(n).to_i64() == SYM_EQ
+            let e = XsLintEdit { start: 0, end: 0, repl: "" }
+            let key = NONE
+            if set && p.xk(t) == NK_INDEX && p.xc(t, 0) == root && p.xk(v) == NK_BOOL && p.src(v) == "true" {
+                key = p.xc(t, 1)
+                e = XsLintEdit { start: p.xs(n), end: p.xe(v), repl: "${c.name} = ${c.name}.add(${p.src(key)})" }
+            } else if set && t == root && p.method(v, "set", 2) && p.ident(p.recv(v), c.name) && p.xk(p.arg(v, 1)) == NK_BOOL && p.src(p.arg(v, 1)) == "true" {
+                key = p.arg(v, 0)
+                c.uses += 1
+                e = XsLintEdit { start: p.xs(v), end: p.xe(v), repl: "${c.name}.add(${p.src(key)})" }
+            } else if set && t == root && p.method(v, "remove", 1) && p.ident(p.recv(v), c.name) {
+                key = p.arg(v, 0)
+                c.uses += 1
+            }
+            if key == NONE || (e.end > 0 && xs_may_comment(l.text[e.start..e.end])) { c.sound = false; return }
+            c.uses += 1
+            if e.end > 0 { c.edits.push(e) }
+            xs_set_uses(l, p, key, decl, mut c)
+            return
+        }
+    }
+    if (p.op(n, SYM_IN) || p.op(n, SYM_NOTIN)) && p.ident(p.xc(n, 1), c.name) {
+        c.uses += 1
+        xs_set_uses(l, p, p.xc(n, 0), decl, mut c)
+        return
+    }
+    if (p.method(n, "len", 0) || p.method(n, "is_empty", 0) || p.method(n, "keys", 0)) && p.ident(p.recv(n), c.name) {
+        if !p.method(n, "keys", 0) { c.uses += 1; return }
+        if std.text.ends_with(p.src(n), "keys()") {
+            c.uses += 1
+            c.edits.push(XsLintEdit { start: p.xe(n) - 6, end: p.xe(n), repl: "to_list()" })
+            return
+        }
+    }
+    if k == NK_LET && p.xname(n) == c.name && xs_bool_map(p, p.ast_b[n.to_u64()]) != "" { c.sound = false }
+    if k == NK_ARM { xs_set_uses(l, p, p.ast_b[n.to_u64()], decl, mut c) }
+    for i in 0u32..p.xn(n) { xs_set_uses(l, p, p.xc(n, i), decl, mut c) }
+}
+
+fn xs_lint_set(mut l: XsLint, mut p: Program, n: u32) {
+    let ann = p.ast_b[n.to_u64()]
+    let key = xs_bool_map(p, ann)
+    let init = p.xc(n, 0)
+    let name = xs_bound(p, n)
+    if key == "" || name == "" || !((p.xk(init) == NK_RECORD && p.xn(init) == 0) || (p.method(init, "empty", 0) && p.ident(p.recv(init), "map"))) { return }
+    if l.decl(p, "set") != NONE { return }
+    let within = l.up[1]
+    let c = XsSetUse { name: name.clone(), uses: 1, edits: [XsLintEdit { start: p.xs(ann), end: p.xe(ann), repl: "Set[$key]" }, XsLintEdit { start: p.xs(init), end: p.xe(init), repl: "set.empty()" }], sound: true }
+    xs_set_uses(l, p, within, n, mut c)
+    if !c.sound || xs_occurrences(p, l.file, l.text, p.xs(within), p.xe(within), name) != c.uses { return }
+    c.edits.sort_by(|a: XsLintEdit, b: XsLintEdit| -> Ordering { if a.start < b.start { Ordering.Less } else if a.start > b.start { Ordering.Greater } else { Ordering.Equal } })
+    let text = ""
+    let at = c.edits[0].start
+    for e in c.edits {
+        if e.start < at { return }
+        text.push(l.text[at..e.start])
+        text.push(e.repl)
+        at = e.end
+    }
+    l.warn(mut p, "lint.prefer-set", "`$name` is a map used as a set; its values are only ever `true`", p.xs(ann), p.xe(ann), "this is a `Set[$key]`")
+    l.edit(mut p, c.edits[0].start, at, "make `$name` a `Set[$key]`", text)
+}
+
+// Every other `Map[K, Bool]` is worth a look.
+fn xs_lint_bool_maps(mut l: XsLint, mut p: Program) {
+    for n in 1u32..p.ast_kind.len().to_u32() {
+        if p.xk(n) != NK_TYPE || p.ast_span[n.to_u64()] == 0 || p.span_file[p.ast_span[n.to_u64()].to_u64()] != l.file { continue }
+        let key = xs_bool_map(p, n)
+        if key == "" { continue }
+        let known = false
+        for d in l.out { if d.code == "lint.prefer-set" && p.span_start[d.span.to_u64()].to_u64() == p.xs(n) { known = true } }
+        if known { continue }
+        l.warn(mut p, "lint.prefer-set", "a map with `Bool` values may be a set", p.xs(n), p.xe(n), "if only `true` is ever stored, this is a `Set[$key]`")
+        l.note("a set has `in`, `|`, `&`, `-`, `.add`, and `.remove`; keep the map when a stored `false` means something different from a missing key")
+    }
+}
