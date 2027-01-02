@@ -1,0 +1,360 @@
+namespace bxsh
+
+// ---------------------------------------------------------------------------
+// What the lint rules share: short names for the syntax tree, name lookup,
+// and the questions several rules ask of an expression.
+// ---------------------------------------------------------------------------
+
+fn Program.xk(p: Program, n: u32) -> u8 { if n == NONE { 0 } else { p.ast_kind[n.to_u64()] } }
+fn Program.xc(p: Program, n: u32, i: u32) -> u32 { if n == NONE { NONE } else { p.child(n, i) } }
+fn Program.xn(p: Program, n: u32) -> u32 { if n == NONE { 0 } else { p.child_count(n) } }
+fn Program.xa(p: Program, n: u32) -> u32 { p.ast_a[n.to_u64()] }
+fn Program.flag(p: Program, n: u32, bit: u8) -> bool { (p.ast_flags[n.to_u64()] & bit) != 0 }
+fn Program.xname(p: Program, n: u32) -> str {
+    if n == NONE { return "" }
+    let id = p.ast_a[n.to_u64()]
+    if id.to_u64() < p.strings.len() { p.text(id).to_owned() } else { "" }
+}
+fn Program.xs(p: Program, n: u32) -> u64 { p.span_start[p.ast_span[n.to_u64()].to_u64()].to_u64() }
+fn Program.xe(p: Program, n: u32) -> u64 { p.span_end[p.ast_span[n.to_u64()].to_u64()].to_u64() }
+fn Program.src(p: Program, n: u32) -> str { xs_lint_node_src(p, n) }
+fn Program.xt(p: Program, n: u32) -> u32 { if n == NONE { NONE } else { p.ast_ty[n.to_u64()] } }
+// The type kind of an expression; TY_ERROR stands for no type too.
+fn Program.xtk(p: Program, n: u32) -> u8 { xs_tk(p, p.xt(n)) }
+fn xs_tk(p: Program, ty: u32) -> u8 { if ty == NONE || ty.to_u64() >= p.ty_kind.len() || ty == 0 { TY_ERROR } else { p.ty_kind[ty.to_u64()] } }
+
+fn Program.ident(p: Program, n: u32, name: view str) -> bool { p.xk(n) == NK_IDENT && p.text(p.xa(n)) == name }
+
+// `base.name`, without a guarded hop.
+fn Program.dot(p: Program, n: u32, name: view str) -> bool { p.xk(n) == NK_DOT && !p.flag(n, 8) && p.text(p.xa(n)) == name }
+
+// `recv.name(...)` with that many arguments.
+fn Program.method(p: Program, n: u32, name: view str, args: u32) -> bool {
+    p.xk(n) == NK_CALL && p.xn(n) == args + 1 && p.dot(p.xc(n, 0), name)
+}
+fn Program.recv(p: Program, call: u32) -> u32 { p.xc(p.xc(call, 0), 0) }
+
+// Argument `i` when it is written by position and is not a spread.
+fn Program.arg(p: Program, call: u32, i: u32) -> u32 {
+    let a = p.xc(call, i + 1)
+    if p.xk(a) != NK_ARG || p.xa(a) != 0 || p.xk(p.xc(a, 0)) == NK_SPREAD { return NONE }
+    p.xc(a, 0)
+}
+
+// Argument `i`, or the one given under `name`.
+fn Program.arg_named(p: Program, call: u32, i: u32, name: view str) -> u32 {
+    for k in 1u32..p.xn(call) {
+        let a = p.xc(call, k)
+        if p.xk(a) == NK_ARG && p.xa(a) != 0 && p.text(p.xa(a)) == name { return p.xc(a, 0) }
+    }
+    p.arg(call, i)
+}
+
+fn Program.op(p: Program, n: u32, sym: i64) -> bool { p.xk(n) == NK_BIN && p.xa(n).to_i64() == sym }
+fn Program.not(p: Program, n: u32) -> bool { p.xk(n) == NK_UNARY && p.xa(n).to_i64() == SYM_BANG }
+fn Program.paren(p: Program, n: u32) -> bool { p.flag(n, PAREN_FLAG) }
+
+// The expression a statement consists of, or NONE.
+fn Program.stmt_expr(p: Program, s: u32) -> u32 { if p.xk(s) == NK_EXPRSTMT { p.xc(s, 0) } else { NONE } }
+
+fn xs_same_ty(p: Program, a: u32, b: u32) -> bool {
+    a != NONE && b != NONE && a != 0 && b != 0 && ty_eq(p, a, b)
+}
+
+// A type that says more than `Any`, at every depth a list edit depends on.
+fn xs_ty_precise(p: Program, ty: u32) -> bool {
+    let k = xs_tk(p, ty)
+    if k == TY_ERROR || k == TY_ANY || k == TY_INFER { return false }
+    if k == TY_LIST || k == TY_OPTION { return xs_ty_precise(p, p.ty_a[ty.to_u64()]) }
+    if k == TY_MAP || k == TY_RESULT { return xs_ty_precise(p, p.ty_a[ty.to_u64()]) && xs_ty_precise(p, p.ty_b[ty.to_u64()]) }
+    true
+}
+
+fn xs_line_start(text: view str, at: u64) -> u64 {
+    let i = at
+    while i > 0 && std.text.byte(text, i - 1) != 10 { i -= 1 }
+    i
+}
+fn xs_line_end(text: view str, at: u64) -> u64 {
+    let i = at
+    while i < text.len() && std.text.byte(text, i) != 10 { i += 1 }
+    i
+}
+fn xs_skip_newlines(text: view str, at: u64) -> u64 {
+    let i = at
+    while i < text.len() && (std.text.byte(text, i) == 10 || std.text.byte(text, i) == 13) { i += 1 }
+    i
+}
+fn xs_back_spaces(text: view str, at: u64) -> u64 {
+    let i = at
+    while i > 0 && std.text.byte(text, i - 1) == 32 { i -= 1 }
+    i
+}
+fn xs_chars(text: view str) -> u64 {
+    let n: u64 = 0
+    for _ in text.chars() { n += 1 }
+    n
+}
+fn xs_indent(text: view str, at: u64) -> str {
+    let s = xs_line_start(text, at)
+    let e = s
+    while e < at && (std.text.byte(text, e) == 32 || std.text.byte(text, e) == 9) { e += 1 }
+    text[s..e].clone()
+}
+fn xs_has(text: view str, needle: view str) -> bool { std.text.contains(text, needle) }
+
+// Whether replacing `text` could drop a comment; text that does not lex counts.
+fn xs_may_comment(text: view str) -> bool {
+    if !xs_has(text, "#") { return false }
+    if xs_comments(text) is .Some(c) { c.len() > 0 } else { true }
+}
+
+// Whether `text` spells `name` as a whole identifier.
+fn xs_mentions(text: view str, name: view str) -> bool {
+    let at: u64 = 0
+    while at + name.len() <= text.len() {
+        at = std.text.find_from(text, name, at) ?? text.len()
+        if at >= text.len() { return false }
+        let end = at + name.len()
+        let free = (at == 0 || !is_ident_char(std.text.byte(text, at - 1))) && (end >= text.len() || !is_ident_char(std.text.byte(text, end)))
+        if free { return true }
+        at = end
+    }
+    false
+}
+
+// Whether `n` or anything under it reads or writes the name.
+fn Program.refs(p: Program, n: u32, name: view str) -> bool {
+    if n == NONE { return false }
+    let k = p.xk(n)
+    if k == NK_IDENT { return p.text(p.xa(n)) == name }
+    if k == NK_TYPE { return false }
+    if k == NK_ARM && p.ast_b[n.to_u64()] != NONE && p.refs(p.ast_b[n.to_u64()], name) { return true }
+    for i in 0u32..p.xn(n) { if p.refs(p.xc(n, i), name) { return true } }
+    false
+}
+
+fn Program.count_refs(p: Program, n: u32, name: view str) -> u64 {
+    if n == NONE { return 0 }
+    let k = p.xk(n)
+    if k == NK_IDENT { return if p.text(p.xa(n)) == name { 1 } else { 0 } }
+    if k == NK_TYPE { return 0 }
+    let out: u64 = if k == NK_ARM { p.count_refs(p.ast_b[n.to_u64()], name) } else { 0 }
+    for i in 0u32..p.xn(n) { out += p.count_refs(p.xc(n, i), name) }
+    out
+}
+
+// Whether a node of this kind stands at or under `n`.
+fn Program.holds(p: Program, n: u32, kind: u8) -> bool {
+    if n == NONE { return false }
+    if p.xk(n) == kind { return true }
+    if p.xk(n) == NK_ARM && p.holds(p.ast_b[n.to_u64()], kind) { return true }
+    for i in 0u32..p.xn(n) { if p.holds(p.xc(n, i), kind) { return true } }
+    false
+}
+
+// Whether evaluating the expression can assign the local `name`: only a block
+// or command nested in it can, and only by writing the name.
+fn Program.may_assign(p: Program, n: u32, name: view str) -> bool {
+    if n == NONE { return false }
+    let k = p.xk(n)
+    if (k == NK_BLOCK || k == NK_RUN || k == NK_SPAWN || k == NK_WAIT) && xs_mentions(p.src(n), name) { return true }
+    for i in 0u32..p.xn(n) { if p.may_assign(p.xc(n, i), name) { return true } }
+    false
+}
+
+fn xs_scalar_literal(k: u8) -> bool {
+    k == NK_INT || k == NK_STR || k == NK_BOOL || k == NK_NULL || k == NK_PATH || k == NK_DURATION || k == NK_FLOAT || k == NK_BYTES || k == NK_REGEX
+}
+
+// A literal, a name, or a list of those: reading it runs nothing.
+fn Program.stable(p: Program, n: u32) -> bool {
+    let k = p.xk(n)
+    if k == NK_LIST && !p.flag(n, 2) {
+        for i in 0u32..p.xn(n) { if !p.stable(if p.xk(p.xc(n, i)) == NK_SPREAD { p.xc(p.xc(n, i), 0) } else { p.xc(n, i) }) { return false } }
+        return true
+    }
+    k == NK_IDENT || xs_scalar_literal(k)
+}
+
+// Whether evaluating the expression can do more than produce its value.
+fn Program.effects(p: Program, n: u32) -> bool {
+    let k = p.xk(n)
+    if k == NK_IDENT || k == NK_PLACEHOLDER || k == NK_GLOB || xs_scalar_literal(k) || n == NONE { return false }
+    if k == NK_CALL {
+        let c = p.xc(n, 0)
+        if p.xk(c) != NK_DOT { return true }
+        match p.xname(c) {
+            "display" | "name" | "stem" | "ext" | "parent" | "join" | "len" | "lower" | "upper" | "trim" | "starts_with" | "ends_with" | "split" | "fields" | "words" | "replace" => {},
+            _ => return true,
+        }
+        if p.effects(p.xc(c, 0)) { return true }
+        for i in 1u32..p.xn(n) { if p.effects(p.xc(p.xc(n, i), 0)) { return true } }
+        return false
+    }
+    let open = k == NK_FSTR || k == NK_PATHFMT || (k == NK_LIST && !p.flag(n, 2)) || (k == NK_RECORD && !p.flag(n, 2)) || k == NK_FIELDINIT || k == NK_SPREAD
+        || k == NK_UNARY || k == NK_QUESTION || k == NK_BIN || k == NK_DOT || k == NK_INDEX || k == NK_SLICE || k == NK_IF || k == NK_MATCH || k == NK_ARM || k == NK_IS || k == NK_PAT
+    if !open { return true }
+    for i in 0u32..p.xn(n) { if p.effects(p.xc(n, i)) { return true } }
+    k == NK_ARM && p.effects(p.ast_b[n.to_u64()])
+}
+
+// Strip the block a one-expression branch is written in.
+fn Program.block_value(p: Program, b: u32) -> u32 {
+    if p.xk(b) != NK_BLOCK { return b }
+    if p.xn(b) == 1 { p.stmt_expr(p.xc(b, 0)) } else { NONE }
+}
+
+// The source of a pattern, as the formatter writes a binding target.
+fn xs_pattern_src(p: Program, pat: u32) -> str {
+    let out = ""
+    let gap = false
+    for c in p.src(pat).chars() {
+        if c == ' ' || c == '\n' { gap = true; continue }
+        if gap && out.len() > 0 { out.push(" ") }
+        gap = false
+        std.text.push_scalar(mut out, c)
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// One module's lint pass
+// ---------------------------------------------------------------------------
+
+struct XsLint {
+    on: Set<str>,
+    file: u32,
+    mid: u32,
+    root: u32,
+    text: str,
+    width: u64,
+    // The nodes above the one being visited, outermost first.
+    up: Vec<u32>,
+    // Every name some assignment writes.
+    assigned: Set<str>,
+    out: Vec<XsLintDiag>,
+}
+
+fn XsLint.has(l: XsLint, code: view str) -> bool { l.on.contains(code) }
+
+fn XsLint.add(mut l: XsLint, mut p: Program, sev: u8, code: view str, msg: view str, s: u64, e: u64, label: view str) {
+    l.out.push(xs_diag(sev, code, msg, p.add_span(l.file, s.to_u32(), e.to_u32()), label))
+}
+fn XsLint.warn(mut l: XsLint, mut p: Program, code: view str, msg: view str, s: u64, e: u64, label: view str) { l.add(mut p, 1, code, msg, s, e, label) }
+// Attach to the latest finding: an edit, a second label, a note.
+fn XsLint.edit(mut l: XsLint, mut p: Program, s: u64, e: u64, help: view str, repl: view str) {
+    let sp = p.add_span(l.file, s.to_u32(), e.to_u32())
+    let i = l.out.len() - 1
+    l.out[i].fix(sp, help, repl)
+}
+fn XsLint.label(mut l: XsLint, mut p: Program, s: u64, e: u64, text: view str) {
+    let sp = p.add_span(l.file, s.to_u32(), e.to_u32())
+    let i = l.out.len() - 1
+    l.out[i].more_spans.push(sp)
+    l.out[i].more_labels.push(text.to_owned())
+}
+fn XsLint.note(mut l: XsLint, text: view str) { let i = l.out.len() - 1; l.out[i].notes.push(text.to_owned()) }
+fn XsLint.help(mut l: XsLint, text: view str) { let i = l.out.len() - 1; l.out[i].help(text) }
+
+// Where a statement ends as written: past the newline that closes it.
+fn XsLint.send(l: XsLint, p: Program, n: u32) -> u64 {
+    let i = p.xe(n)
+    while i < l.text.len() && (std.text.byte(l.text, i) == 32 || std.text.byte(l.text, i) == 9) { i += 1 }
+    if i >= l.text.len() { return p.xe(n) }
+    let b = std.text.byte(l.text, i)
+    if b == 13 && i + 1 < l.text.len() && std.text.byte(l.text, i + 1) == 10 { return i + 2 }
+    if b == 10 || b == ';' { return i + 1 }
+    if b == '#' { i } else { p.xe(n) }
+}
+
+fn XsLint.cut(l: XsLint, s: u64, e: u64) -> str { l.text[s..e].clone() }
+
+// Whether the file still checks with this edit in place. Modules are not
+// loaded, so a file that imports one proves nothing.
+fn XsLint.probe(l: XsLint, s: u64, e: u64, repl: view str) -> bool {
+    let p = program_new()
+    let _ = load_source(mut p, "probe.xsh", "${l.text[0..s]}$repl${l.text[e..l.text.len()]}")
+    if p.has_errors() { return false }
+    check_program(mut p)
+    !p.has_errors()
+}
+
+fn xs_pattern_binds(p: Program, pat: u32, name: view str) -> bool { pat != NONE && pat != 0 && xs_pat_has_name(p, pat, name) }
+
+// Every name an assignment under `n` writes, by its root.
+fn xs_assigned_names(p: Program, n: u32, mut out: Set<str>) {
+    if p.xk(n) == NK_ASSIGN {
+        let t = p.xc(n, 0)
+        while p.xk(t) == NK_DOT || p.xk(t) == NK_INDEX { t = p.xc(t, 0) }
+        if p.xk(t) == NK_IDENT { out.insert(p.xname(t)) }
+    }
+    for i in 0u32..p.xn(n) { xs_assigned_names(p, p.xc(n, i), mut out) }
+}
+
+// The declaration a name resolves to from the node being visited: a `let`,
+// `const`, parameter, function or declaration node, or the pattern that binds
+// it; NONE for a name this module does not declare.
+fn XsLint.decl(l: XsLint, p: Program, name: view str) -> u32 {
+    let i = l.up.len()
+    while i > 0 {
+        i -= 1
+        let n = l.up[i]
+        let below = if i + 1 < l.up.len() { l.up[i + 1] } else { NONE }
+        let k = p.xk(n)
+        if k == NK_BLOCK || k == NK_PROGRAM {
+            let found = NONE
+            for j in 0u32..p.xn(n) {
+                let s = p.xc(n, j)
+                let sk = p.xk(s)
+                if s == below && k == NK_BLOCK { break }
+                if s == below && sk != NK_FN && sk != NK_TEST { if found != NONE { break } }
+                if (sk == NK_LET || sk == NK_CONST || sk == NK_FN || sk == NK_PARAM || sk == NK_TYPEDECL || sk == NK_ENUMDECL || sk == NK_ERRORFAM) && p.xa(s) != 0 && p.text(p.xa(s)) == name { found = s }
+                if sk == NK_USE && p.use_alias(s) == name { found = s }
+                if sk == NK_LET && xs_pattern_binds(p, p.ast_c[s.to_u64()], name) { found = p.ast_c[s.to_u64()] }
+                if sk == NK_GUARD && xs_pattern_binds(p, p.xa(s), name) { found = p.xa(s) }
+            }
+            if found != NONE { return found }
+        } else if k == NK_FN || k == NK_TEST {
+            for j in 0u32..p.xn(n) {
+                let s = p.xc(n, j)
+                if p.xk(s) == NK_PARAM && p.xname(s) == name { return s }
+            }
+        } else if k == NK_FOR && below != p.xc(n, 0) {
+            if xs_pattern_binds(p, p.xa(n), name) { return p.xa(n) }
+            if xs_pattern_binds(p, p.ast_b[n.to_u64()], name) { return p.ast_b[n.to_u64()] }
+        } else if k == NK_ARM || (k == NK_IFLET && below == p.xc(n, 1)) {
+            if xs_pattern_binds(p, p.xa(n), name) { return p.xa(n) }
+        } else if k == NK_WHILE && p.xa(n) == 2 {
+            if xs_pattern_binds(p, p.ast_b[n.to_u64()], name) { return p.ast_b[n.to_u64()] }
+        } else if k == NK_WITH {
+            for j in 0u32..p.xn(n) { let s = p.xc(n, j); if s == below { break }; if p.xk(s) == NK_LET && p.xname(s) == name { return s } }
+        }
+    }
+    NONE
+}
+
+fn XsLint.is_var(l: XsLint, p: Program, name: view str) -> bool {
+    let d = l.decl(p, name)
+    p.xk(d) == NK_LET && p.flag(d, 1)
+}
+
+// Whether the declaration stands at the top level of its module.
+fn XsLint.top_level(l: XsLint, p: Program, decl: u32) -> bool {
+    for i in 0u32..p.xn(l.root) { if p.xc(l.root, i) == decl { return true } }
+    false
+}
+
+// The function or test the visited node stands in, or NONE.
+fn XsLint.func(l: XsLint, p: Program) -> u32 {
+    let i = l.up.len()
+    while i > 0 { i -= 1; if p.xk(l.up[i]) == NK_FN || p.xk(l.up[i]) == NK_TEST { return l.up[i] } }
+    NONE
+}
+
+// The checked function a declaration became, or NONE.
+fn xs_fn_id(p: Program, node: u32) -> u32 {
+    let body = p.xc(node, p.xn(node) - 1)
+    for f in 0u64..p.fn_body.len() { if p.fn_body[f] == body { return f.to_u32() } }
+    NONE
+}

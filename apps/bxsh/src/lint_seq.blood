@@ -1,0 +1,540 @@
+namespace bxsh
+
+// ---------------------------------------------------------------------------
+// Rules that read neighbouring statements or a whole loop.
+// ---------------------------------------------------------------------------
+
+// The name `let`/`var` binds without a pattern, or "".
+fn xs_bound(p: Program, s: u32) -> str {
+    if p.xk(s) != NK_LET || (p.ast_c[s.to_u64()] != NONE && p.ast_c[s.to_u64()] != 0) { return "" }
+    p.xname(s)
+}
+fn xs_is_var_stmt(p: Program, s: u32) -> bool { p.xk(s) == NK_LET && p.flag(s, 1) }
+fn xs_simple_pat(p: Program, pat: u32) -> str {
+    if p.xk(pat) == NK_PAT && p.xa(pat) == PK_BIND && p.xn(pat) == 0 { p.text(p.ast_b[pat.to_u64()]).to_owned() } else { "" }
+}
+// `name = value`; the value, or NONE.
+fn xs_set_value(p: Program, s: u32, name: view str) -> u32 {
+    if p.xk(s) == NK_ASSIGN && p.xa(s).to_i64() == SYM_EQ && p.ident(p.xc(s, 0), name) { p.xc(s, 1) } else { NONE }
+}
+
+struct XsQuals { clauses: Vec<str>, fors: u64, last: u32 }
+
+// `cond` negated as the formatter prints it, for the shapes that need no new
+// grouping; `text` is how it is written.
+fn xs_negated(p: Program, l: XsLint, cond: u32, text: str) -> str {
+    let k = p.xk(cond)
+    if p.not(cond) {
+        if !std.text.starts_with(text, "!") { return "" }
+        let rest = std.text.trim(text[1..text.len()])
+        return if std.text.starts_with(rest, "(") { "" } else { rest }
+    }
+    if (k == NK_IDENT || k == NK_DOT || k == NK_CALL || k == NK_INDEX) && !std.text.starts_with(text, "(") { return "! $text" }
+    if p.op(cond, SYM_EQQ) || p.op(cond, SYM_NEQ) {
+        let old = if p.op(cond, SYM_EQQ) { "==" } else { "!=" }
+        let gap = l.cut(p.xe(p.xc(cond, 0)), p.xs(p.xc(cond, 1)))
+        let head = l.cut(p.xs(cond), p.xe(p.xc(cond, 0)))
+        let at = std.text.find(gap, old) ?? 0
+        let tail = p.src(p.xc(cond, 1))
+        return "$head${gap[0..at]}${if old == "==" { "!=" } else { "==" }}${gap[at + 2..gap.len()]}$tail"
+    }
+    ""
+}
+
+// The qualifiers a nest of loops, filters and leading `continue` guards states,
+// and the one statement inside it.
+fn xs_qualifiers(p: Program, l: XsLint, stmt: u32, name: str) -> XsQuals {
+    let q = XsQuals { clauses: [], fors: 0, last: NONE }
+    let s = stmt
+    let bad = XsQuals { clauses: [], fors: 0, last: NONE }
+    while true {
+        let body = NONE
+        let loop_body = false
+        let cond = xs_lint_unwrap_if(p, s)
+        if p.xk(s) == NK_FOR {
+            if p.ast_b[s.to_u64()] != NONE { return bad }
+            if xs_pattern_binds(p, p.xa(s), name) || p.refs(p.xc(s, 0), name) { return bad }
+            q.clauses.push("for ${xs_pattern_src(p, p.xa(s))} in ${p.src(p.xc(s, 0))}")
+            q.fors += 1
+            body = p.xc(s, 1)
+            loop_body = true
+        } else if p.xk(cond) == NK_IF {
+            if p.xn(cond) != 2 || p.holds(p.xc(cond, 0), NK_PAT) || p.refs(p.xc(cond, 0), name) { return bad }
+            q.clauses.push("if ${p.src(p.xc(cond, 0))}")
+            body = p.xc(cond, 1)
+        } else { break }
+        let at: u32 = 0
+        if p.xk(p.xc(body, 0)) == NK_PARAM { return bad }
+        while loop_body && p.xk(p.xc(body, at)) == NK_WHEN {
+            let g = p.xc(body, at)
+            let c = p.xc(g, 1)
+            if p.xk(p.xc(g, 0)) != NK_CONTINUE || p.refs(c, name) { break }
+            let word = p.xe(p.xc(g, 0))
+            let written = std.text.trim(l.cut(word, p.xe(g)))
+            written = std.text.trim(written[(if p.xa(g) == 1 { 6 } else { 4 })..written.len()])
+            let kept = if p.xa(g) == 1 { written } else { xs_negated(p, l, c, written) }
+            if kept == "" { break }
+            q.clauses.push("if $kept")
+            at += 1
+        }
+        if p.xn(body) != at + 1 { return bad }
+        s = p.xc(body, at)
+    }
+    if q.clauses.len() == 0 || !std.text.starts_with(q.clauses[0], "for ") { return bad }
+    q.last = s
+    q
+}
+
+// The accumulator declaration and its loop as one comprehension.
+fn xs_comprehension(p: Program, l: XsLint, decl: u32, name: str, open: view str, item: str, close: view str, q: XsQuals) -> str {
+    let ty = p.ast_b[decl.to_u64()]
+    let ann = if ty == NONE || ty == 0 { "" } else { ": ${p.src(ty)}" }
+    let start = p.xs(decl)
+    let ls = xs_line_start(l.text, start)
+    if q.fors == 1 && q.clauses.len() <= 2 {
+        let line = "var $name$ann = $open$item ${std.text.join(q.clauses, " ")}$close"
+        if xs_chars(l.text[ls..start]) + xs_chars(line) <= l.width && !xs_has(line, "\n") { return "$line\n" }
+    }
+    let indent = l.cut(ls, start)
+    let out = "var $name$ann = $open\n$indent  $item\n"
+    for c in q.clauses { out.push("$indent  $c\n") }
+    out.push("$indent$close\n")
+    out
+}
+
+// `name = name.push(E)` or `name += [E]`: E, or NONE.
+fn xs_appended(p: Program, s: u32, name: str) -> u32 {
+    let set = xs_set_value(p, s, name)
+    if set != NONE { return if p.method(set, "push", 1) && p.ident(p.recv(set), name) { p.arg(set, 0) } else { NONE } }
+    if p.xk(s) != NK_ASSIGN || p.xa(s).to_i64() != SYM_PLUSEQ || !p.ident(p.xc(s, 0), name) { return NONE }
+    let v = p.xc(s, 1)
+    if p.xk(v) != NK_LIST || p.flag(v, 2) || p.xn(v) != 1 || p.xk(p.xc(v, 0)) == NK_SPREAD { return NONE }
+    p.xc(v, 0)
+}
+
+fn xs_lint_accumulator(mut l: XsLint, mut p: Program, decl: u32, next: u32) {
+    let name = xs_bound(p, decl)
+    if name == "" || !xs_is_var_stmt(p, decl) || p.xk(next) != NK_FOR { return }
+    let init = p.xc(decl, 0)
+    let list = p.xk(init) == NK_LIST && p.xn(init) == 0
+    let ann = p.ast_b[decl.to_u64()]
+    let annk = if ann == NONE || ann == 0 { 0 } else { p.xa(ann) }
+    let map_empty = p.xk(init) == NK_CALL && p.xn(init) == 1 && p.dot(p.xc(init, 0), "empty") && p.ident(p.recv(init), "map")
+    let map = map_empty || (p.xk(init) == NK_RECORD && p.xn(init) == 0 && (annk == TYK_MAP || p.xtk(init) == TY_MAP))
+    if !(list && l.has("lint.prefer-list-comp")) && !(map && l.has("lint.prefer-map-comp")) { return }
+    let q = xs_qualifiers(p, l, next, name)
+    if q.last == NONE { return }
+    let item = ""
+    if list {
+        let e = xs_appended(p, q.last, name)
+        if e == NONE || p.refs(e, name) || (annk != 0 && annk != TYK_LIST) { return }
+        item = p.src(e)
+    } else {
+        let s = q.last
+        let t = p.xc(s, 0)
+        if p.xk(s) != NK_ASSIGN || p.xa(s).to_i64() != SYM_EQ || p.xk(t) != NK_INDEX || !p.ident(p.xc(t, 0), name) { return }
+        let key = p.xc(t, 1)
+        if p.refs(key, name) || p.refs(p.xc(s, 1), name) { return }
+        let ks = p.src(key)
+        if !(p.xk(key) == NK_STR && std.text.starts_with(ks, "\"")) { ks = "[$ks]" }
+        else if xs_is_identifier(ks[1..ks.len() - 1]) && !parser_reserved_word(p, p.xa(key)) { ks = ks[1..ks.len() - 1].clone() }
+        item = "$ks: ${p.src(p.xc(s, 1))}"
+    }
+    let end = xs_skip_newlines(l.text, l.send(p, next))
+    if xs_has(l.text[p.xs(decl)..end], "#") { return }
+    let repl = xs_comprehension(p, l, decl, name, if list { "[" } else { "{" }, item, if list { "]" } else { "}" }, q)
+    let what = if list { "list" } else { "map" }
+    l.warn(mut p, if list { "lint.prefer-list-comp" } else { "lint.prefer-map-comp" }, "use a $what comprehension instead of building `$name` with a for loop", p.xs(next), p.xe(next), "this for loop only builds a $what")
+    l.edit(mut p, p.xs(decl), end, "convert to $what comprehension", repl)
+}
+
+// ---------------------------------------------------------------------------
+// Maps and lists built step by step
+// ---------------------------------------------------------------------------
+
+// Whether the expression is an empty map that a literal can replace.
+fn xs_empty_map(p: Program, n: u32) -> bool {
+    (p.xk(n) == NK_RECORD && p.xn(n) == 0) || (p.xk(n) == NK_CALL && p.xn(n) == 1 && p.dot(p.xc(n, 0), "empty") && p.ident(p.recv(n), "map"))
+}
+
+// `{k: v, ...}` for the pairs, or "" when a key has no literal spelling.
+fn xs_map_literal(p: Program, keys: Vec<u32>, vals: Vec<u32>) -> str {
+    let out = "{"
+    for i in 0u64..keys.len() {
+        let k = p.src(keys[i])
+        let v = p.src(vals[i])
+        if xs_has(k, "#") || xs_has(v, "#") { return "" }
+        if i > 0 { out.push(", ") }
+        if p.xk(keys[i]) == NK_STR {
+            let text = p.xname(keys[i])
+            out.push(if xs_is_identifier(text) && !parser_reserved_word(p, p.xa(keys[i])) { text } else { k })
+        } else { out.push("[$k]") }
+        out.push(": $v")
+    }
+    out.push("}")
+    out
+}
+
+fn xs_lint_map_literal(mut l: XsLint, mut p: Program, seq: u32, at: u32) {
+    let decl = p.xc(seq, at)
+    let name = xs_bound(p, decl)
+    let init = p.xc(decl, 0)
+    if name == "" || !xs_is_var_stmt(p, decl) || p.xtk(init) != TY_MAP || !xs_empty_map(p, init) { return }
+    let elem = p.ty_b[p.xt(init).to_u64()]
+    if !xs_ty_precise(p, elem) { return }
+    let keys: Vec<u32> = []
+    let vals: Vec<u32> = []
+    let end = l.send(p, decl)
+    for i in at + 1..p.xn(seq) {
+        let s = p.xc(seq, i)
+        let v = xs_set_value(p, s, name)
+        if !p.method(v, "set", 2) || !p.ident(p.recv(v), name) { break }
+        let key = p.arg(v, 0)
+        let val = p.arg(v, 1)
+        if key == NONE || val == NONE || p.refs(key, name) || p.refs(val, name) || p.effects(key) || p.effects(val) || !xs_same_ty(p, p.xt(val), elem) { break }
+        keys.push(key)
+        vals.push(val)
+        end = l.send(p, s)
+    }
+    if keys.len() == 0 { return }
+    let lit = xs_map_literal(p, keys, vals)
+    if lit == "" { return }
+    let whole = l.cut(p.xs(decl), end)
+    let tail = whole[std.text.trim_end(whole).len()..whole.len()].clone()
+    l.map_literal(mut p, p.xs(decl), end, "${l.cut(p.xs(decl), p.xs(init))}$lit$tail")
+}
+
+fn XsLint.map_literal(mut l: XsLint, mut p: Program, s: u64, e: u64, repl: str) {
+    l.warn(mut p, "lint.prefer-map-literal", "fresh map entries can use one Map literal", s, e, "construct these entries together")
+    if !xs_has(l.text[s..e], "#") { l.edit(mut p, s, e, "construct the Map with one literal", repl) }
+}
+
+fn xs_lint_element_assignment(mut l: XsLint, mut p: Program, seq: u32, at: u32) {
+    let s = p.xc(seq, at)
+    if p.xk(s) != NK_ASSIGN || p.xa(s).to_i64() != SYM_EQ || p.xk(p.xc(s, 0)) != NK_IDENT { return }
+    let name = p.xname(p.xc(s, 0))
+    let v = p.xc(s, 1)
+    if p.xk(v) != NK_LIST || p.flag(v, 2) || p.xn(v) != 3 { return }
+    let a = p.xc(v, 0)
+    let item = p.xc(v, 1)
+    let b = p.xc(v, 2)
+    if p.xk(a) != NK_SPREAD || p.xk(item) == NK_SPREAD || p.xk(b) != NK_SPREAD { return }
+    let first = p.xc(a, 0)
+    let last = p.xc(b, 0)
+    if p.xk(first) != NK_SLICE || p.xk(last) != NK_SLICE || !p.ident(p.xc(first, 0), name) || !p.ident(p.xc(last, 0), name) { return }
+    let ends = p.src(first)
+    let starts = p.src(last)
+    if p.xn(first) != 2 || p.xn(last) != 2 || !xs_has(ends, "[..") || !std.text.ends_with(std.text.trim_end(starts[0..starts.len() - 1]), "..") { return }
+    let hi = p.xc(first, 1)
+    let lo = p.xc(last, 1)
+    if p.xk(hi) != NK_INT || p.xk(lo) != NK_INT { return }
+    let index = p.ast_i[hi.to_u64()]
+    if index < 0 || index + 1 != p.ast_i[lo.to_u64()] { return }
+    let lt = p.xt(p.xc(first, 0))
+    if xs_tk(p, lt) != TY_LIST { return }
+    let elem = p.ty_a[lt.to_u64()]
+    if !xs_ty_precise(p, elem) || !xs_same_ty(p, p.xt(item), elem) { return }
+    l.warn(mut p, "lint.prefer-list-element-assignment", "prefer an element assignment when the list index is known valid", p.xs(s), l.send(p, s), "replace one existing element")
+    // Only a literal declared just before proves the length.
+    let len: u64 = 0
+    if at > 0 {
+        let prev = p.xc(seq, at - 1)
+        let lit = p.xc(prev, 0)
+        if xs_is_var_stmt(p, prev) && xs_bound(p, prev) == name && p.xk(lit) == NK_LIST && !p.flag(lit, 2) {
+            len = p.xn(lit).to_u64()
+            for i in 0u32..p.xn(lit) { if p.xk(p.xc(lit, i)) == NK_SPREAD { len = 0 } }
+        }
+    }
+    let between = std.text.trim(l.cut(p.xe(first), p.xs(b)))
+    let rhs = ""
+    if between.len() > 2 && std.text.starts_with(between, ",") && std.text.ends_with(between, ",") { rhs = std.text.trim(between[1..between.len() - 1]) }
+    let alone = if p.xk(seq) == NK_PROGRAM { p.stable(item) } else { !p.may_assign(item, name) }
+    if rhs != "" && index.to_u64() < len && alone && !xs_may_comment(l.text[p.xs(s)..p.xe(v)]) {
+        l.edit(mut p, p.xs(s), p.xe(v), "update the existing list element", "$name[$index] = $rhs")
+    } else {
+        l.note("slice bounds clip but element indices must exist; an unproved length, an element that may assign the list, and comments require manual review")
+    }
+}
+
+// `x = x.push(a)` as `x += [a]`.
+fn xs_lint_list_compound(mut l: XsLint, mut p: Program, s: u32) {
+    if p.xk(s) != NK_ASSIGN || p.xa(s).to_i64() != SYM_EQ || p.xk(p.xc(s, 0)) != NK_IDENT { return }
+    let name = p.xname(p.xc(s, 0))
+    let d = l.decl(p, name)
+    if p.xk(d) != NK_LET || !p.flag(d, 1) { return }
+    let module_level = l.top_level(p, d)
+    let args: Vec<u32> = []
+    let texts: Vec<str> = []
+    let pushes = true
+    let r = p.xc(s, 1)
+    while (p.method(r, "push", 1) || p.method(r, "extend", 1)) && p.arg(r, 0) != NONE {
+        if p.dot(p.xc(r, 0), "extend") { pushes = false }
+        args.push(p.arg(r, 0))
+        let call = std.text.trim(l.cut(p.xe(p.xc(r, 0)), p.xe(r)))
+        let inner = std.text.trim(call[1..call.len() - 1])
+        if std.text.ends_with(inner, ",") { inner = std.text.trim_end(inner[0..inner.len() - 1]) }
+        texts.push(inner)
+        r = p.recv(r)
+    }
+    if args.len() == 0 || (args.len() > 1 && !pushes) || !p.ident(r, name) || p.xtk(r) != TY_LIST { return }
+    for a in args { if (module_level && !p.stable(a)) || (!module_level && p.may_assign(a, name)) { return } }
+    let items: Vec<str> = []
+    let multi = false
+    for i in 0u64..texts.len() {
+        let t = texts[texts.len() - 1 - i]
+        if xs_has(t, "\n") { multi = true }
+        items.push(t.clone())
+    }
+    let start = p.xs(s)
+    let repl = ""
+    if pushes {
+        repl = "$name += [${std.text.join(items, ", ")}]"
+        let indent = xs_indent(l.text, start)
+        if xs_chars(l.text[xs_line_start(l.text, start)..start]) + xs_chars(repl) > l.width && !multi {
+            repl = "$name += [\n"
+            for t in items { repl.push("$indent  $t,\n") }
+            repl.push("$indent]")
+        }
+    } else { repl = "$name += ${items[0]}" }
+    l.warn(mut p, "lint.prefer-list-compound-assignment", "prefer list compound assignment for a local update", start, p.xe(s), "append a list with `+=`")
+    if xs_may_comment(l.text[start..p.xe(s)]) { l.note("comments inside the update require a manual rewrite") }
+    else { l.edit(mut p, start, p.xe(s), "rewrite as list compound assignment", repl) }
+}
+
+// ---------------------------------------------------------------------------
+// Bindings next to each other
+// ---------------------------------------------------------------------------
+
+struct XsPick { root: str, path: Vec<str>, name: str }
+
+// `let name = root.a.b`, every field known to the checked record.
+fn xs_pick(p: Program, s: u32) -> XsPick {
+    let out = XsPick { root: "", path: [], name: "" }
+    let name = xs_bound(p, s)
+    if name == "" || name == "_" || p.flag(s, 1) || (p.ast_b[s.to_u64()] != NONE && p.ast_b[s.to_u64()] != 0) { return out }
+    let v = p.xc(s, 0)
+    let path: Vec<str> = []
+    while p.xk(v) == NK_DOT && !p.flag(v, 8) {
+        let b = p.xc(v, 0)
+        if p.xtk(b) != TY_RECORD || find_record_field(p, p.ty_a[p.xt(b).to_u64()], p.xa(v)) == NONE { return out }
+        path.push(p.xname(v))
+        v = b
+    }
+    if p.xk(v) != NK_IDENT || path.len() == 0 || p.ident(v, name) { return out }
+    for i in 0u64..path.len() { out.path.push(path[path.len() - 1 - i].clone()) }
+    out.root = p.xname(v)
+    out.name = name
+    out
+}
+
+// The pattern that binds each pick, or "" when one path ends inside another.
+fn xs_pick_pattern(picks: Vec<XsPick>, depth: u64) -> str {
+    let fields: Vec<str> = []
+    for e in picks {
+        let seen = false
+        for f in fields { if f == e.path[depth] { seen = true } }
+        if !seen { fields.push(e.path[depth].clone()) }
+    }
+    let out = "{"
+    for f in fields {
+        let under: Vec<XsPick> = []
+        let ends: u64 = 0
+        for e in picks { if e.path[depth] == f { under.push(e.clone()); if e.path.len() == depth + 1 { ends += 1 } } }
+        if ends > 0 && under.len() > 1 { return "" }
+        if ends == 1 { out.push(if under[0].name == f { "$f, " } else { "$f: ${under[0].name}, " }); continue }
+        let inner = xs_pick_pattern(under, depth + 1)
+        if inner == "" { return "" }
+        out.push("$f: $inner, ")
+    }
+    out.push("..}")
+    out
+}
+
+fn xs_lint_record_destructuring(mut l: XsLint, mut p: Program, seq: u32) {
+    let i: u32 = 0
+    while i < p.xn(seq) {
+        let first = xs_pick(p, p.xc(seq, i))
+        let start = i
+        i += 1
+        if first.root == "" { continue }
+        let picks: Vec<XsPick> = [first.clone()]
+        while i < p.xn(seq) {
+            let next = xs_pick(p, p.xc(seq, i))
+            let clash = next.root != first.root
+            for e in picks { if e.name == next.root || e.name == next.name { clash = true } }
+            if clash { break }
+            picks.push(next)
+            i += 1
+        }
+        if picks.len() < 2 { continue }
+        let s = p.xs(p.xc(seq, start))
+        let e = l.send(p, p.xc(seq, i - 1))
+        if xs_has(l.text[s..e], "#") { continue }
+        let pat = xs_pick_pattern(picks, 0)
+        if pat == "" { continue }
+        l.warn(mut p, "lint.prefer-record-destructuring", "adjacent record field bindings can destructure their source", s, e, "these fields come from the same checked record binding")
+        l.edit(mut p, s, e, "bind the selected record fields together", "let $pat = ${first.root}${if std.text.byte(l.text, e - 1) == 10 { "\n" } else { "" }}")
+    }
+}
+
+fn xs_scalar_atom(k: u8) -> bool { k == NK_IDENT || k == NK_INT || k == NK_STR || k == NK_BOOL || k == NK_PATH }
+
+// A placeholder `var` that a following `cd` or `env` scope assigns.
+fn xs_lint_scope_value(mut l: XsLint, mut p: Program, decl: u32, next: u32) {
+    let name = xs_bound(p, decl)
+    let init = p.xc(decl, 0)
+    let ik = p.xk(init)
+    if name == "" || !xs_is_var_stmt(p, decl) || !(ik == NK_INT || ik == NK_STR || ik == NK_BOOL || ik == NK_PATH) { return }
+    let q = p.stmt_expr(next)
+    let scope = if p.xk(q) == NK_QUESTION { p.xc(q, 0) } else { NONE }
+    if p.xk(scope) != NK_SCOPE || p.xa(scope) > 1 { return }
+    let input = p.xc(scope, 0)
+    let body = p.xc(scope, 1)
+    if p.xk(body) != NK_BLOCK || p.xn(body) != 1 { return }
+    let value = xs_set_value(p, p.xc(body, 0), name)
+    if value == NONE || p.refs(input, name) || p.refs(value, name) || !xs_same_ty(p, p.xt(init), p.xt(value)) { return }
+    let s = p.xs(decl)
+    let e = l.send(p, next)
+    l.warn(mut p, "lint.prefer-context-scope-value", "a fresh placeholder can consume the scope value", s, e, "initialize directly from the restored context")
+    let fixed = xs_scalar_atom(p.xk(input))
+    if p.xk(input) == NK_RECORD && !p.flag(input, 2) {
+        fixed = true
+        for i in 0u32..p.xn(input) { if !xs_scalar_atom(p.xk(p.xc(p.xc(input, i), 0))) || p.xn(p.xc(input, i)) != 1 { fixed = false } }
+    }
+    let v = if p.xk(value) == NK_QUESTION { p.xc(value, 0) } else { value }
+    let plain = xs_scalar_atom(p.xk(v))
+    if p.xk(v) == NK_CALL && p.xk(p.xc(v, 0)) == NK_DOT && (p.ident(p.recv(v), "env") || p.ident(p.recv(v), "fs")) && l.decl(p, p.xname(p.recv(v))) == NONE {
+        plain = true
+        for i in 1u32..p.xn(v) { if !xs_scalar_atom(p.xk(p.xc(p.xc(v, i), 0))) { plain = false } }
+    }
+    if !fixed || !plain || xs_has(l.text, "defer") || p.holds(l.root, NK_SIGNAL_HOOK) || xs_has(l.text[s..e], "#") { return }
+    let repl = "${l.cut(s, p.xs(init))}${if p.xa(scope) == 1 { "cd" } else { "env" }} (${p.src(input)}) { ${p.src(value)} }?\n"
+    if l.probe(s, e, repl) { l.edit(mut p, s, e, "consume the scope tail directly", repl) }
+}
+
+// ---------------------------------------------------------------------------
+// Loops
+// ---------------------------------------------------------------------------
+
+// The header through the first body statement, when dropping that statement
+// loses no comment and leaves the layout whole: the end of the edit, or 0.
+fn XsLint.loop_head_edit(l: XsLint, p: Program, node: u32, first: u32) -> u64 {
+    let fs = p.xs(first)
+    let ls = xs_line_start(l.text, fs)
+    if std.text.trim(l.text[ls..fs]).len() > 0 { return 0 }
+    let end = xs_skip_newlines(l.text, l.send(p, first))
+    if xs_has(l.text[p.xs(node)..p.xe(p.xc(node, 0))], "#") || xs_has(l.text[ls..xs_line_end(l.text, p.xe(first))], "#") || xs_has(l.text[ls..end], "#") { return 0 }
+    end
+}
+
+fn xs_lint_for(mut l: XsLint, mut p: Program, node: u32) {
+    if p.ast_b[node.to_u64()] != NONE { return }
+    let var = xs_simple_pat(p, p.xa(node))
+    let iter = p.xc(node, 0)
+    let body = p.xc(node, 1)
+    if var == "" { return }
+    let head_end = p.xe(iter)
+    if l.has("lint.prefer-scalar-iteration") && p.xk(iter) == NK_CALL && p.ident(p.xc(iter, 0), "range") && l.decl(p, "range") == NONE && p.xn(iter) == 2 {
+        xs_lint_byte_iteration(mut l, mut p, node, var)
+    }
+    if l.has("lint.prefer-map-entry-iteration") && p.method(iter, "keys", 0) && p.xk(p.recv(iter)) == NK_IDENT && p.xn(body) >= 2 {
+        let map = p.xname(p.recv(iter))
+        let d = l.decl(p, map)
+        let first = p.xc(body, 0)
+        let value = xs_bound(p, first)
+        let look = p.xc(p.xc(first, 0), 0)
+        let plain = value != "" && !p.flag(first, 1) && (p.ast_b[first.to_u64()] == NONE || p.ast_b[first.to_u64()] == 0) && p.xk(p.xc(first, 0)) == NK_QUESTION
+        if d != NONE && !(p.xk(d) == NK_LET && p.flag(d, 1)) && !l.assigned.contains(map) && var != map && p.xtk(p.recv(iter)) == TY_MAP
+            && plain && value != map && value != var && value != "_" && p.method(look, "get", 1) && p.ident(p.recv(look), map) && p.ident(p.arg(look, 0), var) {
+            let end = l.loop_head_edit(p, node, first)
+            if end > 0 {
+                let ls = xs_line_start(l.text, p.xs(first))
+                let kf = if var == "key" { "key" } else { "key: $var" }
+                let vf = if value == "value" { "value" } else { "value: $value" }
+                l.warn(mut p, "lint.prefer-map-entry-iteration", "iterate over map entries instead of keys followed by a lookup", p.xs(node), head_end, "this checked map stays stable across the loop")
+                l.edit(mut p, p.xs(node), end, "bind the map entry and remove its redundant lookup", "for {$kf, $vf} in $map${l.cut(head_end, ls)}")
+            }
+        }
+    }
+    if l.has("lint.prefer-yield-delegation") && p.xn(body) == 1 && p.xk(p.xc(body, 0)) == NK_YIELD && p.ident(p.xc(p.xc(body, 0), 0), var) && p.xk(iter) != NK_PIPE {
+        let f = l.func(p)
+        let fid = if f == NONE { NONE } else { xs_fn_id(p, f) }
+        let it = p.xt(iter)
+        let item = if xs_tk(p, it) == TY_LIST { p.ty_a[it.to_u64()] } else if ty_collection_name_is(p, it, "Stream") { collection_elem_ty(p, it) } else { NONE }
+        if fid != NONE && item != NONE && ty_collection_name_is(p, p.fn_ret[fid.to_u64()], "Stream") && xs_same_ty(p, item, collection_elem_ty(p, p.fn_ret[fid.to_u64()])) && xs_tk(p, item) != TY_ANY && !xs_has(p.src(node), "#") {
+            let text = p.src(iter)
+            l.warn(mut p, "lint.prefer-yield-delegation", "delegate a transparent forwarding loop with `yield @`", p.xs(node), p.xe(node), "this loop only yields its current item")
+            l.edit(mut p, p.xs(node), p.xe(node), "delegate the iterable", if xs_has(text, "\n") { "yield @($text)" } else { "yield @$text" })
+        }
+    }
+}
+
+// `for i in range(bytes.len())` whose body starts by reading byte `i`.
+fn xs_lint_byte_iteration(mut l: XsLint, mut p: Program, node: u32, index: str) {
+    let iter = p.xc(node, 0)
+    let len = p.arg(iter, 0)
+    if !p.method(len, "len", 0) || p.xk(p.recv(len)) != NK_IDENT { return }
+    let src = p.xname(p.recv(len))
+    let d = l.decl(p, src)
+    if d == NONE || (p.xk(d) == NK_LET && p.flag(d, 1)) || l.assigned.contains(src) || src == index || p.xtk(p.recv(len)) != TY_BYTES { return }
+    let body = p.xc(node, 1)
+    let first = p.xc(body, 0)
+    let octet = xs_bound(p, first)
+    if octet == "" || octet == "_" || octet == src || octet == index || p.flag(first, 1) { return }
+    let get = p.xc(first, 0)
+    if p.op(get, SYM_QQ) {
+        let r = p.xc(get, 1)
+        if p.xk(r) != NK_INT && !(p.xk(r) == NK_UNARY && p.xk(p.xc(r, 0)) == NK_INT) { return }
+        get = p.xc(get, 0)
+    }
+    if !p.method(get, "byte_at", 1) || !p.ident(p.recv(get), src) || !p.ident(p.arg(get, 0), index) { return }
+    for i in 1u32..p.xn(body) { if xs_mentions(p.src(p.xc(body, i)), index) { return } }
+    let end = l.loop_head_edit(p, node, first)
+    if end == 0 { return }
+    let repl = "for $octet in $src${l.cut(p.xe(iter), xs_line_start(l.text, p.xs(first)))}"
+    if !l.probe(p.xs(node), end, repl) { return }
+    l.warn(mut p, "lint.prefer-scalar-iteration", "iterate over bytes instead of constructing unused offsets", p.xs(node), p.xe(iter), "the immutable Bytes source covers the exact full range")
+    l.edit(mut p, p.xs(node), end, "bind each byte directly", repl)
+}
+
+// `text.split("")` as the thing a loop walks.
+fn xs_lint_scalar_split(mut l: XsLint, mut p: Program, iter: u32) {
+    if !p.method(iter, "split", 1) || (p.xtk(p.recv(iter)) != TY_STR && p.xk(p.recv(iter)) != NK_STR) { return }
+    let sep = p.arg_named(iter, 0, "separator")
+    if p.xk(sep) != NK_STR || p.xname(sep) != "" || xs_has(p.src(iter), "#") { return }
+    l.warn(mut p, "lint.prefer-scalar-iteration", "iterate over Unicode scalars without a split List", p.xs(iter), p.xe(iter), "the checked Str source is retained once")
+    l.edit(mut p, p.xe(p.recv(iter)), p.xe(iter), "iterate over the Str directly", "")
+}
+
+// ---------------------------------------------------------------------------
+// A branch with one action
+// ---------------------------------------------------------------------------
+
+fn xs_lint_if_as_guard(mut l: XsLint, mut p: Program, s: u32, arm_block: u32) {
+    let n = xs_lint_unwrap_if(p, s)
+    if p.xk(n) != NK_IF || p.xn(n) != 2 || p.xn(p.xc(n, 1)) != 1 { return }
+    for d in l.out { if d.code == "lint.boolean-guard" && d.hints.len() > 0 && p.span_start[d.hints[0].span.to_u64()].to_u64() == p.xs(n) { return } }
+    let only = p.xc(p.xc(n, 1), 0)
+    let word = match p.xk(only) { NK_BREAK => "break", NK_CONTINUE => "continue", NK_RETURN => "return", NK_YIELD => "yield", _ => return }
+    let cond = p.xc(n, 0)
+    let text = std.text.trim(l.cut(p.xs(n) + 2, p.xs(p.xc(n, 1))))
+    let guard = "when"
+    if p.not(cond) && std.text.starts_with(text, "!") { guard = "unless"; text = std.text.trim(text[1..text.len()]) }
+    let action = std.text.trim(p.src(only))
+    while std.text.ends_with(action, ";") { action = std.text.trim_end(action[0..action.len() - 1]) }
+    let payload = std.text.trim_start(action[word.len()..action.len()])
+    if std.text.starts_with(payload, "run ") || std.text.starts_with(payload, "run.") { action = "$word ($payload)" }
+    let q = program_new()
+    let _ = load_source(mut q, "guard.xsh", "$action $guard $text\n")
+    if q.has_errors() { return }
+    let repl = std.text.trim_end(xs_fmt_format_text(q, 0))
+    let limit = if l.width < 88 { l.width } else { 88 }
+    if repl == "" || xs_has(repl, "\n") || xs_chars(repl) > limit { return }
+    l.warn(mut p, "lint.prefer-guard", "use `$word $guard` instead of a single-action `if`", p.xs(n), p.xe(n), "replace with postfix guard")
+    if xs_may_comment(p.src(n)) { l.note("comments inside the branch need a manual rewrite"); return }
+    let from = p.xs(n)
+    let to = p.xe(n)
+    // An arm whose braces hold only this statement loses the braces too.
+    if arm_block != NONE && std.text.trim(l.cut(p.xs(arm_block), from)) == "{" && std.text.trim(l.cut(to, p.xe(arm_block))) == "}" { from = p.xs(arm_block); to = p.xe(arm_block) }
+    l.edit(mut p, from, to, "use `$word $guard`", repl)
+}
