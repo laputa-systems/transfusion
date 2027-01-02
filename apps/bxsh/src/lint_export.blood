@@ -1,0 +1,157 @@
+namespace bxsh
+
+// ---------------------------------------------------------------------------
+// Exports no module of the run refers to. Every loaded module adds what it
+// declares and what it mentions; the findings come after the last one.
+// ---------------------------------------------------------------------------
+
+struct XsExport { module: str, name: str, members: Vec<str>, start: u64, end: u64, reported: bool }
+struct XsContract { required: Vec<str>, names: Vec<str> }
+struct XsExportSource { path: str, label: str, text: str }
+
+struct XsExports {
+    seen: Set<str>,
+    sources: Vec<XsExportSource>,
+    decls: Vec<XsExport>,
+    contracts: Vec<XsContract>,
+    // `module|name` for a use from ordinary code, from a test file, and from
+    // the module itself outside the declaration at an offset.
+    used: Set<str>,
+    tested: Set<str>,
+    own: Vec<str>,
+    own_at: Vec<u64>,
+    loaded: Set<str>,
+    unresolved: Set<str>,
+}
+
+fn xs_exports_new() -> XsExports {
+    XsExports { seen: Set.new(), sources: [], decls: [], contracts: [], used: Set.new(), tested: Set.new(), own: [], own_at: [], loaded: Set.new(), unresolved: Set.new() }
+}
+
+// Whether the file stands under a directory that holds native tests.
+fn xs_is_test_file(path: str, cfg: XsToolCfg) -> bool needs { std.sys.Fs } {
+    let dir = xs_tool_cfg_dir(path)
+    let file = path_canonical(path)
+    let roots: Vec<str> = if cfg.test_roots.len() > 0 { cfg.test_roots.clone() } else { ["tests"] }
+    for r in roots { if std.text.starts_with(file, "${path_canonical(if dir == "" { r.clone() } else { "$dir/$r" })}/") { return true } }
+    false
+}
+
+fn xs_contract_of(p: Program, d: u32, mut out: Vec<XsContract>) {
+    let t = p.xc(d, 0)
+    if p.xk(d) != NK_TYPEDECL || p.xk(t) != NK_TYPE || p.xa(t) != TYK_MODULE { return }
+    let c = XsContract { required: [], names: [] }
+    for i in 0u32..p.xn(t) {
+        let m = p.xc(t, i)
+        if p.xk(m) != NK_FIELDDECL && p.xk(m) != NK_FN { continue }
+        c.names.push(p.xname(m))
+        if !p.flag(m, if p.xk(m) == NK_FN { 64 } else { 1 }) { c.required.push(p.xname(m)) }
+    }
+    out.push(c)
+}
+
+fn XsExports.mention(mut x: XsExports, target: str, name: view str, tested: bool) {
+    let key = "$target|$name"
+    if tested { let _ = x.tested.insert(key) } else { let _ = x.used.insert(key) }
+}
+
+fn xs_tok_sym(p: Program, first: u64, last: u64, i: u64) -> i64 { if i >= first && i < last && p.tok_kind[i] == TK_SYM { p.tok_i[i] } else { 0 } }
+
+// Add one module. `reported` is false where the rule is off or not ours to say.
+fn XsExports.add(mut x: XsExports, p: Program, m: u32, label: str, tested: bool, reported: bool) {
+    let canon = p.mod_canon[m.to_u64()].clone()
+    if x.seen.contains(canon) { return }
+    x.seen.insert(canon.clone())
+    let file = p.mod_file[m.to_u64()]
+    let text = p.file_texts[file.to_u64()].clone()
+    x.sources.push(XsExportSource { path: canon.clone(), label: label.clone(), text: text.clone() })
+    let root = p.mod_root[m.to_u64()]
+    let skip_s: Vec<u64> = []
+    let skip_e: Vec<u64> = []
+    for i in 0u32..p.xn(root) {
+        let d = p.xc(root, i)
+        let k = p.xk(d)
+        if k == NK_USE { skip_s.push(p.xs(d)); skip_e.push(p.xe(d)); if xs_reach_import_mod(p, m, p.use_alias(d)) == NONE { x.unresolved.insert("$canon|${p.use_alias(d)}") } }
+        xs_contract_of(p, d, mut x.contracts)
+        if !xs_node_exported(p, d) { continue }
+        let name = if k == NK_LET { xs_bound(p, d) } else { p.xname(d) }
+        if name == "" || std.text.starts_with(name, "_") || (k == NK_FN && name == "main") { continue }
+        let members: Vec<str> = []
+        if k == NK_ENUMDECL || k == NK_ERRORFAM { for j in 0u32..p.xn(d) { members.push(p.xname(p.xc(d, j))) } }
+        x.decls.push(XsExport { module: canon.clone(), name: name, members: members, start: xs_line_start(text, p.xs(d)), end: p.xe(d), reported: reported })
+    }
+    let first = p.file_tok_off[file.to_u64()].to_u64()
+    let last = first + p.file_tok_len[file.to_u64()].to_u64()
+    let next: u64 = 0
+    for i in first..last {
+        if p.tok_kind[i] != TK_IDENT { continue }
+        let at = p.tok_start[i].to_u64()
+        while next < skip_e.len() && at >= skip_e[next] { next += 1 }
+        if next < skip_s.len() && at >= skip_s[next] { continue }
+        let name = text[at..p.tok_end[i].to_u64()].clone()
+        if (i == first || xs_tok_sym(p, first, last, i - 1) != SYM_DOT) && xs_tok_sym(p, first, last, i + 1) != SYM_COLON { x.own.push("$canon|$name"); x.own_at.push(at) }
+        if xs_tok_sym(p, first, last, i + 1) != SYM_DOT || i + 2 >= last || p.tok_kind[i + 2] != TK_IDENT { continue }
+        x.hop(p, m, canon, name, text[p.tok_start[i + 2].to_u64()..p.tok_end[i + 2].to_u64()].clone(), tested)
+    }
+    // What the expressions inside interpolated strings mention.
+    for n in 0u64..p.ast_kind.len() {
+        let id = n.to_u32()
+        let k = p.ast_kind[n]
+        if (k != NK_IDENT && k != NK_DOT && k != NK_CALL) || p.ast_span[n] == 0 || p.ast_span[n] == NONE || p.span_file[p.ast_span[n].to_u64()] != file { continue }
+        if k == NK_IDENT { x.own.push("$canon|${p.xname(id)}"); x.own_at.push(p.xs(id)) }
+        if k == NK_DOT && p.xk(p.xc(id, 0)) == NK_IDENT { x.hop(p, m, canon, p.xname(p.xc(id, 0)), p.xname(id), tested) }
+        if k == NK_CALL && p.dot(p.xc(id, 0), "load") && p.ident(p.recv(id), "module") && p.xk(p.arg(id, 0)) == NK_PATH { x.loaded.insert(path_base_of(p.xname(p.arg(id, 0)))) }
+    }
+}
+
+// `alias.member` in module `m`.
+fn XsExports.hop(mut x: XsExports, p: Program, m: u32, canon: str, alias: str, member: str, tested: bool) {
+    if x.unresolved.contains("$canon|$alias") { x.unresolved.insert(member.clone()); return }
+    let t = xs_reach_import_mod(p, m, alias)
+    if t == NONE || t == m { return }
+    x.mention(p.mod_canon[t.to_u64()].clone(), member, tested)
+}
+
+fn XsExports.seen_in(x: XsExports, all: Set<str>, d: XsExport) -> bool {
+    if all.contains("${d.module}|${d.name}") { return true }
+    for v in d.members { if all.contains("${d.module}|$v") { return true } }
+    false
+}
+
+fn XsExports.own_use(x: XsExports, d: XsExport) -> bool {
+    for i in 0u64..x.own.len() {
+        if x.own_at[i] >= d.start && x.own_at[i] < d.end { continue }
+        if x.own[i] == "${d.module}|${d.name}" { return true }
+        for v in d.members { if x.own[i] == "${d.module}|$v" { return true } }
+    }
+    false
+}
+
+// Report them; a use the program does not have is a note, and only when the
+// run names the rule.
+fn xs_lint_exports(mut r: XsRun, x: XsExports, named: bool) {
+    let covered: Set<str> = Set.new()
+    for c in x.contracts {
+        if c.required.len() == 0 { continue }
+        for s in x.sources {
+            let all = true
+            for name in c.required { let has = false; for d in x.decls { if d.module == s.path && d.name == name { has = true } }; if !has { all = false } }
+            if all { for name in c.names { covered.insert("${s.path}|$name") } }
+        }
+    }
+    for s in x.sources {
+        if x.loaded.contains(path_base_of(s.path)) { continue }
+        let p = program_new()
+        let file = p.add_file(s.label, s.text)
+        let out: Vec<XsLintDiag> = []
+        for d in x.decls {
+            if d.module != s.path || !d.reported || covered.contains("${d.module}|${d.name}") || x.unresolved.contains(d.name) || x.seen_in(x.used, d) { continue }
+            let sp = p.add_span(file, d.start.to_u32(), d.end.to_u32())
+            if x.seen_in(x.tested, d) { if named { out.push(xs_diag(2, "lint.unused-export", "export `${d.name}` is used only by tests", sp, "only test modules reference this export")) } }
+            else if x.own_use(d) { if named { out.push(xs_diag(2, "lint.unused-export", "export `${d.name}` is used only inside its module", sp, "no other module references this export")) } }
+            else { out.push(xs_diag(1, "lint.unused-export", "unused export `${d.name}`", sp, "no module references this export")) }
+        }
+        r.print(p, out)
+        r.worse(xs_diags_status(out))
+    }
+}
