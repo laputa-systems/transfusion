@@ -49,6 +49,9 @@ struct Lower {
     fn_tail_discard: bool,
     discard_tail: bool,
     compound_discard: bool,
+    block_node: u32,
+    plain_block: u32,
+    ctx_discard: u32,
     ctx_scope_flags: Vec<u32>,
     ctx_scope_loop_depth: Vec<u64>,
     with_scope_records: Vec<WithScope>,
@@ -1587,7 +1590,11 @@ fn Lower.stmt_expr_result(mut lw: Lower, mut p: Program, e: u32, span: u32) -> u
         let hcode: u32 = if hrun != NONE { p.ast_a[hrun.to_u64()] } else { 0u32 }
         return lw.run_pipeline_expr(mut p, e, false, hcode == RUN_PLAIN, p.ast_ty[e.to_u64()], span)
     }
+    let k = p.ast_kind[e.to_u64()]
+    let outer_discard = lw.compound_discard
+    lw.compound_discard = k == NK_IF || k == NK_IFLET || k == NK_MATCH
     let r = lw.expr(mut p, e)
+    lw.compound_discard = outer_discard
     if lw.failed || r == NONE { return r }
     let et = p.ast_ty[e.to_u64()]
     if ty_kind_is(p, et, TY_RESULT) {
@@ -1633,6 +1640,9 @@ fn Lower.tail_uses_result_context(p: Program, e: u32) -> bool {
     if k == NK_SCOPE {
         if p.ast_a[e.to_u64()] == 3u32 && p.child_count(e) == 1u32 {
             return Lower.tail_uses_result_context(p, p.child(e, 0u32))
+        }
+        if p.ast_a[e.to_u64()] == 5u32 && p.child_count(e) == 2u32 {
+            return Lower.block_tail_uses_result_context(p, p.child(e, 1u32))
         }
         return true
     }
@@ -1717,6 +1727,8 @@ fn Lower.block(mut lw: Lower, mut p: Program, block: u32) -> u32 {
     let dmark = lw.defers.len()
     let discard_here = lw.discard_tail
     lw.discard_tail = false
+    let outer_block = lw.block_node
+    lw.block_node = block
     lw.job_scopes.push(Vec.new())
     lw.emit_stream_scope_push(mut p, span)
     let wrap = block != lw.fn_body_node && block != lw.defer_hold_node && Lower.block_has_direct_defer(p, block)
@@ -1740,6 +1752,7 @@ fn Lower.block(mut lw: Lower, mut p: Program, block: u32) -> u32 {
     while i < n && !lw.failed {
         let st = p.child(block, i)
         let k = p.ast_kind[st.to_u64()]
+        lw.mark_ctx_statement(mut p, st, i + 1u32 < n || discard_here)
         if k == NK_PARAM {
             let _ = st
         } else if k == NK_EXPRSTMT {
@@ -1771,7 +1784,7 @@ fn Lower.block(mut lw: Lower, mut p: Program, block: u32) -> u32 {
                         mut_discard = true
                     }
                 }
-                if discard_now && !mut_discard && (dk == NK_IF || dk == NK_IFLET || dk == NK_MATCH) && ty_kind_is(p, dty, TY_UNIT) {
+                if !mut_discard && (dk == NK_IF || dk == NK_IFLET || dk == NK_MATCH) && ty_kind_is(p, dty, TY_UNIT) {
                     let saved_cd = lw.compound_discard
                     lw.compound_discard = true
                     last = lw.expr(mut p, e)
@@ -1813,6 +1826,7 @@ fn Lower.block(mut lw: Lower, mut p: Program, block: u32) -> u32 {
     if last == NONE {
         last = lw.unit_const(mut p, span)
     }
+    lw.block_node = outer_block
     lw.last_block_defers.clear()
     lw.emit_stream_scope_pop(mut p, span)
     if wrap {
@@ -2413,6 +2427,7 @@ fn Lower.stmt(mut lw: Lower, mut p: Program, node: u32) {
         lw.emit_return_value(mut p, r, rty, span)
         return
     }
+    lw.mark_ctx_statement(mut p, node, true)
     if k == NK_EXPRSTMT {
         let e = p.child(node, 0u32)
         let _ = lw.stmt_expr_result(mut p, e, span)
@@ -2570,6 +2585,14 @@ fn Lower.stmt(mut lw: Lower, mut p: Program, node: u32) {
         return
     }
     lw.fail(mut p, k, span, "statement kind is not lowered")
+}
+
+/// A `ctx` in statement position outside a function's own block takes in the failure of its last call.
+fn Lower.mark_ctx_statement(mut lw: Lower, mut p: Program, st: u32, dropped: bool) {
+    let e = if p.ast_kind[st.to_u64()] == NK_EXPRSTMT { p.child(st, 0u32) } else { st }
+    let k = e.to_u64()
+    let plain = lw.block_node != NONE && (lw.block_node == lw.fn_body_node || lw.block_node == lw.plain_block)
+    if p.ast_kind[k] == NK_SCOPE && p.ast_a[k] == 5u32 && !plain && (dropped || p.ast_ty[k] == p.ty_unit()) { lw.ctx_discard = e }
 }
 
 /// A loop's block has no value, so a call that ends it propagates its failure like any other statement.
@@ -8745,6 +8768,7 @@ fn Lower.match_expr(mut lw: Lower, mut p: Program, node: u32) -> u32 {
             lw.stmt(mut p, body)
             lw.unit_const(mut p, span)
         } else {
+            if lw.compound_discard && bk == NK_SCOPE { lw.ctx_discard = body }
             let r = lw.expr(mut p, body)
             lw.coerce_reg(mut p, r, p.ast_ty[body.to_u64()], ty, span)
         }
@@ -9423,6 +9447,8 @@ fn Lower.expr(mut lw: Lower, mut p: Program, node: u32) -> u32 {
             return lw.unit_const(mut p, span)
         }
         if flag == 5u32 && n == 2u32 {
+            let takes_call = lw.ctx_discard == node
+            lw.ctx_discard = NONE
             let msg_node = p.child(node, 0u32)
             let msg0 = lw.expr(mut p, msg_node)
             if lw.failed { return lw.unit_const(mut p, span) }
@@ -9432,7 +9458,12 @@ fn Lower.expr(mut lw: Lower, mut p: Program, node: u32) -> u32 {
             let tryp = lw.emit(mut p, OP_TRY_PUSH, uty, 0u32, 0u32, 0u32, 0, span)
             lw.try_depth = lw.try_depth + 1u64
             let body_node = p.child(node, 1u32)
+            let (outer_plain, saved_dt) = (lw.plain_block, lw.discard_tail)
+            lw.discard_tail = takes_call
+            if !takes_call { lw.plain_block = body_node }
             let body_val = lw.block(mut p, body_node)
+            lw.plain_block = outer_plain
+            lw.discard_tail = saved_dt
             let body_defers: Vec<u32> = Vec.new()
             let bdi: u64 = 0u64
             while bdi < lw.last_block_defers.len() {
@@ -10040,7 +10071,7 @@ fn lower_cli_defaults(mut p: Program) {
 
 pub fn lower_program(mut p: Program) -> bool {
     lower_cli_defaults(mut p)
-    let lw = Lower { cur_mod: 0u32, cur_fn: 0u32, breaks: Vec.new(), break_vals: Vec.new(), break_marks: Vec.new(), continues: Vec.new(), continue_marks: Vec.new(), collect_slots: Vec.new(), atom_tmp: Vec.new(), atom_defer_mark: Vec.new(), atom_loop_depth: Vec.new(), defers: Vec.new(), defer_loop_marks: Vec.new(), fn_body_node: NONE, defer_hold_node: NONE, defer_count_slot: NONE, last_block_defers: Vec.new(), stream_cancel_slot: NONE, stream_cancel_nodes: Vec.new(), stream_cancel_marks: Vec.new(), with_scopes: Vec.new(), job_scopes: Vec.new(), job_loop_marks: Vec.new(), scope_depth: 0u64, scope_loop_marks: Vec.new(), fn_tail_discard: false, discard_tail: false, compound_discard: false, ctx_scope_flags: Vec.new(), ctx_scope_loop_depth: Vec.new(), with_scope_records: Vec.new(), with_loop_marks: Vec.new(), try_depth: 0u64, loop_try_marks: Vec.new(), failed: false, ph_active: false, ph_reg: 0u32, hole_active: false, hole_reg: 0u32, recv_override_node: 0u32, recv_override_reg: NONE, safe_skip_node: NONE, ty_override_node: NONE, ty_override_ty: NONE, pipe_live: false, pipe_keep: false }
+    let lw = Lower { cur_mod: 0u32, cur_fn: 0u32, breaks: Vec.new(), break_vals: Vec.new(), break_marks: Vec.new(), continues: Vec.new(), continue_marks: Vec.new(), collect_slots: Vec.new(), atom_tmp: Vec.new(), atom_defer_mark: Vec.new(), atom_loop_depth: Vec.new(), defers: Vec.new(), defer_loop_marks: Vec.new(), fn_body_node: NONE, defer_hold_node: NONE, defer_count_slot: NONE, last_block_defers: Vec.new(), stream_cancel_slot: NONE, stream_cancel_nodes: Vec.new(), stream_cancel_marks: Vec.new(), with_scopes: Vec.new(), job_scopes: Vec.new(), job_loop_marks: Vec.new(), scope_depth: 0u64, scope_loop_marks: Vec.new(), fn_tail_discard: false, discard_tail: false, compound_discard: false, block_node: NONE, plain_block: NONE, ctx_discard: NONE, ctx_scope_flags: Vec.new(), ctx_scope_loop_depth: Vec.new(), with_scope_records: Vec.new(), with_loop_marks: Vec.new(), try_depth: 0u64, loop_try_marks: Vec.new(), failed: false, ph_active: false, ph_reg: 0u32, hole_active: false, hole_reg: 0u32, recv_override_node: 0u32, recv_override_reg: NONE, safe_skip_node: NONE, ty_override_node: NONE, ty_override_ty: NONE, pipe_live: false, pipe_keep: false }
     let fcount = p.fn_name.len()
     let f: u64 = 0
     while f < fcount && !lw.failed {
