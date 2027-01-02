@@ -30,17 +30,12 @@ fn xs_before_arrow(text: view str, at: u64) -> u64 {
 fn xs_builtin_type(p: Program, ty: u32) -> bool {
     if p.xk(ty) != NK_TYPE { return ty == NONE }
     let k = p.xa(ty)
-    if k == TYK_NAMED {
-        let name = p.src(ty)
-        name = name[0..std.text.find(name, "[") ?? name.len()].clone()
-        if xs_has(name, ".") { return false }
-        for n in 1u32..p.ast_kind.len().to_u32() {
-            let d = p.xk(n)
-            if (d == NK_TYPEDECL || d == NK_ENUMDECL || d == NK_ERRORFAM || d == NK_TYPEPARAM) && p.xname(n) == name { return false }
-        }
+    let text = p.src(ty)
+    if k == TYK_CALLABLE || k == TYK_MODULE || k == TYK_RECORD || xs_has(text, ".") || xs_has(text, "{") { return false }
+    for n in 1u32..p.ast_kind.len().to_u32() {
+        let d = p.xk(n)
+        if (d == NK_TYPEDECL || d == NK_ENUMDECL || d == NK_ERRORFAM || d == NK_TYPEPARAM) && xs_mentions(text, p.xname(n)) { return false }
     }
-    if k == TYK_CALLABLE || k == TYK_MODULE || k == TYK_RECORD { return false }
-    for i in 0u32..p.xn(ty) { if !xs_builtin_type(p, p.xc(ty, i)) { return false } }
     true
 }
 
@@ -260,6 +255,7 @@ fn xs_lint_annotation(mut l: XsLint, mut p: Program, n: u32) {
         l.out[i].proof = 1
         return
     }
+    if p.xtk(init) == TY_LIST && xs_tk(p, p.ty_a[p.xt(init).to_u64()]) == TY_RECORD { return }
     if (held && l.assigned.contains(name)) || xs_is_type(p, ann, TYK_OPTION) || p.src(ann) == "Any" || xs_contextual(p, init) || l.spelled(p, init) != xs_type_text(p, ann) { return }
     l.warn(mut p, "lint.needless-annotation", "needless type annotation", p.xs(ann), e, "this type annotation is redundant with the initializer")
     l.edit(mut p, s, e, "remove needless annotation", "")
@@ -614,8 +610,8 @@ fn xs_lint_unused_types(mut p: Program, root: u32, mut diags: Vec<XsLintDiag>) {
         let n = i.to_u32()
         if p.ast_span[i] == NONE || p.span_file[p.ast_span[i].to_u64()] != file { continue }
         // A loaded module's own names read qualified; the source does not.
-        if p.xk(n) == NK_TYPE { let t = p.src(n); let _ = used.insert(t[0..std.text.find(t, "[") ?? t.len()].clone()) }
-        if p.xk(n) == NK_CALL && p.xk(p.xc(n, 0)) == NK_IDENT { let _ = used.insert(p.xname(p.xc(n, 0))) }
+        if p.xk(n) == NK_TYPE { let t = p.src(n); let _ = used.insert(t[0..std.text.find(t, "[") ?? std.text.find(t, "?") ?? t.len()].clone()) }
+        if p.xk(n) == NK_IDENT { let _ = used.insert(p.xname(n)) }
     }
     for i in 0u32..p.xn(root) {
         let d = p.xc(root, i)
@@ -626,21 +622,53 @@ fn xs_lint_unused_types(mut p: Program, root: u32, mut diags: Vec<XsLintDiag>) {
 }
 
 // ---------------------------------------------------------------------------
-// Names bound again inside the scope of an outer binding.
+// Names bound again inside the scope of an outer binding, and locals that
+// nothing reads.
 // ---------------------------------------------------------------------------
 
-// The names in scope, outermost first; `at` is where the innermost scope starts.
-struct XsNames { names: Vec<str>, at: u64, constants: Set<str>, callables: Set<str> }
+// The names in scope, outermost first; `at` is where the innermost scope
+// starts. `idle` holds where each is bound while an unread one is a finding.
+struct XsNames { names: Vec<str>, idle: Vec<XsParen>, at: u64, constants: Set<str>, callables: Set<str> }
 
 fn XsNames.open(mut w: XsNames) -> u64 { let was = w.at; w.at = w.names.len(); was }
-fn XsNames.close(mut w: XsNames, was: u64) { w.names.truncate(w.at); w.at = was }
+fn XsNames.close(mut w: XsNames, mut l: XsLint, mut p: Program, was: u64, end: u64) {
+    if l.has("lint.unused-local") {
+        for i in w.at..w.names.len() {
+            if w.idle[i].end == 0 { continue }
+            l.warn(mut p, "lint.unused-local", "unused local variable `${w.names[i]}`", w.idle[i].start, w.idle[i].end, "binding is never read")
+            let last = l.out.len() - 1
+            l.out[last].at = end
+        }
+    }
+    w.names.truncate(w.at)
+    w.idle.truncate(w.at)
+    w.at = was
+}
+fn XsNames.add(mut w: XsNames, name: str) { w.names.push(name.clone()); w.idle.push(XsParen { start: 0, end: 0 }) }
+fn XsNames.read(mut w: XsNames, name: view str) {
+    let found = false
+    for i in 0u64..w.names.len() {
+        let at = w.names.len() - 1 - i
+        if found && at < w.at { return }
+        if w.names[at] == name { w.idle[at] = XsParen { start: 0, end: 0 }; found = true }
+    }
+}
 
-fn xs_bind(mut l: XsLint, mut p: Program, mut w: XsNames, name: str, s: u64, e: u64) {
+// Removing an unread owner of a resource would end its lifetime early.
+fn xs_holds_nothing(p: Program, ty: u32) -> bool {
+    let k = xs_tk(p, ty)
+    if k == TY_LIST || k == TY_OPTION { return xs_holds_nothing(p, p.ty_a[ty.to_u64()]) }
+    if k == TY_MAP { return xs_holds_nothing(p, p.ty_a[ty.to_u64()]) && xs_holds_nothing(p, p.ty_b[ty.to_u64()]) }
+    match p.ty_name(ty) { "Null" | "Bool" | "Int" | "UInt" | "Float" | "Duration" | "Str" | "Bytes" | "Digest" | "FsTree" | "Regex" | "Path" | "RelPath" | "Status" | "Unit" => true, t => std.text.starts_with(t, "Set[") }
+}
+
+fn xs_bind(mut l: XsLint, mut p: Program, mut w: XsNames, name: str, s: u64, e: u64, told: bool) {
     if name == "" { return }
     let outer = false
     for i in 0u64..w.at { if w.names[i] == name { outer = true } }
     w.names.push(name.clone())
-    if outer && name != "_" && name != "args" { l.add(mut p, 0, "lint.shadowing", "binding shadows an outer name", s, e, "shadowed binding starts here") }
+    w.idle.push(XsParen { start: s, end: if told && name != "_" { e } else { 0 } })
+    if outer && name != "_" && name != "args" && l.has("lint.shadowing") { l.add(mut p, 0, "lint.shadowing", "binding shadows an outer name", s, e, "shadowed binding starts here") }
 }
 
 // The names a pattern binds; all with one span where `whole` gives it.
@@ -651,7 +679,7 @@ fn xs_bind_pattern(mut l: XsLint, mut p: Program, mut w: XsNames, pat: u32, whol
     if p.xk(pat) != NK_PAT || (tag != PK_BIND && tag != PK_ALIAS) { return }
     let name = p.text(p.ast_b[pat.to_u64()]).to_owned()
     let at = if whole == NONE { pat } else { whole }
-    if !w.constants.contains(name) { xs_bind(mut l, mut p, mut w, name, p.xs(at), p.xe(at)) }
+    if !w.constants.contains(name) { xs_bind(mut l, mut p, mut w, name, p.xs(at), p.xe(at), true) }
 }
 
 fn xs_lint_shadowing(mut l: XsLint, mut p: Program, mut w: XsNames, n: u32) {
@@ -662,9 +690,11 @@ fn xs_lint_shadowing(mut l: XsLint, mut p: Program, mut w: XsNames, n: u32) {
         xs_lint_shadowing(mut l, mut p, mut w, p.xc(n, 0))
         let pat = p.ast_c[n.to_u64()]
         if k == NK_LET && pat != NONE && pat != 0 { xs_bind_pattern(mut l, mut p, mut w, pat, NONE) }
-        else { xs_bind(mut l, mut p, mut w, p.xname(n), p.xs(n), p.xe(n)) }
+        else { xs_bind(mut l, mut p, mut w, p.xname(n), p.xs(n), p.xe(n), xs_holds_nothing(p, p.xt(p.xc(n, 0)))) }
         return
     }
+    if k == NK_IDENT { w.read(p.xname(n)) }
+    if k == NK_RUN_REDIR && p.xa(n) != REDIR_STDIN_DUP && p.xa(n) != REDIR_STDOUT_DUP && p.xk(p.xc(n, 0)) == NK_WORD { w.read(p.xname(p.xc(n, 0))) }
     if p.comp(n) {
         let was = w.open()
         for i in 0u32..p.xn(n) {
@@ -672,9 +702,11 @@ fn xs_lint_shadowing(mut l: XsLint, mut p: Program, mut w: XsNames, n: u32) {
             if p.xk(c) != NK_CLAUSE { continue }
             for j in 0u32..p.xn(c) { xs_lint_shadowing(mut l, mut p, mut w, p.xc(c, j)) }
             xs_bind_pattern(mut l, mut p, mut w, p.xa(c), c)
+            // A comprehension may count with a name it never reads.
+            for x in w.at..w.idle.len() { w.idle[x] = XsParen { start: 0, end: 0 } }
         }
         for i in 0u32..p.xn(n) { if p.xk(p.xc(n, i)) != NK_CLAUSE { xs_lint_shadowing(mut l, mut p, mut w, p.xc(n, i)) } }
-        w.close(was)
+        w.close(mut l, mut p, was, p.xe(n))
         return
     }
     let scoped = k == NK_FN || k == NK_TEST || k == NK_BLOCK || k == NK_FOR || k == NK_ARM || k == NK_IFLET || k == NK_WHILE || k == NK_WITH
@@ -699,14 +731,18 @@ fn xs_lint_shadowing(mut l: XsLint, mut p: Program, mut w: XsNames, n: u32) {
             let c = p.xc(n, i)
             if p.xk(c) == NK_PARAM {
                 for j in 0u32..p.xn(c) { xs_lint_shadowing(mut l, mut p, mut w, p.xc(c, j)) }
-                if public && w.callables.contains(p.xname(c)) { w.names.push(p.xname(c)) } else { xs_bind(mut l, mut p, mut w, p.xname(c), p.xs(c), p.xe(c)) }
+                if public && w.callables.contains(p.xname(c)) { w.add(p.xname(c)); w.idle[w.idle.len() - 1] = XsParen { start: p.xs(c), end: p.xe(c) } } else { xs_bind(mut l, mut p, mut w, p.xname(c), p.xs(c), p.xe(c), true) }
             } else if k == NK_BLOCK { xs_lint_shadowing(mut l, mut p, mut w, c) } else { xs_shadow_body(mut l, mut p, mut w, c) }
         }
     } else {
-        for i in 0u32..p.xn(n) { xs_lint_shadowing(mut l, mut p, mut w, p.xc(n, i)) }
-        if k == NK_GUARD && p.xa(n) != NONE { xs_bind_pattern(mut l, mut p, mut w, p.xa(n), NONE) }
+        for i in 0u32..p.xn(n) {
+            xs_lint_shadowing(mut l, mut p, mut w, p.xc(n, i))
+            // A scope's own bindings are its resources, read or not.
+            if k == NK_WITH && (p.xa(n) != 1 || p.xn(p.xc(n, 0)) > 0) { w.read(p.xname(p.xc(n, i))) }
+        }
+        if k == NK_GUARD && p.xa(n) != NONE { xs_bind_pattern(mut l, mut p, mut w, p.xa(n), n) }
     }
-    if scoped { w.close(was) }
+    if scoped { w.close(mut l, mut p, was, p.xe(n)) }
     if k == NK_IFLET && p.xn(n) > 2 { xs_lint_shadowing(mut l, mut p, mut w, p.xc(n, 2)) }
 }
 // A block in the scope of what introduces it.
@@ -716,11 +752,12 @@ fn xs_shadow_body(mut l: XsLint, mut p: Program, mut w: XsNames, b: u32) {
 }
 
 fn xs_lint_shadows(mut l: XsLint, mut p: Program) {
-    let w = XsNames { names: ["args"], at: 0, constants: Set.new(), callables: Set.new() }
+    let w = XsNames { names: [], idle: [], at: 0, constants: Set.new(), callables: Set.new() }
+    w.add("args")
     for i in 0u32..p.xn(l.root) {
         let d = p.xc(l.root, i)
         let k = p.xk(d)
-        if k == NK_TYPEDECL || k == NK_ENUMDECL || k == NK_FN { w.names.push(p.xname(d)) }
+        if k == NK_TYPEDECL || k == NK_ENUMDECL || k == NK_FN { w.add(p.xname(d)) }
         if k == NK_FN { let _ = w.callables.insert(p.xname(d)) }
         if k == NK_ENUMDECL { for j in 0u32..p.xn(d) { if p.xn(p.xc(d, j)) == 0 { let _ = w.constants.insert(p.xname(p.xc(d, j))) } } }
     }
