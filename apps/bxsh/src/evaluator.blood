@@ -574,7 +574,7 @@ struct XaSignalHook {
 struct XaTry { target: u32, depth: u32, kind: u32, pars: u64, scopes: u64, stages: u64, cwd: u64, env: u64, within: u64 }
 
 /// A fault that waits for a cleanup; `error` is what the cleanup passes on.
-struct XaFault { error: u32, message: str, text: str, span: u32, prog: u32 }
+struct XaFault { error: u32, code: u8, message: str, text: str, span: u32, prog: u32, limit: u64, deadline: i64 }
 
 struct XaOsText { kind: str, text: str }
 
@@ -614,8 +614,6 @@ pub struct Machine {
     fault_text: str,
     faults: Vec<XaFault>,
     within_deadlines: Vec<i64>,
-    within_targets: Vec<u32>,
-    within_depths: Vec<u32>,
     /// A test run's own limit: the first `within` deadline belongs to no frame. 0 is no limit.
     test_limit_ms: u64,
     test_started_ms: i64,
@@ -801,8 +799,6 @@ fn machine_new(limits: Limits) -> Machine {
         fault_text: "",
         faults: Vec.new(),
         within_deadlines: Vec.new(),
-        within_targets: Vec.new(),
-        within_depths: Vec.new(),
         test_limit_ms: 0u64,
         test_started_ms: 0i64,
         test_ends_on_signal: false,
@@ -17404,7 +17400,7 @@ fn str_contains(hay: view str, needle: view str) -> bool {
 fn xa_host_facet_from_errno(code: i64) -> u32 {
     if code == 2i64 { return 1u32 }
     if code == 13i64 || code == 1i64 { return 2u32 }
-    if code == 60i64 { return 5u32 }
+    if code == std.os.ETIMEDOUT.to_i64() { return 5u32 }
     if code == 22i64 { return 8u32 }
     if code == std.os.EAGAIN.to_i64() { return 14u32 }
     0u32
@@ -17600,6 +17596,39 @@ fn xa_facet_opt_int(m: Machine, vh: u32, flen: u32) -> i64 {
     -1i64
 }
 
+/// The `ProcessError` variant of a command's failure, or "".
+fn process_variant(kind: view str) -> str {
+    match kind {
+        "not-found" => "NotFound",
+        "permission-denied" | "not-executable" => "PermissionDenied",
+        "nonzero-exit" => "NonzeroExit",
+        "unexpected-exit" => "UnexpectedExit",
+        "signal" => "Signal",
+        "timeout" => "Timeout",
+        "canceled" => "Canceled",
+        "capture-limit" => "CaptureLimit",
+        "pipeline-failure" => "PipelineFailure",
+        "exec-failure" | "exec-format" => "ExecFailure",
+        "spawn" | "cgroup" => "Spawn",
+        "io" => "Io",
+        "redirection" => "Redirection",
+        "nul-target" | "empty-command" => "InvalidTarget",
+        _ => "",
+    }
+}
+
+/// Whether an error belongs to a family of the program or the standard library.
+fn Machine.in_family(m: Machine, p: Program, value: u32, family: u32) -> bool {
+    if value == 0u32 || m.store.kind(value) != VK_VARIANT { return false }
+    if m.store.variant_family(value) != HOST_ERR_FAMILY { return m.store.variant_family(value) == family }
+    if family.to_u64() >= p.err_name.len() || m.store.variant_field_len(value) < 2u32 { return false }
+    let kind = m.store.text(m.store.variant_field(value, 1u32))
+    let name = p.text(p.err_name[family.to_u64()])
+    if name == "NetError" && (std.text.starts_with(kind, "net-") || std.text.starts_with(kind, "dns-")) { return true }
+    if name == "ProcessError" && process_variant(kind) != "" { return true }
+    xa_facet_prefix(kind, name)
+}
+
 fn Machine.variant_matches(m: Machine, p: Program, vh: u32, vid: u32) -> bool {
     if m.store.kind(vh) != VK_VARIANT { return false }
     if m.store.variant_id(vh) == vid { return true }
@@ -17616,14 +17645,11 @@ fn Machine.variant_matches(m: Machine, p: Program, vh: u32, vid: u32) -> bool {
     let ks = m.store.text(kf).to_owned()
     if xa_facet_prefix(ks, fname) && strip_after_dot(ks) == vname { return true }
     if ks == vname { return true }
+    if fname == "ProcessError" && process_variant(ks) != "" { return process_variant(ks) == vname }
     let ksn = xa_kind_leaf_norm(ks)
     let vsn = xa_kind_leaf_norm(vname)
     if ksn == vsn { return true }
-    if ksn == "notexecutable" && vsn == "permissiondenied" { return true }
     if fname == "NetError" { return xa_net_variant(ks) == vname }
-    if ksn == "execformat" && vsn == "execfailure" { return true }
-    if (ksn == "nultarget" || ksn == "emptycommand") && vsn == "invalidtarget" { return true }
-    if (ksn == "io" || ksn == "redirection") && vsn == "io" { return true }
     false
 }
 
@@ -19133,7 +19159,7 @@ fn Machine.xa_pipe_error_action_status(mut m: Machine, p: Program, fi: u64, err_
         let _ = m.store.destroy(eh)
         return XaRunConv { produced: true, stopped: false, trapped: false, h: rr, target: NONE_U32 }
     }
-    if m.tries.len() > 0u64 {
+    if m.catcher() >= 0i64 {
         let t = m.throw_error(eh)
         let _ = m.store.destroy(eh)
         if t == NONE_U32 {
@@ -19170,7 +19196,7 @@ fn Machine.host_io_error_action(mut m: Machine, p: Program, fi: u64, msg: str, c
     let _ = m.store.destroy(kh)
     let _ = m.store.destroy(ih)
     let _ = m.store.destroy(oh)
-    if m.tries.len() > 0u64 && m.tries[m.tries.len() - 1u64].depth == m.depth {
+    if m.catches_here() {
         let t = m.throw_error(eh)
         let _ = m.store.destroy(eh)
         if t == NONE_U32 {
@@ -21608,7 +21634,7 @@ fn Machine.xa_proc_run_value(mut m: Machine, plan_h: u32, umask: XaOptInt) -> u3
 /// Whether an error raised in `fi` goes to a `try`: one of its own, or its caller's when `fi`
 /// does not return a Result.
 fn Machine.xa_try_catches(m: Machine, p: Program, fi: u64) -> bool {
-    m.tries.len() > 0u64 && (m.tries[m.tries.len() - 1u64].depth == m.depth || !ty_kind_is(p, p.fn_ret[fi], TY_RESULT))
+    m.catcher() >= 0i64 && (m.catches_here() || !ty_kind_is(p, p.fn_ret[fi], TY_RESULT))
 }
 
 /// The error kind and text that a fault has as a value.
@@ -21624,40 +21650,90 @@ fn fault_parts(m: Machine, move message: str) -> XaOsText {
     XaOsText { kind: "runtime", text: message }
 }
 
-/// Where this frame goes on after a fault: at the cleanup of the innermost block that has one, or after the item of
-/// a `par-map` that settles. A `try` takes errors, not faults. NONE when the fault ends the frame.
+/// The innermost block that takes an error, or -1; the limit of a `within` takes none.
+fn Machine.catcher(m: Machine) -> i64 {
+    let at = m.tries.len()
+    while at > 0u64 && m.tries[at - 1u64].kind == TRY_LIMITS { at -= 1u64 }
+    at.to_i64() - 1i64
+}
+
+fn Machine.catches_here(m: Machine) -> bool {
+    let at = m.catcher()
+    at >= 0i64 && m.tries[at.to_u64()].depth == m.depth
+}
+
+fn Machine.push_try(mut m: Machine, kind: u32, target: u32) {
+    m.tries.push(XaTry {
+        target: target, depth: m.depth, kind: kind, pars: m.par_bases.len(), scopes: m.scope_stack.len(),
+        stages: m.stage_err_names.len(), cwd: m.cwd_stack.len(), env: m.env_stack.len(), within: m.within_deadlines.len(),
+    })
+}
+
+/// Leaves the block `at` and all inside it, and answers where its failure goes.
+fn Machine.leave_to(mut m: Machine, at: u64) -> u32 {
+    let handler = m.tries[at].clone()
+    m.tries.truncate(at)
+    m.par_bases_unwind(handler.pars)
+    m.stream_scope_unwind(handler.scopes)
+    m.stage_err_names.truncate(handler.stages)
+    m.stage_err_items.truncate(handler.stages)
+    m.leave_scopes(handler.cwd, handler.env)
+    if m.within_deadlines.len() > handler.within { m.within_deadlines.truncate(handler.within) }
+    handler.target
+}
+
+/// Goes back to the working directory and the environment of an outer block.
+fn Machine.leave_scopes(mut m: Machine, cwd: u64, env: u64) {
+    while m.cwd_stack.len() > cwd {
+        if m.trace_on { m.trace_cwd_exit() }
+        m.cwd_stack.truncate(m.cwd_stack.len() - 1u64)
+    }
+    while m.env_stack.len() > env {
+        let scope = m.env_stack[m.env_stack.len() - 1u64]
+        m.env_stack.truncate(m.env_stack.len() - 1u64)
+        if scope != 0u32 { let _ = m.store.destroy(scope) }
+    }
+}
+
+/// Where this frame goes on after a fault or a deadline: at the cleanup of the innermost block that has one, after the
+/// item of a `par-map` that settles, or after the `within` whose time is up. A `try` takes errors, not faults. NONE
+/// when the frame ends.
 fn Machine.take_fault(mut m: Machine, try_entry: u64) -> u32 {
-    if m.code != EVAL_TRAP || m.exited || m.hook_shutdown || m.xa_abort_due() { return NONE }
-    while m.tries.len() > try_entry && (m.tries[m.tries.len() - 1u64].kind == TRY_CATCHES || (m.tries[m.tries.len() - 1u64].kind == TRY_CLEANS && m.unwind != 0u32)) { m.tries.truncate(m.tries.len() - 1u64) }
-    if m.tries.len() <= try_entry { return NONE }
-    let handler = m.tries[m.tries.len() - 1u64].clone()
+    if (m.code != EVAL_TRAP && m.code != EVAL_WITHIN) || m.exited || m.hook_shutdown || m.xa_abort_due() { return NONE }
+    let late = m.code == EVAL_WITHIN
+    let due = if late { m.within_nearest_due() } else { -1i64 }
+    if late && due < 0i64 { return NONE }
+    let at = m.tries.len()
+    let taken = false
+    while at > try_entry && !taken {
+        at -= 1u64
+        let kind = m.tries[at].kind
+        if kind == TRY_LIMITS { taken = m.tries[at].within.to_i64() == due }
+        else if kind == TRY_CLEANS { taken = m.unwind == 0u32 }
+        else if kind == TRY_HOLDS { taken = !late }
+    }
+    if !taken { return NONE }
+    let kind = m.tries[at].kind
     let error = m.unwind
     m.unwind = 0u32
-    if error == 0u32 {
+    if kind == TRY_CLEANS || (kind == TRY_HOLDS && error == 0u32) {
         let parts = fault_parts(m, move m.fault_text.clone())
         error = m.store.x12a_make_err_value(HOST_ERR_FAMILY, parts.text, parts.kind)
-        if handler.kind == TRY_CLEANS { m.faults.push(XaFault { error: m.store.alias(error), message: m.message.clone(), text: m.fault_text.clone(), span: m.err_span, prog: m.err_prog }) }
+    }
+    if kind == TRY_CLEANS {
+        let waits = XaFault { error: m.store.alias(error), code: m.code, message: m.message.clone(), text: m.fault_text.clone(), span: m.err_span, prog: m.err_prog, limit: 0u64, deadline: 0i64 }
+        // The cleanup runs to its end, whatever the time.
+        if late { waits.limit = due.to_u64(); waits.deadline = m.within_deadlines[waits.limit]; m.within_deadlines[waits.limit] = XA_WITHIN_NONE_MS }
+        m.faults.push(waits)
     }
     m.code = 0u8
     m.message = ""
     m.err_span = 4294967295u32
     m.stage_err_wrapped = false
     m.exit_unwind = false
-    m.stage_err_names.truncate(handler.stages)
-    m.stage_err_items.truncate(handler.stages)
-    if m.cwd_stack.len() > handler.cwd { m.cwd_stack.truncate(handler.cwd) }
-    while m.env_stack.len() > handler.env {
-        let scope = m.env_stack[m.env_stack.len() - 1u64]
-        m.env_stack.truncate(m.env_stack.len() - 1u64)
-        if scope != 0u32 { let _ = m.store.destroy(scope) }
-    }
-    if m.within_depths.len() > handler.within {
-        m.within_depths.truncate(handler.within)
-        m.within_targets.truncate(handler.within)
-        m.within_deadlines.truncate(handler.within)
-    }
-    let target = m.throw_error(error)
-    let _ = m.store.destroy(error)
+    let target = m.leave_to(at)
+    if kind != TRY_LIMITS { m.hold_error(error) }
+    if error != 0u32 { let _ = m.store.destroy(error) }
     target
 }
 
@@ -21667,27 +21743,28 @@ fn Machine.refault(mut m: Machine, error: u32) -> bool {
         if m.faults[i].error != error || error == 0u32 { continue }
         let fault = m.faults[i].clone()
         m.faults.truncate(i)
-        m.code = EVAL_TRAP
+        m.code = fault.code
         m.message = fault.message
         m.fault_text = fault.text
         m.err_span = fault.span
         m.err_prog = fault.prog
         m.stage_err_wrapped = true
+        if fault.code == EVAL_WITHIN { m.within_deadlines[fault.limit] = fault.deadline }
         return true
     }
     false
 }
 
+/// Keeps the error that the block's OP_TRY_RESULT answers.
+fn Machine.hold_error(mut m: Machine, error: u32) {
+    if m.try_err != 0u32 { let _ = m.store.destroy(m.try_err) }
+    m.try_err = if error == 0u32 { 0u32 } else { m.store.alias(error) }
+}
+
 fn Machine.throw_error(mut m: Machine, eh: u32) -> u32 {
-    let n = m.tries.len()
-    if n > 0u64 && m.tries[n - 1u64].depth == m.depth {
-        let handler = m.tries[n - 1u64].clone()
-        m.tries.truncate(n - 1u64)
-        m.par_bases_unwind(handler.pars)
-        m.stream_scope_unwind(handler.scopes)
-        if m.try_err != 0u32 { let _ = m.store.destroy(m.try_err) }
-        m.try_err = if eh == 0u32 { 0u32 } else { m.store.alias(eh) }
-        return handler.target
+    if m.catches_here() {
+        m.hold_error(eh)
+        return m.leave_to(m.catcher().to_u64())
     }
     if m.raise_eh != 0u32 { let _ = m.store.destroy(m.raise_eh) }
     m.raise_eh = if eh == 0u32 { 0u32 } else { m.store.alias(eh) }
@@ -22898,31 +22975,6 @@ fn Machine.within_nearest_due(m: Machine) -> i64 {
     found
 }
 
-// A `within` deadline unwinds callee frames with EVAL_WITHIN. Only the frame at
-// the recorded depth owns the construct and resumes at its timeout handler.
-fn Machine.within_expired_here(m: Machine) -> bool {
-    if m.code != EVAL_WITHIN { return false }
-    let k = m.within_nearest_due()
-    if k < 0i64 { return false }
-    m.within_depths[k.to_u64()] == m.depth
-}
-
-// Discards the scopes nested inside the nearest expired scope and returns its
-// timeout handler. The expired scope's own entry stays for the handler's
-// WITHIN_POP to remove.
-fn Machine.within_take_due_target(mut m: Machine) -> u32 {
-    let ku = m.within_nearest_due().to_u64()
-    let keep = ku + 1u64
-    if m.within_deadlines.len() > keep {
-        m.within_deadlines.truncate(keep)
-        m.within_targets.truncate(keep)
-        m.within_depths.truncate(keep)
-    }
-    m.within_deadlines[ku] = XA_WITHIN_NONE_MS
-    m.within_targets[ku]
-}
-
-
 fn Machine.xa_cleanup_fail_op(mut m: Machine, p: Program, eh: u32) needs { std.sys.Stdio } {
     if m.is_shutdown_error(eh) { return }
     let line = m.xa_cleanup_error_line(p, eh)
@@ -23673,7 +23725,7 @@ fn Machine.eval_fn_host(mut m: Machine, p: Program, prog: u32, fn_id: u32, argv:
     let scope_entry = m.cwd_stack.len()
     let env_entry = m.env_stack.len()
     let try_entry = m.tries.len()
-    let within_entry = m.within_depths.len()
+    let within_entry = m.within_deadlines.len()
     let fi = fn_id.to_u64()
     let start = p.fn_ir_off[fi]
     let len = p.fn_ir_len[fi]
@@ -23760,11 +23812,6 @@ fn Machine.eval_fn_host(mut m: Machine, p: Program, prog: u32, fn_id: u32, argv:
                     }
                 }
             }
-            if m.within_expired_here() {
-                m.code = 0u8
-                inst = m.within_take_due_target()
-                continue
-            }
             if m.code != 0u8 || m.exited { break }
             if m.xa_abort_due() && !(m.hook_own && m.xa_raises_soon(p, inst)) {
                 let t = m.xa_take_abort_throw()
@@ -23774,15 +23821,9 @@ fn Machine.eval_fn_host(mut m: Machine, p: Program, prog: u32, fn_id: u32, argv:
             }
             // A test's own limit is checked now and then: reading the clock costs more than a step.
             if m.code == 0u8 && m.within_deadlines.len() > 0u64 && (m.within_deadlines.len() > 1u64 || m.test_limit_ms == 0u64 || m.steps % 256u64 == 0u64) {
-                let wi = m.within_nearest_due()
-                if wi >= 0i64 {
-                    if m.within_depths[wi.to_u64()] == m.depth {
-                        inst = m.within_take_due_target()
-                        continue
-                    } else {
-                        m.code = EVAL_WITHIN
-                        break
-                    }
+                if m.within_nearest_due() >= 0i64 {
+                    m.code = EVAL_WITHIN
+                    break
                 }
             }
             if m.cancel_at != 0u64 && m.steps >= m.cancel_at {
@@ -23891,7 +23932,7 @@ fn Machine.eval_fn_host(mut m: Machine, p: Program, prog: u32, fn_id: u32, argv:
                         if m.err_span == 4294967295u32 { m.err_span = m.cur_span }
                         let eh = m.store.x12a_make_err_value(HOST_ERR_FAMILY, "paths cannot contain NUL bytes", "nul-path")
                         m.capture_error_trace(eh)
-                        if m.tries.len() > 0u64 {
+                        if m.catcher() >= 0i64 {
                             let t = m.throw_error(eh)
                             let _ = m.store.destroy(eh)
                             if t == NONE { break }
@@ -24311,7 +24352,6 @@ fn Machine.eval_fn_host(mut m: Machine, p: Program, prog: u32, fn_id: u32, argv:
                     }
                     break
                 }
-                if m.within_expired_here() { continue }
                 if m.code != 0u8 { break }
                 if m.raising {
                     let t = m.propagate_raise()
@@ -24439,7 +24479,6 @@ fn Machine.eval_fn_host(mut m: Machine, p: Program, prog: u32, fn_id: u32, argv:
                     }
                     break
                 }
-                if m.within_expired_here() { continue }
                 if m.code != 0u8 { break }
                 if m.raising {
                     let t = m.propagate_raise()
@@ -24469,7 +24508,6 @@ fn Machine.eval_fn_host(mut m: Machine, p: Program, prog: u32, fn_id: u32, argv:
                     }
                     break
                 }
-                if m.within_expired_here() { continue }
                 if m.code != 0u8 { break }
                 if m.raising {
                     let t = m.propagate_raise()
@@ -24666,7 +24704,7 @@ fn Machine.eval_fn_host(mut m: Machine, p: Program, prog: u32, fn_id: u32, argv:
                         }
                     }
                     if (icv & 3u32) == 0u32 { msg.push(": evaluated to false") }
-                    if m.tries.len() > 0u64 {
+                    if m.catcher() >= 0i64 {
                         let mh3 = m.store.new_str(msg)
                         let kh3 = m.store.new_str("AssertionError.Failed")
                         let fields3: Vec<u32> = Vec.new()
@@ -24892,7 +24930,7 @@ fn Machine.eval_fn_host(mut m: Machine, p: Program, prog: u32, fn_id: u32, argv:
                 } else {
                     let err_eh = m.store.result_payload(vh)
                     if m.refault(err_eh) { break }
-                    let local_try = m.tries.len() > 0u64 && m.tries[m.tries.len() - 1u64].depth == m.depth
+                    let local_try = m.catches_here()
                     if local_try {
                         m.capture_error_trace(err_eh)
                         let t = m.throw_error(err_eh)
@@ -24928,7 +24966,7 @@ fn Machine.eval_fn_host(mut m: Machine, p: Program, prog: u32, fn_id: u32, argv:
                         m.capture_error_trace(err_eh)
                         ret = if vh == 0u32 { 0u32 } else { m.store.alias(vh) }
                         stopped = true
-                    } else if m.tries.len() > 0u64 {
+                    } else if m.catcher() >= 0i64 {
                         m.capture_error_trace(err_eh)
                         let t = m.throw_error(err_eh)
                         if t == NONE { break }
@@ -25541,7 +25579,7 @@ fn Machine.eval_fn_host(mut m: Machine, p: Program, prog: u32, fn_id: u32, argv:
                         stopped = true
                         break
                     }
-                    if m.tries.len() > 0u64 {
+                    if m.catcher() >= 0i64 {
                         let t = m.throw_error(eh)
                         let _ = m.store.destroy(eh)
                         if t == NONE { break }
@@ -25641,7 +25679,6 @@ fn Machine.eval_fn_host(mut m: Machine, p: Program, prog: u32, fn_id: u32, argv:
                 if m.trace_on { m.trace_operation(PROF_NATIVE, "${modname}.${member}") }
                 if m.watch_paths { m.note_module_call(p, modname, member, mnames, margs) }
                 let ch = m.call_module_host(p, modname, member, mnames, margs)
-                if m.within_expired_here() { continue }
                 if m.code != 0u8 { break }
                 if m.hook_armed_mask != 0u8 || m.hook_running {
                     if m.prof.enabled { m.prof_step(0u8) }
@@ -25687,7 +25724,6 @@ fn Machine.eval_fn_host(mut m: Machine, p: Program, prog: u32, fn_id: u32, argv:
                     if m.watch_paths && m.store.kind(rh) == VK_MAP { m.watch_complete = false }
                     ch = m.call_method_core(p, member, rh, mnames, margs)
                 }
-                if m.within_expired_here() { continue }
                 if m.code != 0u8 { break }
                 vals[ri] = ch
                 seq[ri] = m.steps
@@ -25703,7 +25739,7 @@ fn Machine.eval_fn_host(mut m: Machine, p: Program, prog: u32, fn_id: u32, argv:
                 let vh = mut_vh
                 let none_opt = vh0 != 0u32 && m.store.kind(vh0) == VK_OPTION && m.store.option_tag(vh0) == 0u32 && tk != TY_OPTION && tk != TY_ANY && tk != TY_ERROR
                 let vk = if vh == 0u32 { VK_UNIT } else { m.store.kind(vh) }
-                let isok = if none_opt { false } else if tk == TY_INT && ib != 0u32 { schema_number_fits(m.store, vh, p.text(ib).to_owned()) } else { eval_value_type_match(p, ia, vk) }
+                let isok = if none_opt { false } else if tk == TY_INT && ib != 0u32 { schema_number_fits(m.store, vh, p.text(ib).to_owned()) } else if tk == TY_FAMILY { m.in_family(p, vh, p.ty_a[ia.to_u64()]) } else { eval_value_type_match(p, ia, vk) }
                 let ish = m.store.new_bool(isok)
                 vals[ri] = ish
                 seq[ri] = m.steps
@@ -25743,19 +25779,8 @@ fn Machine.eval_fn_host(mut m: Machine, p: Program, prog: u32, fn_id: u32, argv:
                 let dh = vals[(arg - start).to_u64()]
                 let dms = if m.store.kind(dh) == VK_INT { m.store.int(dh) } else { 0i64 }
                 let noww = xa_now_ms(m)
+                m.push_try(TRY_LIMITS, iv.to_u32())
                 m.within_deadlines.push(noww + dms)
-                m.within_targets.push(iv.to_u32())
-                m.within_depths.push(m.depth)
-                vals[ri] = 0u32
-                seq[ri] = m.steps
-                inst = inst + 1u32
-            } else if op == OP_WITHIN_POP {
-                if m.within_deadlines.len() > 0u64 {
-                    let wn = m.within_deadlines.len()
-                    m.within_deadlines.truncate(wn - 1u64)
-                    m.within_targets.truncate(wn - 1u64)
-                    m.within_depths.truncate(wn - 1u64)
-                }
                 vals[ri] = 0u32
                 seq[ri] = m.steps
                 inst = inst + 1u32
@@ -26006,15 +26031,16 @@ fn Machine.eval_fn_host(mut m: Machine, p: Program, prog: u32, fn_id: u32, argv:
                     m.set_status(EVAL_UNSUPPORTED, "negative jump target")
                     break
                 }
-                m.tries.push(XaTry {
-                    target: iv.to_u32(), depth: m.depth, kind: ib, pars: m.par_bases.len(), scopes: m.scope_stack.len(),
-                    stages: m.stage_err_names.len(), cwd: m.cwd_stack.len(), env: m.env_stack.len(), within: m.within_depths.len(),
-                })
+                m.push_try(ib, iv.to_u32())
                 vals[ri] = 0u32
                 seq[ri] = m.steps
                 inst = inst + 1u32
             } else if op == OP_TRY_POP {
-                if m.tries.len() > 0u64 { m.tries.truncate(m.tries.len() - 1u64) }
+                if m.tries.len() > 0u64 {
+                    let left = m.tries[m.tries.len() - 1u64].within
+                    m.tries.truncate(m.tries.len() - 1u64)
+                    if m.within_deadlines.len() > left { m.within_deadlines.truncate(left) }
+                }
                 vals[ri] = 0u32
                 seq[ri] = m.steps
                 inst = inst + 1u32
@@ -26459,11 +26485,10 @@ fn Machine.eval_fn_host(mut m: Machine, p: Program, prog: u32, fn_id: u32, argv:
                     inst = t
                     continue
                 }
-                if m.within_expired_here() { continue }
                 if m.code != 0u8 { break }
                 if pr.failed {
                     let eh = pr.err
-                    let local_try = m.tries.len() > 0u64 && m.tries[m.tries.len() - 1u64].depth == m.depth
+                    let local_try = m.catches_here()
                     if local_try {
                         let t = m.throw_error(eh)
                         if eh != 0u32 { let _ = m.store.destroy(eh) }
@@ -26513,7 +26538,6 @@ fn Machine.eval_fn_host(mut m: Machine, p: Program, prog: u32, fn_id: u32, argv:
                 let a0 = p.ir_arg_at(inst, 0u32)
                 let sh = vals[(a0 - start).to_u64()]
                 m.stream_cancel_host(p, sh)
-                if m.within_expired_here() { continue }
                 if m.code != 0u8 { break }
                 vals[ri] = 0u32
                 seq[ri] = m.steps
@@ -26528,11 +26552,10 @@ fn Machine.eval_fn_host(mut m: Machine, p: Program, prog: u32, fn_id: u32, argv:
                 }
                 let csu = cur_stream.to_u64()
                 let ys = m.stream_yield_step_host(p, csu, mode, vh)
-                if m.within_expired_here() { continue }
                 if m.code != 0u8 { break }
                 if ys.kind == 2u8 {
                     let eh2 = ys.err
-                    let local_try2 = m.tries.len() > 0u64 && m.tries[m.tries.len() - 1u64].depth == m.depth
+                    let local_try2 = m.catches_here()
                     if local_try2 {
                         let t2 = m.throw_error(eh2)
                         if eh2 != 0u32 { let _ = m.store.destroy(eh2) }
@@ -26588,24 +26611,9 @@ fn Machine.eval_fn_host(mut m: Machine, p: Program, prog: u32, fn_id: u32, argv:
         inst = handler
     }
 
-    while m.cwd_stack.len() > scope_entry {
-        if m.trace_on { m.trace_cwd_exit() }
-        let nn = m.cwd_stack.len()
-        m.cwd_stack.truncate(nn - 1u64)
-    }
-    while m.env_stack.len() > env_entry {
-        let en = m.env_stack.len()
-        let eh = m.env_stack[en - 1u64]
-        m.env_stack.truncate(en - 1u64)
-        if eh != 0u32 { let _ = m.store.destroy(eh) }
-    }
+    m.leave_scopes(scope_entry, env_entry)
     if m.tries.len() > try_entry { m.tries.truncate(try_entry) }
-    while m.within_depths.len() > within_entry {
-        let wn = m.within_depths.len()
-        m.within_depths.truncate(wn - 1u64)
-        m.within_targets.truncate(wn - 1u64)
-        m.within_deadlines.truncate(wn - 1u64)
-    }
+    if m.within_deadlines.len() > within_entry { m.within_deadlines.truncate(within_entry) }
     if !suspended {
         let ci: u64 = 0u64
         while ci < vals.len() {
@@ -28373,8 +28381,6 @@ pub fn eval_fn_entry_test(mut p: Program, fn_id: u32, limits: Limits, wall_offse
         m.test_limit_ms = timeout_ms
         m.test_started_ms = xa_now_ms(m)
         m.within_deadlines.push(m.test_started_ms + timeout_ms.to_i64())
-        m.within_targets.push(NONE_U32)
-        m.within_depths.push(NONE_U32)
     }
     let rh = m.eval_fn_host(p, 0u32, fn_id, argv)
     let observed = m.watch_paths && m.watch_complete
