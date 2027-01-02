@@ -225,6 +225,10 @@ pub shareable extern service XaNetSys {
     fn sendto(fd: i32, buf: [u8], flags: i32, addr: std.os.SockAddrIn, alen: u32) -> i64 fails { std.os.Errno } = "sendto";
     fn recvfrom(fd: i32, mut buf: [u8], flags: i32, mut addr: std.os.SockAddrIn, mut alen: std.os.SockLen) -> i64 fails { std.os.Errno } = "recvfrom";
     fn if_nametoindex(@ptr name: [u8]) -> u32 = "if_nametoindex";
+    fn getaddrinfo(@ptr name: [u8], service: u64, @ptr hints: [u8], @ptr mut found: [u64]) -> i32 = "getaddrinfo";
+    fn freeaddrinfo(found: u64) = "freeaddrinfo";
+    fn gai_strerror(code: i32) -> u64 = "gai_strerror";
+    fn getnameinfo(@ptr address: [u8], length: u32, @ptr mut host: [u8], host_length: u32, service: u64, service_length: u32, flags: i32) -> i32 = "getnameinfo";
 }
 
 pub struct XaMockHit {
@@ -4683,6 +4687,31 @@ fn xa_pty_replica_name(master: i32) -> XaPtyName needs { std.os.Libc } {
     XaPtyName { code: 0i64, name: xa_bytes_text_from_slice(all[0u64..end]) }
 }
 
+/// Captured output as a str. Bytes that are not UTF-8 stand as U+10FF80 to U+10FFFF, which
+/// `xa_raw_bytes` turns back.
+fn xa_raw_text(data: Vec<u8>) -> str {
+    if xa_bytes_is_utf8(data.view_of()) { return std.sys.decode_utf8_lossy(data.clone()) }
+    let out = ""
+    for byte in data { if byte < 128u8 { std.text.push_byte(mut out, byte) } else { out.push(std.text.from_scalar(1113856u32 + byte.to_u32())) } }
+    out
+}
+
+fn xa_raw_bytes(text: str) -> Vec<u8> {
+    let raw: [u8] = text
+    let out: Vec<u8> = Vec.new()
+    let at: u64 = 0u64
+    while at < raw.len {
+        if raw[at] == 244u8 && raw[at + 1u64] == 143u8 && raw[at + 2u64] >= 190u8 {
+            out.push((raw[at + 2u64] - 190u8) * 64u8 + raw[at + 3u64])
+            at = at + 4u64
+        } else {
+            out.push(raw[at])
+            at = at + 1u64
+        }
+    }
+    out
+}
+
 fn xa_bytes_text_from_slice(bytes: [u8]) -> str {
     let out = ""
     let i: u64 = 0u64
@@ -4702,6 +4731,7 @@ fn xa_bytes_text_from_slice(bytes: [u8]) -> str {
 
 fn xa_errno_message(code: i64) -> str {
     if code == 107i64 && std.os.macos() { return "Capabilities insufficient".clone() }
+    if std.os.target() is .Linux { return xa_linux_errno_message(code) }
     let e: std.os.Errno = std.os.Errno { code: code.to_i32() }
     e.message()
 }
@@ -12005,7 +12035,7 @@ fn Machine.call_module_core(mut m: Machine, p: Program, modname: view str, membe
             let arr: [u8] = data.view_of()
             let raw = fdv.to_i32()
             if m.cap_active && (raw == 1i32 || raw == 2i32) {
-                let txt = std.sys.decode_utf8_lossy(data.clone())
+                let txt = xa_raw_text(data)
                 if raw == 1i32 { m.cap_out.push(txt) } else { m.cap_err.push(txt) }
                 return xa_ok_int(mut m, data.len().to_i64())
             }
@@ -13297,7 +13327,7 @@ fn Machine.call_module_core(mut m: Machine, p: Program, modname: view str, membe
             let data = xa_byte_data(m, h)
             let raw: [u8] = data.view_of()
             if m.cap_active {
-                let txt = std.sys.decode_utf8_lossy(data.clone())
+                let txt = xa_raw_text(data)
                 if is_out { m.cap_out.push(txt) } else { m.cap_err.push(txt) }
                 return xa_ok_unit(mut m)
             }
@@ -13648,6 +13678,10 @@ fn Machine.call_module_core(mut m: Machine, p: Program, modname: view str, membe
             if !found { return xa_ok_bool(mut m, def) }
             return xa_ok_bool(mut m, xa_env_bool_true(value))
         }
+    }
+    if modname == "dns" {
+        let answer = xa_dns_call(p, mut m, member, names, vals)
+        if answer != 0u32 { return answer }
     }
     if modname == "linux" {
         if member == "net_constants" { return m.store.x12a_linux_net_constants() }
@@ -16314,12 +16348,12 @@ fn Machine.xa_exec_nested(mut m: Machine, plan: XaProcPlan, exec_path: str, argv
     }
     if out_capture_path.len() > 0u64 {
         let outb = xa_run_read_file(out_capture_path.clone())
-        if outb.len() > 0u64 { m.cap_out.push(std.sys.decode_utf8_lossy(outb)) }
+        if outb.len() > 0u64 { m.cap_out.push(xa_raw_text(outb)) }
         xa_exec_unlink_quiet(out_capture_path)
     }
     if err_capture_path.len() > 0u64 {
         let errb = xa_run_read_file(err_capture_path.clone())
-        if errb.len() > 0u64 { m.cap_err.push(std.sys.decode_utf8_lossy(errb)) }
+        if errb.len() > 0u64 { m.cap_err.push(xa_raw_text(errb)) }
         xa_exec_unlink_quiet(err_capture_path)
     }
     if w.code >= 0i64 && w.code <= 255i64 { m.exit_code = w.code.to_u8() }
@@ -22801,8 +22835,8 @@ fn Machine.xa_proc_run_value(mut m: Machine, plan_h: u32) -> u32 needs { XaExecS
     if captured {
         let outb = xa_run_read_file(cap_out_path)
         let errb = xa_run_read_file(cap_err_path)
-        if outb.len() > 0u64 { m.cap_out.push(std.sys.decode_utf8_lossy(outb)) }
-        if errb.len() > 0u64 { m.cap_err.push(std.sys.decode_utf8_lossy(errb)) }
+        if outb.len() > 0u64 { m.cap_out.push(xa_raw_text(outb)) }
+        if errb.len() > 0u64 { m.cap_err.push(xa_raw_text(errb)) }
         xa_run_remove(cap_out_path)
         xa_run_remove(cap_err_path)
     }

@@ -284,3 +284,122 @@ fn xa_network_namespace_id(fd: i64) -> i64 needs { XaFsSys } {
         answer
     } catch { XaSysErr { .. } => -1i64 }
 }
+
+// ---- counters ----
+
+/// A kernel counter: decimal digits only.
+fn xa_counter(text: str) -> i64 fails { XaSysErr } {
+    if text == "" || !xa_all_digits(text) { fail xa_plain_err("linux-sample", "invalid decimal kernel counter `${text}`") }
+    let number = xa_parse_i64(text)
+    if !number.ok { fail xa_plain_err("linux-sample", "invalid nonnegative kernel counter `${text}`") }
+    number.value
+}
+
+/// The lines of a counter table, each its words. A name appears once.
+fn xa_counter_rows(root: str, table: str) -> Vec<Vec<str>> needs { XaFsSys } fails { XaSysErr } {
+    let rows: Vec<Vec<str>> = Vec.new()
+    for line in std.text.lines(xa_slurp_text("linux-sample", "${root}/${table}")?) {
+        let words = x12a_fields_parts(line, "", false)
+        if words.len() == 0u64 { continue }
+        if table != "diskstats" { for row in rows { if row[0u64] == words[0u64] { fail xa_plain_err("linux-sample", "duplicate kernel counter `${words[0u64]}`") } } }
+        rows.push(words)
+    }
+    rows
+}
+
+fn xa_counter_of(rows: Vec<Vec<str>>, name: str) -> i64 fails { XaSysErr } {
+    for row in rows {
+        if row[0u64] != name { continue }
+        if row.len() < 2u64 { fail xa_plain_err("linux-sample", "empty kernel counter `${name}`") }
+        return xa_counter(row[1u64])?
+    }
+    fail xa_plain_err("linux-sample", "missing kernel counter `${name}`")
+}
+
+/// One snapshot of the kernel's counters. They come from several files, so not from one instant.
+fn xa_linux_sample(mut m: Machine, a: XaCallArgs) -> u32 needs { XaFsSys, std.os.Libc, std.sys.Fs, std.sys.Process } fails { XaSysErr } {
+    let root = if a.at[0u64] == 0u32 { "/proc" } else { a.path(m, 0u64) }
+    let stat = xa_counter_rows(root, "stat")?
+    let paging = xa_counter_rows(root, "vmstat")?
+    let boot = xa_counter_of(stat, "btime")?
+    let ticks = host_clock_ticks()
+    let numbers: Vec<(str, i64)> = Vec.new()
+    numbers.push(("sampled_at_ms", xa_net_mono_ms()))
+    let clock = x12a_fields_parts(xa_slurp_text(a.kind, "${root}/uptime")?, "", false)
+    if clock.len() == 0u64 { fail xa_plain_err(a.kind, "empty uptime") }
+    let parts = x12a_split_parts(clock[0u64], ".")
+    let fraction = if parts.len() > 1u64 { parts[1u64].clone() } else { "" }
+    if !xa_all_digits(fraction) { fail xa_plain_err(a.kind, "malformed uptime fraction") }
+    while fraction.len() < 3u64 { fraction.push("0") }
+    numbers.push(("uptime_ms", xa_counter(parts[0u64])? * 1000i64 + xa_counter(fraction[0u64..3u64].clone())?))
+    numbers.push(("ticks_per_second", ticks))
+    numbers.push(("page_size", host_page_size()))
+    for (name, key) in [("context_switches", "ctxt"), ("processes_created", "processes"), ("running", "procs_running"), ("blocked", "procs_blocked"), ("interrupts", "intr")] { numbers.push((name.clone(), xa_counter_of(stat, key)?)) }
+    for (name, key) in [("page_in_kib", "pgpgin"), ("page_out_kib", "pgpgout"), ("swap_in_pages", "pswpin"), ("swap_out_pages", "pswpout")] { numbers.push((name.clone(), xa_counter_of(paging, key)?)) }
+    let busy: Vec<i64> = Vec.new()
+    for row in stat {
+        if row[0u64] != "cpu" { continue }
+        if row.len() < 9u64 { fail xa_plain_err(a.kind, "incomplete aggregate CPU counters") }
+        for i in 1u64..9u64 { busy.push(xa_counter(row[i])?) }
+    }
+    if busy.len() == 0u64 { fail xa_plain_err(a.kind, "missing aggregate CPU counters") }
+    let disks: Vec<(str, Vec<i64>)> = Vec.new()
+    for row in xa_counter_rows(root, "diskstats")? {
+        if row.len() < 14u64 { fail xa_plain_err(a.kind, "incomplete diskstats record") }
+        let counts: Vec<i64> = Vec.new()
+        for i in 0u64..14u64 { if i != 2u64 { counts.push(xa_counter(row[i])?) } }
+        disks.push((row[2u64].clone(), counts))
+    }
+    disks.sort_by(|a: (str, Vec<i64>), b: (str, Vec<i64>)| -> Ordering {
+        let left = a.1[0u64] * 4294967296i64 + a.1[1u64]
+        let right = b.1[0u64] * 4294967296i64 + b.1[1u64]
+        if left < right { Ordering.Less } else if left > right { Ordering.Greater } else { Ordering.Equal }
+    })
+    let pids: Vec<i64> = Vec.new()
+    for name in xa_names(a.kind, root)? { if xa_all_digits(name) { pids.push(xa_parse_i64(name).value) } }
+    pids.sort()
+    let live: Vec<i64> = Vec.new()
+    for pid in pids {
+        let text = try { xa_slurp_text(a.kind, "${root}/${pid}/stat")? } catch { XaSysErr { kind, message, code } => {
+            // The process ended since the directory was read, or is not ours to see.
+            if code == 2i64 || code == 3i64 || code == 13i64 { continue }
+            fail XaSysErr { kind: kind, message: message, code: code }
+        } }
+        let close = 0u64
+        for i in 0u64..text.len() { if std.text.byte(text, i) == 41u8 { close = i + 1u64 } }
+        let words = x12a_fields_parts(text[close..text.len()].clone(), "", false)
+        if words.len() > 0u64 && words[0u64] == "X" { continue }
+        if words.len() < 37u64 { fail xa_plain_err(a.kind, "malformed stat for pid ${pid}") }
+        live.push(pid)
+    }
+    // Nothing below fails, so the handles need no cleanup.
+    let memory = xa_linux_meminfo(mut m, a.kind, root)?
+    let rec = m.store.new_map()
+    rec = xa_put_take(mut m, rec, "memory", memory)
+    for (name, number) in numbers { rec = xa_put_int(mut m, rec, name, number) }
+    let cpu = m.store.new_map()
+    let at: u64 = 0u64
+    for name in ["user", "nice", "system", "idle", "iowait", "irq", "softirq", "steal"] { cpu = xa_put_int(mut m, cpu, name, busy[at]); at = at + 1u64 }
+    rec = xa_put_take(mut m, rec, "cpu", cpu)
+    let items: Vec<u32> = Vec.new()
+    for (name, counts) in disks {
+        let disk = m.store.new_map()
+        disk = xa_put_str(mut m, disk, "name", name)
+        let index: u64 = 0u64
+        for field in ["major", "minor", "reads_completed", "reads_merged", "sectors_read", "read_ms", "writes_completed", "writes_merged", "sectors_written", "write_ms", "in_flight", "io_ms", "weighted_io_ms"] { disk = xa_put_int(mut m, disk, field, counts[index]); index = index + 1u64 }
+        items.push(disk)
+    }
+    let disk_list = xa_list_take(mut m, items)
+    rec = xa_put_take(mut m, rec, "disks", disk_list)
+    let keys = xa_proc_list_keys(mut m)
+    let now = xa_now_ms(m)
+    let processes: Vec<u32> = Vec.new()
+    for pid in live {
+        let process = m.xa_linux_proc_record(root, pid, keys, boot, now)
+        if process != 0u32 { processes.push(process) }
+    }
+    for key in keys { let _ = m.store.destroy(key) }
+    let process_list = xa_list_take(mut m, processes)
+    rec = xa_put_take(mut m, rec, "processes", process_list)
+    xa_ok_take(mut m, rec)
+}
