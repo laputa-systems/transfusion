@@ -11,8 +11,9 @@ refreshes are explicit, reviewed operations; Buildlib is the build and release s
 
 ## True state (2027-01-01)
 
-- **Status: running, on Linux x86-64.** R0-R3 (bounded `read_prefix`, Blood v0.0.30, the new XSH
-  epoch's census and provisional baseline) were done on macOS arm64. R4 (parity weighted by
+- **Status: running, on Linux x86-64.** R0-R2 (bounded `read_prefix`, Blood v0.0.30, the new XSH
+  epoch's census) were done on macOS arm64. R3, adopting that epoch, waits for two agreeing
+  complete runs (TRF-48). R4 (parity weighted by
   real consumers, donor adoption, deletion) goes on. Start from the
   [runbook](docs/resuming.md).
 - **Pinned Blood**: v0.0.30 (`anomalyco/blood@c28f0905…`, upstream bootstrap seed v0.0.29;

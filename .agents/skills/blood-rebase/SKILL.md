@@ -5,13 +5,13 @@ description: Refresh Transfusion's pinned Blood compiler, stdlib and package sna
 
 # Blood rebase (R10)
 
-Read `AGENTS.md`, `docs/roadmap.md`, `docs/blood-corpus.md`, `build.xsh`, `scripts/refresh.py` and the promotion evidence resolved below. This is the R10 workflow, not a second toolchain system. Use the approved Buildlib bootstrap, refresh planner/verifier, isolated stores and the strict-v2 frontier runner. Current qualification scope is macOS arm64 (`aarch64-apple-darwin`) only; Linux/musl is deferred. Do not reset the ratchet or change pins during feature work. A compiler refresh must not change the XSH semantic target epoch (`apps/bxsh/compat/pins.json`, `apps/bxsh/compat/epochs/*.json`); new epochs are a separate, reviewed operation (`.agents/skills/xsh-retarget/SKILL.md`).
+Read `AGENTS.md`, `docs/roadmap.md`, `docs/blood-corpus.md`, `build.xsh`, `scripts/refresh.py` and the promotion evidence resolved below. This is the R10 workflow, not a second toolchain system. Use the approved Buildlib bootstrap, refresh planner/verifier, isolated stores and the strict-v2 frontier runner. Qualify on the campaign host, Linux x86-64 in the current pass (glibc compiler, static musl `xsh`/`xsht`); macOS arm64 records stay as their own baseline, and Linux arm64 and musl guests wait for an owner decision. Do not reset the ratchet or change pins during feature work. A compiler refresh must not change the XSH semantic target epoch (`apps/bxsh/compat/pins.json`, `apps/bxsh/compat/epochs/*.json`); new epochs are a separate, reviewed operation (`.agents/skills/xsh-retarget/SKILL.md`).
 
 ## Resolve promotion evidence dynamically
 
 Never cite a fixed receipt path. Look up in this order:
 
-1. Read `locks/blood.json` — the qualified pin: source commit/tree, tag, seed manifest, macOS arm64 archive name/size/SHA-256, deferred Linux assets, bootstrap pins. Cross-check `upstream/blood` Git tree and `provenance/blood-source.*` against it.
+1. Read `locks/blood.json` — the qualified pin: source commit/tree, tag, seed manifest, macOS arm64 archive name/size/SHA-256, bootstrap pins; the Linux x86-64 seed is in `locks/blood-linux-x86_64.json`. Cross-check `upstream/blood` Git tree and `provenance/blood-source.*` against it.
 2. Enumerate promotion evidence under `receipts/`, newest first by `git log -1 --format=%cI -- <dir>` (tie-break path):
    - `receipts/*/promotion/README.md` (e.g. `receipts/TRF-33/promotion/`);
    - `receipts/*-candidate/README.md` whose disposition records promotion (e.g. `receipts/blood-v0.0.25-candidate/README.md`);
