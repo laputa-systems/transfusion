@@ -1,0 +1,163 @@
+namespace bxsh
+
+// Numbers as the C library reads and writes them. On x86-64 Linux `long double` is the 80-bit x87
+// format; elsewhere bxsh computes with binary64.
+
+/// A `long double` as it lies in memory, or a binary64 in the first word.
+struct XaLongDouble { words: [u64; 2], consumed: u64, range_error: bool }
+
+/// A finite value above zero: 0.1mantissa x 2^exponent, the mantissa's first bit in bit 63.
+struct XaNumScale { mantissa: u64, exponent: i64 }
+
+fn xa_x87() -> bool needs { std.os.Libc } { std.os.linux() && host_uname(4u64) == "x86_64" }
+
+fn xa_is_float_digit(b: u8, hex: bool) -> bool { std.text.is_ascii_digit(b) || (hex && xa_num_hexval(b) >= 0i64) }
+
+/// How much of `text` strtold(3) reads, and whether it has a digit other than zero.
+fn xa_number_extent(text: str) -> (u64, bool) {
+    let data: [u8] = text
+    let n = data.len()
+    let at: u64 = 0u64
+    while at < n && (data[at] == 32u8 || (data[at] >= 9u8 && data[at] <= 13u8)) { at = at + 1u64 }
+    if at < n && (data[at] == 43u8 || data[at] == 45u8) { at = at + 1u64 }
+    let word = std.text.ascii_lower_str(text[at..].clone())
+    if std.text.starts_with(word, "infinity") { return (at + 8u64, false) }
+    if std.text.starts_with(word, "inf") || std.text.starts_with(word, "nan") {
+        at = at + 3u64
+        if std.text.starts_with(word, "nan(") {
+            let end = at + 1u64
+            while end < n && (std.text.is_ascii_alnum(data[end]) || data[end] == 95u8) { end = end + 1u64 }
+            if end < n && data[end] == 41u8 { return (end + 1u64, false) }
+        }
+        return (at, false)
+    }
+    let hex = std.text.starts_with(word, "0x")
+    let start = at
+    if hex { at = at + 2u64 }
+    let digits = false
+    let value = false
+    let point = false
+    while at < n && (xa_is_float_digit(data[at], hex) || (data[at] == 46u8 && !point)) {
+        if data[at] == 46u8 { point = true } else { digits = true; if data[at] != 48u8 { value = true } }
+        at = at + 1u64
+    }
+    if !digits { return (if hex { start + 1u64 } else { 0u64 }, false) }
+    if at < n && (data[at] | 32u8) == (if hex { 112u8 } else { 101u8 }) {
+        let end = at + 1u64
+        if end < n && (data[end] == 43u8 || data[end] == 45u8) { end = end + 1u64 }
+        if end < n && std.text.is_ascii_digit(data[end]) {
+            while end < n && std.text.is_ascii_digit(data[end]) { end = end + 1u64 }
+            at = end
+        }
+    }
+    (at, value)
+}
+
+fn xa_long_double(text: str) -> XaLongDouble needs { std.os.Libc, XaFsSys } {
+    let extent = xa_number_extent(text)
+    let words: [u64; 2] = [0u64, 0u64]
+    if extent.0 > 0u64 {
+        let _ = XaFsSys.sscanf(xa_cpath_bytes(text[0u64..extent.0].clone()).view_of(), xa_cpath_bytes(if xa_x87() { "%Lf" } else { "%lf" }).view_of(), mut words)
+    }
+    let out = XaLongDouble { words: words, consumed: extent.0, range_error: false }
+    let word = std.text.ascii_lower_str(text[0u64..extent.0].clone())
+    let class = xa_long_double_class(out)
+    let tiny = class == 53u8 && xa_long_double_scale(out).exponent <= (if xa_x87() { -16382i64 } else { -1022i64 })
+    out.range_error = extent.1 && (class == 52u8 || class == 54u8 || (tiny && !std.text.contains(word, "x")))
+    out
+}
+
+fn xa_long_double_negative(value: XaLongDouble) -> bool needs { std.os.Libc } {
+    (if xa_x87() { value.words[1] >> 15u64 } else { value.words[0] >> 63u64 }) & 1u64 == 1u64
+}
+
+/// '1' not a number, '4' zero, '5' another finite number, '6' infinity: the sign is not looked at.
+fn xa_long_double_class(value: XaLongDouble) -> u8 needs { std.os.Libc } {
+    let x87 = xa_x87()
+    let exponent = if x87 { value.words[1] & 32767u64 } else { (value.words[0] >> 52u64) & 2047u64 }
+    let fraction = if x87 { value.words[0] & 0x7FFFFFFFFFFFFFFFu64 } else { value.words[0] & 4503599627370495u64 }
+    if exponent == (if x87 { 32767u64 } else { 2047u64 }) { return if fraction == 0u64 { 54u8 } else { 49u8 } }
+    if exponent == 0u64 && fraction == 0u64 { 52u8 } else { 53u8 }
+}
+
+fn xa_long_double_scale(value: XaLongDouble) -> XaNumScale needs { std.os.Libc } {
+    let mantissa = value.words[0]
+    let exponent: i64 = 0i64
+    if xa_x87() {
+        let field = value.words[1] & 32767u64
+        exponent = (if field == 0u64 { 1i64 } else { field.to_i64() }) - 16382i64
+    } else {
+        let field = (mantissa >> 52u64) & 2047u64
+        mantissa = (mantissa & 4503599627370495u64) << 11u64
+        if field != 0u64 { mantissa = mantissa | 0x8000000000000000u64 }
+        exponent = (if field == 0u64 { 1i64 } else { field.to_i64() }) - 1022i64
+    }
+    while mantissa != 0u64 && mantissa < 0x8000000000000000u64 { mantissa = mantissa << 1u64; exponent = exponent - 1i64 }
+    XaNumScale { mantissa: mantissa, exponent: exponent }
+}
+
+/// Text that sorts as the value does.
+fn xa_long_double_key(value: XaLongDouble) -> str needs { std.os.Libc } {
+    if value.consumed == 0u64 { return "0" }
+    let negative = xa_long_double_negative(value)
+    let class = xa_long_double_class(value)
+    if class == 54u8 { return if negative { "2" } else { "6" } }
+    if class != 53u8 { return if class == 49u8 { "1" } else { "4" } }
+    let scale = xa_long_double_scale(value)
+    let out = if negative { "3" } else { "5" }
+    let ordered = ((scale.exponent + 4294967296i64) & 4294967295i64).to_u64() ^ 2147483648u64
+    for i in 0u64..32u64 { out.push(if ((ordered >> (31u64 - i)) & 1u64 == 1u64) != negative { "1" } else { "0" }) }
+    for i in 0u64..(if xa_x87() { 64u64 } else { 53u64 }) { out.push(if ((scale.mantissa >> (63u64 - i)) & 1u64 == 1u64) != negative { "1" } else { "0" }) }
+    out
+}
+
+/// snprintf(3) of one value: `%[#].*[L]CONVERSION`. A negative `precision` is none. Fails on a text
+/// over `limit` bytes.
+fn xa_print_float(words: [u64; 2], x87: bool, conversion: view str, precision: i64, alternate: bool, limit: i64) -> Option<str> needs { XaFsSys } {
+    let format = xa_cpath_bytes("%${if alternate { "#" } else { "" }}.*${if x87 { "L" } else { "" }}${conversion}")
+    let buf: Vec<u8> = std.Vec.filled(1u64, 0u8)
+    while true {
+        let size = buf.len()
+        // A long double argument is the first 16 bytes the registers leave over; the call fills those.
+        let wrote: i32 = if x87 { XaFsSys.snprintf_x87(mut buf.slice_mut(0u64, size), size, format.view_of(), precision.to_i32(), 0u64, 0u64, words[0], words[1]) }
+            else { XaFsSys.snprintf_f64(mut buf.slice_mut(0u64, size), size, format.view_of(), precision.to_i32(), std.f64.from_bits(words[0])) }
+        if wrote < 0i32 || wrote.to_i64() > limit { return .None }
+        if wrote.to_u64() < size { return .Some(xa_utf8_lossy(buf[0u64..wrote.to_u64()])) }
+        buf = std.Vec.filled(wrote.to_u64() + 1u64, 0u8)
+    }
+    .None
+}
+
+fn xa_long_double_record(mut m: Machine, value: XaLongDouble, name: view str, text: str) -> u32 {
+    let rec = xa_put_int(mut m, m.store.new_map(), "consumed", value.consumed.to_i64())
+    rec = xa_put_bool(mut m, rec, "range_error", value.range_error)
+    rec = xa_put_str(mut m, rec, name, text)
+    xa_ok_handle(mut m, rec)
+}
+
+fn xa_parse_long_double(mut m: Machine, text: str) -> u32 needs { std.os.Libc, XaFsSys } {
+    let value = xa_long_double(text)
+    xa_long_double_record(mut m, value, "order_key", xa_long_double_key(value))
+}
+
+fn xa_format_long_double(mut m: Machine, text: str, conversion: str, precision: XaOptInt, alternate: bool) -> u32 needs { std.os.Libc, XaFsSys } {
+    let kind = "numeric-long-double"
+    if conversion.len() != 1u64 || !std.text.contains("fFeEgGaA", conversion) { return m.host_result_err("conversion must be f, F, e, E, g, G, a, or A", kind, -1i64) }
+    if precision.has && precision.value < 0i64 { return m.host_result_err("precision must be nonnegative", kind, -1i64) }
+    if precision.has && precision.value > 2147483647i64 { return m.host_result_err("precision exceeds C int", kind, -1i64) }
+    let value = xa_long_double(text)
+    match xa_print_float(value.words, xa_x87(), conversion, if precision.has { precision.value } else { -1i64 }, alternate, 2147483647i64) {
+        .Some(shown) => xa_long_double_record(mut m, value, "text", shown),
+        .None => xa_oserr(mut m, kind, if std.os.linux() { 75i64 } else { 84i64 }),
+    }
+}
+
+/// `Float.format_number`.
+fn xa_format_number(mut m: Machine, value: f64, conversion: str, precision: i64) -> u32 needs { XaFsSys } {
+    let fixed = x12a_format_integral(value, conversion, precision)
+    if fixed.text != "" { return if fixed.ok { xa_ok_str(mut m, fixed.text) } else { m.host_result_err(fixed.text, "text-format-number", -1i64) } }
+    match xa_print_float([std.f64.to_bits(value), 0u64], false, conversion, precision, false, 1000000i64) {
+        .Some(text) => xa_ok_str(mut m, text),
+        .None => m.host_result_err("numeric conversion failed or exceeded the output limit", "text-format-number", -1i64),
+    }
+}

@@ -157,10 +157,10 @@ fn xa_fs_symlink(mut m: Machine, target: str, link: str) -> u32 needs { std.sys.
 
 /// Writes a file through a hidden sibling that replaces it; answers the errno, or 0. Without a `mode`
 /// (-1) it keeps an existing file's, and a new one gets 0666 under the umask.
-fn Machine.xa_fs_write_atomic(mut m: Machine, path: str, data: Vec<u8>, mode: i64, barrier: bool) -> i64 needs { std.sys.Fs, std.os.Libc, XaNetSys, XaFsSys } {
-    let old = xa_read_stat(path, true)
+fn Machine.xa_fs_write_atomic(mut m: Machine, path: str, data: Vec<u8>, mode: i64, barrier: bool, rooted: bool) -> i64 needs { std.sys.Fs, std.os.Libc, XaNetSys, XaFsSys } {
+    let old = xa_read_stat(path, !rooted)
     if !old.ok && old.code != std.os.ENOENT.to_i64() { return old.code }
-    let keep = if mode >= 0i64 { mode } else if old.ok { std.sys.stat_mode(old.st).to_i64() & 4095i64 } else { -1i64 }
+    let keep = if mode >= 0i64 { mode } else if old.ok && !rooted { std.sys.stat_mode(old.st).to_i64() & 4095i64 } else { -1i64 }
     // `.NAME.RANDOM.tmp` in at most 255 bytes.
     let name = raw_bytes(xa_path_name(path))
     if name.len() > 243u64 { name.truncate(243u64) }
@@ -389,6 +389,8 @@ fn xa_file_call(p: Program, mut m: Machine, member: view str, recv: u32, names: 
 
 /// The `fs` functions of this file; 0 when `member` is not one of them.
 fn xa_fs_call(p: Program, mut m: Machine, member: view str, names: Vec<u32>, vals: Vec<u32>) -> u32 needs { std.sys.Fs, std.os.Libc, XaFsSys, XaNetSys } {
+    let mask = xa_mode_mask(member)
+    if mask != 0i64 { return m.store.new_bool((xa_int_of(m, xa_arg(p, names, vals, 0u64, "mode")) & mask) != 0i64) }
     if member == "open_file" { return xa_fs_open_file(p, mut m, names, vals) }
     if member == "set_range" || member == "range_blocked" {
         let slot = xa_file_slot(m, xa_arg(p, names, vals, 0u64, "file"))
@@ -417,12 +419,13 @@ fn xa_fs_call(p: Program, mut m: Machine, member: view str, names: Vec<u32>, val
 }
 
 /// What the filesystem that holds `path` has in use. A failure is an answer too, not an error.
-fn xa_root_filesystem_stats(mut m: Machine, path: str) -> u32 needs { XaFsSys, XaNetSys, std.os.Libc } {
+fn xa_root_filesystem_stats(mut m: Machine, reach: XaReach) -> u32 needs { XaFsSys, XaNetSys, std.os.Libc } {
     // The reference opens the entry, so one that cannot be opened has no numbers.
-    let fd = xa_libc_open_raw(path, std.os.O_RDONLY | std.os.O_CLOEXEC | std.os.O_NONBLOCK, 0u32)
+    let path = reach.path.clone()
+    let fd = if reach.code != 0i64 { -reach.code } else { xa_libc_open_raw(path, std.os.O_RDONLY | std.os.O_CLOEXEC | std.os.O_NONBLOCK, 0u32) }
     if fd >= 0i64 { let _ = xa_libc_close_raw(fd.to_i32()) }
     let stats = xa_fs_statvfs_res(path)
-    let code = if fd < 0i64 && fd != -std.os.ELOOP.to_i64() { -fd } else if !stats.ok { stats.code } else { 0i64 }
+    let code = if fd < 0i64 { -fd } else if !stats.ok { stats.code } else { 0i64 }
     let state = "observed"
     let why = ""
     let size = if stats.v.f_frsize == 0u64 { stats.v.f_bsize } else { stats.v.f_frsize }
@@ -473,4 +476,31 @@ fn Machine.xa_fs_children(mut m: Machine, path: str, stat: bool) -> u32 needs { 
     let stream = m.new_eager_stream(list)
     let _ = m.store.destroy(list)
     xa_ok_handle(mut m, stream)
+}
+
+fn xa_fs_sync_path(mut m: Machine, path: str, mode: str) -> u32 needs { std.os.Libc, XaFsSys } {
+    if mode != "all" && mode != "data" && mode != "filesystem" { return m.host_result_err("mode must be `all`, `data`, or `filesystem`", "fs-sync-path", -1i64) }
+    let common = std.os.O_NONBLOCK | std.os.O_CLOEXEC
+    // Synchronizing needs a descriptor, not read permission.
+    let raw = xa_libc_open_raw(path, std.os.O_RDONLY | common, 0u32)
+    if raw == -std.os.EACCES.to_i64() { raw = xa_libc_open_raw(path, std.os.O_WRONLY | common, 0u32) }
+    if raw < 0i64 { return xa_named_oserr(mut m, path, "fs-sync-path", -raw) }
+    let fd = raw.to_i32()
+    let code: i64 = try {
+        if mode == "all" { let held = std.os.from_raw(fd); let synced = (try std.os.sync(held)); let _ = std.os.into_raw(move held); synced? }
+        else if !std.os.linux() { fail std.os.Errno { code: std.os.ENOTSUP } }
+        else if mode == "data" { let _ = XaFsSys.fdatasync(fd)? }
+        else { let _ = XaFsSys.syncfs(fd)? }
+        0i64
+    } catch { std.os.Errno { code: c } => c.to_i64() }
+    let _ = xa_libc_close_raw(fd)
+    if code != 0i64 { xa_named_oserr(mut m, path, "fs-sync-path", code) } else { xa_ok_unit(mut m) }
+}
+
+/// The bits of a mode that the predicate `fs.NAME` asks about, or 0.
+fn xa_mode_mask(name: view str) -> i64 {
+    match name {
+        "executable" => 73i64, "world_writable" => 2i64, "sticky" => 512i64, "setuid" => 2048i64, "setgid" => 1024i64,
+        "owner_executable" => 64i64, "group_executable" => 8i64, "other_executable" => 1i64, _ => 0i64,
+    }
 }

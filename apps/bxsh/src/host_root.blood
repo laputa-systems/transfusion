@@ -1,0 +1,133 @@
+namespace bxsh
+
+// Paths below an `FsRoot`. They resolve as openat2(2) does under RESOLVE_BENEATH: a link or `..`
+// that leaves the root, and any absolute link, is EXDEV.
+
+enum XaRootWalk {
+    /// Follow every link.
+    Follow,
+    /// Follow every link but one that is the last component.
+    Entry,
+    /// Name an entry to create, replace or remove: the last component must be a name.
+    Leaf,
+    /// `Leaf` without links or `..` on the way to it.
+    Strict,
+    /// Refuse every link.
+    Plain,
+}
+
+struct XaReach { code: i64, path: str }
+
+const XA_ROOT_NO_LEAF: str = "path must name an entry below the root"
+const XA_ROOT_NOT_PLAIN: str = "a rooted mutation path must be relative and contain no `.` or `..`"
+
+fn xa_reach_failed(code: i32) -> XaReach { XaReach { code: code.to_i64(), path: "" } }
+
+fn xa_reach_path(root: str, names: Vec<str>) -> str {
+    let out = if root == "/" { "" } else { root.clone() }
+    for name in names { out.push("/"); out.push(name) }
+    if out == "" { "/" } else { out }
+}
+
+/// Where `rel` leads below `root`. A last component that does not exist is for the caller to find.
+fn xa_root_reach(root: str, rel: str, walk: XaRootWalk) -> XaReach needs { std.os.Libc, std.sys.Fs } {
+    let strict = walk is .Strict || walk is .Plain
+    let whole = rel.clone()
+    if walk is .Leaf { while whole.len() > 1u64 && std.text.ends_with(whole, "/") { whole = whole[0u64..whole.len() - 1u64].clone() } }
+    let todo = x12a_split_parts(whole, "/")
+    todo.reverse()
+    let names: Vec<str> = Vec.new()
+    let links: u64 = 0u64
+    while todo.len() > 0u64 {
+        let name = todo[todo.len() - 1u64].clone()
+        todo.truncate(todo.len() - 1u64)
+        if name == "" || name == "." { continue }
+        if name == ".." {
+            if names.len() == 0u64 { return xa_reach_failed(std.os.EXDEV) }
+            names.truncate(names.len() - 1u64)
+            continue
+        }
+        names.push(name)
+        let here = xa_reach_path(root, names)
+        let last = todo.len() == 0u64
+        let st = xa_read_stat(here, false)
+        if !st.ok { return if last { XaReach { code: 0i64, path: here } } else { XaReach { code: st.code, path: "" } } }
+        let kind = std.sys.stat_mode(st.st).to_i64() & 61440i64
+        if kind == 40960i64 {
+            if last && !(walk is .Follow || walk is .Plain) { continue }
+            links = links + 1u64
+            if strict || links > 40u64 { return xa_reach_failed(std.os.ELOOP) }
+            let target = try { std.sys.Fs.read_link(here)? } catch { std.sys.IoError { kind: why, .. } => { return XaReach { code: xa_io_errno(why), path: "" } } }
+            if std.text.starts_with(target, "/") { return xa_reach_failed(std.os.EXDEV) }
+            names.truncate(names.len() - 1u64)
+            let parts = x12a_split_parts(target, "/")
+            let at = parts.len()
+            while at > 0u64 { at = at - 1u64; todo.push(parts[at].clone()) }
+        } else if !last && kind != 16384i64 {
+            return xa_reach_failed(std.os.ENOTDIR)
+        }
+    }
+    XaReach { code: 0i64, path: xa_reach_path(root, names) }
+}
+
+/// Why `rel` cannot name an entry for `walk`, or "".
+fn xa_root_refusal(rel: str, walk: XaRootWalk) -> str {
+    let parts = x12a_split_parts(rel, "/")
+    if walk is .Strict {
+        for part in parts { if part == "." || part == ".." { return XA_ROOT_NOT_PLAIN } }
+        return ""
+    }
+    if !(walk is .Leaf) { return "" }
+    while parts.len() > 1u64 && parts[parts.len() - 1u64] == "" { parts.truncate(parts.len() - 1u64) }
+    let last = parts[parts.len() - 1u64]
+    if last == "" || last == "." || last == ".." { XA_ROOT_NO_LEAF } else { "" }
+}
+
+/// Creates `rel` and the directories above it, each new one with `mode` when that is not negative.
+fn xa_root_make_dirs(root: str, rel: str, mode: i64) -> i64 needs { std.os.Libc, std.sys.Fs, XaFsSys, XaNetSys } {
+    let prefix = ""
+    for part in x12a_split_parts(rel, "/") {
+        if part == "" || part == "." { continue }
+        prefix = if prefix == "" { part } else { "${prefix}/${part}" }
+        let found = xa_root_reach(root, prefix, .Follow)
+        if found.code != 0i64 { return found.code }
+        let st = xa_read_stat(found.path, false)
+        if st.ok {
+            if (std.sys.stat_mode(st.st).to_i64() & 61440i64) != 16384i64 { return std.os.ENOTDIR.to_i64() }
+            continue
+        }
+        let made = xa_root_reach(root, prefix, .Leaf)
+        if made.code != 0i64 { return made.code }
+        let code: i64 = try { std.sys.Fs.create_dir_mode(made.path, if mode < 0i64 { 511u32 } else { mode.to_u32() })?; 0i64 } catch { std.sys.IoError { kind, .. } => xa_io_errno(kind) }
+        if code != 0i64 { return code }
+        if mode >= 0i64 {
+            let set = xa_path_chmod(made.path, mode.to_u32())
+            if set != 0i64 { return set }
+        }
+    }
+    0i64
+}
+
+fn xa_root_walk(member: view str, follow: bool) -> XaRootWalk {
+    match member {
+        "exists" | "stat" => if follow { .Follow } else { .Entry },
+        "readlink" | "readlink_result" | "mkdir" | "remove" | "write_atomic" | "symlink" => .Leaf,
+        "rename" | "fsync" => .Strict,
+        "read_regular" => .Plain,
+        _ => .Follow,
+    }
+}
+
+fn xa_root_error_kind(member: view str) -> str {
+    match member {
+        "metadata" => "fs-root-stat",
+        "read_text" | "read_bytes" | "read_chunks" => "fs-root-read",
+        "write_atomic" => "fs-root-write",
+        "filesystem_stats" => "fs-root-filesystem-stats",
+        "read_regular" => "fs-root-read-regular",
+        "read_result" => "fs-root-read-result",
+        "readlink_result" => "fs-root-readlink-result",
+        "open_root" => "fs-root-open",
+        _ => "fs-root-${member}",
+    }
+}

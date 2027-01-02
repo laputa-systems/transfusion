@@ -162,9 +162,16 @@ pub shareable extern service XaFsSys {
     @target(os: "linux") fn capset(@ptr mut header: [u32], @ptr data: [u32]) -> i32 fails { std.os.Errno } = "capset";
     @target(os: "linux") fn prctl(option: i32, ...a: u64, b: u64, c: u64, d: u64) -> i32 fails { std.os.Errno } = "prctl";
     @target(os: "linux") fn prctl_read(option: i32, ...@ptr mut out: [i32], b: u64, c: u64, d: u64) -> i32 fails { std.os.Errno } = "prctl";
+    @target(os: "linux") fn copy_file_range(from: i32, @ptr mut from_at: [i64], to: i32, @ptr mut to_at: [i64], count: u64, flags: u32) -> i64 fails { std.os.Errno } = "copy_file_range";
+    @target(os: "linux") fn fstatfs(fd: i32, @ptr mut buf: [i64]) -> i32 fails { std.os.Errno } = "fstatfs";
+    @target(os: "linux") fn fdatasync(fd: i32) -> i32 fails { std.os.Errno } = "fdatasync";
+    @target(os: "linux") fn syncfs(fd: i32) -> i32 fails { std.os.Errno } = "syncfs";
     @target(os: "linux") fn ficlone(fd: i32, request: u64, ...source: i32) -> i32 fails { std.os.Errno } = "ioctl";
     @target(os: "linux") fn fallocate(fd: i32, mode: i32, offset: i64, len: i64) -> i32 fails { std.os.Errno } = "fallocate";
     @target(os: "macos") fn fcntl_punch(fd: i32, cmd: i32, ...@ptr mut range: [u64]) -> i32 fails { std.os.Errno } = "fcntl";
+    fn sscanf(@ptr text: [u8], @ptr format: [u8], ...@ptr mut out: [u64]) -> i32 = "sscanf";
+    fn snprintf_f64(@ptr mut buf: [u8], size: u64, @ptr format: [u8], ...precision: i32, value: f64) -> i32 = "snprintf";
+    fn snprintf_x87(@ptr mut buf: [u8], size: u64, @ptr format: [u8], ...precision: i32, skip: u64, skip2: u64, low: u64, high: u64) -> i32 = "snprintf";
     fn fcntl_get(fd: i32, cmd: i32) -> i32 fails { std.os.Errno } = "fcntl";
     fn fcntl_set(fd: i32, cmd: i32, arg: i32) -> i32 fails { std.os.Errno } = "fcntl";
     fn select(nfds: i32, mut read_set: XaFdSet, mut write_set: XaFdSet, mut except_set: XaFdSet, mut timeout: XaTimeval) -> i32 fails { std.os.Errno } = "select";
@@ -2582,11 +2589,7 @@ fn xa_variant_message_handle(mut m: Machine, vh: u32, base: str) -> u32 {
 
 fn xa_env_text(m: Machine, h: u32) -> str {
     if h != 0u32 && m.store.kind(h) == VK_BYTES {
-        let data = m.store.byte_owned(h)
-        let out = ""
-        let ok: bool = try { out = std.bytes.to_str(data.view_of())?; true } catch { std.Malformed { .. } => false }
-        if ok { return out }
-        return ""
+        return raw_text(m.store.byte_owned(h).view_of())
     }
     xa_text_of(m, h)
 }
@@ -5515,6 +5518,8 @@ struct XaRangeOut {
     ok: bool,
     code: i64,
     done: i64,
+    kernel: i64,
+    refused: i64,
 }
 
 struct XaStreamOut {
@@ -5663,8 +5668,33 @@ fn xa_fs_pwrite_at(fd: i32, bytes: [u8], offset_in: i64) -> i64 needs { XaFsSys,
     0i64
 }
 
-fn xa_fs_copy_range(fd_in: i32, fd_out: i32, offset: i64, length: i64) -> XaRangeOut needs { std.os.Libc, XaFsSys, XaNetSys } {
+/// Copies what the kernel takes of a range by itself, with the errno that stopped it or -1.
+fn xa_fs_offload(fd_in: i32, fd_out: i32, offset: i64, length: i64) -> XaRangeOut needs { XaFsSys } {
+    let from: [i64; 1] = [offset]
+    let to: [i64; 1] = [offset]
     let done: i64 = 0i64
+    let code: i64 = -1i64
+    if std.os.linux() {
+        while done < length {
+            let count: i64 = try { XaFsSys.copy_file_range(fd_in, mut from, fd_out, mut to, std.num.min(length - done, 1073741824i64).to_u64(), 0u32)? } catch { std.os.Errno { code: c } => { code = c.to_i64(); 0i64 } }
+            if count == 0i64 { break }
+            done = done + count
+        }
+    }
+    XaRangeOut { ok: true, code: code, done: done, kernel: done, refused: code }
+}
+
+/// Files of procfs and sysfs do not know their own length.
+fn xa_fs_is_virtual(fd: i32) -> bool needs { XaFsSys } {
+    if !std.os.linux() { return false }
+    let buf: [i64; 32] = [0i64; 32]
+    let kind: i64 = try { let _ = XaFsSys.fstatfs(fd, mut buf)?; buf[0u64] } catch { std.os.Errno { .. } => 0i64 }
+    kind == 40864i64 || kind == 1650812274i64
+}
+
+fn xa_fs_copy_range(fd_in: i32, fd_out: i32, offset: i64, length: i64) -> XaRangeOut needs { std.os.Libc, XaFsSys, XaNetSys } {
+    let offload = xa_fs_offload(fd_in, fd_out, offset, length)
+    let done = offload.done
     let buf: Vec<u8> = Vec.filled<u8>(65536u64, 0u8)
     while done < length {
         let want = length - done
@@ -5673,15 +5703,15 @@ fn xa_fs_copy_range(fd_in: i32, fd_out: i32, offset: i64, length: i64) -> XaRang
             std.os.Errno { code: c } => if c == std.os.EINTR { 4294967296i64 } else { 0i64 - c.to_i64() },
         }
         if step == 4294967296i64 { continue }
-        if step < 0i64 { return XaRangeOut { ok: false, code: 0i64 - step, done: done } }
+        if step < 0i64 { return XaRangeOut { ok: false, code: 0i64 - step, done: done, kernel: offload.done, refused: offload.code } }
         if step == 0i64 { break }
         let all: [u8] = buf.view_of()
         let piece: [u8] = all[0u64..step.to_u64()]
         let w = xa_fs_pwrite_at(fd_out, piece, offset + done)
-        if w != 0i64 { return XaRangeOut { ok: false, code: 0i64 - w, done: done } }
+        if w != 0i64 { return XaRangeOut { ok: false, code: 0i64 - w, done: done, kernel: offload.done, refused: offload.code } }
         done = done + step
     }
-    XaRangeOut { ok: true, code: 0i64, done: done }
+    XaRangeOut { ok: true, code: 0i64, done: done, kernel: offload.done, refused: offload.code }
 }
 
 struct XaCancelWatch {
@@ -5887,7 +5917,7 @@ fn xa_fs_transfer(mut m: Machine, fd_in: i32, fd_out: i32, dest: str, ist: std.s
         if cr != 0i64 { return xa_xfer_fail(cr) }
         return XaXferOut { ok: true, code: 0i64, bytes: len, hole_bytes: 0i64, method: "clone".clone(), reflink_code: -1i64, offload_code: -1i64, msg: "".clone() }
     }
-    if reflink_kind == 0 && sparse_kind == 0 && new_dest {
+    if reflink_kind == 0 && (std.os.linux() || (sparse_kind == 0 && new_dest)) {
         let cr = xa_fs_clone_into(mut m, fd_in, fd_out, dest, true, ist, len)
         if cr == 0i64 {
             return XaXferOut { ok: true, code: 0i64, bytes: len, hole_bytes: 0i64, method: "clone".clone(), reflink_code: -1i64, offload_code: -1i64, msg: "".clone() }
@@ -5895,14 +5925,23 @@ fn xa_fs_transfer(mut m: Machine, fd_in: i32, fd_out: i32, dest: str, ist: std.s
         reflink_code = cr
     }
     let is_file = (std.sys.stat_mode(ist).to_i64() & 61440i64) == 32768i64
-    if !is_file || len == 0i64 || sparse_kind == 1 {
+    let blocks = std.sys.stat_blocks(ist)
+    let virtual = is_file && xa_fs_is_virtual(fd_in)
+    if !is_file || len == 0i64 || virtual || sparse_kind == 1 || (sparse_kind == 2 && blocks * 512i64 < len) {
+        // A virtual length cannot bound the request.
+        let first = if virtual && sparse_kind != 1 { xa_fs_offload(fd_in, fd_out, 0i64, 1073741824i64) } else { XaRangeOut { ok: true, code: -1i64, done: 0i64, kernel: 0i64, refused: -1i64 } }
+        if first.done > 0i64 {
+            let code: i64 = try { let _ = XaFsSys.lseek(fd_in, first.done, 0i32)?; let _ = XaFsSys.lseek(fd_out, first.done, 0i32)?; 0i64 } catch { std.os.Errno { code: c } => c.to_i64() }
+            if code != 0i64 { return xa_xfer_fail(code) }
+        }
         let st_out = xa_fs_copy_stream(fd_in, fd_out, sparse_kind == 1, !is_file)
         if !st_out.ok {
-            return XaXferOut { ok: false, code: st_out.code, bytes: 0i64, hole_bytes: 0i64, method: "".clone(), reflink_code: reflink_code, offload_code: -1i64, msg: st_out.msg.clone() }
+            return XaXferOut { ok: false, code: st_out.code, bytes: 0i64, hole_bytes: 0i64, method: "".clone(), reflink_code: reflink_code, offload_code: first.refused, msg: st_out.msg.clone() }
         }
-        return XaXferOut { ok: true, code: 0i64, bytes: st_out.bytes, hole_bytes: st_out.bytes - st_out.written, method: "read_write".clone(), reflink_code: reflink_code, offload_code: -1i64, msg: "".clone() }
+        return XaXferOut { ok: true, code: 0i64, bytes: first.done + st_out.bytes, hole_bytes: st_out.bytes - st_out.written, method: if first.done > 0i64 { "copy_file_range" } else { "read_write" }, reflink_code: reflink_code, offload_code: first.refused, msg: "".clone() }
     }
-    let blocks = std.sys.stat_blocks(ist)
+    let kernel = false
+    let refused: i64 = -1i64
     let use_ext = sparse_kind == 0 && blocks * 512i64 < len
     let offs: Vec<i64> = Vec.new()
     let lens: Vec<i64> = Vec.new()
@@ -5943,6 +5982,8 @@ fn xa_fs_transfer(mut m: Machine, fd_in: i32, fd_out: i32, dest: str, ist: std.s
             return XaXferOut { ok: false, code: r.code, bytes: 0i64, hole_bytes: 0i64, method: "".clone(), reflink_code: reflink_code, offload_code: -1i64, msg: "".clone() }
         }
         copied = copied + r.done
+        if r.kernel > 0i64 { kernel = true }
+        if refused < 0i64 { refused = r.refused }
         if r.done < seglen {
             bytes = off + r.done
             stopped = true
@@ -5966,7 +6007,7 @@ fn xa_fs_transfer(mut m: Machine, fd_in: i32, fd_out: i32, dest: str, ist: std.s
         }
         hi = hi + 1u64
     }
-    XaXferOut { ok: true, code: 0i64, bytes: bytes, hole_bytes: bytes - copied, method: "read_write".clone(), reflink_code: reflink_code, offload_code: -1i64, msg: "".clone() }
+    XaXferOut { ok: true, code: 0i64, bytes: bytes, hole_bytes: bytes - copied, method: if kernel { "copy_file_range" } else { "read_write" }, reflink_code: reflink_code, offload_code: refused, msg: "".clone() }
 }
 
 fn xa_fs_copy_impl(mut m: Machine, source_raw: str, dest_raw: str, sparse_kind: i32, reflink_kind: i32, overwrite: bool, has_mode: bool, mode_val: i64, force: bool) -> XaCopyOut needs { std.os.Libc, std.sys.Fs, XaFsSys, XaNetSys } {
@@ -6656,7 +6697,7 @@ fn xa_path_chmod(path: str, mode: u32) -> i64 needs { XaFsSys, XaNetSys } {
 fn xa_path_truncate(path: str, size: i64) -> i64 needs { std.os.Libc } {
     if size < 0i64 { return std.os.EINVAL.to_i64() }
     let out: i64 = try {
-        let fd = std.os.open(path, std.os.O_WRONLY | std.os.O_NONBLOCK, 0u32)?
+        let fd = std.os.open_bytes(raw_bytes(path).view_of(), std.os.O_WRONLY | std.os.O_NONBLOCK, 0u32)?
         let r: i64 = try { std.os.ftruncate(mut fd, size.to_u64())?; 0i64 } catch { std.os.Errno { code } => code.to_i64() }
         let _ = try { std.os.close(move fd)?; true } catch { std.os.Errno { .. } => false }
         r
@@ -6950,7 +6991,7 @@ fn xa_fs_read_bounded(path: str, limit: u64) -> XaBoundedRead needs { std.sys.Fs
     XaBoundedRead { ok: true, data: out, kind: std.sys.IoKind.Invalid, code: 0i64, truncated: trunc }
 }
 
-fn xa_fs_mkdir_bool(mut m: Machine, path: str, parents: bool) -> u32 needs { std.sys.Fs } {
+fn xa_fs_mkdir_bool(mut m: Machine, path: str, parents: bool) -> u32 needs { std.sys.Fs, std.os.Libc } {
     let errmsg = "mkdir failed".clone()
     let code: i64 = -1
     let okd = false
@@ -6960,6 +7001,11 @@ fn xa_fs_mkdir_bool(mut m: Machine, path: str, parents: bool) -> u32 needs { std
         okd = try { std.sys.Fs.create_dir_mode(path, 511u32)?; true } catch { std.sys.IoError { kind, .. } => { errmsg = x12a_io_err_message(kind, path); code = xa_io_errno(kind); false } }
     }
     if okd { return xa_ok_unit(mut m) }
+    if code == std.os.EEXIST.to_i64() {
+        // A file where a parent should be is found before the name below it.
+        let found = xa_read_stat(path, true)
+        if !found.ok && found.code == std.os.ENOTDIR.to_i64() { return xa_path_oserr(mut m, path, "fs-mkdir", found.code) }
+    }
     m.host_result_err(errmsg, "fs-mkdir", code)
 }
 
@@ -7285,28 +7331,6 @@ fn xa_bytes_zero_at(mut m: Machine, path: str, offset: i64, length: i64, create:
     xa_ok_int(mut m, length)
 }
 
-fn xa_fs_sync_path(mut m: Machine, path: str, mode: str) -> u32 needs { std.os.Libc, std.sys.Fs } {
-    if mode != "all" && mode != "data" && mode != "filesystem" {
-        return m.host_result_err("mode must be `all`, `data`, or `filesystem`", "fs-sync-path", -1i64)
-    }
-    let flags = std.os.O_RDONLY | std.os.O_NONBLOCK
-    let fdres: std.os.Fd = try { std.os.open(path, flags, 0u32)? } catch { std.os.Errno { code: c } => {
-        if c.to_i64() == 13i64 {
-            try { std.os.open(path, std.os.O_WRONLY | std.os.O_NONBLOCK, 0u32)? } catch { std.os.Errno { code: c2 } => { return m.host_result_err(xa_prefixed(path, xa_oserr_text(c2.to_i64())), "fs-sync-path", c2.to_i64()) } }
-        } else {
-            return m.host_result_err(xa_prefixed(path, xa_oserr_text(c.to_i64())), "fs-sync-path", c.to_i64())
-        }
-    } }
-    let code: i64 = if mode == "all" {
-        try { std.os.sync(fdres)?; 0i64 } catch { std.os.Errno { code: c } => c.to_i64() }
-    } else {
-        std.os.ENOTSUP.to_i64()
-    }
-    std.sys.close_quiet(move fdres)
-    if code != 0i64 { return m.host_result_err(xa_prefixed(path, xa_oserr_text(code)), "fs-sync-path", code) }
-    xa_ok_unit(mut m)
-}
-
 fn xa_fs_mkfifo(mut m: Machine, path: str, mode: i64) -> u32 needs { std.sys.Process, std.os.Libc, XaFsSys } {
     if mode < 0i64 || mode > 4095i64 { return m.store.x12a_make_err_kind(HOST_ERR_FAMILY, "mode is out of range", "fs-mkfifo") }
     if xa_has_nul(path) { return m.store.x12a_make_err_kind(HOST_ERR_FAMILY, "paths cannot contain NUL bytes", "fs-mkfifo") }
@@ -7412,6 +7436,10 @@ fn xa_env_key_ok(name: str) -> bool {
 
 fn xa_env_name_err(mut m: Machine) -> u32 {
     m.store.x12a_make_err_kind(HOST_ERR_FAMILY, "environment names cannot be empty or contain NUL or `=`", "env-name")
+}
+
+fn xa_env_raw_err(mut m: Machine, what: view str) -> u32 {
+    m.store.x12a_make_err_kind(HOST_ERR_FAMILY, "environment ${what} is not valid UTF-8", "invalid-utf8")
 }
 
 fn xa_env_missing_err(mut m: Machine) -> u32 {
@@ -8224,49 +8252,6 @@ fn xa_fsroot_is_temp(m: Machine, h: u32) -> bool {
     th != 0u32 && m.store.kind(th) == VK_BOOL && m.store.flag_bool(th)
 }
 
-fn xa_fsroot_join(root: str, rel_in: str) -> XaStrRes {
-    let rel = rel_in.clone()
-    if rel.len() == 0u64 { rel = ".".clone() }
-    if std.text.byte(rel, 0u64) == 47u8 { return XaStrRes { ok: false, value: "" } }
-    let parts = x12a_split_parts(rel, "/")
-    let out = root.clone()
-    let i: u64 = 0u64
-    while i < parts.len() {
-        let p = parts[i]
-        if p == ".." { return XaStrRes { ok: false, value: "" } }
-        if p.len() > 0u64 && p != "." {
-            if out.len() == 0u64 || std.text.byte(out, out.len() - 1u64) != 47u8 { out.push("/") }
-            out.push(p)
-        }
-        i = i + 1u64
-    }
-    XaStrRes { ok: true, value: out }
-}
-
-fn xa_under_root(root: str, rp: str) -> bool {
-    if root == "/" { return true }
-    if rp == root { return true }
-    if rp.len() > root.len() && std.text.starts_with(rp, root) && std.text.byte(rp, root.len()) == 47u8 { return true }
-    false
-}
-
-fn xa_root_confined(root: str, joined: str) -> bool needs { std.sys.Fs } {
-    if root == "/" { return true }
-    let cur = joined.clone()
-    while cur.len() >= root.len() {
-        let rp = ""
-        let ok: bool = try { rp = std.sys.Fs.resolve(cur.clone())?; true } catch { std.sys.IoError { .. } => false }
-        if ok { return xa_under_root(root, rp) }
-        if cur.len() <= root.len() { return true }
-        let slash = cur.len()
-        while slash > 0u64 && std.text.byte(cur, slash - 1u64) != 47u8 { slash = slash - 1u64 }
-        if slash == 0u64 { return false }
-        let v: view str = cur[0u64..slash - 1u64]
-        cur = v.to_owned()
-    }
-    false
-}
-
 fn Machine.xa_fs_new_root(mut m: Machine, path_in: str, is_temp: bool) -> u32 needs { std.sys.Fs } {
     let path = path_in.clone()
     let okr: bool = try { path = std.sys.Fs.resolve(path_in)?; true } catch { std.sys.IoError { .. } => false }
@@ -8403,22 +8388,40 @@ fn Machine.fsroot_call(mut m: Machine, p: Program, member: view str, recv: u32, 
         return xa_ok_unit(mut m)
     }
     if xa_fsroot_closed(m, recv) { return m.host_result_err("root handle is not active", "fs-root", -1i64) }
+    if member == "syncfs" { return xa_fs_sync_path(mut m, root, "filesystem") }
     let ph = xa_arg(p, names, vals, 0u64, "path")
     let raw_rel = xa_text_of(m, ph)
-    let j = xa_fsroot_join(root, raw_rel)
-    if !j.ok { return m.host_result_err("path escapes root", "fs-root-path", -1i64) }
-    let path = j.value
+    if member == "symlink" { raw_rel = xa_text_of(m, xa_arg(p, names, vals, 1u64, "path")) }
+    if member == "rename" { raw_rel = xa_text_of(m, xa_arg(p, names, vals, 0u64, "from")) }
+    let kind = xa_root_error_kind(member)
+    let walk: XaRootWalk = if raw_rel == "." && member == "fsync" { .Follow } else { xa_root_walk(member, xa_bool_default(m, xa_arg(p, names, vals, 1u64, "follow_symlinks"), member == "exists")) }
+    let parents = (member == "mkdir" && xa_bool_default(m, xa_arg(p, names, vals, 1u64, "parents"), false)) || (member == "symlink" && xa_bool_default(m, xa_arg(p, names, vals, 2u64, "parents"), false))
+    if member == "mkdir" && parents {
+        let asked = xa_opt_int(m, xa_arg(p, names, vals, 2u64, "mode"))
+        return xa_unit_or_oserr(mut m, kind, -xa_root_make_dirs(root, raw_rel, if asked.has { asked.value } else { -1i64 }))
+    }
+    let refused = xa_root_refusal(raw_rel, walk)
+    if refused != "" { return m.host_result_err(refused, kind, -1i64) }
+    if parents {
+        let code = xa_root_make_dirs(root, x12a_path_parent_str(raw_rel), -1i64)
+        if code != 0i64 { return xa_oserr(mut m, kind, code) }
+    }
+    let reach = xa_root_reach(root, raw_rel, walk)
+    let recorded = member == "children" || member == "read_result" || member == "readlink_result" || member == "filesystem_stats"
+    if reach.code != 0i64 && !recorded {
+        if member == "exists" && reach.code == std.os.ENOENT.to_i64() { return xa_ok_bool(mut m, false) }
+        return xa_oserr(mut m, kind, reach.code)
+    }
+    let path = reach.path.clone()
     if member == "exists" {
         let follow = xa_bool_default(m, xa_arg(p, names, vals, 1u64, "follow_symlinks"), true)
-        if !xa_root_confined(root, path) { return m.host_result_err("path escapes root", "fs-root-exists", -1i64) }
         let sr = xa_read_stat(path, follow)
         if sr.ok { return xa_ok_bool(mut m, true) }
-        if sr.code == 2i64 || (follow && sr.code == std.os.ELOOP.to_i64()) { return xa_ok_bool(mut m, false) }
+        if sr.code == 2i64 { return xa_ok_bool(mut m, false) }
         return m.host_result_err(xa_oserr_text(sr.code), "fs-root-exists", sr.code)
     }
     if member == "stat" || member == "metadata" {
         let follow = xa_bool_default(m, xa_arg(p, names, vals, 1u64, "follow_symlinks"), false)
-        if !xa_root_confined(root, path) { return m.host_result_err("path escapes root", "fs-root-stat", -1i64) }
         let sr = xa_read_stat(path, follow)
         if !sr.ok { return m.host_result_err(xa_oserr_text(sr.code), "fs-root-stat", sr.code) }
         let fst = xa_make_filestat(mut m, sr.st)
@@ -8427,25 +8430,21 @@ fn Machine.fsroot_call(mut m: Machine, p: Program, member: view str, recv: u32, 
         return rr
     }
     if member == "filesystem_stats" {
-        if !xa_root_confined(root, path) { return m.host_result_err("path escapes root", "fs-root-filesystem-stats", -1i64) }
-        return xa_root_filesystem_stats(mut m, path)
+        return xa_root_filesystem_stats(mut m, reach)
     }
     if member == "read_text" {
-        if !xa_root_confined(root, path) { return m.host_result_err("path escapes root", "fs-root-read", -1i64) }
         let txt = ""
         let okr: bool = try { txt = std.sys.Fs.read_text(path)?; true } catch { std.sys.IoError { kind, .. } => { return m.host_result_err(xa_io_err_text(kind), "fs-root-read", xa_io_errno(kind)) }, std.Malformed { at } => { return m.host_result_err(xa_not_utf8(at), "invalid-utf8", -1i64) } }
         if !okr { return m.host_result_err("read failed", "fs-root-read", -1i64) }
         return xa_ok_str(mut m, txt)
     }
     if member == "read_bytes" {
-        if !xa_root_confined(root, path) { return m.host_result_err("path escapes root", "fs-root-read", -1i64) }
         let data: Vec<u8> = Vec.new()
         let okr: bool = try { data = std.sys.Fs.read_os(std.path.OsPath.from_str(path))?; true } catch { std.sys.IoError { kind, .. } => { return m.host_result_err(xa_io_err_text(kind), "fs-root-read", xa_io_errno(kind)) } }
         if !okr { return m.host_result_err("read failed", "fs-root-read", -1i64) }
         return xa_ok_bytes_vec(mut m, move data)
     }
     if member == "read_chunks" {
-        if !xa_root_confined(root, path) { return m.host_result_err("path escapes root", "fs-root-read", -1i64) }
         let found = xa_read_stat(path, true)
         if !found.ok { return m.host_result_err(xa_oserr_text(found.code), "fs-root-read", found.code) }
         if (std.sys.stat_mode(found.st).to_i64() & 61440i64) != 32768i64 { return m.host_result_err("FsRoot.read_chunks path must name a regular file", "not-regular-file", -1i64) }
@@ -8464,20 +8463,18 @@ fn Machine.fsroot_call(mut m: Machine, p: Program, member: view str, recv: u32, 
         return xa_ok_handle(mut m, stream)
     }
     if member == "readlink" {
-        if !xa_root_confined(root, path) { return m.host_result_err("path escapes root", "fs-root-readlink", -1i64) }
         let txt = ""
         let okr: bool = try { txt = std.sys.Fs.read_link(path)?; true } catch { std.sys.IoError { kind, .. } => { return m.host_result_err(xa_io_err_text(kind), "fs-root-readlink", xa_io_errno(kind)) } }
         if !okr { return m.host_result_err("readlink failed", "fs-root-readlink", -1i64) }
         return xa_ok_path(mut m, txt)
     }
     if member == "readlink_result" {
-        if !xa_root_confined(root, path) { return m.host_result_err("path escapes root", "fs-root-readlink", -1i64) }
         let txt = ""
         let okr = true
         let fail_state = ""
         let fail_kind = ""
         let fail_errno: i64 = -1i64
-        okr = try { txt = std.sys.Fs.read_link(path)?; true } catch {
+        okr = try { if reach.code != 0i64 { fail std.sys.io_of(reach.code.to_i32(), raw_rel) }; txt = std.sys.Fs.read_link(path)?; true } catch {
             std.sys.IoError { kind, .. } => {
                 fail_state = xa_fsroot_children_state(kind)
                 fail_kind = xa_fsroot_children_kind(kind)
@@ -8530,18 +8527,20 @@ fn Machine.fsroot_call(mut m: Machine, p: Program, member: view str, recv: u32, 
         let fail_errno: i64 = -1i64
         let data: Vec<u8> = Vec.new()
         let bound_trunc = false
-        if !xa_root_confined(root, path) {
-            fail_state = "absent".clone()
-            fail_kind = "not_found".clone()
-            okr = false
-        } else {
+        okr = try {
+            if reach.code != 0i64 { fail std.sys.io_of(reach.code.to_i32(), raw_rel) }
             let br = xa_fs_read_bounded(path, max_bytes.to_u64())
-            if br.ok { data = br.data; bound_trunc = br.truncated } else {
-                fail_state = xa_fsroot_children_state(br.kind)
-                fail_kind = xa_fsroot_children_kind(br.kind)
-                fail_errno = br.code
-                okr = false
-            }
+            if !br.ok { fail std.sys.IoError { kind: br.kind, path: path } }
+            data = br.data
+            bound_trunc = br.truncated
+            true
+        } catch {
+            std.sys.IoError { kind: why, .. } => {
+                fail_state = xa_fsroot_children_state(why)
+                fail_kind = xa_fsroot_children_kind(why)
+                fail_errno = xa_io_errno(why)
+                false
+            },
         }
         if !okr {
             rec = xa_put_str(mut m, rec, "state", fail_state)
@@ -8578,13 +8577,13 @@ fn Machine.fsroot_call(mut m: Machine, p: Program, member: view str, recv: u32, 
         let mi = xa_opt_int(m, mh)
         let max_entries = if mi.has { mi.value } else { 65536i64 }
         if mi.has && (mi.value < 0i64 || mi.value > 65536i64) { return m.host_result_err("max_entries must be between 0 and 65536", "fs-root-children", -1i64) }
-        if !xa_root_confined(root, path) { return m.host_result_err("path escapes root", "fs-root-children", -1i64) }
         let entries: std.Vec<std.sys.DirEntry> = Vec.new()
         let listed = true
         let fail_state = ""
         let fail_kind = ""
         let fail_errno: i64 = -1i64
         listed = try {
+            if reach.code != 0i64 { fail std.sys.io_of(reach.code.to_i32(), raw_rel) }
             entries = std.sys.Fs.list(path)?
             true
         } catch {
@@ -8666,54 +8665,31 @@ fn Machine.fsroot_call(mut m: Machine, p: Program, member: view str, recv: u32, 
         return rr
     }
     if member == "open_root" {
-        if !xa_root_confined(root, path) { return m.host_result_err("path escapes root", "fs-root-open", -1i64) }
         let sr = xa_read_stat(path, true)
         if !sr.ok { return m.host_result_err(xa_oserr_text(sr.code), "fs-root-open", sr.code) }
-        if (std.sys.stat_mode(sr.st).to_i64() & 61440i64) != 16384i64 { return m.host_result_err("not a directory", "fs-root-open", -1i64) }
+        if (std.sys.stat_mode(sr.st).to_i64() & 61440i64) != 16384i64 { return xa_oserr(mut m, kind, std.os.ENOTDIR.to_i64()) }
         let rmap = m.xa_fs_new_root(path, false)
         let rr = m.store.new_result_ok(rmap)
         let _ = m.store.destroy(rmap)
         return rr
     }
-    if member == "write" || member == "write_atomic" || member == "write_new" {
-        if !xa_root_confined(root, path) { return m.host_result_err("path escapes root", "fs-root-write", -1i64) }
+    if member == "write" || member == "write_atomic" {
         let dh = xa_arg(p, names, vals, 1u64, "data")
         let mh = xa_arg(p, names, vals, 2u64, "mode")
-        let modev: i64 = if xa_opt_int(m, mh).has { xa_opt_int(m, mh).value } else { 420i64 }
-        if member == "write_new" {
-            let exists = false
-            let okex: bool = try { exists = std.sys.Fs.exists(path)?; true } catch { std.sys.IoError { .. } => false }
-            if okex && exists { return m.host_result_err("file exists", "fs-root-write", std.os.EEXIST.to_i64()) }
-        }
-        let okw: i64 = 0i64
-        if member == "write_atomic" {
-            okw = -m.xa_fs_write_atomic(path, xa_byte_data(m, dh), if xa_opt_int(m, mh).has { modev } else { -1i64 }, false)
-        } else if dh != 0u32 && m.store.kind(dh) == VK_BYTES {
-            let data = m.store.byte_owned(dh)
-            okw = host_fs_write_bytes(path, data.view_of(), modev.to_u32())
-        } else {
-            let txt = xa_text_of(m, dh)
-            okw = host_fs_write(path, txt, modev.to_u32())
-        }
+        let mode = xa_opt_int(m, mh)
+        let data = xa_byte_data(m, dh)
+        let okw = if member == "write_atomic" { m.xa_fs_write_atomic(path, data, if mode.has { mode.value } else { -1i64 }, false, true) } else { host_fs_write_plain_bytes(path, data.view_of()) }
         if okw == 0i64 { return xa_ok_unit(mut m) }
-        return m.host_result_err(xa_oserr_text(0i64 - okw), "fs-root-write", 0i64 - okw)
+        return xa_oserr(mut m, kind, okw)
     }
     if member == "mkdir" {
-        if !xa_root_confined(root, path) { return m.host_result_err("path escapes root", "fs-root-mkdir", -1i64) }
-        let parents = xa_bool_default(m, xa_arg(p, names, vals, 1u64, "parents"), false)
         let mh = xa_arg(p, names, vals, 2u64, "mode")
         let modev: i64 = if xa_opt_int(m, mh).has { xa_opt_int(m, mh).value } else { 511i64 }
-        if parents {
-            let okd: bool = try { std.sys.Fs.make_dir_all(path)?; true } catch { std.sys.IoError { kind, .. } => { return m.host_result_err(xa_io_err_text(kind), "fs-root-mkdir", xa_io_errno(kind)) } }
-            let _ = okd
-            return xa_ok_unit(mut m)
-        }
         let okd: bool = try { std.sys.Fs.create_dir_mode(path, modev.to_u32())?; true } catch { std.sys.IoError { kind, .. } => { return m.host_result_err(xa_io_err_text(kind), "fs-root-mkdir", xa_io_errno(kind)) } }
         let _ = okd
         return xa_ok_unit(mut m)
     }
     if member == "chmod" {
-        if !xa_root_confined(root, path) { return m.host_result_err("path escapes root", "fs-root-chmod", -1i64) }
         let mh = xa_arg(p, names, vals, 1u64, "mode")
         let mode = xa_int_of(m, mh)
         if mode < 0i64 || mode > 4095i64 { return m.host_result_err("mode is out of range", "fs-root-chmod", -1i64) }
@@ -8722,7 +8698,6 @@ fn Machine.fsroot_call(mut m: Machine, p: Program, member: view str, recv: u32, 
         return m.host_result_err(xa_oserr_text(code), "fs-root-chmod", code)
     }
     if member == "remove" {
-        if !xa_root_confined(root, path) { return m.host_result_err("path escapes root", "fs-root-remove", -1i64) }
         let is_dir = xa_bool_default(m, xa_arg(p, names, vals, 1u64, "dir"), false)
         // AT_REMOVEDIR
         let flags = if !is_dir { 0i32 } else if std.os.linux() { 512i32 } else { 128i32 }
@@ -8732,71 +8707,42 @@ fn Machine.fsroot_call(mut m: Machine, p: Program, member: view str, recv: u32, 
     if member == "symlink" {
         let th = xa_arg(p, names, vals, 0u64, "target")
         let target = xa_text_of(m, th)
-        let ph2 = xa_arg(p, names, vals, 1u64, "path")
-        let rel2 = xa_text_of(m, ph2)
-        let j2 = xa_fsroot_join(root, rel2)
-        if !j2.ok { return m.host_result_err("path escapes root", "fs-root-symlink", -1i64) }
-        let link_path = j2.value
-        if !xa_root_confined(root, link_path) { return m.host_result_err("path escapes root", "fs-root-symlink", -1i64) }
-        let parents = xa_bool_default(m, xa_arg(p, names, vals, 2u64, "parents"), false)
-        if parents {
-            let slash = 0u64
-            let i: u64 = 0u64
-            while i < link_path.len() { if std.text.byte(link_path, i) == 47u8 && i > root.len() { slash = i }; i = i + 1u64 }
-            if slash > root.len() {
-                let pv: view str = link_path[0u64..slash]
-                let _okmk: bool = try { std.sys.Fs.make_dir_all(pv.to_owned())?; true } catch { std.sys.IoError { .. } => false }
-            }
-        }
-        let okd: bool = try { std.sys.Fs.symlink(target, link_path)?; true } catch { std.sys.IoError { kind, .. } => { return m.host_result_err(x12a_io_err_message(kind, link_path), "fs-root-symlink", xa_io_errno(kind)) } }
-        let _ = okd
+        if xa_bool_default(m, xa_arg(p, names, vals, 3u64, "overwrite"), false) { let _ = xa_fs_unlink_path(path) }
+        let code: i64 = try { std.sys.Fs.symlink(target, path)?; 0i64 } catch { std.sys.IoError { kind: why, .. } => xa_io_errno(why) }
+        // Installing the same link again is no change.
+        let same = code == std.os.EEXIST.to_i64() && (try { std.sys.Fs.read_link(path)? == target } catch { std.sys.IoError { .. } => false })
+        if code != 0i64 && !same { return xa_oserr(mut m, kind, code) }
         return xa_ok_unit(mut m)
     }
     if member == "rename" {
-        let fh = xa_arg(p, names, vals, 0u64, "from")
-        let toh = xa_arg(p, names, vals, 1u64, "to")
-        let jf = xa_fsroot_join(root, xa_text_of(m, fh))
-        let jt = xa_fsroot_join(root, xa_text_of(m, toh))
-        if !jf.ok || !jt.ok { return m.host_result_err("path escapes root", "fs-root-rename", -1i64) }
-        if !xa_root_confined(root, jf.value) || !xa_root_confined(root, jt.value) { return m.host_result_err("path escapes root", "fs-root-rename", -1i64) }
+        let to = xa_text_of(m, xa_arg(p, names, vals, 1u64, "to"))
+        let unfit = xa_root_refusal(to, .Strict)
+        if unfit != "" { return m.host_result_err(unfit, kind, -1i64) }
+        let dest = xa_root_reach(root, to, .Strict)
+        if dest.code != 0i64 { return xa_oserr(mut m, kind, dest.code) }
         let replace = xa_bool_default(m, xa_arg(p, names, vals, 2u64, "replace"), false)
         if !replace {
-            let ex = xa_read_stat(jt.value, false)
+            let ex = xa_read_stat(dest.path, false)
             if ex.ok { return m.host_result_err("destination exists", "fs-root-rename", std.os.EEXIST.to_i64()) }
         }
-        let okr: bool = try { std.sys.Fs.rename(jf.value, jt.value)?; true } catch { std.sys.IoError { kind, .. } => { return m.host_result_err(x12a_io_err_message(kind, jf.value), "fs-root-rename", xa_io_errno(kind)) } }
+        let okr: bool = try { std.sys.Fs.rename(path, dest.path)?; true } catch { std.sys.IoError { kind, .. } => { return m.host_result_err(x12a_io_err_message(kind, path), "fs-root-rename", xa_io_errno(kind)) } }
         let _ = okr
         return xa_ok_unit(mut m)
     }
     if member == "fsync" {
-        if !xa_root_confined(root, path) { return m.host_result_err("path escapes root", "fs-root-fsync", -1i64) }
         let sr = xa_read_stat(path, false)
         if !sr.ok { return m.host_result_err(xa_oserr_text(sr.code), "fs-root-fsync", sr.code) }
         let fmt = std.sys.stat_mode(sr.st).to_i64() & 61440i64
-        if fmt == 40960i64 { return m.host_result_err("symbolic link", "fs-root-fsync", 62i64) }
+        if fmt != 32768i64 && fmt != 16384i64 { return m.host_result_err("only a regular file or directory can be synchronized", kind, -1i64) }
         return xa_ok_unit(mut m)
     }
     if member == "read_regular" {
         let mh = xa_arg(p, names, vals, 1u64, "max_bytes")
         let mi = xa_opt_int(m, mh)
         let max_bytes = if mi.has { mi.value } else { 1048576i64 }
-        if !xa_root_confined(root, path) { return m.host_result_err("path escapes root", "fs-root-read-regular", -1i64) }
-        let parts = x12a_split_parts(raw_rel, "/")
-        let cur = root.clone()
-        let pi: u64 = 0u64
-        while pi < parts.len() {
-            let pp = parts[pi]
-            if pp.len() > 0u64 && pp != "." {
-                if std.text.byte(cur, cur.len() - 1u64) != 47u8 { cur.push("/") }
-                cur.push(pp)
-                let sr = xa_read_stat(cur, false)
-                if !sr.ok { return m.host_result_err(xa_oserr_text(sr.code), "fs-root-read-regular", sr.code) }
-                let fmt = std.sys.stat_mode(sr.st).to_i64() & 61440i64
-                if fmt == 40960i64 { return m.host_result_err("symbolic link", "fs-root-read-regular", 62i64) }
-                if pi + 1u64 == parts.len() && fmt != 32768i64 { return m.host_result_err("not a regular file", "not-regular-file", -1i64) }
-            }
-            pi = pi + 1u64
-        }
+        let st = xa_read_stat(path, false)
+        if !st.ok { return xa_oserr(mut m, kind, st.code) }
+        if (std.sys.stat_mode(st.st).to_i64() & 61440i64) != 32768i64 { return m.host_result_err("FsRoot.read_regular path must name a regular file", "not-regular-file", -1i64) }
         let br = xa_fs_read_bounded(path, max_bytes.to_u64())
         if !br.ok { return m.host_result_err(x12a_io_err_message(br.kind, path), "fs-root-read-regular", br.code) }
         let bv: [u8] = br.data.view_of()
@@ -10776,7 +10722,7 @@ fn Machine.xa_net_download_do(mut m: Machine, req: XaNetReq, dest_override: str)
     let bh = xa_map_get(m, resp, "body")
     let bdata: Vec<u8> = if bh != 0u32 && m.store.kind(bh) == VK_BYTES { m.store.byte_owned(bh) } else { Vec.new() }
     let path = m.abs_path(dest)
-    let w = host_fs_write_bytes(path, bdata.view_of(), 420u32)
+    let w = host_fs_write_plain_bytes(path, bdata.view_of())
     if w != 0i64 {
         let _ = m.store.destroy(r)
         return m.host_result_err(xa_oserr_text(w), "net-dest", w)
@@ -12092,10 +12038,9 @@ fn Machine.call_module_core(mut m: Machine, p: Program, modname: view str, membe
                 return xa_ok_int(mut m, data.len().to_i64())
             }
             // A reader that is gone is an error here, not the end of the process.
-            let saved = x12a_sigaction_get(13i64)
-            let _ = x12a_sigaction_install_action(13i64, x12a_sigact(std.os.SIG_IGN))
+            let before = xa_sigpipe_hold()
             let got = if xa_fd_is_direct(raw) { xa_write_direct(raw, arr) } else { xa_libc_write_raw(raw, arr) }
-            if saved.ok { let _ = x12a_sigaction_install_action(13i64, saved.act) }
+            xa_sigpipe_release(before)
             if got < 0i64 { return xa_oserr(mut m, "unix-write-fd", 0i64 - got) }
             return xa_ok_int(mut m, got)
         }
@@ -12573,7 +12518,7 @@ fn Machine.call_module_core(mut m: Machine, p: Program, modname: view str, membe
                 return m.store.x12a_make_err_kind(HOST_ERR_FAMILY, "JSON encoding does not support this value", "CodecError.UnsupportedValue")
             }
             let path = m.abs_path(xa_text_of(m, ph))
-            if host_fs_write(path, out, 420u32) == 0i64 { return xa_ok_unit(mut m) }
+            if host_fs_write_plain(path, out) == 0i64 { return xa_ok_unit(mut m) }
             return xa_err(mut m, "json.write failed")
         }
         if member == "write_lines" {
@@ -12595,7 +12540,7 @@ fn Machine.call_module_core(mut m: Machine, p: Program, modname: view str, membe
                 i = i + 1u32
             }
             let path = m.abs_path(xa_text_of(m, ph))
-            if host_fs_write(path, out, 420u32) == 0i64 { return xa_ok_unit(mut m) }
+            if host_fs_write_plain(path, out) == 0i64 { return xa_ok_unit(mut m) }
             return xa_err(mut m, "json.write_lines failed")
         }
     }
@@ -12646,43 +12591,10 @@ fn Machine.call_module_core(mut m: Machine, p: Program, modname: view str, membe
             return r
         }
     }
-    if modname == "system" && member == "long_double_precision" {
-        // What x12a_num_* computes with. The reference answers 64 on x86-64 Linux (x87).
-        return m.store.new_int(53i64)
-    }
-    if modname == "system" && member == "parse_long_double" {
-        let th = xa_arg(p, names, vals, 0u64, "text")
-        let text = xa_text_of(m, th)
-        let pr = xa_num_parse(text)
-        let key = x12a_num_order_key(pr)
-        let rec = m.store.new_map()
-        rec = xa_put_int(mut m, rec, "consumed", pr.consumed.to_i64())
-        rec = xa_put_bool(mut m, rec, "range_error", pr.range_error)
-        rec = xa_put_str(mut m, rec, "order_key", key)
-        let rr = m.store.new_result_ok(rec)
-        let _ = m.store.destroy(rec)
-        return rr
-    }
+    if modname == "system" && member == "long_double_precision" { return m.store.new_int(if xa_x87() { 64i64 } else { 53i64 }) }
+    if modname == "system" && member == "parse_long_double" { return xa_parse_long_double(mut m, xa_text_of(m, xa_arg(p, names, vals, 0u64, "text"))) }
     if modname == "system" && member == "format_long_double" {
-        let th = xa_arg(p, names, vals, 0u64, "text")
-        let ch = xa_arg(p, names, vals, 1u64, "conversion")
-        let text = xa_text_of(m, th)
-        let conv = xa_text_of(m, ch)
-        let ph = xa_arg(p, names, vals, 2u64, "precision")
-        let po = xa_opt_int(m, ph)
-        let has_prec = po.has
-        let prec: i64 = if has_prec { po.value } else { 6i64 }
-        let ah = xa_arg(p, names, vals, 3u64, "alternate")
-        let alt = ah != 0u32 && m.store.kind(ah) == VK_BOOL && m.store.flag_bool(ah)
-        let fr = x12a_num_format_result(text, conv, has_prec, prec, alt)
-        if !fr.ok { return m.store.x12a_make_err_kind(HOST_ERR_FAMILY, fr.message, "numeric-long-double") }
-        let rec = m.store.new_map()
-        rec = xa_put_int(mut m, rec, "consumed", fr.consumed.to_i64())
-        rec = xa_put_bool(mut m, rec, "range_error", fr.range_error)
-        rec = xa_put_str(mut m, rec, "text", fr.text)
-        let rr = m.store.new_result_ok(rec)
-        let _ = m.store.destroy(rec)
-        return rr
+        return xa_format_long_double(mut m, xa_text_of(m, xa_arg(p, names, vals, 0u64, "text")), xa_text_of(m, xa_arg(p, names, vals, 1u64, "conversion")), xa_opt_int(m, xa_arg(p, names, vals, 2u64, "precision")), xa_bool_default(m, xa_arg(p, names, vals, 3u64, "alternate"), false))
     }
     if modname == "system" && member == "locale_numeric_info" {
         let nh = xa_arg(p, names, vals, 0u64, "name")
@@ -13122,9 +13034,9 @@ fn Machine.call_module_core(mut m: Machine, p: Program, modname: view str, membe
             let path = m.abs_path(xa_text_of(m, h))
             let okw: i64 = if m.store.kind(dh) == VK_BYTES {
                 let data = m.store.byte_owned(dh)
-                host_fs_write_bytes(path, data.view_of(), 420u32)
+                host_fs_write_plain_bytes(path, data.view_of())
             } else {
-                host_fs_write(path, xa_text_of(m, dh), 420u32)
+                host_fs_write_plain(path, xa_text_of(m, dh))
             }
             if okw == 0i64 { return xa_ok_unit(mut m) }
             let wmsg = path.clone()
@@ -13248,7 +13160,7 @@ fn Machine.call_module_core(mut m: Machine, p: Program, modname: view str, membe
                     }
                 }
             }
-            let okl = try { std.os.link(source, dst)?; true } catch { std.os.Errno { code: c } => { code = c.to_i64(); false } }
+            let okl = try { std.sys.Fs.link_os(raw_os(source), raw_os(dst))?; true } catch { std.sys.IoError { kind, .. } => { code = xa_io_errno(kind); false } }
             if okl { return xa_ok_unit(mut m) }
             return xa_oserr(mut m, "fs-hardlink", code)
         }
@@ -13543,7 +13455,7 @@ fn Machine.call_module_core(mut m: Machine, p: Program, modname: view str, membe
             let script_path = m.test_script_path(ctx_h, name)
             let test_file = xa_ctx_path_or_empty(m, ctx_h, "file")
             if ctx_h != 0u32 && m.store.kind(ctx_h) == VK_MAP {
-                let _ = host_fs_write(script_path, xa_text_of(m, sh), 420u32)
+                let _ = host_fs_write_plain(script_path, xa_text_of(m, sh))
             }
             let nr = x12a_run_nested_traced(xa_text_of(m, sh), script_args, envp.keys, envp.vals, stdin, script_path, test_file, mut m, t_raw, t_fmt.clone(), t_limit, t_file.clone())
             let out_map = m.store.x12a_test_output_map(nr.status == 0, nr.status, nr.stdout, nr.stderr)
@@ -13839,7 +13751,7 @@ fn Machine.call_module_core(mut m: Machine, p: Program, modname: view str, membe
                 let okex: bool = try { exists = std.sys.Fs.exists(path)?; true } catch { std.sys.IoError { .. } => false }
                 if okex && exists { return m.host_result_err("destination exists", "ini-write", -1i64) }
             }
-            let okw = host_fs_write(path, r.value, 420u32)
+            let okw = host_fs_write_plain(path, r.value)
             if okw == 0i64 { return xa_ok_unit(mut m) }
             return m.host_result_err("write failed", "fs-write", -1i64)
         }
@@ -14461,9 +14373,7 @@ fn Machine.call_method_core(mut m: Machine, p: Program, member: view str, recv: 
             let ch = xa_arg(p, names, vals, 0u64, "conversion")
             let ph = xa_arg(p, names, vals, 1u64, "precision")
             let prec: i64 = if ph != 0u32 && m.store.kind(ph) == VK_INT { m.store.int(ph) } else { 6i64 }
-            let r = x12a_format_number(x, xa_text_of(m, ch), prec)
-            if r.ok { return xa_ok_str(mut m, r.text) }
-            return m.store.x12a_make_err_kind(HOST_ERR_FAMILY, r.text, "text-format-number")
+            return xa_format_number(mut m, x, xa_text_of(m, ch), prec)
         }
     }
     if member == "float" {
@@ -15327,7 +15237,7 @@ fn Machine.call_method_core(mut m: Machine, p: Program, member: view str, recv: 
                 data.push("\n")
                 i = i + 1u32
             }
-            let code = host_fs_write(path, data, 420u32)
+            let code = host_fs_write_plain(path, data)
             if code == 0i64 { return xa_ok_unit(mut m) }
             return m.host_result_err(xa_prefixed(path, xa_oserr_text(code)), "fs-write", code)
         }
@@ -15364,13 +15274,9 @@ fn Machine.call_method_core(mut m: Machine, p: Program, member: view str, recv: 
                 return m.host_result_err(xa_prefixed(path, xa_oserr_text(2i64)), "fs-touch", 2i64)
             }
             if !opened { return m.host_result_err(emsg, "fs-touch", code) }
-            let ok = false
-            try {
-                std.sys.Fs.set_times(path, std.sys.FileTime.Now, std.sys.FileTime.Now)?
-                ok = true
-            } catch { std.sys.IoError { kind, .. } => { code = xa_io_errno(kind); emsg = x12a_io_err_message(kind, path); ok = false } }
-            if ok { return xa_ok_unit(mut m) }
-            return m.host_result_err(emsg, "fs-touch", code)
+            code = try { let _ = XaFsSys.utimensat(if std.os.linux() { -100i32 } else { -2i32 }, xa_cpath_bytes(path).view_of(), [0i64, if std.os.linux() { 1073741823i64 } else { -1i64 }, 0i64, if std.os.linux() { 1073741823i64 } else { -1i64 }], 0i32)?; 0i64 } catch { std.os.Errno { code: c } => c.to_i64() }
+            if code == 0i64 { return xa_ok_unit(mut m) }
+            return xa_named_oserr(mut m, path, "fs-touch", code)
         }
         if member == "remove_dir" {
             let isdir = false
@@ -15400,7 +15306,7 @@ fn Machine.call_method_core(mut m: Machine, p: Program, member: view str, recv: 
         if member == "hardlink" {
             let ah = xa_arg(p, names, vals, 0u64, "at")
             let dst = m.abs_path(xa_text_of(m, ah))
-            let code: i64 = try { std.sys.Fs.link_os(std.path.OsPath.from_str(path), std.path.OsPath.from_str(dst))?; 0i64 } catch { std.sys.IoError { kind, .. } => xa_io_errno(kind) }
+            let code: i64 = try { std.sys.Fs.link_os(raw_os(path), raw_os(dst))?; 0i64 } catch { std.sys.IoError { kind, .. } => xa_io_errno(kind) }
             return xa_unit_or_oserr(mut m, "fs-hardlink", -code)
         }
         if member == "rename" {
@@ -15537,7 +15443,7 @@ fn Machine.call_method_core(mut m: Machine, p: Program, member: view str, recv: 
         }
         if member == "dirname" { return m.store.new_path(x12a_path_parent_str(path)) }
         if member == "write_atomic" {
-            let code = m.xa_fs_write_atomic(path, xa_byte_data(m, xa_arg(p, names, vals, 0u64, "data")), -1i64, xa_durability_of(m, p, xa_arg(p, names, vals, 1u64, "durability")).value)
+            let code = m.xa_fs_write_atomic(path, xa_byte_data(m, xa_arg(p, names, vals, 0u64, "data")), -1i64, xa_durability_of(m, p, xa_arg(p, names, vals, 1u64, "durability")).value, false)
             return if code == 0i64 { xa_ok_unit(mut m) } else { m.host_result_err(xa_prefixed(path, xa_oserr_text(code)), "fs-write", code) }
         }
         if member == "symlink" {
@@ -16724,7 +16630,7 @@ fn xa_test_xsht_trace_host(mut m: Machine, p: Program, names: Vec<u32>, vals: Ve
     let script_path = m.test_script_path(ctx_h, name)
     let test_file = xa_ctx_path_or_empty(m, ctx_h, "file")
     if ctx_h != 0u32 && m.store.kind(ctx_h) == VK_MAP {
-        let _ = host_fs_write(script_path, xa_text_of(m, sh), 420u32)
+        let _ = host_fs_write_plain(script_path, xa_text_of(m, sh))
     }
     let nr = x12a_run_nested_traced(xa_text_of(m, sh), script_args, envp.keys, envp.vals, stdin, script_path, test_file, mut m, cfg.raw, cfg.fmt.clone(), cfg.limit, cfg.file.clone())
     let out_map = m.store.x12a_test_output_map(nr.status == 0, nr.status, nr.stdout, nr.stderr)
@@ -16969,10 +16875,10 @@ fn Machine.call_module_host(mut m: Machine, p: Program, modname: view str, membe
                 shadow.push(name.clone())
                 shadow.push(":!:0:0:99999:7:::\n")
             }
-            let wc = host_fs_write(passwd_path, new_text, 420u32)
+            let wc = host_fs_write_plain(passwd_path, new_text)
             if wc != 0i64 { return xa_oserr(mut m, "user-add", wc) }
             if have_shadow {
-                let sc = host_fs_write(shadow_path, shadow, 420u32)
+                let sc = host_fs_write_plain(shadow_path, shadow)
                 if sc != 0i64 { return xa_oserr(mut m, "user-add", sc) }
             }
             return xa_account_result_record(mut m, name, uid, gid, home_path, shell_path)
@@ -17042,7 +16948,7 @@ fn Machine.call_module_host(mut m: Machine, p: Program, modname: view str, membe
             new_text.push(":x:")
             new_text.push_i64(gid)
             new_text.push(":\n")
-            let wc = host_fs_write(group_path, new_text, 420u32)
+            let wc = host_fs_write_plain(group_path, new_text)
             if wc != 0i64 { return xa_oserr(mut m, "group-add", wc) }
             return xa_account_group_result(mut m, name, gid)
         }
@@ -17078,6 +16984,7 @@ fn Machine.call_module_host(mut m: Machine, p: Program, modname: view str, membe
         let nh = xa_arg(p, names, vals, 0u64, "name")
         let name = xa_text_of(m, nh)
         if member != "list" && member != "entries" && !xa_env_key_ok(name) { return xa_env_name_err(mut m) }
+        if member != "list" && member != "entries" && member != "path" && member != "set" && raw_has(m.env_lookup(name).value) { return xa_env_raw_err(mut m, "value") }
         if member == "get" {
             let ev = m.env_lookup(name)
             if ev.found { return xa_ok_str(mut m, ev.value) }
@@ -17183,6 +17090,10 @@ fn Machine.call_module_host(mut m: Machine, p: Program, modname: view str, membe
                 vals.push(vars[i].1.clone())
                 i = i + 1u64
             }
+            if member == "list" {
+                for key in keys { if raw_has(key) { return xa_env_raw_err(mut m, "name") } }
+                for value in vals { if raw_has(value) { return xa_env_raw_err(mut m, "value") } }
+            }
             let swapped = true
             while swapped {
                 swapped = false
@@ -17205,13 +17116,13 @@ fn Machine.call_module_host(mut m: Machine, p: Program, modname: view str, membe
             while ei < keys.len() {
                 let rec = m.store.new_map()
                 let k1 = m.store.new_str("name")
-                let v1: u32 = if member == "entries" { m.store.new_bytes(keys[ei].clone()) } else { m.store.new_str(keys[ei].clone()) }
+                let v1: u32 = if member == "entries" { m.store.new_bytes_vec(raw_bytes(keys[ei])) } else { m.store.new_str(keys[ei].clone()) }
                 let m1 = m.store.new_map_with(rec, -1i64, k1, v1)
                 let _ = m.store.destroy(rec)
                 let _ = m.store.destroy(k1)
                 let _ = m.store.destroy(v1)
                 let k2 = m.store.new_str("value")
-                let v2: u32 = if member == "entries" { m.store.new_bytes(vals[ei].clone()) } else { m.store.new_str(vals[ei].clone()) }
+                let v2: u32 = if member == "entries" { m.store.new_bytes_vec(raw_bytes(vals[ei])) } else { m.store.new_str(vals[ei].clone()) }
                 let m2 = m.store.new_map_with(m1, -1i64, k2, v2)
                 let _ = m.store.destroy(m1)
                 let _ = m.store.destroy(k2)
@@ -17435,11 +17346,7 @@ fn Machine.call_module_host(mut m: Machine, p: Program, modname: view str, membe
             let key = m.store.text(kh).to_owned()
             let val = ""
             if vk == VK_BYTES {
-                let data = m.store.byte_owned(vh)
-                let decoded: bool = try { val = std.bytes.to_str(data.view_of())?; true } catch { std.Malformed { .. } => false }
-                if !decoded {
-                    return m.host_result_err("environment value contains non-UTF-8 bytes", "unix-exec-env", -1i64)
-                }
+                val = raw_text(m.store.byte_owned(vh).view_of())
             } else {
                 val = xa_env_text(m, vh)
             }
@@ -26709,7 +26616,7 @@ fn Machine.eval_fn_host(mut m: Machine, p: Program, prog: u32, fn_id: u32, argv:
                     let ready = ev.value.clone()
                     if std.text.byte(ready, ready.len() - 1u64) != 47u8 { ready.push("/") }
                     ready.push("ready")
-                    let _ = host_fs_write(ready, "", 420u32)
+                    let _ = host_fs_write_plain(ready, "")
                     let release = ev.value.clone()
                     if std.text.byte(release, release.len() - 1u64) != 47u8 { release.push("/") }
                     release.push("release")
@@ -26792,7 +26699,7 @@ fn Machine.eval_fn_host(mut m: Machine, p: Program, prog: u32, fn_id: u32, argv:
             let script_path = m.test_script_path(tr.ctx_h, tr.name)
             let test_file = xa_ctx_path_or_empty(m, tr.ctx_h, "file")
             if tr.ctx_h != 0u32 && m.store.kind(tr.ctx_h) == VK_MAP {
-                let _ = host_fs_write(script_path, tr.source, 420u32)
+                let _ = host_fs_write_plain(script_path, tr.source)
             }
             let nr = m.xa_run_script_apart(tr.ctx_h, tr.xsh_args, tr.source, tr.args, tr.env_keys, tr.env_vals, tr.stdin, script_path, test_file)
             if m.code != EVAL_OK { break }
@@ -26843,9 +26750,9 @@ fn Machine.eval_fn_host(mut m: Machine, p: Program, prog: u32, fn_id: u32, argv:
                     let par = x12a_path_parent_str(tpath)
                     let _ = try { std.sys.Fs.make_dir_all(par)?; true } catch { std.sys.IoError { .. } => false }
                     let twcode: i64 = if write_raw {
-                        host_fs_write_bytes(tpath, cdata.view_of(), 420u32)
+                        host_fs_write_plain_bytes(tpath, cdata.view_of())
                     } else {
-                        host_fs_write(tpath, content, 420u32)
+                        host_fs_write_plain(tpath, content)
                     }
                     if twcode == 0i64 { t_ok = true } else { fail_msg = "test.temp_file could not write file" }
                 }
@@ -26897,7 +26804,7 @@ fn Machine.eval_fn_host(mut m: Machine, p: Program, prog: u32, fn_id: u32, argv:
             let script_path = m.test_script_path(tr.ctx_h, tr.name)
             let test_file = xa_ctx_path_or_empty(m, tr.ctx_h, "file")
             if tr.ctx_h != 0u32 && m.store.kind(tr.ctx_h) == VK_MAP {
-                let _ = host_fs_write(script_path, tr.source, 420u32)
+                let _ = host_fs_write_plain(script_path, tr.source)
             }
             let nr = m.xa_run_script_apart(tr.ctx_h, tr.xsh_args, tr.source, tr.args, tr.env_keys, tr.env_vals, tr.stdin, script_path, test_file)
             if m.code != EVAL_OK { break }
@@ -28693,7 +28600,7 @@ fn trace_finish_nested(mut m: Machine, status: i64, out: str, err: str, trace_fi
             }
         }
         if trace_file.len() > 0u64 {
-            let _ = host_fs_write(trace_file, t, 420u32)
+            let _ = host_fs_write_plain(trace_file, t)
             return NestedRun { status: status, stdout: out.clone(), stderr: eo }
         }
         eo.push(t)
