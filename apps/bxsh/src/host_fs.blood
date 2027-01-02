@@ -1,0 +1,511 @@
+namespace bxsh
+
+// Ownership, installation, open files with range locks, and searches by entry name.
+
+/// What a call reports when its message starts with the path it was about.
+fn xa_named_oserr(mut m: Machine, shown: str, kind: str, code: i64) -> u32 {
+    m.host_result_err(xa_prefixed(shown, xa_oserr_text(code)), kind, code)
+}
+
+fn xa_fs_rename_exchange(mut m: Machine, left: str, right: str) -> u32 needs { XaFsSys } {
+    let shown = "${left} <-> ${right}"
+    if xa_has_nul(left) || xa_has_nul(right) { return xa_named_oserr(mut m, shown, "fs-rename-exchange", std.os.EINVAL.to_i64()) }
+    let from = xa_cpath_bytes(left)
+    let to = xa_cpath_bytes(right)
+    let code: i64 = if std.os.target() is .Linux {
+        try { let _ = XaFsSys.renameat2(316i64, -100i64, from.view_of(), -100i64, to.view_of(), 2i64)?; 0i64 } catch { std.os.Errno { code: c } => c.to_i64() }
+    } else {
+        try { let _ = XaFsSys.renameatx_np(-2i32, from.view_of(), -2i32, to.view_of(), 2u32)?; 0i64 } catch { std.os.Errno { code: c } => c.to_i64() }
+    }
+    if code != 0i64 { return xa_named_oserr(mut m, shown, "fs-rename-exchange", code) }
+    xa_ok_unit(mut m)
+}
+
+fn xa_fs_path_limits(mut m: Machine, path: str) -> u32 needs { XaFsSys, std.os.Libc } {
+    let st = xa_read_stat(path, true)
+    if !st.ok { return xa_named_oserr(mut m, path, "fs-path-limits", st.code) }
+    let raw = xa_cpath_bytes(path)
+    // _PC_NAME_MAX and _PC_PATH_MAX.
+    let rec = m.store.new_map()
+    for (key, selector) in [("name_max", if std.os.linux() { 3i32 } else { 4i32 }), ("path_max", if std.os.linux() { 4i32 } else { 5i32 })] {
+        let code: i64 = 0i64
+        let limit: i64 = try { XaFsSys.pathconf(raw.view_of(), selector)? } catch { std.os.Errno { code: c } => { code = c.to_i64(); -1i64 } }
+        if limit < 0i64 {
+            if code == 0i64 { return m.host_result_err("${path}: path limit is indeterminate", "fs-path-limits", -1i64) }
+            return xa_named_oserr(mut m, path, "fs-path-limits", code)
+        }
+        rec = xa_put_int(mut m, rec, key, limit)
+    }
+    xa_ok_handle(mut m, rec)
+}
+
+/// Gives `path` the owner (`user`) or group `id`, which an entry that already has it skips.
+fn xa_fs_take_owner(mut m: Machine, path: str, user: bool, id: i64, follow: bool) -> u32 needs { XaFsSys, std.os.Libc } {
+    let kind = if user { "fs-chown" } else { "fs-chgrp" }
+    if id < 0i64 || id > 4294967295i64 { return m.host_result_err(if user { "uid is out of range" } else { "gid is out of range" }, kind, -1i64) }
+    let st = xa_read_stat(path, follow)
+    if !st.ok { return xa_oserr(mut m, kind, st.code) }
+    let now = if user { std.sys.stat_uid(st.st) } else { std.sys.stat_gid(st.st) }
+    if now.to_i64() == id { return xa_ok_unit(mut m) }
+    let raw = xa_cpath_bytes(path)
+    let keep: u32 = 4294967295u32
+    let uid: u32 = if user { id.to_u32() } else { keep }
+    let gid: u32 = if user { keep } else { id.to_u32() }
+    let code: i64 = try {
+        let _ = (if follow { XaFsSys.chown(raw.view_of(), uid, gid)? } else { XaFsSys.lchown(raw.view_of(), uid, gid)? })
+        0i64
+    } catch { std.os.Errno { code: c } => c.to_i64() }
+    if code != 0i64 { return xa_oserr(mut m, kind, code) }
+    xa_ok_unit(mut m)
+}
+
+fn xa_fs_id_field(mut m: Machine, rec: u32, key: view str) -> i64 { xa_map_int_or(m, rec, key, 0i64) }
+
+fn xa_fs_install(p: Program, mut m: Machine, names: Vec<u32>, vals: Vec<u32>, owned: bool) -> u32 needs { std.sys.Fs, XaFsSys, std.os.Libc, XaNetSys } {
+    let kind = "fs-install"
+    let source = m.abs_path(xa_text_of(m, xa_arg(p, names, vals, 0u64, "source")))
+    let dest = m.abs_path(xa_text_of(m, xa_arg(p, names, vals, 1u64, "dest")))
+    let mode = xa_int_of(m, xa_arg(p, names, vals, 2u64, "mode"))
+    let after: u64 = if owned { 5u64 } else { 3u64 }
+    let parents = xa_bool_default(m, xa_arg(p, names, vals, after, "parents"), true)
+    let overwrite = xa_bool_default(m, xa_arg(p, names, vals, after + 1u64, "overwrite"), false)
+    let from = xa_read_stat(source, false)
+    if !from.ok { return xa_oserr(mut m, kind, from.code) }
+    if (std.sys.stat_mode(from.st) & 61440u16) != 32768u16 { return m.host_result_err("source is not a regular file", kind, -1i64) }
+    if mode < 0i64 || mode > 4095i64 { return m.host_result_err("mode is out of range", kind, -1i64) }
+    let to = xa_read_stat(dest, false)
+    if to.ok {
+        if (std.sys.stat_mode(to.st) & 61440u16) == 40960u16 { return m.host_result_err("destination is a symlink", kind, -1i64) }
+        if !overwrite { return m.host_result_err("destination exists", kind, -1i64) }
+    }
+    if parents {
+        let code: i64 = try { std.sys.Fs.make_dir_all(x12a_path_parent_str(dest))?; 0i64 } catch { std.sys.IoError { kind: why, .. } => xa_io_errno(why) }
+        if code != 0i64 { return xa_oserr(mut m, kind, code) }
+    }
+    let input = xa_libc_open_raw(source, std.os.O_RDONLY | std.os.O_CLOEXEC, 0u32)
+    if input < 0i64 { return xa_oserr(mut m, kind, -input) }
+    let temp = xa_fs_temp_sibling_path(mut m, dest)
+    let output = xa_libc_open_raw(temp, std.os.O_WRONLY | std.os.O_CREAT | std.os.O_EXCL | std.os.O_CLOEXEC, 384u32)
+    if output < 0i64 { let _ = xa_libc_close_raw(input.to_i32()); return xa_oserr(mut m, kind, -output) }
+    let code = xa_fd_copy(input.to_i32(), output.to_i32())
+    let _ = xa_libc_close_raw(input.to_i32())
+    let _ = xa_libc_close_raw(output.to_i32())
+    if code == 0i64 { code = xa_fs_chmod_path(temp, mode.to_u32()) }
+    if code == 0i64 && owned {
+        for (user, at, want, key) in [(true, 3u64, "owner", "uid"), (false, 4u64, "group", "gid")] {
+            let answer = xa_fs_take_owner(mut m, temp, user, xa_fs_id_field(mut m, xa_arg(p, names, vals, at, want), key), true)
+            if m.store.kind(answer) == VK_RESULT && m.store.result_tag(answer) == 1u32 { let _ = xa_fs_unlink_path(temp); return answer }
+            let _ = m.store.destroy(answer)
+        }
+    }
+    if code == 0i64 && overwrite { code = xa_fs_rename_path(temp, dest) }
+    else if code == 0i64 {
+        code = try { std.os.link(temp, dest)?; 0i64 } catch { std.os.Errno { code: c } => c.to_i64() }
+        if code == 0i64 { let _ = xa_fs_unlink_path(temp) }
+    }
+    if code != 0i64 { let _ = xa_fs_unlink_path(temp); return xa_oserr(mut m, kind, code) }
+    xa_ok_unit(mut m)
+}
+
+/// Copies what is left of one descriptor to another; answers the errno, or 0.
+fn xa_fd_copy(from: i32, to: i32) -> i64 needs { std.os.Libc } {
+    let buf: Vec<u8> = std.Vec.filled(65536u64, 0u8)
+    loop {
+        let got: i64 = try { std.os.Libc.read(from, mut buf.slice_mut(0u64, 65536u64))? } catch { std.os.Errno { code: c } => -c.to_i64() }
+        if got == -std.os.EINTR.to_i64() { continue }
+        if got <= 0i64 { return -got }
+        let sent: u64 = 0u64
+        while sent < got.to_u64() {
+            let wrote = xa_libc_write_raw(to, buf.view_of()[sent..got.to_u64()])
+            if wrote < 0i64 { return -wrote }
+            if wrote == 0i64 { return std.os.EIO.to_i64() }
+            sent = sent + wrote.to_u64()
+        }
+    }
+}
+
+fn Machine.xa_fs_tempfile(mut m: Machine) -> u32 needs { std.sys.Fs, std.os.Libc } {
+    let root = m.xa_fs_temp_root(xa_fs_temp_base(m), true)
+    if m.store.result_tag(root) == 1u32 { return root }
+    let handle = m.store.result_payload(root)
+    let fd = xa_libc_open_raw("${xa_fsroot_path(m, handle)}/file", std.os.O_WRONLY | std.os.O_CREAT | std.os.O_EXCL | std.os.O_CLOEXEC, 438u32)
+    if fd < 0i64 { return xa_oserr(mut m, "fs-temp-file", -fd) }
+    let _ = xa_libc_close_raw(fd.to_i32())
+    let rec = m.store.new_map()
+    let path = m.store.new_path("file")
+    rec = xa_put_owned(mut m, rec, "path", path)
+    rec = xa_map_put_keep(mut m, rec, "root", handle)
+    let _ = m.store.destroy(root)
+    xa_ok_handle(mut m, rec)
+}
+
+fn xa_fs_gitroot(mut m: Machine) -> u32 needs { std.sys.Fs, std.os.Libc } {
+    let at = m.abs_path(".")
+    let found: bool = try { at = std.sys.Fs.resolve(at)?; true } catch { std.sys.IoError { .. } => false }
+    while found {
+        if xa_read_stat(if at == "/" { "/.git" } else { "${at}/.git" }, true).ok { return xa_ok_path(mut m, at) }
+        if at == "/" || at == "" { break }
+        at = x12a_path_parent_str(at)
+    }
+    m.host_result_err("not a git repository", "not-a-git-repo", -1i64)
+}
+
+fn xa_fs_symlink(mut m: Machine, target: str, link: str) -> u32 needs { std.sys.Fs } {
+    let code: i64 = try { std.sys.Fs.symlink(target, link)?; 0i64 } catch { std.sys.IoError { kind, .. } => xa_io_errno(kind) }
+    xa_unit_or_oserr(mut m, "fs-symlink", -code)
+}
+
+/// Writes a file through a hidden sibling that replaces it; answers the errno, or 0. Without a `mode`
+/// (-1) it keeps an existing file's, and a new one gets 0666 under the umask.
+fn Machine.xa_fs_write_atomic(mut m: Machine, path: str, data: Vec<u8>, mode: i64, barrier: bool, rooted: bool) -> i64 needs { std.sys.Fs, std.os.Libc, XaNetSys, XaFsSys } {
+    let old = xa_read_stat(path, !rooted)
+    if !old.ok && old.code != std.os.ENOENT.to_i64() { return old.code }
+    let keep = if mode >= 0i64 { mode } else if old.ok && !rooted { std.sys.stat_mode(old.st).to_i64() & 4095i64 } else { -1i64 }
+    // `.NAME.RANDOM.tmp` in at most 255 bytes.
+    let name = raw_bytes(xa_path_name(path))
+    if name.len() > 243u64 { name.truncate(243u64) }
+    let fd: i64 = -std.os.EEXIST.to_i64()
+    let staged = ""
+    for _ in 0u32..4096u32 {
+        if fd != -std.os.EEXIST.to_i64() { break }
+        m.tmp_counter = m.tmp_counter + 1u64
+        let seed = std.perf.now_ns() ^ (std.os.current_pid().to_u64() << 20u64) ^ m.tmp_counter
+        let tag = ""
+        for _ in 0u32..6u32 { tag.push_scalar(97u32 + (seed % 26u64).to_u32()); seed = seed / 26u64 }
+        staged = xa_path_join(x12a_path_parent_str(path), ".${raw_text(name.view_of())}.${tag}.tmp")
+        fd = xa_libc_open_raw(staged, std.os.O_RDWR | std.os.O_CREAT | std.os.O_EXCL | std.os.O_CLOEXEC, 438u32)
+    }
+    if fd < 0i64 { return -fd }
+    let code: i64 = if keep >= 0i64 { xa_path_chmod(staged, keep.to_u32()) } else { 0i64 }
+    if code == 0i64 { code = xa_write_all_fd(fd.to_i32(), data.view_of()) }
+    if code == 0i64 { let done = xa_fsync_fd(fd.to_i32(), barrier); if !done.ok { code = done.code } }
+    let _ = xa_libc_close_raw(fd.to_i32())
+    if code == 0i64 { code = try { std.sys.Fs.rename(staged, path)?; 0i64 } catch { std.sys.IoError { kind, .. } => xa_io_errno(kind) } }
+    if code != 0i64 { let _ = try { std.sys.Fs.remove(staged)?; true } catch { std.sys.IoError { .. } => false } }
+    code
+}
+
+// --- Device numbers and file times ---
+
+fn xa_makedev(major: i64, minor: i64) -> i64 {
+    if std.os.linux() { return (minor & 255i64) | ((major & 4095i64) << 8i64) | ((minor & 4294967040i64) << 12i64) | ((major & 4294963200i64) << 32i64) }
+    let dev = ((major & 255i64) << 24i64) | (minor & 16777215i64)
+    if dev >= 2147483648i64 { dev - 4294967296i64 } else { dev }
+}
+
+fn xa_dev_major(dev: i64) -> i64 {
+    if std.os.linux() { return ((dev >> 8i64) & 4095i64) | ((dev >> 32i64) & 4294963200i64) }
+    (dev >> 24i64) & 255i64
+}
+
+fn xa_dev_minor(dev: i64) -> i64 {
+    if std.os.linux() { return (dev & 255i64) | ((dev >> 12i64) & 4294967040i64) }
+    dev & 16777215i64
+}
+
+/// One struct timespec of utimensat(2) from the arguments that start with `field`, or why not.
+fn xa_time_request(p: Program, m: Machine, names: Vec<u32>, vals: Vec<u32>, field: view str, at: [u64; 4], mut spec: [i64; 2]) -> str {
+    let ns = xa_opt_int(m, xa_arg(p, names, vals, at[0], "${field}_ns"))
+    let now = xa_bool_default(m, xa_arg(p, names, vals, at[1], "${field}_now"), false)
+    let sec = xa_opt_int(m, xa_arg(p, names, vals, at[2], "${field}_sec"))
+    let nsec = xa_opt_int(m, xa_arg(p, names, vals, at[3], "${field}_nsec"))
+    if (ns.has && (sec.has || now)) || (sec.has && now) { return "${field}_ns, ${field}_sec and ${field}_now are mutually exclusive" }
+    if nsec.has && !sec.has { return "${field}_nsec requires ${field}_sec" }
+    if sec.has && nsec.has && (nsec.value < 0i64 || nsec.value > 999999999i64) { return "${field}_nsec must be between 0 and 999999999" }
+    let linux = std.os.linux()
+    if now { spec = [0i64, if linux { 1073741823i64 } else { -1i64 }] }
+    else if ns.has {
+        let rest = ((ns.value % 1000000000i64) + 1000000000i64) % 1000000000i64
+        spec = [(ns.value - rest) / 1000000000i64, rest]
+    } else if sec.has { spec = [sec.value, if nsec.has { nsec.value } else { 0i64 }] }
+    else { spec = [0i64, if linux { 1073741822i64 } else { -2i64 }] }
+    ""
+}
+
+fn xa_fs_set_times(p: Program, mut m: Machine, path: str, names: Vec<u32>, vals: Vec<u32>) -> u32 needs { XaFsSys } {
+    let accessed: [i64; 2] = [0i64, 0i64]
+    let modified: [i64; 2] = [0i64, 0i64]
+    let refused = xa_time_request(p, m, names, vals, "atime", [1u64, 3u64, 6u64, 7u64], mut accessed)
+    if refused == "" { refused = xa_time_request(p, m, names, vals, "mtime", [2u64, 4u64, 8u64, 9u64], mut modified) }
+    if refused != "" { return m.host_result_err(refused, "fs-set-times", -1i64) }
+    let linux = std.os.linux()
+    let flags: i32 = if xa_bool_default(m, xa_arg(p, names, vals, 5u64, "follow_symlinks"), false) { 0i32 } else if linux { 256i32 } else { 32i32 }
+    let code: i64 = try { let _ = XaFsSys.utimensat(if linux { -100i32 } else { -2i32 }, xa_cpath_bytes(path).view_of(), [accessed[0], accessed[1], modified[0], modified[1]], flags)?; 0i64 } catch { std.os.Errno { code: c } => c.to_i64() }
+    if code != 0i64 { return xa_named_oserr(mut m, path, "fs-set-times", code) }
+    xa_ok_unit(mut m)
+}
+
+// --- Open files ---
+
+fn xa_file_error(mut m: Machine, code: i64) -> u32 { xa_oserr(mut m, "fs-file", code) }
+
+fn xa_file_refused(mut m: Machine, message: str) -> u32 { m.host_result_err(message, "fs-file", -1i64) }
+
+fn xa_fs_open_file(p: Program, mut m: Machine, names: Vec<u32>, vals: Vec<u32>) -> u32 needs { std.os.Libc } {
+    let path = m.abs_path(xa_text_of(m, xa_arg(p, names, vals, 0u64, "path")))
+    let writable = xa_bool_default(m, xa_arg(p, names, vals, 1u64, "writable"), true)
+    let create = xa_bool_default(m, xa_arg(p, names, vals, 2u64, "create"), false)
+    let exclusive = xa_bool_default(m, xa_arg(p, names, vals, 3u64, "exclusive"), false)
+    if exclusive && !create { return xa_file_refused(mut m, "exclusive requires create") }
+    let flags: i32 = (if writable { std.os.O_RDWR } else { std.os.O_RDONLY }) | std.os.o_nofollow() | std.os.O_CLOEXEC | std.os.O_NONBLOCK
+    if create { flags = flags | std.os.O_CREAT }
+    if exclusive { flags = flags | std.os.O_EXCL }
+    let fd = xa_libc_open_raw(path, flags, 438u32)
+    if fd == -std.os.EISDIR.to_i64() { return xa_file_refused(mut m, "open_file requires a regular file") }
+    if fd == -std.os.ELOOP.to_i64() || fd == -std.os.ENOTDIR.to_i64() {
+        let st = xa_read_stat(path, false)
+        let link = std.os.ELOOP.to_i64()
+        if st.ok && (std.sys.stat_mode(st.st) & 61440u16) == 40960u16 { return m.host_result_err("file path is a symlink: ${xa_oserr_text(link)}", "fs-file", link) }
+    }
+    if fd < 0i64 { return xa_file_error(mut m, -fd) }
+    let st = xa_fs_fstat_fd(fd.to_i32())
+    if !st.ok || (std.sys.stat_mode(st.st) & 61440u16) != 32768u16 {
+        let _ = xa_libc_close_raw(fd.to_i32())
+        return if st.ok { xa_file_refused(mut m, "open_file requires a regular file") } else { xa_file_error(mut m, st.code) }
+    }
+    m.open_files.push(fd.to_i32())
+    let empty = m.store.new_map()
+    let handle = xa_put_int(mut m, empty, "__x12a_fsfile", m.open_files.len().to_i64())
+    xa_ok_handle(mut m, handle)
+}
+
+/// The slot of an `FsFile`, or -1 once it is closed.
+fn xa_file_slot(m: Machine, h: u32) -> i64 {
+    if h == 0u32 || m.store.kind(h) != VK_MAP { return -1i64 }
+    let slot = xa_map_int_or(m, h, "__x12a_fsfile", 0i64) - 1i64
+    if slot < 0i64 || slot >= m.open_files.len().to_i64() || m.open_files[slot.to_u64()] < 0i32 { return -1i64 }
+    slot
+}
+
+fn xa_file_close(mut m: Machine, h: u32) -> i64 needs { std.os.Libc } {
+    let slot = xa_file_slot(m, h)
+    if slot < 0i64 { return 0i64 }
+    let fd = m.open_files[slot.to_u64()]
+    m.open_files[slot.to_u64()] = -1i32
+    let answer = xa_libc_close_raw(fd)
+    if answer < 0i64 { -answer } else { 0i64 }
+}
+
+/// The name of an enum member such as `fs.RangeMode.Shared`.
+fn xa_member_name(p: Program, m: Machine, h: u32) -> str {
+    if h == 0u32 { return "" }
+    if m.store.kind(h) == VK_VARIANT {
+        let id = m.store.variant_id(h).to_u64()
+        return if id < p.var_name.len() { p.text(p.var_name[id]).to_owned() } else { "" }
+    }
+    xa_text_of(m, h)
+}
+
+/// A struct flock for the whole-file-description locks of one range.
+fn xa_file_range(p: Program, mut m: Machine, fd: i32, set: bool, names: Vec<u32>, vals: Vec<u32>) -> u32 needs { XaFsSys } {
+    let offset = xa_int_of(m, xa_arg(p, names, vals, 1u64, "offset"))
+    let length = xa_int_of(m, xa_arg(p, names, vals, 2u64, "length"))
+    let mode = xa_member_name(p, m, xa_arg(p, names, vals, 3u64, "mode"))
+    if offset < 0i64 || length < 0i64 { return xa_file_refused(mut m, "range offset and length must not be negative") }
+    if !set && mode == "Unlocked" { return xa_ok_bool(mut m, false) }
+    let linux = std.os.linux()
+    let wanted: u64 = if mode == "Shared" { if linux { 0u64 } else { 1u64 } } else if mode == "Exclusive" { if linux { 1u64 } else { 3u64 } } else { 2u64 }
+    // Linux keeps l_type first; Darwin keeps it after the offsets and the pid.
+    let lock: [u64; 4] = if linux { [wanted, offset.to_u64(), length.to_u64(), 0u64] } else { [offset.to_u64(), length.to_u64(), wanted << 32u64, 0u64] }
+    let command: i32 = if linux { if set { 37i32 } else { 36i32 } } else if set { 90i32 } else { 92i32 }
+    let code: i64 = try { let _ = XaFsSys.fcntl_lock(fd, command, mut lock)?; 0i64 } catch { std.os.Errno { code: c } => c.to_i64() }
+    if code != 0i64 { return xa_file_error(mut m, code) }
+    if set { return xa_ok_unit(mut m) }
+    let held = if linux { lock[0] & 65535u64 } else { (lock[2] >> 32u64) & 65535u64 }
+    xa_ok_bool(mut m, held != 2u64)
+}
+
+fn xa_file_read(mut m: Machine, fd: i32, offset: i64, length: i64) -> u32 needs { XaFsSys } {
+    let out: Vec<u8> = Vec.new()
+    let buf: Vec<u8> = std.Vec.filled(65536u64, 0u8)
+    while out.len().to_i64() < length {
+        let done = out.len().to_i64()
+        if offset > 9223372036854775807i64 - done { return xa_file_refused(mut m, "offset and length exceed the file offset range") }
+        let want: u64 = if length - done < 65536i64 { (length - done).to_u64() } else { 65536u64 }
+        let got: i64 = try { XaFsSys.pread(fd, mut buf.slice_mut(0u64, want), offset + done)? } catch { std.os.Errno { code: c } => -c.to_i64() }
+        if got == -std.os.EINTR.to_i64() { continue }
+        if got < 0i64 { return xa_file_error(mut m, -got) }
+        if got == 0i64 { break }
+        out.push_bytes(buf.view_of()[0u64..got.to_u64()])
+    }
+    xa_ok_bytes_vec(mut m, move out)
+}
+
+fn xa_file_write(mut m: Machine, fd: i32, offset: i64, data: Vec<u8>) -> u32 needs { XaFsSys } {
+    let total = data.len()
+    if offset > 9223372036854775807i64 - total.to_i64() { return xa_file_refused(mut m, "offset and length exceed the file offset range") }
+    let at: u64 = 0u64
+    while at < total {
+        let wrote: i64 = try { XaFsSys.pwrite(fd, data.view_of()[at..total], offset + at.to_i64())? } catch { std.os.Errno { code: c } => -c.to_i64() }
+        if wrote == -std.os.EINTR.to_i64() { continue }
+        if wrote <= 0i64 { return xa_file_error(mut m, if wrote == 0i64 { std.os.EIO.to_i64() } else { -wrote }) }
+        at = at + wrote.to_u64()
+    }
+    xa_ok_unit(mut m)
+}
+
+fn xa_file_call(p: Program, mut m: Machine, member: view str, recv: u32, names: Vec<u32>, vals: Vec<u32>) -> u32 needs { XaFsSys, std.os.Libc } {
+    let slot = xa_file_slot(m, recv)
+    if slot < 0i64 { return xa_file_refused(mut m, "file handle is not active") }
+    let fd = m.open_files[slot.to_u64()]
+    if member == "close" {
+        let code = xa_file_close(mut m, recv)
+        return if code != 0i64 { xa_file_error(mut m, code) } else { xa_ok_unit(mut m) }
+    }
+    if member == "read_at" || member == "write_at" {
+        let offset = xa_int_of(m, xa_arg(p, names, vals, 0u64, "offset"))
+        if offset < 0i64 { return xa_file_refused(mut m, "offset must not be negative") }
+        let second = xa_arg(p, names, vals, 1u64, if member == "read_at" { "length" } else { "data" })
+        if member == "write_at" {
+            let data = if m.store.kind(second) == VK_BYTES { m.store.byte_owned(second) } else { raw_bytes(xa_text_of(m, second)) }
+            return xa_file_write(mut m, fd, offset, data)
+        }
+        let length = xa_int_of(m, second)
+        if length < 0i64 { return xa_file_refused(mut m, "length must not be negative") }
+        return xa_file_read(mut m, fd, offset, length)
+    }
+    if member == "size" || member == "identity" {
+        let st = xa_fs_fstat_fd(fd)
+        if !st.ok { return xa_file_error(mut m, st.code) }
+        if member == "size" { return xa_ok_int(mut m, std.sys.stat_size(st.st)) }
+        let empty = m.store.new_map()
+        let rec = xa_put_int(mut m, empty, "dev", std.sys.stat_dev(st.st).to_i64())
+        rec = xa_put_int(mut m, rec, "ino", std.sys.stat_ino(st.st).to_i64())
+        return xa_ok_handle(mut m, rec)
+    }
+    if member == "resize" {
+        let size = xa_int_of(m, xa_arg(p, names, vals, 0u64, "size"))
+        if size < 0i64 { return xa_file_refused(mut m, "size must not be negative") }
+        let code: i64 = try { let _ = XaFsSys.ftruncate(fd, size)?; 0i64 } catch { std.os.Errno { code: c } => c.to_i64() }
+        return if code != 0i64 { xa_file_error(mut m, code) } else { xa_ok_unit(mut m) }
+    }
+    if member == "sync" || member == "sync_data" {
+        let wanted = xa_durability_of(m, p, xa_arg(p, names, vals, 0u64, "durability"))
+        let done = xa_fsync_fd(fd, wanted.value || member == "sync_data")
+        return if done.ok { xa_ok_unit(mut m) } else { xa_file_error(mut m, done.code) }
+    }
+    0u32
+}
+
+/// The `fs` functions of this file; 0 when `member` is not one of them.
+fn xa_fs_call(p: Program, mut m: Machine, member: view str, names: Vec<u32>, vals: Vec<u32>) -> u32 needs { std.sys.Fs, std.os.Libc, XaFsSys, XaNetSys } {
+    let mask = xa_mode_mask(member)
+    if mask != 0i64 { return m.store.new_bool((xa_int_of(m, xa_arg(p, names, vals, 0u64, "mode")) & mask) != 0i64) }
+    if member == "open_file" { return xa_fs_open_file(p, mut m, names, vals) }
+    if member == "set_range" || member == "range_blocked" {
+        let slot = xa_file_slot(m, xa_arg(p, names, vals, 0u64, "file"))
+        if slot < 0i64 { return xa_file_refused(mut m, "file handle is not active") }
+        return xa_file_range(p, mut m, m.open_files[slot.to_u64()], member == "set_range", names, vals)
+    }
+    if member == "scan" { return m.xa_fs_scan(m.abs_path(xa_text_of(m, xa_arg(p, names, vals, 0u64, "path"))), xa_str_list_of(m, xa_arg(p, names, vals, 1u64, "exclude"))) }
+    if member == "remove_scanned" { return m.xa_fs_remove_scanned(xa_tree_slot(m, xa_arg(p, names, vals, 0u64, "tree")), xa_arg(p, names, vals, 1u64, "nodes")) }
+    if member == "tempfile" { return m.xa_fs_tempfile() }
+    if member == "discover" { return xa_fs_discover(p, mut m, names, vals) }
+    if member == "gitroot" { return xa_fs_gitroot(mut m) }
+    if member == "install" || member == "install_as" { return xa_fs_install(p, mut m, names, vals, member == "install_as") }
+    if member == "chown" || member == "chgrp" {
+        let user = member == "chown"
+        let path = m.abs_path(xa_text_of(m, xa_arg(p, names, vals, 0u64, "path")))
+        let id = xa_fs_id_field(mut m, xa_arg(p, names, vals, 1u64, if user { "owner" } else { "group" }), if user { "uid" } else { "gid" })
+        return xa_fs_take_owner(mut m, path, user, id, xa_bool_default(m, xa_arg(p, names, vals, 2u64, "follow_symlinks"), false))
+    }
+    if member == "rename_exchange" {
+        let left = m.abs_path(xa_text_of(m, xa_arg(p, names, vals, 0u64, "source")))
+        let right = m.abs_path(xa_text_of(m, xa_arg(p, names, vals, 1u64, "dest")))
+        return xa_fs_rename_exchange(mut m, left, right)
+    }
+    if member == "path_limits" { return xa_fs_path_limits(mut m, m.abs_path(xa_text_of(m, xa_arg(p, names, vals, 0u64, "path")))) }
+    0u32
+}
+
+/// What the filesystem that holds `path` has in use. A failure is an answer too, not an error.
+fn xa_root_filesystem_stats(mut m: Machine, reach: XaReach) -> u32 needs { XaFsSys, XaNetSys, std.os.Libc } {
+    // The reference opens the entry, so one that cannot be opened has no numbers.
+    let path = reach.path.clone()
+    let fd = if reach.code != 0i64 { -reach.code } else { xa_libc_open_raw(path, std.os.O_RDONLY | std.os.O_CLOEXEC | std.os.O_NONBLOCK, 0u32) }
+    if fd >= 0i64 { let _ = xa_libc_close_raw(fd.to_i32()) }
+    let stats = xa_fs_statvfs_res(path)
+    let code = if fd < 0i64 { -fd } else if !stats.ok { stats.code } else { 0i64 }
+    let state = "observed"
+    let why = ""
+    let size = if stats.v.f_frsize == 0u64 { stats.v.f_bsize } else { stats.v.f_frsize }
+    if code != 0i64 {
+        let kind = std.sys.io_of(code.to_i32(), path).kind
+        state = xa_fsroot_children_state(kind)
+        why = xa_fsroot_children_kind(kind)
+    } else if size == 0u64 { state = "malformed"; why = "invalid_block_size" }
+    else if stats.v.f_blocks > 9223372036854775807u64 / size || stats.v.f_bavail > 9223372036854775807u64 / size { state = "range_failure"; why = "counter_out_of_range" }
+    else if stats.v.f_bfree > stats.v.f_blocks { state = "malformed"; why = "free_blocks_exceed_total_blocks" }
+    let seen = state == "observed"
+    let rec = m.store.new_map()
+    for (key, value) in [("available_bytes", stats.v.f_bavail), ("block_size_bytes", 1u64), ("total_bytes", stats.v.f_blocks), ("used_bytes", if seen { stats.v.f_blocks - stats.v.f_bfree } else { 0u64 })] {
+        rec = if seen { xa_put_owned(mut m, rec, key, xa_some_owned(mut m, m.store.new_int((value * size).to_i64()))) } else { xa_put_none(mut m, rec, key) }
+    }
+    rec = if code > 0i64 { xa_put_owned(mut m, rec, "errno", xa_some_owned(mut m, m.store.new_int(code))) } else { xa_put_none(mut m, rec, "errno") }
+    rec = if seen { xa_put_none(mut m, rec, "error_kind") } else { xa_put_owned(mut m, rec, "error_kind", xa_some_owned(mut m, m.store.new_str(why))) }
+    xa_ok_handle(mut m, xa_put_str(mut m, rec, "state", state))
+}
+
+/// The entries of a directory in name order. Without `stat` they carry only what the directory itself says.
+fn Machine.xa_fs_children(mut m: Machine, path: str, stat: bool) -> u32 needs { std.sys.Fs, std.os.Libc } {
+    let entries: Vec<std.sys.DirEntry> = try { std.sys.Fs.list(path)? } catch { std.sys.IoError { kind, .. } => {
+        // A directory that was removed while open reads as empty.
+        if kind is std.sys.IoKind.NotFound && xa_read_stat(path, true).ok { Vec.new() } else { return xa_path_oserr(mut m, path, "fs-children", xa_io_errno(kind)) }
+    } }
+    let base = if std.text.ends_with(path, "/") { path.clone() } else { "${path}/" }
+    let items: Vec<u32> = Vec.new()
+    for entry in entries {
+        let child = "${base}${entry.name}"
+        // The descriptor that read a process's own descriptors is closed by now.
+        if std.text.starts_with(base, "/proc/") && std.text.ends_with(base, "/fd/") && !xa_read_stat(child, false).ok { continue }
+        let kind = x12a_kind_text(entry.kind)
+        if stat || kind == "other" {
+            let found = xa_read_stat(child, false)
+            if !found.ok && stat {
+                for item in items { let _ = m.store.destroy(item) }
+                return xa_path_oserr(mut m, child, "fs-children", found.code)
+            }
+            if stat { items.push(xa_entry_record(mut m, entry.name, kind, 0i64, 0i64, child)); continue }
+            if found.ok { kind = xa_stat_kind(std.sys.stat_mode(found.st).to_i64()) }
+        }
+        let rec = xa_put_str(mut m, m.store.new_map(), "ext", raw_lossy(x12a_path_ext_str(entry.name)))
+        rec = xa_put_str(mut m, rec, "kind", kind)
+        rec = xa_put_str(mut m, rec, "name", raw_lossy(entry.name))
+        let bytes = m.store.new_bytes_vec(raw_bytes(entry.name))
+        rec = xa_put_owned(mut m, rec, "name_bytes", bytes)
+        let at = m.store.new_path(child)
+        items.push(xa_put_owned(mut m, rec, "path", at))
+    }
+    let list = m.store.new_list(items)
+    for item in items { let _ = m.store.destroy(item) }
+    let stream = m.new_eager_stream(list)
+    let _ = m.store.destroy(list)
+    xa_ok_handle(mut m, stream)
+}
+
+fn xa_fs_sync_path(mut m: Machine, path: str, mode: str) -> u32 needs { std.os.Libc, XaFsSys } {
+    if mode != "all" && mode != "data" && mode != "filesystem" { return m.host_result_err("mode must be `all`, `data`, or `filesystem`", "fs-sync-path", -1i64) }
+    let common = std.os.O_NONBLOCK | std.os.O_CLOEXEC
+    // Synchronizing needs a descriptor, not read permission.
+    let raw = xa_libc_open_raw(path, std.os.O_RDONLY | common, 0u32)
+    if raw == -std.os.EACCES.to_i64() { raw = xa_libc_open_raw(path, std.os.O_WRONLY | common, 0u32) }
+    if raw < 0i64 { return xa_named_oserr(mut m, path, "fs-sync-path", -raw) }
+    let fd = raw.to_i32()
+    let code: i64 = try {
+        if mode == "all" { let held = std.os.from_raw(fd); let synced = (try std.os.sync(held)); let _ = std.os.into_raw(move held); synced? }
+        else if !std.os.linux() { fail std.os.Errno { code: std.os.ENOTSUP } }
+        else if mode == "data" { let _ = XaFsSys.fdatasync(fd)? }
+        else { let _ = XaFsSys.syncfs(fd)? }
+        0i64
+    } catch { std.os.Errno { code: c } => c.to_i64() }
+    let _ = xa_libc_close_raw(fd)
+    if code != 0i64 { xa_named_oserr(mut m, path, "fs-sync-path", code) } else { xa_ok_unit(mut m) }
+}
+
+/// The bits of a mode that the predicate `fs.NAME` asks about, or 0.
+fn xa_mode_mask(name: view str) -> i64 {
+    match name {
+        "executable" => 73i64, "world_writable" => 2i64, "sticky" => 512i64, "setuid" => 2048i64, "setgid" => 1024i64,
+        "owner_executable" => 64i64, "group_executable" => 8i64, "other_executable" => 1i64, _ => 0i64,
+    }
+}

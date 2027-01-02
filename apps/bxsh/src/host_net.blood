@@ -1,0 +1,241 @@
+namespace bxsh
+
+// HTTP beside the transport: the head of a request a server receives, redirects, and failures.
+
+/// The `NetError` variant a transport failure's kind belongs to.
+fn xa_net_variant(kind: str) -> str {
+    match kind {
+        "dns-not-found" | "dns-lookup" | "net-dns" => "Dns",
+        "dns-timeout" | "net-dns-timeout" | "net-connect-timeout" => "ConnectTimeout",
+        "net-timeout" | "net-headers-timeout" | "net-tls-timeout" | "net-body-idle-timeout" => "Timeout",
+        "net-connect" | "net-proxy" => "Connect",
+        "net-tls" => "Tls",
+        "net-hardware" => "Hardware",
+        "net-certificate" => "Certificate",
+        "net-ca-certificate" => "TrustStore",
+        "net-credentials" => "Credentials",
+        "net-empty-reply" => "EmptyReply",
+        "net-status" => "Status",
+        "net-redirect" => "Redirect",
+        "net-scheme" | "net-method" => "Unsupported",
+        "net-write" | "net-dest" | "net-rename" => "Write",
+        "net-io" | "net-closed" => "Io",
+        "net-malformed-head" => "MalformedHead",
+        "net-head-too-large" => "HeadTooLarge",
+        "net-malformed-url" => "MalformedUrl",
+        _ => "Other",
+    }
+}
+
+/// What is wrong with a response whose connection has ended, as `kind` and `msg`; `kind` is "" for a whole one.
+fn xa_net_cut_short(response: XaHttpResp) -> XaNetCheck {
+    if response.invalid || response.status == 0i64 { return XaNetCheck { ok: false, kind: "net-empty-reply", msg: "request dispatch failed" } }
+    if !response.complete { return XaNetCheck { ok: false, kind: "net-io", msg: "error reading a body from connection" } }
+    XaNetCheck { ok: true, kind: "", msg: "" }
+}
+
+fn xa_net_addr_text(addr: std.sys.SocketAddr) -> str {
+    match addr {
+        .V4 { ip, port } => "${std.sys.Ipv4Addr.text(ip)}:${port}",
+        .V6 { ip, port, .. } => "[${std.sys.Ipv6Addr.text(ip)}]:${port}",
+    }
+}
+
+/// The address `text` spells, as its octets: 4, 16, or none when it is a name.
+fn xa_ip_octets(text: str) -> Vec<u8> {
+    let out: Vec<u8> = Vec.new()
+    let raw: [u8] = text
+    try {
+        match std.sys.IpAddr.parse_bytes(raw)? {
+            .V4(v4) => for b in std.sys.Ipv4Addr.octets(v4) { out.push(b) },
+            .V6(v6) => for b in std.sys.Ipv6Addr.octets(v6) { out.push(b) },
+        }
+    } catch { std.Malformed { .. } => {} }
+    out
+}
+
+// Where a request head parser stands. `state` is "" while it reads, and otherwise why it stopped: "more"
+// when the head is incomplete, or the text of a fault.
+struct XaHeadRead { data: Vec<u8>, at: u64, state: str }
+
+fn XaHeadRead.next(mut r: XaHeadRead) -> u8 {
+    if r.at >= r.data.len() { r.state = "more"; return 0u8 }
+    r.at = r.at + 1u64
+    r.data[r.at - 1u64]
+}
+
+fn XaHeadRead.fault(mut r: XaHeadRead, text: str) { if r.state == "" { r.state = text.clone() } }
+
+/// Ends the line whose last read byte is `b`.
+fn XaHeadRead.line_end(mut r: XaHeadRead, b: u8, fault: str) {
+    if r.state != "" { return }
+    let last = if b == 13u8 { r.next() } else { b }
+    if last != 10u8 { r.fault(fault) }
+}
+
+fn xa_http_token_byte(b: u8) -> bool {
+    (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 90u8) || (b >= 94u8 && b <= 122u8) || b == 33u8 || (b >= 35u8 && b <= 39u8) || b == 42u8 || b == 43u8 || b == 45u8 || b == 46u8 || b == 124u8 || b == 126u8
+}
+
+/// A run of token bytes up to `stop`, which is read too.
+fn XaHeadRead.token(mut r: XaHeadRead, stop: u8, fault: str) -> str {
+    let from = r.at
+    loop {
+        let b = r.next()
+        if r.state != "" { return "" }
+        if b == stop && r.at > from + 1u64 { return xa_utf8_lossy(r.data[from..r.at - 1u64]) }
+        if !xa_http_token_byte(b) { r.fault(fault); return "" }
+    }
+}
+
+fn XaHeadRead.version(mut r: XaHeadRead) -> str {
+    let want: [u8] = "HTTP/1."
+    for w in want { if r.next() != w { r.fault("invalid HTTP version"); return "" } }
+    let minor = r.next()
+    if minor != 48u8 && minor != 49u8 { r.fault("invalid HTTP version") }
+    if minor == 48u8 { "HTTP/1.0" } else { "HTTP/1.1" }
+}
+
+/// The value after a header's colon without the space around it, through the end of its line.
+fn XaHeadRead.header_value(mut r: XaHeadRead) -> Vec<u8> {
+    let out: Vec<u8> = Vec.new()
+    let b = r.next()
+    while b == 32u8 || b == 9u8 { b = r.next() }
+    while r.state == "" && (b == 9u8 || (b >= 32u8 && b != 127u8)) { out.push(b); b = r.next() }
+    r.line_end(b, "invalid header value")
+    while out.len() > 0u64 && (out[out.len() - 1u64] == 32u8 || out[out.len() - 1u64] == 9u8) { out.truncate(out.len() - 1u64) }
+    out
+}
+
+fn xa_net_request_head(mut m: Machine, data: Vec<u8>) -> u32 {
+    let limit: u64 = 65536u64
+    let whole = data.len()
+    let r = XaHeadRead { data: if whole > limit { data[0u64..limit].to_vec() } else { data.clone() }, at: 0u64, state: "" }
+    while r.at < r.data.len() && (r.data[r.at] == 13u8 || r.data[r.at] == 10u8) {
+        let b = r.next()
+        r.line_end(b, "invalid new line")
+        if r.state != "" { break }
+    }
+    let method = if r.state == "" { r.token(32u8, "invalid token") } else { "" }
+    let target: Vec<u8> = Vec.new()
+    while r.state == "" {
+        let b = r.next()
+        if b == 32u8 && target.len() > 0u64 { break }
+        if b <= 32u8 || b == 127u8 { r.fault("invalid token") } else { target.push(b) }
+    }
+    if r.state == "" { try { let _ = std.bytes.to_str(target.view_of())? } catch { std.Malformed { .. } => r.fault("invalid token") } }
+    let version = if r.state == "" { r.version() } else { "" }
+    if r.state == "" { let b = r.next(); r.line_end(b, "invalid new line") }
+    let headers: Vec<u32> = Vec.new()
+    let odd = ""
+    while r.state == "" {
+        if r.at < r.data.len() && (r.data[r.at] == 13u8 || r.data[r.at] == 10u8) {
+            let b = r.next()
+            r.line_end(b, "invalid new line")
+            break
+        }
+        let name = r.token(58u8, "invalid header name")
+        if r.state != "" { break }
+        let value = r.header_value()
+        if r.state != "" { break }
+        if headers.len() == 128u64 { r.state = "many"; break }
+        for b in value { if b >= 128u8 && odd == "" { odd = name.clone() } }
+        let rec = m.store.new_map()
+        rec = xa_put_str(mut m, rec, "name", name)
+        rec = xa_put_str(mut m, rec, "value", xa_utf8_lossy(value.view_of()))
+        headers.push(rec)
+    }
+    let list = m.store.new_list(headers)
+    for h in headers { let _ = m.store.destroy(h) }
+    if r.state == "" {
+        for b in target { if b >= 127u8 { r.fault("the request target has a byte outside visible ASCII") } }
+        if odd != "" { r.fault("the value of header `${odd}` is not ASCII") }
+    }
+    if r.state != "" {
+        let _ = m.store.destroy(list)
+        if r.state == "many" { return m.host_result_err("the request head has more than 128 headers", "net-head-too-large", -1i64) }
+        if r.state != "more" { return m.host_result_err(r.state, "net-malformed-head", -1i64) }
+        if whole >= limit { return m.host_result_err("the request head exceeds ${limit} bytes", "net-head-too-large", -1i64) }
+        let none = m.store.new_option_none()
+        return xa_ok_handle(mut m, none)
+    }
+    let rec = m.store.new_map()
+    rec = xa_put_int(mut m, rec, "consumed", r.at.to_i64())
+    rec = xa_put_handle(mut m, rec, "headers", list)
+    let _ = m.store.destroy(list)
+    rec = xa_put_str(mut m, rec, "method", method)
+    rec = xa_put_str(mut m, rec, "target", xa_utf8_lossy(target.view_of()))
+    rec = xa_put_str(mut m, rec, "version", version)
+    xa_ok_handle(mut m, rec)
+}
+
+struct XaRedirect { kind: str, msg: str, url: str }
+
+/// Where a response sends its request next: an address, nothing, or the fault that ends the request.
+fn xa_net_redirect(req: XaNetReq, answer: XaHttpResp) -> XaRedirect {
+    let out = XaRedirect { kind: "", msg: "", url: "" }
+    if (answer.status < 301i64 || answer.status > 308i64 || (answer.status > 303i64 && answer.status < 307i64)) { return out }
+    let location = ""
+    for i in 0u64..answer.hnames.len() { if location == "" && answer.hnames[i].lower() == "location" { location = answer.hvals[i].clone() } }
+    if location == "" || req.redirects <= 0i64 {
+        if req.redirect_limit == "return" { return out }
+        out.kind = "net-redirect"
+        out.msg = if location == "" { "redirect missing Location header" } else { "too many redirects" }
+        return out
+    }
+    if location.contains("://") { out.url = location }
+    else {
+        let base = xa_net_parse_url(req.url)
+        let keep = base.path.len()
+        while keep > 0u64 && std.text.byte(base.path, keep - 1u64) != 47u8 { keep = keep - 1u64 }
+        let parent: str = if location.starts_with("/") { "" } else if keep == 0u64 { "/" } else { base.path[0u64..keep].clone() }
+        out.url = "${base.scheme}://${xa_net_host_header(base)}${parent}${location}"
+    }
+    let next = xa_net_parse_url(out.url)
+    if !next.ok { return XaRedirect { kind: next.kind, msg: next.msg, url: "" } }
+    out
+}
+
+fn xa_net_host_header(url: XaNetUrl) -> str {
+    if (url.scheme == "http" && url.port == 80i64) || (url.scheme == "https" && url.port == 443i64) { url.host.clone() } else { "${url.host}:${url.port}" }
+}
+
+/// The request a followed redirect makes: curl's method rewriting, and no credentials for another origin.
+fn xa_net_redirected(req: XaNetReq, status: i64, url: str) -> XaNetReq {
+    let out = req.clone()
+    out.url = url.clone()
+    out.redirects = req.redirects - 1i64
+    if req.followed == 0i64 { out.first_url = req.url.clone() }
+    out.followed = req.followed + 1i64
+    let dropped: Vec<str> = Vec.new()
+    if ((status == 301i64 || status == 302i64) && req.method == "POST") || (status == 303i64 && req.method != "HEAD" && req.method != "GET") {
+        out.method = "GET"
+        out.body_code = 0u8
+        out.body_data = Vec.new()
+        for name in ["content-length", "content-type", "content-encoding", "transfer-encoding"] { dropped.push(name.clone()) }
+    }
+    let from = xa_net_parse_url(req.url)
+    let to = xa_net_parse_url(url)
+    if from.scheme != to.scheme || from.host != to.host || from.port != to.port {
+        for name in ["host", "authorization", "proxy-authorization", "cookie"] { dropped.push(name.clone()) }
+    }
+    out.names = Vec.new()
+    out.vals = Vec.new()
+    for i in 0u64..req.names.len() {
+        if dropped.contains(req.names[i].lower()) { continue }
+        out.names.push(req.names[i].clone())
+        out.vals.push(req.vals[i].clone())
+    }
+    out
+}
+
+fn xa_net_status_err(mut m: Machine, status: i64, reason: str) -> u32 {
+    let code = m.store.new_int(status)
+    let some = m.store.new_option_some(code)
+    let err = m.store.x12a_make_err_value_status(HOST_ERR_FAMILY, if reason == "" { "HTTP status ${status}" } else { "HTTP status ${status} ${reason}" }, "net-status", some)
+    let out = m.store.new_result_err(HOST_ERR_FAMILY, 0u32, err)
+    let _ = m.store.destroy(code)
+    let _ = m.store.destroy(some)
+    let _ = m.store.destroy(err)
+    out
+}

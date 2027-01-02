@@ -1,0 +1,451 @@
+namespace bxsh
+
+// Commands to storage devices: SCSI by SG_IO, ATA carried in SCSI pass-through, NVMe admin commands,
+// and the devices sysfs lists. Under a test fake `storage_fixture` answers and no descriptor is used.
+
+const XA_STORAGE_FAKE: str = "linux-storage-fake"
+const XA_MAX_TRANSFER: i64 = 1048576i64
+
+// Member, parameters in order; `a|b` is one place with two names.
+fn xa_linux_storage_ops() -> [(str, str); 19] {
+    [
+        ("sg_io", "fd cdb data_len timeout_ms"),
+        ("sg_io_command", "fd cdb data_len|data timeout_ms"),
+        ("ata_identify", "fd cdb_size"),
+        ("ata_smart_read_data", "fd cdb_size"),
+        ("ata_smart_read_thresholds", "fd cdb_size"),
+        ("ata_smart_read_log", "fd log_address sectors cdb_size"),
+        ("ata_smart_status", "fd cdb_size"),
+        ("ata_smart_enable", "fd cdb_size"),
+        ("ata_smart_disable", "fd cdb_size"),
+        ("ata_smart_start_self_test", "fd kind cdb_size"),
+        ("nvme_namespace_id", "fd"),
+        ("nvme_admin", "fd opcode data_len nsid cdw10 cdw11 cdw12 cdw13 cdw14 cdw15 timeout_ms"),
+        ("nvme_admin_command", "fd opcode data_len|data nsid cdw10 cdw11 cdw12 cdw13 cdw14 cdw15 timeout_ms"),
+        ("nvme_identify_controller", "fd"),
+        ("nvme_identify_namespace", "fd nsid"),
+        ("nvme_log_page", "fd log_id data_len nsid"),
+        ("nvme_get_feature", "fd feature_id nsid select cdw11 data_len"),
+        ("nvme_set_feature", "fd feature_id value nsid save"),
+        ("storage_candidates", "sys_root dev_root"),
+    ]
+}
+
+/// The answer to a member of this file, or 0 when it is not one.
+fn xa_linux_storage_call(p: Program, mut m: Machine, member: view str, names: Vec<u32>, vals: Vec<u32>) -> u32 needs { XaFsSys, std.os.Libc, std.sys.Fs } {
+    for (name, params) in xa_linux_storage_ops() {
+        if name != member { continue }
+        if !m.linux_fake.active && !(std.os.target() is .Linux) { return 0u32 }
+        let a = xa_call_args(p, m, "linux.${member}", params, names, vals)
+        defer xa_fixture_drop(mut m)
+        return try {
+            if m.linux_fake.active {
+                let fd = if a.at[0u64] != 0u32 && m.store.kind(a.at[0u64]) == VK_INT { "${m.store.int(a.at[0u64])}" } else { "" }
+                xa_linux_fake_log(m, member, [("fd", xa_json_text(fd))])?
+            }
+            let answer = if member == "storage_candidates" { xa_storage_candidates(mut m, a)? } else if std.text.starts_with(member, "nvme_") { xa_nvme(mut m, member, a)? } else if std.text.starts_with(member, "ata_") { xa_ata(mut m, member, a)? } else { xa_sg_io(mut m, member, a)? }
+            xa_ok_take(mut m, answer)
+        } catch { XaSysErr { kind, message, code } => m.host_result_err(message, kind, code) }
+    }
+    0u32
+}
+
+fn XaCallArgs.within(a: XaCallArgs, m: Machine, i: u64, what: str, high: i64, def: i64) -> i64 fails { XaSysErr } {
+    let value = a.int(m, i, def)
+    if value < 0i64 || value > high { fail xa_invalid("${a.kind}: ${what} must be between 0 and ${high}") }
+    value
+}
+
+// The data phase of a command: bytes wanted from the device, or a payload for it.
+struct XaTransfer {
+    want: u64,
+    payload: Vec<u8>,
+}
+
+fn XaTransfer.direction(t: XaTransfer) -> str {
+    if t.want > 0u64 { "from_device" } else if t.payload.len() > 0u64 { "to_device" } else { "none" }
+}
+
+fn xa_transfer_of(m: Machine, a: XaCallArgs, i: u64) -> XaTransfer fails { XaSysErr } {
+    if a.at[i] == 0u32 || m.store.kind(a.at[i]) != VK_BYTES { return XaTransfer { want: a.within(m, i, "data_len", XA_MAX_TRANSFER, 0i64)?.to_u64(), payload: Vec.new() } }
+    let payload = xa_byte_data(m, a.at[i])
+    if payload.len() == 0u64 || payload.len().to_i64() > XA_MAX_TRANSFER { fail xa_invalid("${a.kind}: data must hold 1 to ${XA_MAX_TRANSFER} bytes") }
+    XaTransfer { want: 0u64, payload: payload }
+}
+
+// What a device answered. SCSI uses all but `result`; NVMe `status`, `result` and `data`.
+struct XaDeviceReply {
+    status: i64,
+    host_status: i64,
+    driver_status: i64,
+    result: i64,
+    resid: i64,
+    sense: Vec<u8>,
+    data: Vec<u8>,
+}
+
+fn xa_spaced_hex(data: [u8]) -> str {
+    let out = ""
+    for i in 0u64..data.len {
+        if i > 0u64 { out.push(" ") }
+        out.push(xa_hex_of(data[i].to_u64(), 2u64))
+    }
+    out
+}
+
+/// The recorded line that `op` with these fields and data phase selects, its errno raised as `kind`.
+fn xa_storage_entry(mut m: Machine, op: str, kind: str, fields: [(str, i64)], cdb: Vec<u8>, transfer: XaTransfer, what: str) -> u32 needs { XaFsSys } fails { XaSysErr } {
+    let path = m.linux_fake.setting("storage_fixture", "")
+    if path == "" { fail xa_plain_err(XA_STORAGE_FAKE, "the linux fake has no storage_fixture; storage commands never reach a descriptor under a fake") }
+    for entry in xa_fixture_load(mut m, path, XA_STORAGE_FAKE)? {
+        if xa_entry_text(m, entry, "op") != op || xa_entry_bytes(m, entry, "cdb") != cdb { continue }
+        let same = true
+        for (key, value) in fields { if (if key == "opcode" { xa_entry_uint(m, entry, key) } else { xa_entry_number(m, entry, key) }) != value { same = false } }
+        let direction = xa_entry_text(m, entry, "direction")
+        if op != "nvme_namespace_id" && (if direction == "" { "none" } else { direction }) != transfer.direction() { same = false }
+        if transfer.want > 0u64 && xa_entry_number(m, entry, "data_len").to_u64() != transfer.want { same = false }
+        if transfer.payload.len() > 0u64 && xa_entry_bytes(m, entry, "data_out") != transfer.payload { same = false }
+        if !same { continue }
+        let errno = xa_entry_uint(m, entry, "errno")
+        if errno >= 0i64 { fail xa_sys_err(kind, errno) }
+        return entry
+    }
+    fail xa_plain_err(XA_STORAGE_FAKE, "${path}: no recorded response for ${what}")
+}
+
+fn xa_storage_reply(m: Machine, entry: u32, transfer: XaTransfer) -> XaDeviceReply {
+    let data = xa_entry_bytes(m, entry, "data")
+    let resid = xa_entry_uint(m, entry, "resid")
+    if resid < 0i64 { resid = if transfer.want > data.len() { (transfer.want - data.len()).to_i64() } else { 0i64 } }
+    XaDeviceReply {
+        status: xa_entry_number(m, entry, "status"),
+        host_status: xa_entry_number(m, entry, "host_status"),
+        driver_status: xa_entry_number(m, entry, "driver_status"),
+        result: xa_entry_number(m, entry, "result"),
+        resid: resid,
+        sense: xa_entry_bytes(m, entry, "sense"),
+        data: data,
+    }
+}
+
+// ---- SCSI ----
+
+fn xa_sg_send(mut m: Machine, fd: i64, cdb: Vec<u8>, transfer: XaTransfer, timeout_ms: i64) -> XaDeviceReply needs { XaFsSys } fails { XaSysErr } {
+    if m.linux_fake.active {
+        let what = "sg_io cdb [${xa_spaced_hex(cdb.view_of())}] direction ${transfer.direction()}"
+        let entry = xa_storage_entry(mut m, "sg_io", "linux-sg-io", [], cdb, transfer, what)?
+        return xa_storage_reply(m, entry, transfer)
+    }
+    let command = cdb.clone()
+    let sense = xa_zeros(64u64)
+    let data = if transfer.want > 0u64 { xa_zeros(transfer.want) } else { transfer.payload.clone() }
+    let length = data.len()
+    defer xa_keep(command)
+    // struct sg_io_hdr: 'S', SG_DXFER_NONE, TO_DEV or FROM_DEV, the lengths, then the three buffers.
+    let header: Vec<u8> = Vec.new()
+    xa_le_push(mut header, 83u64, 4u64)
+    xa_le_push(mut header, xa_word(if transfer.want > 0u64 { -3i64 } else if length > 0u64 { -2i64 } else { -1i64 }), 4u64)
+    xa_le_push(mut header, cdb.len(), 1u64)
+    xa_le_push(mut header, 64u64, 3u64)
+    xa_le_push(mut header, length, 4u64)
+    for address in [xa_at(mut data), xa_at(mut command), xa_at(mut sense)] { xa_le_push(mut header, address, 8u64) }
+    xa_le_push(mut header, timeout_ms.to_u64(), 4u64)
+    while header.len() < 88u64 { header.push(0u8) }
+    let _ = xa_sys_ok("linux-sg-io", xa_ioctl(fd, 8837i64, mut header))?
+    let answer: [u8] = header.view_of()
+    let resid = xa_le_i32(answer, 72u64)
+    if resid < 0i64 { resid = 0i64 }
+    if resid > length.to_i64() { resid = length.to_i64() }
+    sense.truncate(xa_le(answer, 67u64, 1u64))
+    data.truncate(if transfer.want > 0u64 { length - resid.to_u64() } else { 0u64 })
+    XaDeviceReply { status: answer[64].to_i64(), host_status: xa_le(answer, 68u64, 2u64).to_i64(), driver_status: xa_le(answer, 70u64, 2u64).to_i64(), result: 0i64, resid: resid, sense: sense, data: data }
+}
+
+/// Whether a command is known to leave the device as it is. ATA pass-through is not: it can carry
+/// any ATA command.
+fn xa_scsi_reads(cdb: Vec<u8>) -> bool {
+    for opcode in [0u8, 3u8, 8u8, 18u8, 26u8, 37u8, 40u8, 77u8, 90u8, 136u8, 160u8, 168u8] { if cdb[0u64] == opcode { return true } }
+    // SERVICE ACTION IN(16): READ CAPACITY(16) and GET LBA STATUS.
+    cdb[0u64] == 158u8 && cdb.len() > 1u64 && ((cdb[1u64] & 31u8) == 16u8 || (cdb[1u64] & 31u8) == 18u8)
+}
+
+fn xa_sg_io(mut m: Machine, member: view str, a: XaCallArgs) -> u32 needs { XaFsSys } fails { XaSysErr } {
+    let fd = xa_storage_fd(m, a)?
+    let cdb = xa_byte_data(m, a.at[1u64])
+    let transfer = xa_transfer_of(m, a, 2u64)?
+    if cdb.len() == 0u64 || cdb.len() > 32u64 { fail xa_plain_err("linux-sg-io", "cdb must be 1 to 32 bytes") }
+    if member == "sg_io" && !xa_scsi_reads(cdb) { fail xa_plain_err("linux-sg-io", "operation code 0x${xa_hex_of(cdb[0u64].to_u64(), 2u64)} may change device state; use linux.sg_io_command") }
+    let reply = xa_sg_send(mut m, fd, cdb, transfer, a.within(m, 3u64, "timeout_ms", XA_U32, 60000i64)?)?
+    let rec = m.store.new_map()
+    rec = xa_put_int(mut m, rec, "status", reply.status)
+    rec = xa_put_int(mut m, rec, "host_status", reply.host_status)
+    rec = xa_put_int(mut m, rec, "driver_status", reply.driver_status)
+    rec = xa_put_bytes(mut m, rec, "sense", reply.sense.view_of())
+    rec = xa_put_bytes(mut m, rec, "data", reply.data.view_of())
+    xa_put_int(mut m, rec, "resid", reply.resid)
+}
+
+fn xa_storage_fd(m: Machine, a: XaCallArgs) -> i64 fails { XaSysErr } {
+    let fd = a.int(m, 0u64, -1i64)
+    if fd < 0i64 || fd > 2147483647i64 { fail xa_invalid("${a.kind}: fd must be a non-negative descriptor number") }
+    fd
+}
+
+// ---- ATA ----
+
+/// A command block of a SAT pass-through that asks for the ATA registers in its sense data.
+fn xa_ata_cdb(size: i64, features: i64, count: i64, lba_low: i64, smart: bool, command: i64, reads: bool) -> Vec<u8> {
+    let (mid, high) = if smart { (79i64, 194i64) } else { (0i64, 0i64) }
+    let (protocol, flags) = if reads { (8i64, 46i64) } else { (6i64, 32i64) }
+    let words: Vec<i64> = Vec.new()
+    if size == 12i64 {
+        for word in [161i64, protocol, flags, features, count, lba_low, mid, high, 0i64, command, 0i64, 0i64] { words.push(word) }
+    } else {
+        for word in [133i64, protocol, flags, 0i64, features, 0i64, count, 0i64, lba_low, 0i64, mid, 0i64, high, 0i64, command, 0i64] { words.push(word) }
+    }
+    let out: Vec<u8> = Vec.new()
+    for word in words { out.push(word.to_u8()) }
+    out
+}
+
+/// Where the body of the ATA Status Return descriptor starts in descriptor-format sense data, or 0.
+fn xa_ata_registers(sense: Vec<u8>) -> u64 {
+    if sense.len() < 8u64 || ((sense[0u64] & 127u8) != 114u8 && (sense[0u64] & 127u8) != 115u8) { return 0u64 }
+    let end = 8u64 + sense[7u64].to_u64()
+    if end > sense.len() { end = sense.len() }
+    let at: u64 = 8u64
+    while at + 2u64 <= end {
+        let length = sense[at + 1u64].to_u64()
+        if at + 2u64 + length > sense.len() { return 0u64 }
+        if sense[at] == 9u8 && length >= 12u64 { return at + 2u64 }
+        at = at + 2u64 + length
+    }
+    0u64
+}
+
+fn xa_ata(mut m: Machine, member: view str, a: XaCallArgs) -> u32 needs { XaFsSys } fails { XaSysErr } {
+    let fd = xa_storage_fd(m, a)?
+    // SMART subcommand, sectors read, LBA low, and the place of cdb_size among the arguments.
+    let features = 0i64
+    let sectors = 0i64
+    let lba_low = 0i64
+    let place: u64 = 1u64
+    if member == "ata_identify" { sectors = 1i64 }
+    if member == "ata_smart_read_data" { features = 208i64; sectors = 1i64 }
+    if member == "ata_smart_read_thresholds" { features = 209i64; sectors = 1i64 }
+    if member == "ata_smart_read_log" {
+        features = 213i64
+        lba_low = a.within(m, 1u64, "log_address", 255i64, 0i64)?
+        sectors = a.within(m, 2u64, "sectors", 255i64, 1i64)?
+        if sectors == 0i64 { fail xa_invalid("sectors must be at least 1") }
+        place = 3u64
+    }
+    if member == "ata_smart_enable" { features = 216i64 }
+    if member == "ata_smart_disable" { features = 217i64 }
+    if member == "ata_smart_status" { features = 218i64 }
+    if member == "ata_smart_start_self_test" {
+        features = 212i64
+        place = 2u64
+        let wanted = a.text(m, 1u64)
+        lba_low = -1i64
+        for (name, number) in [("offline", 0i64), ("short", 1i64), ("extended", 2i64), ("conveyance", 3i64), ("abort", 127i64)] { if name == wanted { lba_low = number } }
+        if lba_low < 0i64 { fail xa_invalid("unknown self-test kind `${wanted}`; expected offline, short, extended, conveyance, or abort") }
+    }
+    let size = a.within(m, place, "cdb_size", 255i64, 16i64)?
+    if size != 12i64 && size != 16i64 { fail xa_invalid("cdb_size must be 12 or 16") }
+    let smart = member != "ata_identify"
+    let command = if smart { 176i64 } else { 236i64 }
+    let wanted = sectors.to_u64() * 512u64
+    let reply = xa_sg_send(mut m, fd, xa_ata_cdb(size, features, sectors, lba_low, smart, command, sectors > 0i64), XaTransfer { want: wanted, payload: Vec.new() }, 60000i64)?
+    let sense = xa_spaced_hex(reply.sense.view_of())
+    let context = "ATA command 0x${xa_hex_of(command.to_u64(), 2u64)}: scsi status 0x${xa_hex_of(reply.status.to_u64(), 2u64)}, host status 0x${xa_hex_of(reply.host_status.to_u64(), 4u64)}, driver status 0x${xa_hex_of(reply.driver_status.to_u64(), 4u64)}"
+    if reply.host_status != 0i64 { fail xa_plain_err("linux-ata", "${context}: transport failure, sense [${sense}]") }
+    // CHECK CONDITION carries the registers that were asked for.
+    if reply.status != 0i64 && reply.status != 2i64 { fail xa_plain_err("linux-ata", "${context}: unexpected SCSI status, sense [${sense}]") }
+    let at = xa_ata_registers(reply.sense)
+    if at == 0u64 { fail xa_plain_err("linux-ata", "${context}: no ATA status return descriptor in sense data [${sense}]") }
+    let error = reply.sense[at + 1u64].to_i64()
+    let status = reply.sense[at + 11u64].to_i64()
+    if status & 33i64 != 0i64 { fail xa_plain_err("linux-ata", "${context}: device reported ATA status 0x${xa_hex_of(status.to_u64(), 2u64)}, error 0x${xa_hex_of(error.to_u64(), 2u64)}") }
+    if reply.data.len() != wanted { fail xa_plain_err("linux-ata", "${context}: device returned ${reply.data.len()} of ${wanted} data bytes") }
+    let mid = reply.sense[at + 7u64].to_i64()
+    let high = reply.sense[at + 9u64].to_i64()
+    let rec = m.store.new_map()
+    if member == "ata_smart_status" {
+        let passed = mid == 79i64 && high == 194i64
+        if !passed && (mid != 244i64 || high != 44i64) {
+            let _ = m.store.destroy(rec)
+            fail xa_plain_err("linux-ata", "SMART RETURN STATUS reported an unknown signature: lba_mid 0x${xa_hex_of(mid.to_u64(), 2u64)}, lba_high 0x${xa_hex_of(high.to_u64(), 2u64)}")
+        }
+        rec = xa_put_bool(mut m, rec, "passed", passed)
+    } else {
+        rec = xa_put_bytes(mut m, rec, "data", reply.data.view_of())
+        rec = xa_put_bytes(mut m, rec, "sense", reply.sense.view_of())
+        for (name, place) in [("sector_count", 3u64), ("lba_low", 5u64), ("device", 10u64)] { rec = xa_put_int(mut m, rec, name, reply.sense[at + place].to_i64()) }
+    }
+    rec = xa_put_int(mut m, rec, "status", status)
+    rec = xa_put_int(mut m, rec, "error", error)
+    rec = xa_put_int(mut m, rec, "lba_mid", mid)
+    xa_put_int(mut m, rec, "lba_high", high)
+}
+
+// ---- NVMe ----
+
+fn xa_nvme_send(mut m: Machine, fd: i64, opcode: i64, nsid: i64, cdw: [i64; 6], transfer: XaTransfer, timeout_ms: i64) -> XaDeviceReply needs { XaFsSys } fails { XaSysErr } {
+    if m.linux_fake.active {
+        let fields = [("opcode", opcode), ("nsid", nsid), ("cdw10", cdw[0]), ("cdw11", cdw[1]), ("cdw12", cdw[2]), ("cdw13", cdw[3]), ("cdw14", cdw[4]), ("cdw15", cdw[5])]
+        let what = "nvme_admin opcode 0x${xa_hex_of(opcode.to_u64(), 2u64)} nsid ${nsid} cdw10..15 [${cdw[0]}, ${cdw[1]}, ${cdw[2]}, ${cdw[3]}, ${cdw[4]}, ${cdw[5]}] direction ${transfer.direction()}"
+        let entry = xa_storage_entry(mut m, "nvme_admin", "linux-nvme", fields, Vec.new(), transfer, what)?
+        return xa_storage_reply(m, entry, transfer)
+    }
+    let data = if transfer.want > 0u64 { xa_zeros(transfer.want) } else { transfer.payload.clone() }
+    // struct nvme_admin_cmd
+    let command: Vec<u8> = Vec.new()
+    xa_le_push(mut command, opcode.to_u64(), 4u64)
+    xa_le_push(mut command, nsid.to_u64(), 4u64)
+    while command.len() < 24u64 { command.push(0u8) }
+    xa_le_push(mut command, xa_at(mut data), 8u64)
+    xa_le_push(mut command, 0u64, 4u64)
+    xa_le_push(mut command, data.len(), 4u64)
+    for word in cdw { xa_le_push(mut command, word.to_u64(), 4u64) }
+    xa_le_push(mut command, timeout_ms.to_u64(), 4u64)
+    xa_le_push(mut command, 0u64, 4u64)
+    let status = xa_sys_ok("linux-nvme", xa_ioctl(fd, 3225964097i64, mut command))?
+    if transfer.want == 0u64 { data.truncate(0u64) }
+    XaDeviceReply { status: status, host_status: 0i64, driver_status: 0i64, result: xa_le(command.view_of(), 68u64, 4u64).to_i64(), resid: 0i64, sense: Vec.new(), data: data }
+}
+
+fn xa_nvme(mut m: Machine, member: view str, a: XaCallArgs) -> u32 needs { XaFsSys } fails { XaSysErr } {
+    let fd = xa_storage_fd(m, a)?
+    if member == "nvme_namespace_id" {
+        if !m.linux_fake.active { return m.store.new_int(xa_sys_ok("linux-nvme", xa_ioctl_word(fd, 20032i64, 0u64))?) }
+        let entry = xa_storage_entry(mut m, member.to_owned(), "linux-nvme", [], Vec.new(), XaTransfer { want: 0u64, payload: Vec.new() }, "nvme_namespace_id")?
+        return m.store.new_int(xa_entry_number(m, entry, "nsid"))
+    }
+    let raw = std.text.starts_with(member, "nvme_admin")
+    let opcode = 6i64
+    let nsid = 0i64
+    let cdw: [i64; 6] = [0i64; 6]
+    let transfer = XaTransfer { want: 0u64, payload: Vec.new() }
+    let timeout = 0i64
+    if raw {
+        opcode = a.within(m, 1u64, "opcode", 255i64, 0i64)?
+        // Get Log Page, Identify and Get Features change nothing.
+        if member == "nvme_admin" && opcode != 2i64 && opcode != 6i64 && opcode != 10i64 { fail xa_plain_err("linux-nvme", "admin opcode 0x${xa_hex_of(opcode.to_u64(), 2u64)} may change device state; use linux.nvme_admin_command") }
+        for i in 0u64..6u64 { cdw[i] = a.within(m, 4u64 + i, "cdw", XA_U32, 0i64)? }
+        nsid = a.within(m, 3u64, "nsid", XA_U32, 0i64)?
+        transfer = xa_transfer_of(m, a, 2u64)?
+        timeout = a.within(m, 10u64, "timeout_ms", XA_U32, 0i64)?
+    } else if member == "nvme_identify_controller" {
+        cdw[0] = 1i64
+        transfer.want = 4096u64
+    } else if member == "nvme_identify_namespace" {
+        nsid = a.within(m, 1u64, "nsid", XA_U32, 0i64)?
+        transfer.want = 4096u64
+    } else if member == "nvme_log_page" {
+        opcode = 2i64
+        let log = a.within(m, 1u64, "log_id", 255i64, 0i64)?
+        let length = a.within(m, 2u64, "data_len", XA_MAX_TRANSFER, 512i64)?
+        if length < 4i64 || length % 4i64 != 0i64 { fail xa_invalid("data_len must be a positive multiple of 4") }
+        nsid = a.within(m, 3u64, "nsid", XA_U32, XA_U32)?
+        // The dword count less one, its low half in the first word.
+        let count = length / 4i64 - 1i64
+        cdw[0] = (count % 65536i64) * 65536i64 + log
+        cdw[1] = count / 65536i64
+        transfer.want = length.to_u64()
+    } else if member == "nvme_get_feature" {
+        opcode = 10i64
+        cdw[0] = a.within(m, 3u64, "select", 7i64, 0i64)? * 256i64 + a.within(m, 1u64, "feature_id", 255i64, 0i64)?
+        cdw[1] = a.within(m, 4u64, "cdw11", XA_U32, 0i64)?
+        nsid = a.within(m, 2u64, "nsid", XA_U32, 0i64)?
+        transfer.want = a.within(m, 5u64, "data_len", XA_MAX_TRANSFER, 0i64)?.to_u64()
+    } else {
+        opcode = 9i64
+        cdw[0] = a.within(m, 1u64, "feature_id", 255i64, 0i64)? + (if a.flag(m, 4u64) { 2147483648i64 } else { 0i64 })
+        cdw[1] = a.within(m, 2u64, "value", XA_U32, 0i64)?
+        nsid = a.within(m, 3u64, "nsid", XA_U32, 0i64)?
+    }
+    let reply = xa_nvme_send(mut m, fd, opcode, nsid, cdw, transfer, timeout)?
+    // A raw command hands the device's status to the script; a typed one fails on it.
+    if !raw && reply.status != 0i64 {
+        let more = if reply.status & 8192i64 != 0i64 { ", more" } else { "" }
+        let final_ = if reply.status & 16384i64 != 0i64 { ", do not retry" } else { "" }
+        fail xa_plain_err("linux-nvme", "admin command 0x${xa_hex_of(opcode.to_u64(), 2u64)} failed: status 0x${xa_hex_of(reply.status.to_u64(), 4u64)} (type ${reply.status / 256i64 % 8i64}, code 0x${xa_hex_of((reply.status % 256i64).to_u64(), 2u64)}${more}${final_})")
+    }
+    if !raw && reply.data.len() != transfer.want { fail xa_plain_err("linux-nvme", "admin command 0x${xa_hex_of(opcode.to_u64(), 2u64)} returned ${reply.data.len()} of ${transfer.want} data bytes") }
+    let rec = m.store.new_map()
+    rec = xa_put_int(mut m, rec, "status", reply.status)
+    rec = xa_put_int(mut m, rec, "result", reply.result)
+    xa_put_bytes(mut m, rec, "data", reply.data.view_of())
+}
+
+// ---- discovery ----
+
+/// The controller of `nvme<c>` or `nvme<c>n<n>`, and the namespace number plus one, 0 for a
+/// controller; -1 for any other name, such as a multipath path node, which has no device.
+fn xa_nvme_numbers(name: str) -> (i64, i64) {
+    if !std.text.starts_with(name, "nvme") { return (-1i64, 0i64) }
+    let rest: str = name[4u64..name.len()].clone()
+    let split = xa_find_byte(rest, 110u8, 0u64)
+    let first = if split < 0i64 { rest.clone() } else { rest[0u64..split.to_u64()].clone() }
+    if first == "" || !xa_all_digits(first) { return (-1i64, 0i64) }
+    if split < 0i64 { return (xa_parse_i64(first).value, 0i64) }
+    let second: str = rest[split.to_u64() + 1u64..rest.len()].clone()
+    if second == "" || !xa_all_digits(second) { return (-1i64, 0i64) }
+    (xa_parse_i64(first).value, xa_parse_i64(second).value + 1i64)
+}
+
+fn xa_is_scsi_disk(name: str) -> bool {
+    if name.len() < 3u64 || !std.text.starts_with(name, "sd") { return false }
+    for i in 2u64..name.len() { if std.text.byte(name, i) < 97u8 || std.text.byte(name, i) > 122u8 { return false } }
+    true
+}
+
+fn xa_put_attribute(mut m: Machine, rec: u32, key: view str, path: str) -> u32 needs { XaFsSys } {
+    let h = try { m.store.new_str(std.text.trim(xa_slurp_text("", path)?)) } catch { XaSysErr { .. } => m.store.new_option_none() }
+    xa_put_take(mut m, rec, key, h)
+}
+
+fn xa_storage_record(mut m: Machine, name: str, dir: str, dev_root: str, controller: i64, order: i64) -> u32 needs { XaFsSys } {
+    let kind = if controller < 0i64 { "scsi_disk" } else if order == 0i64 { "nvme_controller" } else { "nvme_namespace" }
+    let attributes = if kind == "nvme_controller" { dir.clone() } else { "${dir}/device" }
+    let rec = m.store.new_map()
+    rec = xa_put_str(mut m, rec, "name", name)
+    rec = xa_put_path(mut m, rec, "path", "${dev_root}/${name}")
+    rec = xa_put_str(mut m, rec, "kind", kind)
+    rec = xa_put_str(mut m, rec, "protocol", if controller < 0i64 { "scsi" } else { "nvme" })
+    rec = xa_put_attribute(mut m, rec, "model", "${attributes}/model")
+    rec = xa_put_attribute(mut m, rec, "serial", "${attributes}/serial")
+    rec = xa_put_attribute(mut m, rec, "firmware", "${attributes}/${if controller < 0i64 { "rev" } else { "firmware_rev" }}")
+    // The kernel counts size in units of 512 bytes whatever the block size is.
+    for (key, file) in [("size_bytes", "size"), ("rotational", "queue/rotational"), ("removable", "removable")] {
+        let number = xa_parse_i64(if kind == "nvme_controller" { "" } else { xa_peek("${dir}/${file}") })
+        let h = if !number.ok { m.store.new_option_none() } else if key == "size_bytes" { m.store.new_int(number.value * 512i64) } else { m.store.new_bool(number.value != 0i64) }
+        rec = xa_put_take(mut m, rec, key, h)
+    }
+    let parent = if controller >= 0i64 && order > 0i64 { m.store.new_path("${dev_root}/nvme${controller}") } else { m.store.new_option_none() }
+    xa_put_take(mut m, rec, "controller", parent)
+}
+
+fn xa_storage_candidates(mut m: Machine, a: XaCallArgs) -> u32 needs { XaFsSys, std.os.Libc, std.sys.Fs } fails { XaSysErr } {
+    let sys_root = if a.at[0u64] == 0u32 { "/sys" } else { a.text(m, 0u64) }
+    let dev_root = if a.at[1u64] == 0u32 { "/dev" } else { a.text(m, 1u64) }
+    // SCSI disks by length and name, then each NVMe controller and its namespaces in numeric order.
+    let found: Vec<(i64, i64, str, str)> = Vec.new()
+    for (dir, controllers) in [("${sys_root}/block", false), ("${sys_root}/class/nvme", true)] {
+        if !xa_path_there(dir) { continue }
+        for name in xa_names("linux-storage-candidates", dir)? {
+            let (controller, order) = xa_nvme_numbers(name)
+            if !controllers && xa_is_scsi_disk(name) { found.push((-1i64, name.len().to_i64(), name.clone(), dir.clone())) }
+            if controller >= 0i64 && (order == 0i64) == controllers { found.push((controller, order, name.clone(), dir.clone())) }
+        }
+    }
+    found.sort_by(|a: (i64, i64, str, str), b: (i64, i64, str, str)| -> Ordering {
+        if a.0 != b.0 { return if a.0 < b.0 { Ordering.Less } else { Ordering.Greater } }
+        if a.1 != b.1 { return if a.1 < b.1 { Ordering.Less } else { Ordering.Greater } }
+        std.text.cmp(a.2, b.2)
+    })
+    let items: Vec<u32> = Vec.new()
+    for (controller, order, name, dir) in found { items.push(xa_storage_record(mut m, name, "${dir}/${name}", dev_root, controller, order)) }
+    xa_list_take(mut m, items)
+}

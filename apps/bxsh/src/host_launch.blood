@@ -1,0 +1,698 @@
+namespace bxsh
+
+// Children that need more than std.sys.spawn_io sets up: raw argv bytes, an ignored hangup, a new
+// session or terminal, a memory limit. The child is forked, prepares itself and execs.
+
+const XA_LAUNCH_SAME: u8 = 0;
+const XA_LAUNCH_GROUP: u8 = 1;
+const XA_LAUNCH_SESSION: u8 = 2;
+
+const XA_GROUP_CONFLICT: str = "same_group conflicts with detach and new_session, which leave the caller's group";
+
+pub struct XaLaunch {
+    program: Vec<u8>,
+    argv: Vec<Vec<u8>>,
+    env: Vec<str>,
+    cwd: str,
+    // Descriptors that become 0, 1 and 2; -1 inherits.
+    stdio: [i32; 3],
+    // A descriptor the program keeps, or -1.
+    kept: i32,
+    session: u8,
+    // The group the child joins with XA_LAUNCH_GROUP; 0 leads its own.
+    group: i32,
+    // The terminal a new session takes, or "".
+    tty: str,
+    ignore_hup: bool,
+    sigpipe_ignored: bool,
+    address_space: i64,
+    // Signals the program starts with blocked, number 1 in the lowest bit.
+    blocked: u64,
+    umask: i64,
+    place: XaPlace,
+}
+
+/// `kind` and `msg` tell a failure to place the child from one to start the program.
+pub struct XaLaunched { pid: i64, code: i64, kind: str, msg: str }
+
+/// A job that leads its own group and inherits the standard descriptors.
+fn xa_launch_job(program: str, argv: Vec<Vec<u8>>, env: Vec<str>, cwd: str) -> XaLaunch {
+    XaLaunch {
+        program: raw_bytes(program), argv: argv.clone(), env: env.clone(), cwd: cwd.clone(), stdio: [-1i32, -1i32, -1i32], kept: -1i32,
+        session: XA_LAUNCH_GROUP, group: 0i32, tty: "", ignore_hup: false, sigpipe_ignored: false, address_space: 0i64,
+        blocked: 0u64, umask: -1i64, place: xa_place_none(),
+    }
+}
+
+fn xa_raw_words(words: Vec<str>) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = Vec.new()
+    for word in words { out.push(raw_bytes(word)) }
+    out
+}
+
+fn xa_launch_of(plan: XaProcPlan, program: str, env: Vec<str>, cwd: str) -> XaLaunch needs { std.os.Libc } {
+    let job = xa_launch_job(program, xa_raw_words(if plan.argv.len() == 0u64 { std.Vec.filled(1u64, plan.target.clone()) } else { plan.argv.clone() }), env, cwd)
+    job.session = if plan.detach || plan.new_session { XA_LAUNCH_SESSION } else if plan.same_group { XA_LAUNCH_SAME } else { XA_LAUNCH_GROUP }
+    job.ignore_hup = plan.ignore_hup
+    job.sigpipe_ignored = x12a_sigpipe_disposition_ignored()
+    job.place = plan.place.clone()
+    job.umask = plan.umask
+    job
+}
+
+fn xa_launch_address(mut text: Vec<u8>) -> u64 needs { XaExecSys } {
+    text.push(0u8)
+    let count = text.len()
+    let none: [u8; 1] = [0u8]
+    XaExecSys.address_of(mut text.slice_mut(0u64, count), none, 0u64)
+}
+
+/// The pointer tables execve reads; `words` owns the bytes they point at.
+struct XaExecTables { words: Vec<Vec<u8>>, argv: Vec<u64>, envp: Vec<u64> }
+
+fn xa_exec_tables(argv: Vec<Vec<u8>>, env: Vec<str>) -> XaExecTables needs { XaExecSys } {
+    let out = XaExecTables { words: argv.clone(), argv: Vec.new(), envp: Vec.new() }
+    for line in env { out.words.push(raw_bytes(line)) }
+    for at in 0u64..out.words.len() {
+        let address = xa_launch_address(mut out.words[at])
+        if at < argv.len() { out.argv.push(address) } else { out.envp.push(address) }
+    }
+    out.argv.push(0u64)
+    out.envp.push(0u64)
+    out
+}
+
+/// Takes back what `Machine.xa_deeper` did to the stack limit, for the program about to start.
+fn xa_stack_restore() needs { XaExecSys } fails { std.os.Errno } {
+    let pair: [u64; 2] = [0u64, 0u64]
+    let _ = XaExecSys.getrlimit(3i32, mut pair)?
+    let soft = xa_stack_original(pair[0])
+    if soft != pair[0] { let _ = XaExecSys.setrlimit(3i32, [soft, pair[1]])? }
+}
+
+/// Replaces this process; answers the errno when it cannot.
+fn xa_execve(path: str, argv: Vec<str>, env: Vec<str>) -> i64 needs { XaExecSys } {
+    let tables = xa_exec_tables(xa_raw_words(argv), env)
+    try { xa_stack_restore()?; XaExecSys.execve(xa_cpath_bytes(path).view_of(), tables.argv.view_of(), tables.envp.view_of())?.to_i64() } catch { std.os.Errno { code } => code.to_i64() }
+}
+
+fn xa_any_raw(words: Vec<str>) -> bool {
+    for word in words { if raw_has(word) { return true } }
+    false
+}
+
+/// Starts a pipeline stage whose words are not all UTF-8.
+fn Machine.xa_launch_raw(mut m: Machine, target: str, argv: Vec<str>, env: Vec<str>, cwd: str, stdio: [i32; 3]) -> XaLaunched needs { XaExecSys, std.sys.Fs, std.os.Libc, XaFsSys, std.sys.Stdio } {
+    let at = xa_exec_effective_cwd(m, cwd)
+    let program = xa_exec_resolve(target, at, env)
+    if !program.ok { return xa_step_failed(0i64, if program.kind == "not-found" { std.os.ENOENT.to_i64() } else { std.os.EACCES.to_i64() }) }
+    let job = xa_launch_job(program.path, xa_raw_words(argv), env, if at.has { at.abs } else { "" })
+    job.sigpipe_ignored = x12a_sigpipe_disposition_ignored()
+    job.stdio = stdio
+    m.xa_launch(job)
+}
+
+/// The program a plan runs. A child without a PATH is found through this process's own, or the
+/// C library's default.
+fn xa_plan_program(target: str, cwd: XaExecCwd, env: Vec<str>) -> XaExecResolve needs { std.sys.Fs, std.sys.Env, std.os.Libc } {
+    let seen = env.clone()
+    if !xa_exec_env_get(env, "PATH").found { seen.push("PATH=${std.sys.Env.var("PATH") ?? "/usr/local/bin:/bin:/usr/bin"}") }
+    xa_exec_resolve(target, cwd, seen)
+}
+
+fn Machine.xa_spawn_child(mut m: Machine, plan: XaProcPlan) -> XaSpawnChild needs { XaExecSys, std.sys.Fs, std.sys.Env, std.os.Libc, XaFsSys, std.sys.Stdio } {
+    let failed = XaSpawnChild { ok: false, launch: false, kind: "spawn", msg: "", pid: -1i64, code: -1i64 }
+    if plan.target.len() == 0u64 { failed.launch = true; failed.kind = "not-executable"; failed.msg = "executable was found but is not executable"; return failed }
+    if plan.same_group && (plan.detach || plan.new_session) {
+        failed.kind = "spawn-options"
+        failed.msg = XA_GROUP_CONFLICT
+        return failed
+    }
+    let env = xa_plan_envp(m, plan.env, plan.env_clear)
+    let cwd = xa_exec_effective_cwd(m, plan.cwd)
+    let program = xa_plan_program(plan.target, cwd, env)
+    if !program.ok { failed.launch = true; failed.kind = program.kind; failed.msg = program.msg; return failed }
+    let own = xa_plan_stdio(plan)
+    if own.code != 0i64 { failed.kind = "redirection"; failed.msg = xa_oserr_text(own.code); return failed }
+    let feed: i32 = -1i32
+    if plan.stdin_kind == 1i64 && plan.stdin_bytes.len() <= 65536u64 {
+        // A pipe holds this much before its writer blocks.
+        let pair = xa_pipe_pair()
+        own.fds[0] = pair.read
+        feed = pair.write
+    } else if plan.stdin_kind == 1i64 {
+        let path = xa_run_temp_path(mut m, "spin")
+        let opened = xa_exec_write_temp_bytes(path, plan.stdin_bytes.view_of())
+        xa_exec_unlink_quiet(path)
+        own.fds[0] = opened.fd
+    }
+    if plan.quiet { for at in 1u64..3u64 { if own.fds[at] < 0i32 { own.fds[at] = xa_null_fd() } } }
+    let job = xa_launch_of(plan, program.path, env, if cwd.has { cwd.abs } else { "" })
+    job.stdio = own.fds
+    let started = m.xa_launch(job)
+    for fd in own.fds { xa_close_raw_if(fd) }
+    if feed >= 0i32 {
+        let before = xa_sigpipe_hold()
+        if started.code == 0i64 { let _ = xa_write_all_fd(feed, plan.stdin_bytes.view_of()) }
+        xa_sigpipe_release(before)
+        let _ = xa_libc_close_raw(feed)
+    }
+    if started.code == 0i64 { return XaSpawnChild { ok: true, launch: false, kind: "", msg: "", pid: started.pid, code: 0i64 } }
+    let why = xa_launch_failure(plan.target, started)
+    failed.launch = started.kind == ""
+    if !failed.launch { failed.code = started.code }
+    failed.kind = why.kind
+    failed.msg = why.msg
+    failed
+}
+
+fn xa_fd_nonblocking(fd: i32) needs { std.os.Libc } {
+    // F_GETFL and F_SETFL.
+    let flags = xa_libc_fcntl_raw(fd, 3i32, 0i32)
+    if flags >= 0i64 { let _ = xa_libc_fcntl_raw(fd, 4i32, flags.to_i32() | std.os.O_NONBLOCK) }
+}
+
+/// The child's side of a launch; answers the errno of the step that failed.
+fn xa_launch_child(job: XaLaunch, tables: XaExecTables, ruleset: i64, mut step: i64) -> i32 needs { XaExecSys, std.os.Libc, XaFsSys } {
+    try {
+        if job.place.cgroup != "" {
+            step = XA_STEP_CGROUP
+            let joined = xa_join_cgroup(job.place.cgroup)
+            if joined != 0i64 { return joined.to_i32() }
+            step = 0i64
+        }
+        if job.session == XA_LAUNCH_SESSION { let _ = XaExecSys.setsid()? }
+        else if job.session == XA_LAUNCH_GROUP { let _ = XaExecSys.setpgid(0i32, job.group)? }
+        if job.tty != "" {
+            let fd = xa_libc_open_raw(job.tty, std.os.O_RDWR, 0u32)
+            if fd < 0i64 { return (-fd).to_i32() }
+            // TIOCSCTTY
+            let _ = XaExecSys.ioctl(fd.to_i32(), if std.os.linux() { 21518u64 } else { 536900705u64 }, 0i64)?
+            for target in [0i32, 1i32, 2i32] { let _ = XaExecSys.dup2(fd.to_i32(), target)? }
+            if fd > 2i64 { let _ = xa_libc_close_raw(fd.to_i32()) }
+        }
+        // Sources below 3 move out of the way before any target is replaced.
+        let from: [i32; 3] = job.stdio
+        for at in 0u64..3u64 {
+            if from[at] >= 0i32 && from[at] < 3i32 && from[at] != at.to_i32() {
+                let moved = xa_libc_fcntl_raw(from[at], XA_F_DUPFD_CLOEXEC, 10i32)
+                if moved < 0i64 { return (-moved).to_i32() }
+                from[at] = moved.to_i32()
+            }
+        }
+        for at in 0u64..3u64 {
+            if from[at] == at.to_i32() { let _ = xa_libc_fcntl_raw(from[at], XA_F_SETFD, 0i32) }
+            else if from[at] >= 0i32 { let _ = XaExecSys.dup2(from[at], at.to_i32())? }
+        }
+        if job.cwd != "" {
+            let code = xa_exec_chdir(job.cwd)
+            if code != 0i64 { return code.to_i32() }
+        }
+        xa_stack_restore()?
+        if job.address_space > 0i64 {
+            let pair: [u64; 2] = [0u64, 0u64]
+            let _ = XaExecSys.getrlimit(9i32, mut pair)?
+            let limit = job.address_space.to_u64()
+            if limit > pair[1] { limit = pair[1] }
+            let _ = XaExecSys.setrlimit(9i32, [limit, limit])?
+        }
+        if job.umask >= 0i64 { let _ = XaFsSys.umask(job.umask.to_u32()) }
+        step = XA_STEP_CREDENTIALS
+        let taken = xa_take_identity(job.place)
+        if taken != 0i64 { return taken.to_i32() }
+        step = 0i64
+        if ruleset >= 0i64 {
+            let entered = xa_enter_confinement(ruleset, !job.place.tcp)
+            if entered < 0i64 { return (-entered).to_i32() }
+        }
+        if job.kept >= 0i32 { let _ = xa_libc_fcntl_raw(job.kept, XA_F_SETFD, 0i32) }
+        // Actions caught here are reset by exec; only ignored ones are inherited.
+        for number in [1i64, 2i64, 15i64, if std.os.linux() { 10i64 } else { 30i64 }, if std.os.linux() { 12i64 } else { 31i64 }] {
+            let ignored = job.ignore_hup && number == 1i64
+            if ignored || job.ignore_hup { let _ = x12a_sigaction_install_action(number, x12a_sigact(if ignored { std.os.SIG_IGN } else { std.os.SIG_DFL })) }
+        }
+        let _ = x12a_sigaction_install_action(13i64, x12a_sigact(if job.sigpipe_ignored { std.os.SIG_IGN } else { std.os.SIG_DFL }))
+        let open = xa_exec_sigset(job.blocked)
+        let old = xa_exec_sigset(0u64)
+        let _ = provide { std.sys.ProcSys } { std.sys.ProcSys.sigmask(std.sys.SIG_SETMASK, mut open, mut old) }
+        let _ = XaExecSys.execve(job.program.view_of(), tables.argv.view_of(), tables.envp.view_of())?
+        0i32
+    } catch { std.os.Errno { code: c } => c }
+}
+
+/// Ignores SIGPIPE for one write and answers what `xa_sigpipe_release` puts back.
+fn xa_sigpipe_hold() -> XaSigActionFull needs { std.os.Libc } {
+    let saved = x12a_sigaction_get(13i64)
+    let _ = x12a_sigaction_install_action(13i64, x12a_sigact(std.os.SIG_IGN))
+    saved
+}
+
+fn xa_sigpipe_release(saved: XaSigActionFull) needs { std.os.Libc } { if saved.ok { let _ = x12a_sigaction_install_action(13i64, saved.act) } }
+
+/// Starts `job`; `code` is the errno of a child that could not be set up, which is already reaped.
+fn Machine.xa_launch(mut m: Machine, job: XaLaunch) -> XaLaunched needs { XaExecSys, std.os.Libc, XaFsSys, std.sys.Stdio } {
+    m.send_output()
+    let work = job.clone()
+    let _ = xa_launch_address(mut work.program)
+    let tables = xa_exec_tables(job.argv, job.env)
+    let ruleset: i64 = try { xa_place_ruleset(m, job.place)? } catch { XaSysErr { kind, message, code: c } => { return XaLaunched { pid: -1i64, code: c, kind: kind, msg: message } } }
+    defer { if ruleset >= 0i64 { let _ = xa_libc_close_raw(ruleset.to_i32()) } }
+    let report = xa_pipe_pair()
+    if report.read < 0i32 { return xa_step_failed(0i64, std.os.EMFILE.to_i64()) }
+    let reset = m.xa_reset_watched_default()
+    let code: i64 = 0i64
+    let pid: i32 = try { XaExecSys.fork()? } catch { std.os.Errno { code: c } => { code = c.to_i64(); -1i32 } }
+    if pid == 0i32 {
+        let step: i64 = 0i64
+        let failed = xa_launch_child(work, tables, ruleset, mut step)
+        let bytes: [u8; 2] = [failed.to_u8(), step.to_u8()]
+        let _ = xa_libc_write_raw(report.write, bytes)
+        XaExecSys.exit_now(127i32)
+    }
+    m.xa_restore_watched_ignore(reset)
+    let _ = xa_libc_close_raw(report.write)
+    let bytes: [u8; 2] = [0u8, 0u8]
+    if pid > 0i32 {
+        loop {
+            let got: i64 = try { std.os.Libc.read(report.read, mut bytes)? } catch { std.os.Errno { code: c } => -c.to_i64() }
+            if got == -std.os.EINTR.to_i64() { continue }
+            if got == 2i64 { code = bytes[0].to_i64() }
+            break
+        }
+        if code != 0i64 { let _ = xa_proc_waitpid(pid, false) }
+    }
+    let _ = xa_libc_close_raw(report.read)
+    let _ = tables.words.len()
+    if code != 0i64 { return xa_step_failed(bytes[1].to_i64(), code) }
+    XaLaunched { pid: pid.to_i64(), code: 0i64, kind: "", msg: "" }
+}
+
+/// The descriptors a plan's own redirections name; `code` is the errno of one that did not open.
+struct XaPlanStdio { fds: [i32; 3], code: i64 }
+
+fn xa_plan_stdio(plan: XaProcPlan) -> XaPlanStdio needs { std.os.Libc } {
+    let out = XaPlanStdio { fds: [-1i32, -1i32, -1i32], code: 0i64 }
+    if plan.stdin_kind == 2i64 {
+        let opened = xa_exec_open_input(plan.stdin_path)
+        if !opened.ok { out.code = opened.code; return out }
+        out.fds[0] = opened.fd
+    }
+    for (at, path, append) in [(1u64, plan.stdout_path.clone(), plan.stdout_append), (2u64, plan.stderr_path.clone(), plan.stderr_append)] {
+        if path != "" && out.code == 0i64 {
+            let opened = xa_exec_open_output(path, append)
+            if opened.ok { out.fds[at] = opened.fd } else { out.code = opened.code }
+        }
+    }
+    if out.code != 0i64 { for fd in out.fds { xa_close_raw_if(fd) } }
+    out
+}
+
+struct XaLaunchFailure { kind: str, msg: str }
+
+/// Kind and text of a launch that failed, as process.run words it.
+fn xa_launch_failure(target: str, started: XaLaunched) -> XaLaunchFailure {
+    if started.kind != "" { return XaLaunchFailure { kind: "spawn", msg: started.msg.clone() } }
+    let code = started.code
+    if code == std.os.ENOENT.to_i64() { return XaLaunchFailure { kind: "not-found", msg: xa_proc_missing_exec_msg(target) } }
+    if code == std.os.EACCES.to_i64() { return XaLaunchFailure { kind: "permission-denied", msg: "permission denied: \"${target}\"" } }
+    if code == 8i64 { return XaLaunchFailure { kind: "exec-format", msg: "executable format error" } }
+    XaLaunchFailure { kind: "spawn", msg: xa_oserr_text(code) }
+}
+
+fn xa_launch_error(mut m: Machine, target: str, started: XaLaunched) -> u32 {
+    let why = xa_launch_failure(target, started)
+    m.host_result_err(why.msg, why.kind, if started.kind != "" { started.code } else { -1i64 })
+}
+
+/// Why a status has no exit or signal to give: a program that never started has neither.
+fn Machine.xa_status_refusal(mut m: Machine, status: u32, otherwise: str) -> u32 {
+    let message = otherwise.clone()
+    if xa_text_of(m, xa_map_get(m, status, "kind")) == "exec" {
+        message = "the program did not start"
+        let segments = xa_map_get(m, status, "segments")
+        for i in 0u32..(if segments == 0u32 { 0u32 } else { m.store.list_len(segments) }) {
+            let reason = xa_text_of(m, xa_map_get(m, m.store.list_at(segments, i), "error_message"))
+            if reason != "" { message = "the program did not start: ${reason}"; break }
+        }
+    }
+    m.host_result_err(message, "status-kind", -1i64)
+}
+
+fn xa_usage_status(mut m: Machine, ended: XaWaitUsage) -> u32 {
+    let ok = ended.code == 0i64
+    let kind = if ended.code >= 0i64 { "exit" } else { "signal" }
+    let flag: u8 = if ok { 1u8 } else { 0u8 }
+    m.store.x12a_status_map_segments(ok, kind, ended.code, ended.signal, std.Vec.filled(1u64, flag), std.Vec.filled(1u64, kind.clone()), std.Vec.filled(1u64, ended.code), std.Vec.filled(1u64, ended.signal), std.Vec.filled(1u64, ""), std.Vec.filled(1u64, ""), std.Vec.filled(1u64, ""), ended.usage, ended.user_ns, ended.sys_ns, ended.max_rss)
+}
+
+struct XaWaitUsage { code: i64, signal: i64, usage: bool, user_ns: i64, sys_ns: i64, max_rss: i64 }
+
+fn xa_wait_usage(pid: i32) -> XaWaitUsage needs { std.os.Libc, std.sys.Process } {
+    let out = XaWaitUsage { code: -1i64, signal: -1i64, usage: false, user_ns: 0i64, sys_ns: 0i64, max_rss: 0i64 }
+    let _ok: bool = try {
+        let (ended, used) = std.perf.wait4_rusage(pid)?
+        match ended {
+            std.sys.Exit.Code { code: c } => { out.code = c.to_i64() },
+            std.sys.Exit.Signal { number } => { out.signal = number.to_i64() },
+            std.sys.Exit.Unknown => {},
+        }
+        out.user_ns = xa_clamp_u64_i64(used.user_ns)
+        out.sys_ns = xa_clamp_u64_i64(used.sys_ns)
+        out.max_rss = xa_clamp_u64_i64(match used.peak_rss_bytes { std.Option.Some { value } => value, std.Option.None => 0u64 })
+        out.usage = true
+        true
+    } catch { std.os.Errno { .. } => false }
+    out
+}
+
+/// Whether the child has ended, leaving it unreaped so that its group can still be signalled.
+fn xa_child_ended(pid: i32) -> bool needs { XaExecSys } {
+    let info: [u64; 16] = [0u64; 16]
+    // P_PID; WEXITED | WNOHANG | WNOWAIT
+    let options: i32 = if std.os.linux() { 16777221i32 } else { 37i32 }
+    let ok: bool = try { let _ = XaExecSys.waitid(1i32, pid.to_u32(), mut info, options)?; true } catch { std.os.Errno { .. } => false }
+    !ok || (info[0] & 4294967295u64) != 0u64
+}
+
+/// Reads what a pipe holds now into `out`, at most `limit` bytes; false once more than that came.
+fn xa_drain_into(fd: i32, limit: i64, mut out: Vec<u8>, mut buf: Vec<u8>) -> bool needs { std.os.Libc } {
+    loop {
+        let size = buf.len()
+        let got: i64 = try { std.os.Libc.read(fd, mut buf.slice_mut(0u64, size))? } catch { std.os.Errno { code: c } => -c.to_i64() }
+        if got == -std.os.EINTR.to_i64() { continue }
+        if got <= 0i64 { return true }
+        if out.len().to_i64() + got > limit { return false }
+        out.push_bytes(buf.view_of()[0u64..got.to_u64()])
+    }
+}
+
+const XA_CAPTURE_LIMIT: i64 = 16777216;
+
+/// What a captured child wrote, how it ended, and why it was stopped ("" when it was not).
+struct XaCollected { out: Vec<u8>, err: Vec<u8>, failure: str, ended: XaWaitUsage, started: XaLaunched }
+
+/// Runs `job` to its end, feeding `input` and reading the streams it does not redirect.
+fn Machine.xa_launch_collect(mut m: Machine, job: XaLaunch, input: Vec<u8>, limit: i64, timeout_ms: i64) -> XaCollected needs { XaExecSys, std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, std.os.Libc, XaFsSys, XaNetSys } {
+    let got = XaCollected { out: Vec.new(), err: Vec.new(), failure: "", started: XaLaunched { pid: -1i64, code: 0i64, kind: "", msg: "" }, ended: XaWaitUsage { code: -1i64, signal: -1i64, usage: false, user_ns: 0i64, sys_ns: 0i64, max_rss: 0i64 } }
+    let work = job.clone()
+    // The parent's ends: what to write to 0, and what to read from 1 and 2.
+    let ends: [i32; 3] = [-1i32, -1i32, -1i32]
+    for at in 0u64..3u64 {
+        if work.stdio[at] < 0i32 && (at > 0u64 || input.len() > 0u64) {
+            let pair = xa_pipe_pair()
+            if pair.read >= 0i32 {
+                work.stdio[at] = if at == 0u64 { pair.read } else { pair.write }
+                ends[at] = if at == 0u64 { pair.write } else { pair.read }
+                xa_fd_nonblocking(ends[at])
+            }
+        }
+    }
+    let started = m.xa_launch(work)
+    for fd in work.stdio { xa_close_raw_if(fd) }
+    if started.code != 0i64 || started.kind != "" {
+        for fd in ends { xa_close_raw_if(fd) }
+        got.started = started
+        return got
+    }
+    let pid = started.pid.to_i32()
+    let deadline: i64 = if timeout_ms > 0i64 { xa_mono_ms() + timeout_ms } else { 0i64 }
+    let buf: Vec<u8> = std.Vec.filled(65536u64, 0u8)
+    let sent: u64 = 0u64
+    let main = m.main_prog.clone()
+    let _ = m.xa_active_push(pid, true)
+    let watching = m.xa_shutdown_watch()
+    loop {
+        if ends[0] >= 0i32 {
+            while sent < input.len() {
+                let before = xa_sigpipe_hold()
+                let wrote = xa_libc_write_raw(ends[0], input.view_of()[sent..input.len()])
+                xa_sigpipe_release(before)
+                if wrote == -std.os.EAGAIN.to_i64() { break }
+                if wrote <= 0i64 { sent = input.len(); break }
+                sent = sent + wrote.to_u64()
+            }
+            if sent >= input.len() { let _ = xa_libc_close_raw(ends[0]); ends[0] = -1i32 }
+        }
+        let ended = xa_child_ended(pid)
+        if ends[1] >= 0i32 && !xa_drain_into(ends[1], limit, mut got.out, mut buf) { got.failure = "capture-limit" }
+        if ends[2] >= 0i32 && !xa_drain_into(ends[2], limit, mut got.err, mut buf) { got.failure = "capture-limit" }
+        if got.failure == "" && !ended {
+            if m.hook_armed_mask != 0u8 || m.hook_running || m.hook_fd >= 0i32 { let _ = m.xa_service_signals(main) }
+            if m.hook_force || (m.hook_shutdown && m.xa_abort_due()) { got.failure = "canceled" }
+            else if deadline > 0i64 && xa_mono_ms() >= deadline { got.failure = "timeout" }
+            else if m.within_nearest_due() >= 0i64 { got.failure = "within" }
+        }
+        if got.failure != "" || ended { break }
+        let fds: [u64; 3] = [0u64, 0u64, 0u64]
+        let count: u64 = 0u64
+        for at in 0u64..3u64 {
+            if ends[at] >= 0i32 {
+                // struct pollfd: fd, then POLLOUT or POLLIN.
+                fds[count] = ends[at].to_u64() | ((if at == 0u64 { 4u64 } else { 1u64 }) << 32u64)
+                count = count + 1u64
+            }
+        }
+        let _ready: i32 = try { XaFsSys.poll_words(mut fds, count, 10i32)? } catch { std.os.Errno { .. } => 0i32 }
+    }
+    m.xa_shutdown_unwatch(watching)
+    if got.failure != "" { xa_proc_kill(pid, true, 9i32) }
+    m.xa_active_pop()
+    got.ended = xa_wait_usage(pid)
+    for fd in ends { xa_close_raw_if(fd) }
+    got
+}
+
+fn Machine.xa_process_capture(mut m: Machine, p: Program, names: Vec<u32>, vals: Vec<u32>) -> u32 needs { XaExecSys, std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, std.os.Libc, XaFsSys, XaNetSys } {
+    let wanted = xa_opt_int(m, xa_arg(p, names, vals, 1u64, "max_output"))
+    let limit = if wanted.has { wanted.value } else { XA_CAPTURE_LIMIT }
+    if limit < 0i64 { return m.xa_proc_error("max_output must not be negative", "spawn") }
+    let space = xa_opt_int(m, xa_arg(p, names, vals, 2u64, "address_space"))
+    if space.has && !std.os.linux() { return m.xa_proc_error("address_space requires Linux", "spawn") }
+    if space.has && space.value <= 0i64 { return m.xa_proc_error("address_space must be positive", "spawn") }
+    let plan = xa_plan_from_map(m, xa_arg(p, names, vals, 0u64, "command"))
+    let env = xa_plan_envp(m, plan.env, plan.env_clear)
+    let cwd = xa_exec_effective_cwd(m, plan.cwd)
+    let program = xa_plan_program(plan.target, cwd, env)
+    if !program.ok { return m.xa_proc_error(program.msg, program.kind) }
+    let job = xa_launch_of(plan, program.path, env, if cwd.has { cwd.abs } else { "" })
+    job.session = XA_LAUNCH_GROUP
+    if space.has { job.address_space = space.value }
+    let own = xa_plan_stdio(plan)
+    if own.code != 0i64 { return m.xa_proc_error(xa_oserr_text(own.code), "redirection") }
+    job.stdio = own.fds
+    if plan.stdin_kind == 1i64 && plan.stdin_bytes.len() == 0u64 { job.stdio[0] = xa_null_fd() }
+    let got = m.xa_launch_collect(job, if plan.stdin_kind == 1i64 { plan.stdin_bytes } else { Vec.new() }, limit, plan.timeout_ms)
+    if got.started.code != 0i64 { return xa_launch_error(mut m, plan.target, got.started) }
+    if got.failure == "capture-limit" { return m.xa_proc_error("captured output exceeded the capture limit of ${limit} bytes", got.failure) }
+    if got.failure == "timeout" { return m.xa_proc_error("process timed out", got.failure) }
+    if got.failure == "canceled" { return m.xa_wait_failed() }
+    if got.failure == "within" { m.set_status(EVAL_WITHIN, "within deadline expired"); return 0u32 }
+    if plan.has_accept && !xa_proc_accepts(true, plan.accept_codes, got.ended.code, got.ended.signal) { return xa_proc_unaccepted_error(mut m, plan.target, got.ended.code, got.ended.signal) }
+    let empty = m.store.new_map()
+    let status = xa_usage_status(mut m, got.ended)
+    let rec = xa_put_owned(mut m, empty, "status", status)
+    let errors = m.store.new_bytes_slice(got.err.view_of())
+    rec = xa_put_owned(mut m, rec, "stderr", errors)
+    let output = m.store.new_bytes_slice(got.out.view_of())
+    rec = xa_put_owned(mut m, rec, "stdout", output)
+    xa_ok_handle(mut m, rec)
+}
+
+/// Runs a test's script as a child `xsh` of its own. Without the binary, or under a test clock,
+/// it runs in this process.
+fn Machine.xa_run_script_apart(mut m: Machine, ctx: u32, xsh_args: Vec<str>, tr_source: str, args: Vec<str>, keys: Vec<str>, values: Vec<str>, input: Vec<u8>, script: str, test_file: str) -> NestedRun needs { XaExecSys, std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, std.os.Libc, XaFsSys, XaNetSys } {
+    let binary = xa_ctx_path_or_empty(m, ctx, "xsh_bin")
+    if m.linux_fake.active || m.unix_fake_active || binary == "" || xa_proc_exec_status(binary) != "ok" {
+        return x12a_run_nested_traced(tr_source, args, keys, values, input, script, test_file, mut m, XaTraceCfg { limit: 0u64 })
+    }
+    let env: Vec<str> = Vec.new()
+    for line in m.child_env_entries() { if !keys.contains(xa_env_key(line)) { env.push(line.clone()) } }
+    for at in 0u64..keys.len() { env.push("${keys[at]}=${values[at]}") }
+    if !keys.contains("XSH_MODULE_PATH") {
+        let roots = xa_nested_module_roots(keys, values, test_file, script, std.sys.Env.var("XSH_MODULE_PATH") ?? "")
+        // The project's own directory is "" here; an empty entry in the variable counts for nothing.
+        for at in 0u64..roots.len() { if roots[at] == "" { roots[at] = "." } }
+        env.push("XSH_MODULE_PATH=${std.text.join(roots, ":")}")
+    }
+    let argv: Vec<Vec<u8>> = Vec.new()
+    argv.push(raw_bytes(binary))
+    for word in xsh_args { argv.push(raw_bytes(word)) }
+    argv.push(raw_bytes(script))
+    argv.push(raw_bytes("--"))
+    for word in args { argv.push(raw_bytes(word)) }
+    let job = xa_launch_job(binary, argv, env, m.current_cwd())
+    if input.len() == 0u64 { job.stdio[0] = xa_null_fd() }
+    let got = m.xa_launch_collect(job, input, 9223372036854775807i64, 0i64)
+    if got.failure == "within" { m.set_status(EVAL_WITHIN, "within deadline expired") }
+    NestedRun { status: if got.started.code != 0i64 { -1i64 } else if got.ended.code >= 0i64 { got.ended.code } else { 128i64 + got.ended.signal }, stdout: raw_text(got.out.view_of()), stderr: if got.started.code != 0i64 { got.started.msg } else { raw_text(got.err.view_of()) } }
+}
+
+// --- Services: unix.spawn_process_group and its relatives ---
+
+/// Opens a service's log for appending, creating it and its directories.
+fn xa_open_log(path: str) -> i64 needs { std.sys.Fs, std.os.Libc } {
+    let code: i64 = try { std.sys.Fs.make_dir_all(x12a_path_parent_str(path))?; 0i64 } catch { std.sys.IoError { kind, .. } => xa_io_errno(kind) }
+    if code != 0i64 { return -code }
+    xa_libc_open_raw(path, std.os.O_WRONLY | std.os.O_CREAT | std.os.O_APPEND | std.os.O_CLOEXEC, 384u32)
+}
+
+/// A job for a service plan, or the error that refuses it in `failure`.
+struct XaService { job: XaLaunch, target: str, argv: Vec<str>, failure: u32 }
+
+fn Machine.xa_service_job(mut m: Machine, command: u32) -> XaService needs { XaExecSys, std.sys.Fs, std.sys.Env, std.os.Libc } {
+    let plan = xa_plan_from_map(m, command)
+    let env = xa_plan_envp(m, plan.env, plan.env_clear)
+    let cwd = xa_exec_effective_cwd(m, plan.cwd)
+    let program = xa_exec_resolve(plan.target, cwd, env)
+    let job = xa_launch_of(plan, program.path, env, if cwd.has { cwd.abs } else { "" })
+    job.session = XA_LAUNCH_GROUP
+    job.ignore_hup = true
+    job.sigpipe_ignored = false
+    XaService { job: job, target: plan.target.clone(), argv: plan.argv.clone(), failure: if program.ok { 0u32 } else { m.host_result_err(program.msg, program.kind, -1i64) } }
+}
+
+/// process.spawn: starts a child that no handle owns. It stays in the caller's group unless the plan
+/// detaches it, and a stream the plan does not redirect is /dev/null.
+fn Machine.xa_process_spawn(mut m: Machine, command: u32, umask: XaOptInt) -> u32 needs { XaExecSys, std.sys.Fs, std.sys.Env, std.os.Libc, XaFsSys, std.sys.Stdio } {
+    if umask.has && (umask.value < 0i64 || umask.value > 511i64) { return m.xa_proc_error("umask must be in 0..=0o777", "spawn") }
+    let plan = xa_plan_from_map(m, command)
+    let asked = plan.clone()
+    if umask.has { plan.umask = umask.value }
+    if plan.same_group && (plan.detach || plan.new_session) { return m.xa_proc_error(XA_GROUP_CONFLICT, "spawn-options") }
+    plan.same_group = !plan.detach && !plan.new_session
+    plan.detach = false
+    plan.quiet = true
+    if plan.stdin_kind == 0i64 { plan.stdin_kind = 2i64; plan.stdin_path = "/dev/null" }
+    let child = m.xa_spawn_child(plan)
+    if !child.ok { return m.xa_proc_error(child.msg, child.kind) }
+    m.released.push(child.pid.to_i32())
+    let rec = xa_put_str(mut m, m.store.new_map(), "argv", std.text.join(asked.argv, " "))
+    rec = xa_put_str(mut m, rec, "command", asked.target.clone())
+    rec = xa_put_bool(mut m, rec, "detach", asked.detach)
+    rec = xa_put_bool(mut m, rec, "ignore_hup", asked.ignore_hup)
+    rec = xa_put_bool(mut m, rec, "new_session", asked.new_session)
+    rec = xa_put_int(mut m, rec, "pid", child.pid)
+    xa_ok_handle(mut m, rec)
+}
+
+fn Machine.xa_reap_released(mut m: Machine) needs { XaExecSys, std.os.Libc } {
+    let at: u64 = 0u64
+    while at < m.released.len() {
+        if !xa_child_ended(m.released[at]) { at = at + 1u64; continue }
+        let _ = xa_proc_waitpid(m.released[at], false)
+        m.released[at] = m.released[m.released.len() - 1u64]
+        m.released.truncate(m.released.len() - 1u64)
+    }
+}
+
+/// Waits for a spawned child that was just sent KILL, so that it does not outlive the program.
+fn Machine.xa_reap_killed(mut m: Machine, pid: i32) needs { XaExecSys, std.os.Libc } {
+    let ours = false
+    for child in m.released { if child == pid { ours = true } }
+    if !ours { return }
+    let until = xa_mono_ms() + 100i64
+    while !xa_child_ended(pid) && xa_mono_ms() < until { xa_proc_pause_ms(1i64) }
+    m.xa_reap_released()
+}
+
+fn xa_null_fd() -> i32 needs { std.os.Libc } { xa_libc_open_raw("/dev/null", std.os.O_RDWR | std.os.O_CLOEXEC, 0u32).to_i32() }
+
+fn xa_service_record(mut m: Machine, service: XaService, pid: i64, extra: view str, extra_value: i64) -> u32 {
+    let empty = m.store.new_map()
+    let argv = m.store.x12a_list_of_strs(service.argv.clone())
+    let rec = xa_put_owned(mut m, empty, "argv", argv)
+    rec = xa_put_str(mut m, rec, "command", service.target.clone())
+    rec = xa_put_bool(mut m, rec, "detach", true)
+    rec = xa_put_bool(mut m, rec, "ignore_hup", true)
+    if extra == "log_pid" { rec = xa_put_int(mut m, rec, extra, extra_value) }
+    rec = xa_put_bool(mut m, rec, "new_session", service.job.session == XA_LAUNCH_SESSION)
+    if extra != "log_pid" { rec = xa_put_int(mut m, rec, extra, extra_value) }
+    rec = xa_put_int(mut m, rec, "pid", pid)
+    xa_ok_handle(mut m, rec)
+}
+
+fn Machine.xa_unix_spawn(mut m: Machine, p: Program, member: view str, names: Vec<u32>, vals: Vec<u32>) -> u32 needs { XaExecSys, std.sys.Fs, std.sys.Env, std.os.Libc, XaFsSys, std.sys.Stdio } {
+    let service = m.xa_service_job(xa_arg(p, names, vals, 0u64, "command"))
+    if service.failure != 0u32 { return service.failure }
+    let notify = false
+    if member == "spawn_with_tty" {
+        let tty = xa_text_of(m, xa_arg(p, names, vals, 1u64, "tty"))
+        service.job.session = XA_LAUNCH_SESSION
+        service.job.tty = if std.text.find_byte_in(tty, 0u64, tty.len(), 47u8) < tty.len() { tty } else { "/dev/${tty}" }
+    } else if member == "spawn_process_group" {
+        notify = xa_bool_default(m, xa_arg(p, names, vals, 1u64, "notify"), false)
+        if xa_bool_default(m, xa_arg(p, names, vals, 2u64, "new_session"), false) { service.job.session = XA_LAUNCH_SESSION }
+        let none = xa_null_fd()
+        service.job.stdio = [none, none, none]
+    } else {
+        notify = xa_bool_default(m, xa_arg(p, names, vals, 2u64, "notify"), false)
+        let out = xa_open_log(m.abs_path(xa_text_of(m, xa_arg(p, names, vals, 1u64, "log"))))
+        if out < 0i64 { return xa_oserr(mut m, "unix-spawn-log", -out) }
+        let apart = xa_comp_opt_path(m, xa_arg(p, names, vals, 3u64, "stderr"))
+        let err = if apart.present { xa_open_log(m.abs_path(apart.text)) } else { out }
+        if err < 0i64 { let _ = xa_libc_close_raw(out.to_i32()); return xa_oserr(mut m, "unix-spawn-log", -err) }
+        service.job.stdio = [xa_null_fd(), out.to_i32(), err.to_i32()]
+    }
+    let ready = std.sys.PipePair { read: -1i32, write: -1i32 }
+    if notify {
+        ready = xa_pipe_pair()
+        if ready.read < 0i32 { return xa_oserr(mut m, "unix-notify", std.os.EMFILE.to_i64()) }
+        service.job.kept = ready.write
+        let env: Vec<str> = Vec.new()
+        for line in service.job.env { if xa_env_key(line.clone()) != "NOTIFY_FD" { env.push(line.clone()) } }
+        env.push("NOTIFY_FD=${ready.write}")
+        service.job.env = env
+    }
+    let started = m.xa_launch(service.job)
+    let used = service.job.stdio
+    xa_close_raw_if(used[0])
+    if used[1] != used[0] { xa_close_raw_if(used[1]) }
+    if used[2] != used[1] { xa_close_raw_if(used[2]) }
+    xa_close_raw_if(ready.write)
+    if started.code != 0i64 { xa_close_raw_if(ready.read); return xa_unix_launch_err(mut m, started, "unix-spawn") }
+    if notify { xa_fd_nonblocking(ready.read) }
+    xa_service_record(mut m, service, started.pid, "notify_fd", ready.read.to_i64())
+}
+
+fn Machine.xa_unix_spawn_logged(mut m: Machine, p: Program, names: Vec<u32>, vals: Vec<u32>) -> u32 needs { XaExecSys, std.sys.Fs, std.sys.Env, std.os.Libc, XaFsSys, std.sys.Stdio } {
+    let service = m.xa_service_job(xa_arg(p, names, vals, 0u64, "command"))
+    if service.failure != 0u32 { return service.failure }
+    let logger = m.xa_service_job(xa_arg(p, names, vals, 1u64, "logger"))
+    if logger.failure != 0u32 { return logger.failure }
+    let pair = xa_pipe_pair()
+    if pair.read < 0i32 { return xa_oserr(mut m, "unix-spawn-log-pipe", std.os.EMFILE.to_i64()) }
+    let none = xa_null_fd()
+    service.job.stdio = [none, pair.write, pair.write]
+    let started = m.xa_launch(service.job)
+    let _ = xa_libc_close_raw(pair.write)
+    let kind = "unix-spawn"
+    let second = started.clone()
+    if started.code == 0i64 {
+        logger.job.stdio = [pair.read, none, none]
+        logger.job.group = started.pid.to_i32()
+        second = m.xa_launch(logger.job)
+        kind = "unix-spawn-logger"
+        if second.code != 0i64 { xa_proc_kill(started.pid.to_i32(), true, 9i32); let _ = xa_proc_waitpid(started.pid.to_i32(), false) }
+    }
+    let _ = xa_libc_close_raw(pair.read)
+    xa_close_raw_if(none)
+    if second.code != 0i64 { return xa_unix_launch_err(mut m, second, kind) }
+    xa_service_record(mut m, service, started.pid, "log_pid", second.pid)
+}
+
+@c_fn("bxsh_on_sigpipe", signal_safe: true)
+@overflow(wrap)
+priv fn xa_on_sigpipe(number: i32) { let _ = number }
+
+pub shareable extern service XaPipeSym {
+    @c_symbol("bxsh_on_sigpipe")
+    fn handler() -> std.ffi.CFn<fn(i32)>
+}
+
+/// Makes a write to a pipe nobody reads an error here. Programs started still get the disposition this
+/// process was given: exec resets a caught signal, and an ignored one is left alone.
+pub fn xa_catch_sigpipe() needs { std.os.Libc, XaPipeSym } {
+    if x12a_sigpipe_disposition_ignored() { return }
+    let address: u64 = std.ffi.CFn.raw(XaPipeSym.handler())
+    let _ = x12a_sigaction_install_action(13i64, x12a_sigact(address))
+}

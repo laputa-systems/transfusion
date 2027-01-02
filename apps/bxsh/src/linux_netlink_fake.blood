@@ -1,0 +1,366 @@
+namespace bxsh
+
+// Recorded netlink exchanges, which answer in place of the kernel under a test fake. The file is read
+// on each call. `netlink_fixture` answers each request by its first matching line; `network_replay`
+// gives its lines once each, in order.
+
+const XA_FIXTURE_KIND: str = "linux-netlink-fake"
+const XA_REPLAY_KIND: str = "linux-netlink-replay"
+const XA_FAKE_PORT: i64 = 4242i64
+
+// The fake that reads the fixture, operation, the fields its lines may have.
+fn xa_fixture_ops() -> [(str, str, str); 8] {
+    [
+        ("linux-netlink-fake", "genl_family", "op name id errno"),
+        ("linux-netlink-fake", "netlink_request", "op protocol type flags cmd payload replies errno"),
+        ("linux-netlink-fake", "netlink_route_request", "op type flags payload datagrams errno"),
+        ("linux-netlink-fake", "netlink_event", "op type flags payload group errno"),
+        ("linux-netlink-fake", "network_dump", "op links addresses routes rules"),
+        ("linux-storage-fake", "sg_io", "op cdb direction data_len data_out status host_status driver_status sense data resid errno"),
+        ("linux-storage-fake", "nvme_admin", "op opcode nsid cdw10 cdw11 cdw12 cdw13 cdw14 cdw15 direction data_len data_out status result data errno"),
+        ("linux-storage-fake", "nvme_namespace_id", "op nsid errno"),
+    ]
+}
+
+fn xa_fixture_err(kind: str, path: str, line: u64, message: str) -> XaSysErr {
+    xa_plain_err(kind, "${path}:${line}: ${message}")
+}
+
+/// The number at `key`, or -1 when there is none.
+fn xa_entry_uint(m: Machine, entry: u32, key: view str) -> i64 {
+    let h = xa_map_get(m, entry, key)
+    if h == 0u32 || m.store.kind(h) != VK_INT { return -1i64 }
+    m.store.int(h)
+}
+
+fn xa_entry_text(m: Machine, entry: u32, key: view str) -> str {
+    let h = xa_map_get(m, entry, key)
+    if h == 0u32 || m.store.kind(h) != VK_STR { return "" }
+    xa_text_of(m, h)
+}
+
+fn xa_entry_bytes(m: Machine, entry: u32, key: view str) -> Vec<u8> {
+    xa_base_decode(xa_entry_text(m, entry, key), 6u64).bytes
+}
+
+fn xa_is_base64(m: Machine, h: u32) -> bool {
+    h != 0u32 && m.store.kind(h) == VK_STR && xa_base_decode(xa_text_of(m, h), 6u64).wrong == ""
+}
+
+fn xa_is_base64_list(m: Machine, h: u32) -> bool {
+    if h == 0u32 || m.store.kind(h) != VK_LIST { return false }
+    for i in 0u32..m.store.list_len(h) { if !xa_is_base64(m, m.store.list_at(h, i)) { return false } }
+    true
+}
+
+/// The entry's errors: a field that is not in `allowed`, or a binary one that is not base64.
+fn xa_fixture_fields(m: Machine, entry: u32, allowed: str, unknown: str, whose: str) -> str {
+    let binary = x12a_fields_parts("payload cdb data_out sense data", "", false)
+    let names = x12a_fields_parts(allowed, "", false)
+    for i in 0u32..m.store.map_len(entry) {
+        let key = m.store.text(m.store.map_key(entry, i)).to_owned()
+        if !arch_vec_has(names, key) { return "unknown ${unknown.replace("{}", "`${key}`")}" }
+        if arch_vec_has(binary, key) && !xa_is_base64(m, m.store.map_val(entry, i)) { return "${whose}`${key}` must be base64 text" }
+    }
+    ""
+}
+
+/// What is wrong with one fixture line, or "".
+fn xa_fixture_fault(m: Machine, entry: u32, kind: str) -> str {
+    if m.store.kind(entry) != VK_MAP { return "each line must be a JSON object" }
+    let op_h = xa_map_get(m, entry, "op")
+    if op_h == 0u32 || m.store.kind(op_h) != VK_STR { return "missing `op`" }
+    let op = xa_text_of(m, op_h)
+    let allowed = ""
+    for (fake, name, fields) in xa_fixture_ops() { if fake == kind && name == op { allowed = fields.clone() } }
+    if allowed == "" { return "unknown op `${op}`" }
+    let fault = xa_fixture_fields(m, entry, allowed, "field {} for ${op}", "")
+    if fault != "" { return fault }
+    let datagrams = xa_map_get(m, entry, "datagrams")
+    if datagrams != 0u32 && !xa_is_base64_list(m, datagrams) { return "`datagrams` must be a list of base64 text" }
+    if op == "network_dump" {
+        for kind in xa_dump_kinds() {
+            if xa_entry_uint(m, entry, kind.list) < 0i64 && !xa_is_base64_list(m, xa_map_get(m, entry, kind.list)) {
+                return "`${kind.list}` must be an errno or a list of base64 text"
+            }
+        }
+    }
+    let replies = xa_map_get(m, entry, "replies")
+    if replies != 0u32 && m.store.kind(replies) == VK_LIST {
+        for i in 0u32..m.store.list_len(replies) {
+            let reply = m.store.list_at(replies, i)
+            if m.store.kind(reply) != VK_MAP { return "each reply must be a JSON object" }
+            let wrong = xa_fixture_fields(m, reply, "type flags payload", "reply field {}", "reply ")
+            if wrong != "" { return wrong }
+        }
+    }
+    ""
+}
+
+/// The entries of the fixture, which live until `xa_fixture_drop`.
+fn xa_fixture_load(mut m: Machine, path: str, kind: str) -> Vec<u32> needs { XaFsSys } fails { XaSysErr } {
+    let text = try { xa_slurp_text("", path)? } catch { XaSysErr { message, .. } => { fail xa_plain_err(kind, "${path}: ${message}") } }
+    let entries: Vec<u32> = Vec.new()
+    let line: u64 = 0u64
+    for row in x12a_split_parts(text, "\n") {
+        line = line + 1u64
+        if std.text.trim(row) == "" { continue }
+        let decoded = m.store.x12a_json_value(row)
+        m.linux_fake.entries.push(decoded)
+        if m.store.result_tag(decoded) != 0u32 { fail xa_fixture_err(kind, path, line, "invalid JSON") }
+        let entry = m.store.result_payload(decoded)
+        let fault = xa_fixture_fault(m, entry, kind)
+        if fault != "" { fail xa_fixture_err(kind, path, line, fault) }
+        entries.push(entry)
+    }
+    entries
+}
+
+fn xa_fixture_drop(mut m: Machine) {
+    for decoded in m.linux_fake.entries.clone() { let _ = m.store.destroy(decoded) }
+    m.linux_fake.entries = Vec.new()
+}
+
+/// Whether `entry` has `op` and, for each field it names, the value asked for.
+fn xa_entry_matches(m: Machine, entry: u32, op: view str, fields: [(str, i64)], payload: Vec<u8>) -> bool {
+    if xa_entry_text(m, entry, "op") != op { return false }
+    for (key, value) in fields {
+        let want = xa_entry_uint(m, entry, key)
+        if want >= 0i64 && want != value { return false }
+    }
+    xa_map_get(m, entry, "payload") == 0u32 || xa_entry_bytes(m, entry, "payload") == payload
+}
+
+fn xa_entry_errno(m: Machine, a: XaCallArgs, entry: u32) fails { XaSysErr } {
+    let errno = xa_entry_uint(m, entry, "errno")
+    if errno >= 0i64 { fail xa_sys_err(a.kind, errno) }
+}
+
+fn xa_log_int(value: i64) -> str {
+    xa_json_text("${value}")
+}
+
+fn xa_log_bytes(data: Vec<u8>) -> str {
+    let hex = ""
+    for byte in data { hex.push(xa_hex_of(byte.to_u64(), 2u64)) }
+    xa_json_text(xa_hex_bytes_to_base64(hex))
+}
+
+fn XaLinuxFake.socket(fake: XaLinuxFake, fd: i64) -> i64 {
+    for i in 0u64..fake.sockets.len() { if fake.sockets[i].fd == fd { return i.to_i64() } }
+    -1i64
+}
+
+/// The fake socket `fd` names, or -1. The descriptor is checked too, for its number may be another
+/// file's by now.
+fn xa_fake_socket(m: Machine, fd: i64) -> i64 needs { XaFsSys } {
+    let at = m.linux_fake.socket(fd)
+    if at < 0i64 { return at }
+    let buf = xa_zeros(64u64)
+    let got = xa_sys_path(89i64, "/proc/self/fd/${fd}", xa_at(mut buf), 64u64, 0u64)
+    if got < 0i64 { return -1i64 }
+    if std.text.starts_with(xa_utf8_lossy(buf.view_of()[0u64..got.to_u64()]), "/memfd:xsh-netlink-fake") { at } else { -1i64 }
+}
+
+/// The recorded answer to `member`, or 0 when the kernel answers it.
+fn xa_linux_netlink_fake(mut m: Machine, member: view str, a: XaCallArgs) -> u32 needs { XaFsSys, std.os.Libc, std.sys.Fs } fails { XaSysErr } {
+    let replay = m.linux_fake.setting("network_replay", "")
+    let path = if replay != "" { replay } else { m.linux_fake.setting("netlink_fixture", "") }
+    if path == "" { return 0u32 }
+    let on_socket = member == "netlink_request" || member == "recvfrom" || member == "setsockopt_int" || member == "set_socket_timeout"
+    if !on_socket && member != "netlink_open" && member != "netlink_route_request" && member != "genl_family_id" { return 0u32 }
+    if replay != "" && member != "netlink_route_request" {
+        fail xa_plain_err(XA_REPLAY_KIND, "${a.kind} would reach the host; a network replay covers only netlink_route_request and network_dump")
+    }
+    if member == "netlink_route_request" { return xa_fake_route_request(mut m, a, path, replay != "")? }
+    if member == "netlink_open" { return xa_fake_netlink_open(mut m, a)? }
+    if member == "genl_family_id" {
+        let name = xa_genl_family_name(m, a)?
+        xa_linux_fake_log(m, member, [("name", xa_json_text(name))])?
+        for entry in xa_fixture_load(mut m, path, XA_FIXTURE_KIND)? {
+            if xa_entry_text(m, entry, "op") != "genl_family" || xa_entry_text(m, entry, "name") != name { continue }
+            xa_entry_errno(m, a, entry)?
+            let id = xa_entry_uint(m, entry, "id")
+            if id < 0i64 { fail xa_plain_err(XA_FIXTURE_KIND, "${path}: genl_family line for `${name}` has neither `id` nor `errno`") }
+            return xa_ok_int(mut m, id)
+        }
+        fail xa_plain_err(XA_FIXTURE_KIND, "${path}: no recorded response for generic-netlink family `${name}`")
+    }
+    let fd = a.int(m, 0u64, -1i64)
+    let at = xa_fake_socket(m, fd)
+    if at < 0i64 { return 0u32 }
+    if member == "netlink_request" { return xa_fake_netlink_request(mut m, a, path, fd, at.to_u64())? }
+    if member == "recvfrom" { return xa_fake_netlink_receive(mut m, a, path, fd, at.to_u64())? }
+    if member == "set_socket_timeout" {
+        xa_linux_fake_log(m, member, [("fd", xa_log_int(fd)), ("timeout_ms", xa_log_int(a.int(m, 2u64, 0i64)))])?
+        return xa_ok_unit(mut m)
+    }
+    let level = a.int(m, 1u64, 0i64)
+    let option = a.int(m, 2u64, 0i64)
+    let value = a.int(m, 3u64, 0i64)
+    xa_linux_fake_log(m, "setsockopt", [("fd", xa_log_int(fd)), ("level", xa_log_int(level)), ("option", xa_log_int(option)), ("value", xa_log_int(value))])?
+    // NETLINK_ADD_MEMBERSHIP and NETLINK_DROP_MEMBERSHIP.
+    if level == 270i64 && (option == 1i64 || option == 2i64) {
+        if value < 0i64 || value > XA_U32 { fail xa_invalid("group must be a positive id") }
+        let groups: Vec<i64> = Vec.new()
+        for group in m.linux_fake.sockets[at.to_u64()].groups { if group != value { groups.push(group) } }
+        if option == 1i64 { groups.push(value) }
+        m.linux_fake.sockets[at.to_u64()].groups = groups
+    }
+    xa_ok_unit(mut m)
+}
+
+/// A descriptor of an empty memory file, which `unix.close_fd` closes as it does any other.
+fn xa_fake_netlink_open(mut m: Machine, a: XaCallArgs) -> u32 needs { XaFsSys, std.os.Libc, std.sys.Fs } fails { XaSysErr } {
+    let protocol = a.int_in(m, 0u64, "protocol", 0i64, XA_U32, 0i64)?
+    let mask = a.int_in(m, 1u64, "groups", 0i64, XA_U32, 0i64)?
+    let fd = xa_sys_ok(a.kind, xa_sys_path(319i64, "xsh-netlink-fake", 1u64, 0u64, 0u64))?
+    xa_linux_fake_log(m, "netlink_open", [("protocol", xa_log_int(protocol)), ("groups", xa_log_int(mask))])?
+    let groups: Vec<i64> = Vec.new()
+    for bit in 0i64..32i64 { if mask & (1i64 << bit) != 0i64 { groups.push(bit + 1i64) } }
+    let socket = XaFakeSocket { fd: fd, protocol: protocol, groups: groups, delivered: 0u64 }
+    let old = m.linux_fake.socket(fd)
+    if old >= 0i64 { m.linux_fake.sockets[old.to_u64()] = socket } else { m.linux_fake.sockets.push(socket) }
+    xa_ok_int(mut m, fd)
+}
+
+fn xa_fake_netlink_request(mut m: Machine, a: XaCallArgs, path: str, fd: i64, at: u64) -> u32 needs { XaFsSys, std.os.Libc, std.sys.Fs } fails { XaSysErr } {
+    let kind = a.int_in(m, 1u64, "message_type", 0i64, XA_U16, 0i64)?
+    let flags = a.int_in(m, 2u64, "flags", 0i64, XA_U16, 0i64)?
+    let payload = xa_byte_data(m, a.at[3u64])
+    let sequence = a.int_in(m, 4u64, "seq", 0i64, XA_U32, 0i64)?
+    if a.int(m, 5u64, 0i64) < 0i64 { fail xa_invalid("timeout_ms must be non-negative") }
+    xa_linux_fake_log(m, "netlink_request", [("fd", xa_log_int(fd)), ("type", xa_log_int(kind)), ("flags", xa_log_int(flags)), ("payload", xa_log_bytes(payload))])?
+    let protocol = m.linux_fake.sockets[at].protocol
+    let command = if payload.len() == 0u64 { -1i64 } else { payload[0u64].to_i64() }
+    for entry in xa_fixture_load(mut m, path, XA_FIXTURE_KIND)? {
+        if !xa_entry_matches(m, entry, "netlink_request", [("protocol", protocol), ("type", kind), ("flags", flags), ("cmd", command)], payload) { continue }
+        xa_entry_errno(m, a, entry)?
+        let items: Vec<u32> = Vec.new()
+        let replies = xa_map_get(m, entry, "replies")
+        let count = if replies != 0u32 && m.store.kind(replies) == VK_LIST { m.store.list_len(replies) } else { 0u32 }
+        for i in 0u32..count {
+            let reply = m.store.list_at(replies, i)
+            let message = XaNetlinkMessage {
+                kind: xa_entry_number(m, reply, "type"),
+                flags: xa_entry_number(m, reply, "flags"),
+                sequence: if sequence == 0i64 { 1i64 } else { sequence },
+                port: 0i64,
+                payload: xa_entry_bytes(m, reply, "payload"),
+            }
+            items.push(xa_netlink_reply(mut m, message))
+        }
+        let list = xa_list_take(mut m, items)
+        return xa_ok_take(mut m, list)
+    }
+    let shown = if command < 0i64 { "none" } else { "${command}" }
+    fail xa_plain_err(XA_FIXTURE_KIND, "${path}: no recorded response for netlink request protocol ${protocol} type ${kind} flags ${flags} cmd ${shown}")
+}
+
+fn xa_entry_number(m: Machine, entry: u32, key: view str) -> i64 {
+    let value = xa_entry_uint(m, entry, key)
+    if value < 0i64 { 0i64 } else { value }
+}
+
+/// The next event for the groups the socket joined.
+fn xa_fake_netlink_receive(mut m: Machine, a: XaCallArgs, path: str, fd: i64, at: u64) -> u32 needs { XaFsSys, std.os.Libc, std.sys.Fs } fails { XaSysErr } {
+    let max = a.int(m, 1u64, 0i64)
+    if max < 1i64 || max > XA_MAX_RECEIVE { fail xa_invalid("max_bytes must be between 1 and ${XA_MAX_RECEIVE}") }
+    xa_linux_fake_log(m, "recvfrom", [("fd", xa_log_int(fd))])?
+    let seen: u64 = 0u64
+    for entry in xa_fixture_load(mut m, path, XA_FIXTURE_KIND)? {
+        if xa_entry_text(m, entry, "op") != "netlink_event" { continue }
+        let group = xa_entry_uint(m, entry, "group")
+        let joined = group < 0i64
+        for id in m.linux_fake.sockets[at].groups { if id == group { joined = true } }
+        if !joined { continue }
+        seen = seen + 1u64
+        if seen <= m.linux_fake.sockets[at].delivered { continue }
+        m.linux_fake.sockets[at].delivered = seen
+        xa_entry_errno(m, a, entry)?
+        let body = xa_entry_bytes(m, entry, "payload")
+        let datagram = xa_netlink_message(xa_entry_number(m, entry, "type"), xa_entry_number(m, entry, "flags"), 0i64, 0i64, body.view_of())
+        let size = datagram.len().to_i64()
+        if size > max { datagram.truncate(max.to_u64()) }
+        let rec = m.store.new_map()
+        rec = xa_put_bytes(mut m, rec, "data", datagram.view_of())
+        rec = xa_put_int(mut m, rec, "size", size)
+        let kernel = xa_netlink_address(0i64, 0i64)
+        let length: Vec<u8> = Vec.new()
+        xa_le_push(mut length, kernel.len(), 4u64)
+        let address = xa_sockaddr_record(mut m, mut kernel, length)
+        rec = xa_put_take(mut m, rec, "address", address)
+        rec = xa_put_int(mut m, rec, "flags", if size > max { 32i64 } else { 0i64 })
+        let control = m.store.new_list(Vec.new())
+        rec = xa_put_take(mut m, rec, "control", control)
+        rec = xa_put_int(mut m, rec, "rights_closed", 0i64)
+        return xa_ok_take(mut m, rec)
+    }
+    fail xa_sys_err(a.kind, 11i64)
+}
+
+/// The next line of a replay, which must be for `observed`.
+fn xa_replay_next(mut m: Machine, path: str, observed: str) -> u32 needs { XaFsSys } fails { XaSysErr } {
+    let entries = xa_fixture_load(mut m, path, XA_FIXTURE_KIND)?
+    let at = m.linux_fake.replayed
+    m.linux_fake.replayed = at + 1u64
+    if at >= entries.len() { fail xa_plain_err(XA_REPLAY_KIND, "`${observed}` after all ${entries.len()} replayed observations were consumed") }
+    let op = xa_entry_text(m, entries[at], "op")
+    if op != observed { fail xa_plain_err(XA_REPLAY_KIND, "replay observation ${at + 1u64}: expected `${op}`, observed `${observed}`") }
+    entries[at]
+}
+
+fn xa_fake_route_request(mut m: Machine, a: XaCallArgs, path: str, replay: bool) -> u32 needs { XaFsSys, std.os.Libc, std.sys.Fs } fails { XaSysErr } {
+    let request = xa_route_request_of(m, a)?
+    let what = "type ${request.kind} flags ${request.flags}"
+    xa_linux_fake_log(m, "netlink_route_request", [("type", xa_log_int(request.kind)), ("flags", xa_log_int(request.flags)), ("payload", xa_log_bytes(request.payload)), ("sequence", xa_log_int(1i64)), ("port_id", xa_log_int(XA_FAKE_PORT))])?
+    let found = 0u32
+    let entries: Vec<u32> = Vec.new()
+    if replay { entries.push(xa_replay_next(mut m, path, "netlink_route_request")?) } else { entries = xa_fixture_load(mut m, path, XA_FIXTURE_KIND)? }
+    for entry in entries {
+        if found == 0u32 && xa_entry_matches(m, entry, "netlink_route_request", [("type", request.kind), ("flags", request.flags)], request.payload) { found = entry }
+    }
+    if found == 0u32 && replay { fail xa_plain_err(XA_REPLAY_KIND, "replay observation ${m.linux_fake.replayed}: request ${what} does not match the recorded request") }
+    if found == 0u32 { fail xa_plain_err(XA_FIXTURE_KIND, "${path}: no recorded response for route-netlink request ${what}") }
+    xa_entry_errno(m, a, found)?
+    let datagrams = xa_map_get(m, found, "datagrams")
+    if datagrams == 0u32 || m.store.list_len(datagrams) == 0u32 { fail xa_sys_err(a.kind, XA_ETIMEDOUT) }
+    let reply = xa_base_decode(xa_text_of(m, m.store.list_at(datagrams, 0u32)), 6u64).bytes
+    xa_route_acknowledgement(mut m, request.kind, 1i64, XA_FAKE_PORT, reply)?
+}
+
+fn xa_replay_network_dump(mut m: Machine, path: str) -> u32 needs { XaFsSys, std.os.Libc, std.sys.Fs } fails { XaSysErr } {
+    xa_linux_fake_log(m, "network_dump", [])?
+    let entry = xa_replay_next(mut m, path, "network_dump")?
+    let snapshot = XaSnapshot { dumps: Vec.new(), errors: Vec.new() }
+    let sequence = 0i64
+    for kind in xa_dump_kinds() {
+        sequence = sequence + 1i64
+        let dump = xa_dump_new(sequence, XA_FAKE_PORT, kind.request)
+        let errno = xa_entry_uint(m, entry, kind.list)
+        let replies = xa_map_get(m, entry, kind.list)
+        let err = if errno >= 0i64 { xa_sys_err("io", errno) } else {
+            try {
+                for i in 0u32..m.store.list_len(replies) {
+                    let datagram = xa_base_decode(xa_text_of(m, m.store.list_at(replies, i)), 6u64).bytes
+                    dump.push_datagram(datagram.view_of())?
+                }
+                if !dump.complete { fail xa_sys_err("io", XA_ETIMEDOUT) }
+                xa_plain_err("", "")
+            } catch { XaSysErr { kind: k, message, code } => XaSysErr { kind: k, message: message, code: code } }
+        }
+        xa_snapshot_push(mut snapshot, move dump, move err)
+    }
+    xa_snapshot_record(mut m, snapshot, 0u32)
+}
+
+/// What a finished script left of its network replay, as a message, or "".
+fn xa_replay_left(m: Machine) -> str needs { XaFsSys } {
+    let path = m.linux_fake.setting("network_replay", "")
+    if path == "" { return "" }
+    let total: u64 = 0u64
+    let text = try { xa_slurp_text("", path)? } catch { XaSysErr { message, .. } => { return "${path}: ${message}" } }
+    for row in x12a_split_parts(text, "\n") { if std.text.trim(row) != "" { total = total + 1u64 } }
+    if m.linux_fake.replayed >= total { return "" }
+    "replay incomplete: ${m.linux_fake.replayed} of ${total} observations were consumed"
+}

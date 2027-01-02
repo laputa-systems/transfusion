@@ -1,0 +1,107 @@
+namespace bxsh
+
+// The `applet` module: password hashes and the sessions login, su and sulogin start.
+
+const SESSION_PATH: str = "/usr/bin:/sbin:/bin"
+
+fn xa_hash_password(mut m: Machine, password: str, algorithm: str) -> u32 needs { XaFsSys } {
+    let kind = "applet-hash-password"
+    let prefix = if algorithm == "md5" { "$$1$$" } else if algorithm == "sha256" { "$$5$$" } else if algorithm == "sha512" { "$$6$$" } else { "" }
+    if prefix == "" && algorithm != "des" { return m.host_result_err("invalid algorithm '${algorithm}'", kind, -1i64) }
+    let noise: [u8; 16] = [0u8; 16]
+    let code: i64 = try { let _ = XaFsSys.getentropy(mut noise, 16u64)?; 0i64 } catch { std.os.Errno { code: c } => c.to_i64() }
+    if code != 0i64 { return m.host_result_err("reading /dev/urandom: ${xa_oserr_text(code)}", kind, -1i64) }
+    let salt = prefix
+    for byte in noise { std.text.push_byte(mut salt, std.text.byte(CRYPT_DIGITS, (byte & 63u8).to_u64())) }
+    let hash = crypt_text(password, "${salt}$$")
+    if hash == "" { return m.host_result_err("failed to hash password", kind, -1i64) }
+    xa_ok_str(mut m, hash)
+}
+
+struct XaSession { name: str, uid: i64, gid: i64, home: str, shell: str }
+
+fn xa_session_user(m: Machine, record: u32) -> XaSession {
+    let shell = xa_text_of(m, xa_map_get(m, record, "shell"))
+    XaSession {
+        name: xa_text_of(m, xa_map_get(m, record, "name")), uid: xa_int_of(m, xa_map_get(m, record, "uid")), gid: xa_int_of(m, xa_map_get(m, record, "gid")),
+        home: m.abs_path(xa_text_of(m, xa_map_get(m, record, "home"))), shell: if shell == "" { "/bin/sh" } else { shell },
+    }
+}
+
+fn xa_base_name(path: str) -> str { path[(try { path.rfind("/")? + 1u64 } catch { std.NotFound => 0u64 })..] }
+
+fn session_env_put(mut env: Vec<str>, name: view str, value: view str) {
+    env.retain(|line: str| -> bool { !line.starts_with("${name}=") })
+    env.push("${name}=${value}")
+}
+
+/// Runs `argv` as `user` in this process's group and answers its exit code.
+fn Machine.xa_session(mut m: Machine, kind: str, user: XaSession, program: str, argv: Vec<str>, env: Vec<str>, cwd: str) -> u32 needs { XaExecSys, XaFsSys, std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.Stdio } {
+    if user.uid < 0i64 || user.uid > 4294967295i64 { return m.host_result_err("uid is out of range", "uid-range", -1i64) }
+    if user.gid < 0i64 || user.gid > 4294967295i64 { return m.host_result_err("gid is out of range", "uid-range", -1i64) }
+    let found = xa_exec_resolve(program, xa_exec_effective_cwd(m, cwd), env)
+    if !found.ok { return xa_oserr(mut m, kind, if found.kind == "not-found" { std.os.ENOENT.to_i64() } else { std.os.EACCES.to_i64() }) }
+    let job = xa_launch_job(found.path, xa_raw_words(argv), env, cwd)
+    job.session = XA_LAUNCH_SAME
+    if (std.os.current_euid() ?? 4294967295u32).to_i64() != user.uid || (std.os.current_egid() ?? 4294967295u32).to_i64() != user.gid {
+        job.place.uid = user.uid
+        job.place.gid = user.gid
+        job.place.groups = host_group_list(user.name, user.gid.to_u32()).ids
+    }
+    let started = m.xa_launch(job)
+    if started.code != 0i64 { return xa_oserr(mut m, kind, started.code) }
+    let ended = xa_wait_usage(started.pid.to_i32())
+    xa_ok_int(mut m, if ended.code >= 0i64 { ended.code } else { 1i64 })
+}
+
+/// Answers the `applet` members other than `current_euid` and `current_exe`, or 0.
+fn xa_applet(p: Program, mut m: Machine, member: str, names: Vec<u32>, vals: Vec<u32>) -> u32 needs { XaExecSys, XaFsSys, std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.Stdio } {
+    if member == "test_host" { return m.store.new_bool(true) }
+    if member == "hash_password" { return xa_hash_password(mut m, xa_text_of(m, xa_arg(p, names, vals, 0u64, "password")), xa_text_of(m, xa_arg(p, names, vals, 1u64, "algorithm"))) }
+    if member == "verify_password" {
+        let hash = xa_text_of(m, xa_arg(p, names, vals, 1u64, "hash"))
+        return m.store.new_bool(hash != "" && crypt_text(xa_text_of(m, xa_arg(p, names, vals, 0u64, "password")), hash) == hash)
+    }
+    if member != "login_session" && member != "su_session" && member != "sulogin_session" { return 0u32 }
+    let user = xa_session_user(m, xa_arg(p, names, vals, 0u64, "user"))
+    let kind = "applet.${member}"
+    let own = xa_plan_envp(m, Vec.new(), false)
+    let term = xa_exec_env_get(own, "TERM")
+    let path = xa_exec_env_get(own, "PATH")
+    let search = if path.found { path.text } else { SESSION_PATH }
+    let env: Vec<str> = Vec.new()
+    if member == "su_session" {
+        let login = xa_bool_default(m, xa_arg(p, names, vals, 1u64, "login"), false)
+        let keep = xa_bool_default(m, xa_arg(p, names, vals, 2u64, "preserve_env"), false)
+        let chosen = xa_arg(p, names, vals, 3u64, "shell")
+        let shell = if chosen != 0u32 && m.store.kind(chosen) == VK_PATH { m.abs_path(xa_text_of(m, chosen)) } else { user.shell.clone() }
+        let script = xa_text_of(m, xa_arg(p, names, vals, 4u64, "command"))
+        let extra = xa_arg(p, names, vals, 5u64, "extra_args")
+        let argv: Vec<str> = Vec.new()
+        if script != "" || extra == 0u32 || m.store.list_len(extra) == 0u32 { argv.push(shell.clone()) }
+        if script != "" { argv.push("-c"); argv.push(script) }
+        if extra != 0u32 { for i in 0u32..m.store.list_len(extra) { argv.push(xa_text_of(m, m.store.list_at(extra, i))) } }
+        let program = argv[0].clone()
+        if login {
+            argv[0] = "-${xa_base_name(shell)}"
+            if term.found { env.push("TERM=${term.text}") }
+            env.push("PATH=${SESSION_PATH}")
+        } else { env = own.clone() }
+        if !keep {
+            for (name, value) in [("HOME", user.home.clone()), ("SHELL", shell.clone()), ("USER", user.name.clone()), ("LOGNAME", user.name.clone()), ("PATH", search.clone())] { session_env_put(mut env, name, value) }
+        }
+        return m.xa_session(kind, user, program, argv, env, if login { user.home.clone() } else { "" })
+    }
+    let keep = member == "login_session" && xa_bool_default(m, xa_arg(p, names, vals, 1u64, "preserve_env"), false)
+    if keep {
+        env = own.clone()
+        if !path.found { env.push("PATH=${SESSION_PATH}") }
+    } else {
+        let account = if member == "login_session" { user.name.clone() } else { "root" }
+        if member == "login_session" && term.found { env.push("TERM=${term.text}") }
+        for (name, value) in [("HOME", user.home.clone()), ("SHELL", user.shell.clone()), ("USER", account.clone()), ("LOGNAME", account.clone()), ("PATH", search.clone())] { env.push("${name}=${value}") }
+    }
+    let host = if member == "login_session" { xa_text_of(m, xa_arg(p, names, vals, 2u64, "host")) } else { "" }
+    if host != "" { session_env_put(mut env, "REMOTEHOST", host) }
+    m.xa_session(kind, user, user.shell.clone(), std.Vec.filled(1u64, "-${xa_base_name(user.shell)}"), env, user.home.clone())
+}

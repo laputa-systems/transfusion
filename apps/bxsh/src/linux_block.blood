@@ -1,0 +1,725 @@
+namespace bxsh
+
+// Block devices: what sysfs lists, the filesystem and table signatures on them, partition tables,
+// and the block layer's own requests.
+
+const XA_GPT_SIGNATURE: str = "EFI PART"
+
+fn xa_linux_block_op(mut m: Machine, member: view str, a: XaCallArgs) -> u32 needs { XaFsSys, std.os.Libc, std.sys.Fs, std.sys.Process } fails { XaSysErr } {
+    if member == "block_devices" { return xa_linux_block_devices(mut m, a.kind)? }
+    if member == "blkid" {
+        let info = xa_blkid(a.kind, a.path(m, 0u64))?
+        let rec = m.store.new_map()
+        rec = xa_put_str(mut m, rec, "type", info.fstype)
+        rec = xa_put_str(mut m, rec, "uuid", info.uuid)
+        rec = xa_put_str(mut m, rec, "label", info.label)
+        rec = xa_put_str(mut m, rec, "part_table_type", info.table)
+        rec = xa_put_str(mut m, rec, "part_entry_uuid", info.table_id)
+        return xa_ok_take(mut m, rec)
+    }
+    if member == "fsck" { return xa_linux_fsck(mut m, a)? }
+    if member == "partition_table" || member == "write_partition_table" {
+        let write = member == "write_partition_table"
+        let device = xa_disk_open(a.path(m, 0u64), write)?
+        defer xa_close(device.fd)
+        if write { xa_table_write(m, a, device)?; return xa_ok_unit(mut m) }
+        return xa_table_read(mut m, device)?
+    }
+    if std.text.ends_with(member, "block_signatures") { return xa_linux_signatures(mut m, member, a)? }
+    if std.text.starts_with(member, "blockdev_") || member == "fstrim" || member == "fsfreeze" { return xa_linux_blockdev(mut m, member, a)? }
+    0u32
+}
+
+fn xa_linux_blockdev(mut m: Machine, member: view str, a: XaCallArgs) -> u32 needs { XaFsSys } fails { XaSysErr } {
+    let range: Vec<u8> = Vec.new()
+    if member == "fstrim" {
+        for (index, name) in [(1u64, "offset"), (2u64, "length"), (3u64, "minlen")] {
+            let value = a.int(m, index, 0i64)
+            if value < 0i64 { fail xa_plain_err(a.kind, "${name} must be nonnegative") }
+            if index == 2u64 && a.at[2u64] != 0u32 && value == 0i64 { fail xa_plain_err(a.kind, "length must be positive") }
+            xa_le_push(mut range, if index == 2u64 && a.at[2u64] == 0u32 { 18446744073709551615u64 } else { value.to_u64() }, 8u64)
+        }
+    }
+    let fd = xa_sys_ok(a.kind, xa_open(a.path(m, 0u64), 2048i64))?
+    defer xa_close(fd)
+    if member == "fstrim" {
+        let _ = xa_sys_ok(a.kind, xa_ioctl(fd, 3222820985i64, mut range))?
+        return xa_ok_int(mut m, xa_le(range.view_of(), 8u64, 8u64).to_i64())
+    }
+    if member == "fsfreeze" { return xa_linux_done(mut m, a, xa_ioctl_word(fd, if a.flag(m, 1u64) { 3221510263i64 } else { 3221510264i64 }, 0u64))? }
+    if member == "blockdev_flush" { return xa_linux_done(mut m, a, xa_ioctl_word(fd, 4705i64, 0u64))? }
+    if member == "blockdev_reread_partition_table" { return xa_linux_done(mut m, a, xa_ioctl_word(fd, 4703i64, 0u64))? }
+    if member == "blockdev_set_read_only" {
+        let word: Vec<u8> = Vec.new()
+        xa_le_push(mut word, if a.flag(m, 1u64) { 1u64 } else { 0u64 }, 4u64)
+        return xa_linux_done(mut m, a, xa_ioctl(fd, 4701i64, mut word))?
+    }
+    let size = xa_ioctl_u64(a.kind, fd, 2148012658i64)?
+    let logical = xa_ioctl_u64(a.kind, fd, 4712i64)?
+    let physical = xa_ioctl_u64(a.kind, fd, 4731i64)?
+    let read_only = xa_ioctl_u64(a.kind, fd, 4702i64)?
+    if logical == 0u64 || logical > 2147483647u64 || physical == 0u64 { fail xa_plain_err(a.kind, "kernel returned an invalid sector size") }
+    let rec = m.store.new_map()
+    rec = xa_put_int(mut m, rec, "size_bytes", size.to_i64())
+    rec = xa_put_int(mut m, rec, "logical_sector_bytes", logical.to_i64())
+    rec = xa_put_int(mut m, rec, "physical_sector_bytes", physical.to_i64())
+    rec = xa_put_bool(mut m, rec, "read_only", read_only != 0u64)
+    xa_ok_take(mut m, rec)
+}
+
+fn xa_ioctl_u64(kind: str, fd: i64, request: i64) -> u64 needs { XaFsSys } fails { XaSysErr } {
+    let word = xa_zeros(8u64)
+    let _ = xa_sys_ok(kind, xa_ioctl(fd, request, mut word))?
+    xa_le(word.view_of(), 0u64, 8u64)
+}
+
+fn xa_linux_block_devices(mut m: Machine, kind: str) -> u32 needs { XaFsSys, std.os.Libc, std.sys.Fs } fails { XaSysErr } {
+    let items: Vec<u32> = Vec.new()
+    for name in xa_names(kind, "/sys/block")? {
+        let base = "/sys/block/${name}"
+        let sectors = xa_peek_int("${base}/size", 0i64)
+        let sector = xa_peek_int("${base}/queue/logical_block_size", 512i64)
+        let parts: Vec<u32> = Vec.new()
+        for part in xa_peek_names(base) { if xa_path_there("${base}/${part}/partition") { parts.push(m.store.new_path("/dev/${part}")) } }
+        let rec = m.store.new_map()
+        rec = xa_put_str(mut m, rec, "name", name)
+        rec = xa_put_path(mut m, rec, "path", "/dev/${name}")
+        rec = xa_put_int(mut m, rec, "size", sectors * sector)
+        rec = xa_put_int(mut m, rec, "sectors", sectors)
+        rec = xa_put_int(mut m, rec, "sector_size", sector)
+        rec = xa_put_bool(mut m, rec, "removable", xa_peek_int("${base}/removable", 0i64) != 0i64)
+        rec = xa_put_bool(mut m, rec, "rotational", xa_peek_int("${base}/queue/rotational", 0i64) != 0i64)
+        rec = xa_put_bool(mut m, rec, "partitioned", parts.len() > 0u64)
+        let list = xa_list_take(mut m, parts)
+        items.push(xa_put_take(mut m, rec, "partitions", list))
+    }
+    xa_ok_stream(mut m, items)
+}
+
+fn xa_linux_fsck(mut m: Machine, a: XaCallArgs) -> u32 needs { XaFsSys, std.sys.Process } fails { XaSysErr } {
+    let device = a.path(m, 0u64)
+    let fstype = a.text(m, 1u64)
+    if fstype == "" { fstype = try { xa_blkid(a.kind, device)?.fstype } catch { XaSysErr { .. } => "auto" } }
+    let program = if fstype == "auto" { "fsck" } else { "fsck.${fstype}" }
+    let command = std.sys.command(program)
+    if !a.flag(m, 2u64) { std.sys.arg(mut command, "-n") }
+    std.sys.arg(mut command, device)
+    let errors: Vec<str> = Vec.new()
+    let status = 1i64
+    let code = try {
+        let run = std.sys.Process.run_status(command)?
+        for line in std.text.lines(run.stderr) { if std.text.trim(line) != "" { errors.push(line.clone()) } }
+        match run.status { std.sys.Exit.Code { code: c } => { status = c.to_i64() }, _ => {} }
+        0i64
+    } catch { std.sys.IoError { kind, .. } => xa_io_errno(kind) }
+    if code != 0i64 { fail XaSysErr { kind: a.kind.clone(), message: "executing ${program}: ${xa_oserr_text(code)}", code: code } }
+    let rec = m.store.new_map()
+    rec = xa_put_int(mut m, rec, "status", status)
+    let list = m.store.x12a_list_of_strs(errors)
+    rec = xa_put_take(mut m, rec, "errors", list)
+    xa_ok_take(mut m, rec)
+}
+
+// ---- signatures ----
+
+/// The bytes at `offset`, or none when the device ends before them.
+fn xa_read_exact(kind: str, fd: i64, offset: u64, count: u64) -> Vec<u8> needs { XaFsSys } fails { XaSysErr } {
+    let out: Vec<u8> = Vec.new()
+    let got = xa_sys_ok(kind, xa_pread(fd, offset, count, mut out))?
+    if got.to_u64() < count { out.truncate(0u64) }
+    out
+}
+
+fn xa_holds(data: Vec<u8>, at: u64, text: view str) -> bool {
+    if at + text.len() > data.len() { return false }
+    for i in 0u64..text.len() { if data[at + i] != std.text.byte(text.to_owned(), i) { return false } }
+    true
+}
+
+fn xa_uuid_text(data: [u8]) -> str {
+    if data.len != 16u64 || xa_all_zero(data) { return "" }
+    let out = ""
+    for i in 0u64..16u64 {
+        if i == 4u64 || i == 6u64 || i == 8u64 || i == 10u64 { out.push("-") }
+        out.push(xa_hex_of(data[i].to_u64(), 2u64))
+    }
+    out
+}
+
+/// A GUID between its order in a GPT and the order of its text; its own inverse.
+fn xa_guid_swap(data: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.new()
+    for i in [3u64, 2u64, 1u64, 0u64, 5u64, 4u64, 7u64, 6u64] { out.push(data[i]) }
+    for i in 8u64..16u64 { out.push(data[i]) }
+    out
+}
+
+fn xa_guid_text(data: [u8]) -> str {
+    let guid = xa_guid_swap(data)
+    xa_uuid_text(guid.view_of())
+}
+
+struct XaBlkid {
+    fstype: str,
+    uuid: str,
+    label: str,
+    table: str,
+    table_id: str,
+}
+
+fn xa_blkid_none() -> XaBlkid {
+    XaBlkid { fstype: "", uuid: "", label: "", table: "", table_id: "" }
+}
+
+fn xa_label_text(data: [u8]) -> str {
+    let text = xa_utf8_lossy(data)
+    let start: u64 = 0u64
+    let end = text.len()
+    while start < end && std.text.byte(text, start) <= 32u8 { start = start + 1u64 }
+    while end > start && std.text.byte(text, end - 1u64) <= 32u8 { end = end - 1u64 }
+    let label = text[start..end].clone()
+    if label == "NO NAME" { "" } else { label }
+}
+
+// Type, offset of the block that holds the magic, its size, offset of the magic in it, the magic,
+// offset of the UUID (0 for none), offset and length of the label.
+fn xa_blkid_formats() -> [(str, u64, u64, u64, str, u64, u64, u64); 5] {
+    [
+        ("swap", 0u64, 4096u64, 4086u64, "SWAPSPACE2", 1036u64, 1052u64, 16u64),
+        ("xfs", 0u64, 512u64, 0u64, "XFSB", 32u64, 108u64, 12u64),
+        ("btrfs", 65536u64, 1024u64, 64u64, "_BHRfS_M", 32u64, 299u64, 256u64),
+        ("iso9660", 32768u64, 2048u64, 0u64, "\u{1}CD001\u{1}", 0u64, 0u64, 0u64),
+        ("squashfs", 0u64, 4u64, 0u64, "hsqs", 0u64, 0u64, 0u64),
+    ]
+}
+
+fn xa_ext_type(data: [u8]) -> str {
+    if data.len == 12u64 && (xa_le(data, 8u64, 4u64) & 40u64 != 0u64 || xa_le(data, 4u64, 4u64) & 192u64 != 0u64) { return "ext4" }
+    if data.len == 12u64 && xa_le(data, 0u64, 4u64) & 4u64 != 0u64 { "ext3" } else { "ext2" }
+}
+
+fn xa_blkid(kind: str, path: str) -> XaBlkid needs { XaFsSys } fails { XaSysErr } {
+    let fd = xa_sys_ok(kind, xa_open(path, 0i64))?
+    defer xa_close(fd)
+    let info = xa_blkid_none()
+    for (name, start, size, at, magic, uuid, label, label_size) in xa_blkid_formats() {
+        if info.fstype != "" { break }
+        if name == "xfs" { xa_blkid_ext(kind, fd, mut info)? }
+        if name == "btrfs" && info.fstype == "" { xa_blkid_vfat(kind, fd, mut info)? }
+        if info.fstype != "" { break }
+        let block = xa_read_exact(kind, fd, start, size)?
+        if !xa_holds(block, at, magic) { continue }
+        let data: [u8] = block.view_of()
+        info.fstype = name.clone()
+        if uuid > 0u64 { info.uuid = xa_uuid_text(data[uuid..uuid + 16u64]) }
+        if label > 0u64 { info.label = std.text.trim_end(xa_utf8_lossy(xa_until_nul(data[label..label + label_size]))) }
+        if name == "iso9660" { info.label = xa_label_text(data[40u64..72u64]) }
+    }
+    let sectors = xa_read_exact(kind, fd, 0u64, 512u64)?
+    let second = xa_read_exact(kind, fd, 512u64, 512u64)?
+    if sectors.len() == 0u64 { return info }
+    if xa_holds(second, 0u64, XA_GPT_SIGNATURE) {
+        info.table = "gpt"
+        info.table_id = xa_guid_text(second.slice(56u64, 72u64))
+    } else if sectors[510u64] == 85u8 && sectors[511u64] == 170u8 {
+        info.table = "dos"
+    }
+    info
+}
+
+fn xa_blkid_ext(kind: str, fd: i64, mut info: XaBlkid) needs { XaFsSys } fails { XaSysErr } {
+    let block = xa_read_exact(kind, fd, 1024u64, 512u64)?
+    let data: [u8] = block.view_of()
+    if xa_le(data, 56u64, 2u64) != 61267u64 { return }
+    info.fstype = xa_ext_type(data[92u64..104u64])
+    info.uuid = xa_uuid_text(data[104u64..120u64])
+    info.label = std.text.trim_end(xa_utf8_lossy(xa_until_nul(data[120u64..136u64])))
+}
+
+fn xa_blkid_vfat(kind: str, fd: i64, mut info: XaBlkid) needs { XaFsSys } fails { XaSysErr } {
+    let boot = xa_read_exact(kind, fd, 0u64, 512u64)?
+    if boot.len() == 0u64 || xa_holds(boot, 3u64, "NTFS") || boot[510u64] != 85u8 || boot[511u64] != 170u8 { return }
+    let wide = xa_holds(boot, 82u64, "FAT32   ") || xa_holds(boot, 54u64, "MSDOS")
+    if !wide && !xa_holds(boot, 54u64, "FAT16   ") && !xa_holds(boot, 54u64, "FAT12   ") { return }
+    let data: [u8] = boot.view_of()
+    let at: u64 = if wide { 67u64 } else { 39u64 }
+    let serial = xa_hex_of(xa_le(data, at, 4u64), 8u64)
+    info.fstype = "vfat"
+    info.uuid = "${serial[0u64..4u64]}-${serial[4u64..8u64]}".upper()
+    info.label = xa_label_text(data[at + 4u64..at + 15u64])
+}
+
+struct XaSignature {
+    offset: u64,
+    fstype: str,
+    kind: str,
+    magic: Vec<u8>,
+}
+
+fn xa_signature_scan(kind: str, fd: i64, is_block: bool) -> Vec<XaSignature> needs { XaFsSys } fails { XaSysErr } {
+    let ext = xa_ext_type(xa_read_exact(kind, fd, 1116u64, 12u64)?.view_of())
+    // Offset, type and magic; \u{1} stands for the two bytes of the ext magic.
+    let wanted: Vec<(u64, str, str)> = Vec.new()
+    for (at, name, magic) in [(0u64, "xfs", "XFSB"), (0u64, "squashfs", "hsqs"), (32769u64, "iso9660", "CD001"), (65600u64, "btrfs", "_BHRfS_M"), (67108928u64, "btrfs", "_BHRfS_M"), (274877907008u64, "btrfs", "_BHRfS_M")] { wanted.push((at, name.clone(), magic.clone())) }
+    for page in [4096u64, 8192u64, 16384u64, 32768u64, 65536u64] {
+        wanted.push((page - 10u64, "swap", "SWAPSPACE2"))
+        wanted.push((page - 10u64, "swap", "SWAP-SPACE"))
+    }
+    let found: Vec<XaSignature> = Vec.new()
+    let magic = xa_read_exact(kind, fd, 1080u64, 2u64)?
+    if xa_le(magic.view_of(), 0u64, 2u64) == 61267u64 { found.push(XaSignature { offset: 1080u64, fstype: ext, kind: "filesystem", magic: move magic }) }
+    let boot = xa_read_exact(kind, fd, 0u64, 512u64)?
+    if boot.len() > 0u64 && boot[510u64] == 85u8 && boot[511u64] == 170u8 {
+        let data: [u8] = boot.view_of()
+        let sector = xa_le(data, 11u64, 2u64)
+        let cluster = data[13].to_u64()
+        if sector >= 512u64 && sector <= 4096u64 && sector & (sector - 1u64) == 0u64 && cluster != 0u64 && cluster & (cluster - 1u64) == 0u64 && xa_le(data, 14u64, 2u64) != 0u64 && data[16] != 0u8 {
+            for (at, text) in [(54u64, "FAT12   "), (54u64, "FAT16   "), (82u64, "FAT32   ")] { wanted.push((at, "vfat", text.clone())) }
+        }
+        for slot in 0u64..4u64 {
+            let at = 446u64 + slot * 16u64
+            if data[at] & 127u8 != 0u8 || data[at + 4u64] == 0u8 || xa_le(data, at + 8u64, 4u64) == 0u64 || xa_le(data, at + 12u64, 4u64) == 0u64 { continue }
+            let mark: Vec<u8> = Vec.new()
+            xa_le_push(mut mark, 43605u64, 2u64)
+            found.push(XaSignature { offset: 510u64, fstype: "dos", kind: "partition-table", magic: mark })
+            break
+        }
+    }
+    for (at, name, text) in wanted {
+        let bytes = xa_read_exact(kind, fd, at, text.len())?
+        if xa_holds(bytes, 0u64, text) { found.push(XaSignature { offset: at, fstype: name.clone(), kind: "filesystem", magic: move bytes }) }
+    }
+    let sector = if is_block { xa_ioctl_u64(kind, fd, 4712i64)? } else { 512u64 }
+    if sector < 512u64 || sector > 4096u64 || sector & (sector - 1u64) != 0u64 { fail xa_plain_err(kind, "invalid block-device sector size") }
+    let size = xa_file_size(fd)
+    if size >= sector * 2u64 {
+        for lba in [1u64, size / sector - 1u64] {
+            if xa_gpt_valid(kind, fd, lba, sector, size)? { found.push(XaSignature { offset: lba * sector, fstype: "gpt", kind: "partition-table", magic: xa_read_exact(kind, fd, lba * sector, 8u64)? }) }
+        }
+    }
+    let order: Vec<(u64, u64)> = Vec.new()
+    for i in 0u64..found.len() { order.push((found[i].offset, i)) }
+    order.sort()
+    let out: Vec<XaSignature> = Vec.new()
+    for (offset, i) in order { if out.len() == 0u64 || out[out.len() - 1u64].offset != offset { out.push(found[i].clone()) } }
+    out
+}
+
+/// Whether a checksummed GPT header that names itself stands at `lba`.
+fn xa_gpt_valid(kind: str, fd: i64, lba: u64, sector: u64, size: u64) -> bool needs { XaFsSys } fails { XaSysErr } {
+    let header = xa_read_exact(kind, fd, lba * sector, sector)?
+    if !xa_holds(header, 0u64, XA_GPT_SIGNATURE) { return false }
+    let data: [u8] = header.view_of()
+    let length = xa_le(data, 12u64, 4u64)
+    let other = xa_le(data, 32u64, 8u64)
+    let first = xa_le(data, 40u64, 8u64)
+    let last = xa_le(data, 48u64, 8u64)
+    let entries = xa_le(data, 72u64, 8u64)
+    let count = xa_le(data, 80u64, 4u64)
+    let entry = xa_le(data, 84u64, 4u64)
+    let total = size / sector
+    if xa_le(data, 8u64, 4u64) != 65536u64 || length < 92u64 || length > sector || xa_le(data, 20u64, 4u64) != 0u64 || xa_le(data, 24u64, 8u64) != lba || other == 0u64 || other == lba || other >= total { return false }
+    if first <= 1u64 || first > last || last >= total || count == 0u64 || entry < 128u64 || entry % 128u64 != 0u64 || entry & (entry - 1u64) != 0u64 || entries >= total || count > size / entry || entries * sector + count * entry > size { return false }
+    if xa_gpt_header_crc(header, length) != xa_le(data, 16u64, 4u64) { return false }
+    xa_range_crc(kind, fd, entries * sector, count * entry)? == xa_le(data, 88u64, 4u64)
+}
+
+/// The checksum of a GPT header, whose own checksum field counts as zero.
+fn xa_gpt_header_crc(header: Vec<u8>, length: u64) -> u64 {
+    let copy = header.clone()
+    for i in 16u64..20u64 { copy[i] = 0u8 }
+    std.hash.crc32(copy.slice(0u64, length)).to_u64()
+}
+
+fn xa_range_crc(kind: str, fd: i64, offset: u64, count: u64) -> u64 needs { XaFsSys } fails { XaSysErr } {
+    let crc: u32 = 0u32
+    let at: u64 = 0u64
+    while at < count {
+        let step = if count - at < 65536u64 { count - at } else { 65536u64 }
+        let part = xa_read_exact(kind, fd, offset + at, step)?
+        if part.len() == 0u64 { fail xa_plain_err(kind, "failed to fill whole buffer") }
+        crc = std.hash.crc32_from(crc, part.view_of())
+        at = at + step
+    }
+    crc.to_u64()
+}
+
+fn xa_linux_signatures(mut m: Machine, member: view str, a: XaCallArgs) -> u32 needs { XaFsSys, std.os.Libc } fails { XaSysErr } {
+    let wipe = member == "wipe_block_signatures"
+    let offsets: Vec<u64> = Vec.new()
+    if wipe {
+        for i in 0u32..m.store.list_len(a.at[1u64]) {
+            let offset = xa_int_of(m, m.store.list_at(a.at[1u64], i))
+            if offset < 0i64 { fail xa_plain_err(a.kind, "offset must be nonnegative") }
+            offsets.push(offset.to_u64())
+        }
+    }
+    let path = a.path(m, 0u64)
+    let fd = xa_sys_ok(a.kind, xa_open(path, if wipe { 2050i64 } else { 2048i64 }))?
+    defer xa_close(fd)
+    let form = std.sys.stat_mode(xa_read_stat(path, true).st).to_i64() & 61440i64
+    if form != 32768i64 && form != 24576i64 { fail xa_plain_err(a.kind, "path must be a regular file or block device") }
+    let found = xa_signature_scan(a.kind, fd, form == 24576i64)?
+    if !wipe {
+        let items: Vec<u32> = Vec.new()
+        for signature in found {
+            let rec = m.store.new_map()
+            rec = xa_put_int(mut m, rec, "offset", signature.offset.to_i64())
+            rec = xa_put_str(mut m, rec, "type", signature.fstype)
+            rec = xa_put_str(mut m, rec, "kind", signature.kind)
+            items.push(xa_put_bytes(mut m, rec, "magic", signature.magic.view_of()))
+        }
+        let list = xa_list_take(mut m, items)
+        return xa_ok_take(mut m, list)
+    }
+    // Every selection is resolved before anything is written, so a bad offset wipes nothing.
+    let chosen: Vec<u64> = Vec.new()
+    for offset in offsets {
+        let before = chosen.len()
+        for i in 0u64..found.len() { if found[i].offset == offset { chosen.push(i) } }
+        if chosen.len() == before { fail xa_plain_err(a.kind, "no recognized signature at offset ${offset}") }
+    }
+    for i in chosen { xa_pwrite(a.kind, fd, found[i].offset, xa_zeros(found[i].magic.len()))? }
+    xa_linux_done(mut m, a, xa_sys(74i64, xa_word(fd), 0u64, 0u64, 0u64, 0u64, 0u64))?
+}
+
+/// The PARTUUID of a partition, read from the table that the kernel found it in; "" when unreadable.
+fn xa_partition_uuid(disk: str, sector: u64, number: u64) -> str needs { XaFsSys } {
+    try {
+        let fd = xa_sys_ok("", xa_open(disk, 0i64))?
+        defer xa_close(fd)
+        let header = xa_read_exact("", fd, sector, 92u64)?
+        let data: [u8] = header.view_of()
+        if xa_holds(header, 0u64, XA_GPT_SIGNATURE) {
+            let guid = xa_read_exact("", fd, xa_le(data, 72u64, 8u64) * sector + (number - 1u64) * xa_le(data, 84u64, 4u64) + 16u64, 16u64)?
+            if guid.len() == 0u64 { "" } else { xa_guid_text(guid.view_of()) }
+        } else {
+            let id = xa_read_exact("", fd, 440u64, 4u64)?
+            "${xa_hex_of(xa_le(id.view_of(), 0u64, 4u64), 8u64)}-${xa_hex_of(number, 2u64)}"
+        }
+    } catch { XaSysErr { .. } => "" }
+}
+
+// ---- partition tables ----
+
+const XA_TABLE: str = "linux-partition-table"
+
+struct XaDisk {
+    fd: i64,
+    sector: u64,
+    size: u64,
+    is_block: bool,
+}
+
+struct XaPartition {
+    index: i64,
+    start: i64,
+    end: i64,
+    size: i64,
+    kind: str,
+    uuid: str,
+    name: str,
+}
+
+fn xa_disk_open(path: str, write: bool) -> XaDisk needs { XaFsSys, std.os.Libc } fails { XaSysErr } {
+    let fd = xa_sys_ok(XA_TABLE, xa_open(path, if write { 2i64 } else { 0i64 }))?
+    let form = std.sys.stat_mode(xa_read_stat(path, true).st).to_i64() & 61440i64
+    let disk = XaDisk { fd: fd, sector: 512u64, size: 0u64, is_block: form == 24576i64 }
+    let ok: bool = try {
+        if form != 32768i64 && form != 24576i64 { fail xa_plain_err(XA_TABLE, "device must be a regular file or block device") }
+        if disk.is_block { disk.sector = xa_ioctl_u64(XA_TABLE, fd, 4712i64)? }
+        true
+    } catch { XaSysErr { kind, message, code } => { xa_close(fd); fail XaSysErr { kind: kind, message: message, code: code } } }
+    if ok { disk.size = xa_file_size(fd) }
+    disk
+}
+
+fn XaDisk.read(disk: XaDisk, lba: u64, count: u64) -> Vec<u8> needs { XaFsSys } fails { XaSysErr } {
+    if lba * disk.sector + count > disk.size { fail xa_plain_err(XA_TABLE, "disk read exceeds device geometry") }
+    let out = xa_read_exact(XA_TABLE, disk.fd, lba * disk.sector, count)?
+    if out.len() < count { fail xa_plain_err(XA_TABLE, "failed to fill whole buffer") }
+    out
+}
+
+/// Whether two of the extents, sorted by this, share a sector.
+fn xa_extents_overlap(mut extents: Vec<(i64, i64)>) -> bool {
+    extents.sort()
+    for i in 1u64..extents.len() {
+        let (_, end) = extents[i - 1u64]
+        let (start, _) = extents[i]
+        if end >= start { return true }
+    }
+    false
+}
+
+fn xa_table_record(mut m: Machine, label: str, id: str, sector: u64, parts: Vec<XaPartition>) -> u32 {
+    let items: Vec<u32> = Vec.new()
+    for part in parts {
+        let rec = m.store.new_map()
+        rec = xa_put_int(mut m, rec, "index", part.index)
+        rec = xa_put_int(mut m, rec, "start", part.start)
+        rec = xa_put_int(mut m, rec, "end", part.end)
+        rec = xa_put_int(mut m, rec, "size", part.size)
+        rec = xa_put_str(mut m, rec, "type", part.kind)
+        rec = xa_put_str(mut m, rec, "uuid", part.uuid)
+        items.push(xa_put_str(mut m, rec, "name", part.name))
+    }
+    let rec = m.store.new_map()
+    rec = xa_put_str(mut m, rec, "label", label)
+    rec = xa_put_str(mut m, rec, "id", id)
+    rec = xa_put_int(mut m, rec, "sector_size", sector.to_i64())
+    let list = xa_list_take(mut m, items)
+    rec = xa_put_take(mut m, rec, "partitions", list)
+    xa_ok_take(mut m, rec)
+}
+
+fn xa_table_read(mut m: Machine, disk: XaDisk) -> u32 needs { XaFsSys } fails { XaSysErr } {
+    if disk.size < disk.sector { fail xa_plain_err(XA_TABLE, "device is too small") }
+    let first = disk.read(0u64, disk.sector)?
+    if disk.size / disk.sector > 1u64 {
+        let header = disk.read(1u64, disk.sector)?
+        if xa_holds(header, 0u64, XA_GPT_SIGNATURE) { return xa_gpt_read(mut m, disk, header)? }
+    }
+    let data: [u8] = first.view_of()
+    if data[510] != 85u8 || data[511] != 170u8 { return xa_table_record(mut m, "none", "", disk.sector, Vec.new()) }
+    let parts: Vec<XaPartition> = Vec.new()
+    let extents: Vec<(i64, i64)> = Vec.new()
+    for slot in 0u64..4u64 {
+        let at = 446u64 + slot * 16u64
+        let kind = data[at + 4u64]
+        let start = xa_le(data, at + 8u64, 4u64).to_i64()
+        let size = xa_le(data, at + 12u64, 4u64).to_i64()
+        if kind == 0u8 && size == 0i64 { continue }
+        parts.push(XaPartition { index: slot.to_i64() + 1i64, start: start, end: start + size - 1i64, size: size, kind: xa_hex_of(kind.to_u64(), 2u64), uuid: "", name: "" })
+        extents.push((start, start + size - 1i64))
+    }
+    for part in parts { if part.kind == "05" || part.kind == "0f" || part.kind == "85" { fail xa_plain_err(XA_TABLE, "extended DOS partition tables are unsupported") } }
+    for part in parts { if part.start < 1i64 || part.size < 1i64 || part.end >= (disk.size / disk.sector).to_i64() || part.kind == "00" { fail xa_plain_err(XA_TABLE, "invalid DOS partition extent") } }
+    if xa_extents_overlap(mut extents) { fail xa_plain_err(XA_TABLE, "DOS partition extents overlap") }
+    xa_table_record(mut m, "dos", "0x${xa_hex_of(xa_le(data, 440u64, 4u64), 8u64)}", disk.sector, parts)
+}
+
+fn xa_gpt_read(mut m: Machine, disk: XaDisk, header: Vec<u8>) -> u32 needs { XaFsSys } fails { XaSysErr } {
+    let invalid = xa_plain_err(XA_TABLE, "invalid GPT geometry or checksum")
+    let data: [u8] = header.view_of()
+    let length = xa_le(data, 12u64, 4u64)
+    let total = disk.size / disk.sector
+    let first = xa_le(data, 40u64, 8u64)
+    let last = xa_le(data, 48u64, 8u64)
+    let entries = xa_le(data, 72u64, 8u64)
+    let count = xa_le(data, 80u64, 4u64)
+    let entry = xa_le(data, 84u64, 4u64)
+    if length < 92u64 || length > data.len || count == 0u64 || entry < 128u64 || entry % 128u64 != 0u64 || xa_le(data, 24u64, 8u64) != 1u64 || xa_le(data, 32u64, 8u64) != total - 1u64 || first > last || last >= total { fail invalid }
+    if xa_gpt_header_crc(header, length) != xa_le(data, 16u64, 4u64) { fail invalid }
+    let bytes = count * entry
+    if entries < 2u64 || entries > first || entries + (bytes + disk.sector - 1u64) / disk.sector > first || entries * disk.sector + bytes > disk.size { fail invalid }
+    if xa_range_crc(XA_TABLE, disk.fd, entries * disk.sector, bytes)? != xa_le(data, 88u64, 4u64) { fail invalid }
+    let disk_id = xa_guid_text(data[56u64..72u64])
+    if disk_id == "" { fail invalid }
+    let seen: Vec<str> = Vec.new()
+    seen.push(disk_id.clone())
+    let parts: Vec<XaPartition> = Vec.new()
+    let extents: Vec<(i64, i64)> = Vec.new()
+    for index in 0u64..count {
+        let row = xa_read_exact(XA_TABLE, disk.fd, entries * disk.sector + index * entry, 128u64)?
+        let body: [u8] = row.view_of()
+        if xa_all_zero(body[0u64..16u64]) { continue }
+        let uuid = xa_guid_text(body[16u64..32u64])
+        let start = xa_le(body, 32u64, 8u64)
+        let end = xa_le(body, 40u64, 8u64)
+        if uuid == "" || seen.contains(uuid) || start < first || end > last || start > end { fail invalid }
+        seen.push(uuid.clone())
+        let units: Vec<u16> = Vec.new()
+        for i in 0u64..36u64 {
+            let unit = xa_le(body, 56u64 + i * 2u64, 2u64)
+            if unit == 0u64 { break }
+            units.push(unit.to_u16())
+        }
+        parts.push(XaPartition { index: index.to_i64() + 1i64, start: start.to_i64(), end: end.to_i64(), size: (end - start).to_i64() + 1i64, kind: xa_guid_text(body[0u64..16u64]), uuid: uuid, name: std.utf16.utf16_to_utf8_lossy(units.view_of()) })
+        extents.push((start.to_i64(), end.to_i64()))
+    }
+    if xa_extents_overlap(mut extents) { fail invalid }
+    xa_table_record(mut m, "gpt", disk_id, disk.sector, parts)
+}
+
+const XA_TABLE_WRITE: str = "linux-write-partition-table"
+
+fn xa_table_bad(message: view str) -> XaSysErr {
+    xa_plain_err(XA_TABLE_WRITE, message)
+}
+
+fn xa_field_of(m: Machine, rec: u32, name: str, kind: u8, label: str) -> u32 fails { XaSysErr } {
+    let h = xa_map_get(m, rec, name)
+    if h == 0u32 || m.store.kind(h) != kind { fail xa_plain_err("record-field", "missing ${label} field `${name}`") }
+    h
+}
+
+fn xa_field_text(m: Machine, rec: u32, name: str) -> str fails { XaSysErr } {
+    xa_text_of(m, xa_field_of(m, rec, name, VK_STR, "string")?)
+}
+
+fn xa_field_int(m: Machine, rec: u32, name: str) -> i64 fails { XaSysErr } {
+    m.store.int(xa_field_of(m, rec, name, VK_INT, "int")?)
+}
+
+/// Checks each wanted partition against the usable range before anything is written.
+fn xa_table_parts(m: Machine, list: u32, limit: i64, first: u64, last: u64) -> Vec<XaPartition> fails { XaSysErr } {
+    let parts: Vec<XaPartition> = Vec.new()
+    let extents: Vec<(i64, i64)> = Vec.new()
+    if m.store.list_len(list).to_i64() > limit { fail xa_table_bad("too many partitions for table") }
+    for i in 0u32..m.store.list_len(list) {
+        let rec = m.store.list_at(list, i)
+        if m.store.kind(rec) != VK_MAP { fail xa_table_bad("partition must be a record") }
+        let part = XaPartition { index: xa_field_int(m, rec, "index")?, start: xa_field_int(m, rec, "start")?, end: xa_field_int(m, rec, "end")?, size: xa_field_int(m, rec, "size")?, kind: xa_field_text(m, rec, "type")?, uuid: xa_field_text(m, rec, "uuid")?, name: xa_field_text(m, rec, "name")? }
+        for other in parts { if other.index == part.index { fail xa_table_bad("partition index is invalid or duplicated") } }
+        if part.index < 1i64 || part.index > limit { fail xa_table_bad("partition index is invalid or duplicated") }
+        if part.start < first.to_i64() || part.end < part.start || part.end > last.to_i64() || part.size != part.end - part.start + 1i64 { fail xa_table_bad("partition extent is invalid or outside the usable LBA range") }
+        extents.push((part.start, part.end))
+        parts.push(part)
+    }
+    if xa_extents_overlap(mut extents) { fail xa_table_bad("partition extents overlap") }
+    parts
+}
+
+/// The value of up to `digits` hex digits, with or without 0x, or -1.
+fn xa_hex_value(text: str, digits: u64) -> i64 {
+    let hex = if std.text.starts_with(text, "0x") { text[2u64..text.len()].clone() } else { text.clone() }
+    if hex.len() == 0u64 || hex.len() > digits { return -1i64 }
+    let value = 0i64
+    for i in 0u64..hex.len() {
+        let digit = x12a_hex_val(std.text.byte(hex, i))
+        if digit < 0i64 { return -1i64 }
+        value = value * 16i64 + digit
+    }
+    value
+}
+
+/// The on-disk GUID of a field. An empty one asks for a new random GUID where `make` allows it.
+fn xa_guid_field(text: str, name: str, make: bool) -> Vec<u8> needs { XaFsSys } fails { XaSysErr } {
+    if text == "" && make {
+        let guid = xa_linux_random(XA_TABLE_WRITE, 16u64)?
+        guid[6u64] = (guid[6u64] & 15u8) | 64u8
+        guid[8u64] = (guid[8u64] & 63u8) | 128u8
+        return xa_guid_swap(guid.view_of())
+    }
+    let guid: Vec<u8> = Vec.new()
+    let at: u64 = 0u64
+    while text.len() == 36u64 && at < 36u64 {
+        if at == 8u64 || at == 13u64 || at == 18u64 || at == 23u64 {
+            if std.text.byte(text, at) != 45u8 { break }
+            at = at + 1u64
+            continue
+        }
+        let high = x12a_hex_val(std.text.byte(text, at))
+        let low = x12a_hex_val(std.text.byte(text, at + 1u64))
+        if high < 0i64 || low < 0i64 { break }
+        guid.push((high * 16i64 + low).to_u8())
+        at = at + 2u64
+    }
+    if guid.len() != 16u64 || xa_all_zero(guid.view_of()) { fail xa_table_bad("invalid GPT ${name} GUID") }
+    xa_guid_swap(guid.view_of())
+}
+
+fn xa_overwrite(mut out: Vec<u8>, at: u64, data: Vec<u8>) {
+    for i in 0u64..data.len() { out[at + i] = data[i] }
+}
+
+fn xa_overwrite_word(mut out: Vec<u8>, at: u64, value: u64, width: u64) {
+    let word: Vec<u8> = Vec.new()
+    xa_le_push(mut word, value, width)
+    xa_overwrite(mut out, at, word)
+}
+
+fn xa_table_write(m: Machine, a: XaCallArgs, disk: XaDisk) needs { XaFsSys } fails { XaSysErr } {
+    let table = a.at[1u64]
+    let label = xa_field_text(m, table, "label")?
+    let list = xa_field_of(m, table, "partitions", VK_LIST, "list")?
+    let total = disk.size / disk.sector
+    if xa_field_int(m, table, "sector_size")? != disk.sector.to_i64() || disk.size % disk.sector != 0u64 { fail xa_table_bad("table sector size does not match device geometry") }
+    if label == "dos" {
+        if total < 2u64 { fail xa_table_bad("device is too small for DOS") }
+        xa_dos_write(m, disk, total, xa_field_text(m, table, "id")?, xa_table_parts(m, list, 4i64, 1u64, total - 1u64)?)?
+    } else if label == "gpt" {
+        let span = (16384u64 + disk.sector - 1u64) / disk.sector
+        if total < 34u64 || total < span * 2u64 + 5u64 { fail xa_table_bad("device is too small for GPT") }
+        xa_gpt_write(disk, total, span, xa_field_text(m, table, "id")?, xa_table_parts(m, list, 128i64, span + 2u64, total - span - 2u64)?)?
+    } else {
+        fail xa_table_bad("partition-table label must be `dos` or `gpt`")
+    }
+    let _ = xa_sys_ok(XA_TABLE_WRITE, xa_sys(74i64, xa_word(disk.fd), 0u64, 0u64, 0u64, 0u64, 0u64))?
+    if disk.is_block { let _ = xa_sys_ok(XA_TABLE_WRITE, xa_ioctl_word(disk.fd, 4703i64, 0u64))? }
+}
+
+fn xa_mbr_entry(mut sector: Vec<u8>, slot: u64, head: u64, kind: u64, start: u64, size: u64) {
+    let at = 446u64 + slot * 16u64
+    xa_overwrite_word(mut sector, at, head << 8u64, 4u64)
+    xa_overwrite_word(mut sector, at + 4u64, kind | 4294967040u64, 4u64)
+    xa_overwrite_word(mut sector, at + 8u64, start, 4u64)
+    xa_overwrite_word(mut sector, at + 12u64, size, 4u64)
+}
+
+fn xa_dos_write(m: Machine, disk: XaDisk, total: u64, id: str, parts: Vec<XaPartition>) needs { XaFsSys } fails { XaSysErr } {
+    let sector = disk.read(0u64, disk.sector)?
+    let protective = false
+    for slot in 0u64..4u64 { if sector[510u64] == 85u8 && sector[511u64] == 170u8 && sector[450u64 + slot * 16u64] == 238u8 { protective = true } }
+    xa_overwrite(mut sector, 446u64, xa_zeros(64u64))
+    if id != "" {
+        let value = xa_hex_value(id, 8u64)
+        if value < 0i64 { fail xa_table_bad("invalid DOS disk identifier") }
+        xa_overwrite_word(mut sector, 440u64, value.to_u64(), 4u64)
+    }
+    for part in parts {
+        if part.start > XA_U32 || part.size > XA_U32 { fail xa_table_bad("DOS partition size is out of range") }
+        let kind = xa_hex_value(part.kind, 2u64)
+        if kind < 0i64 { fail xa_table_bad("invalid DOS partition type") }
+        if kind == 0i64 || kind == 5i64 || kind == 15i64 || kind == 133i64 { fail xa_table_bad("empty and extended DOS partition types are unsupported") }
+        if part.uuid != "" || part.name != "" { fail xa_table_bad("DOS partitions cannot store UUIDs or names") }
+        xa_mbr_entry(mut sector, part.index.to_u64() - 1u64, 16777215u64, kind.to_u64(), part.start.to_u64(), part.size.to_u64())
+    }
+    xa_overwrite_word(mut sector, 510u64, 43605u64, 2u64)
+    // Old GPT headers go only after the new table proved valid.
+    if protective && total > 2u64 {
+        for lba in [1u64, total - 1u64] {
+            if xa_holds(disk.read(lba, disk.sector)?, 0u64, XA_GPT_SIGNATURE) { xa_pwrite(XA_TABLE_WRITE, disk.fd, lba * disk.sector, xa_zeros(disk.sector))? }
+        }
+    }
+    xa_pwrite(XA_TABLE_WRITE, disk.fd, 0u64, sector)?
+}
+
+fn xa_gpt_write(disk: XaDisk, total: u64, span: u64, id: str, parts: Vec<XaPartition>) needs { XaFsSys } fails { XaSysErr } {
+    let disk_id = xa_guid_field(id, "id", true)?
+    let seen: Vec<Vec<u8>> = Vec.new()
+    seen.push(disk_id.clone())
+    let entries = xa_zeros(span * disk.sector)
+    for part in parts {
+        let at = (part.index.to_u64() - 1u64) * 128u64
+        xa_overwrite(mut entries, at, xa_guid_field(part.kind, "type", false)?)
+        let uuid = xa_guid_field(part.uuid, "uuid", true)?
+        for other in seen { if xa_guid_text(other.view_of()) == xa_guid_text(uuid.view_of()) { fail xa_table_bad("GPT UUIDs must be distinct") } }
+        xa_overwrite(mut entries, at + 16u64, uuid)
+        seen.push(uuid)
+        xa_overwrite_word(mut entries, at + 32u64, part.start.to_u64(), 8u64)
+        xa_overwrite_word(mut entries, at + 40u64, part.end.to_u64(), 8u64)
+        let units = std.utf16.utf8_to_utf16(part.name)
+        if units.len() > 36u64 || xa_has_nul(part.name) { fail xa_table_bad("GPT name exceeds 36 UTF-16 units or contains NUL") }
+        for i in 0u64..units.len() { xa_overwrite_word(mut entries, at + 56u64 + i * 2u64, units[i].to_u64(), 2u64) }
+    }
+    let sum = std.hash.crc32(entries.slice(0u64, 16384u64)).to_u64()
+    let mbr = xa_zeros(disk.sector)
+    xa_mbr_entry(mut mbr, 0u64, 512u64, 238u64, 1u64, if total - 1u64 > 4294967295u64 { 4294967295u64 } else { total - 1u64 })
+    xa_overwrite_word(mut mbr, 510u64, 43605u64, 2u64)
+    xa_pwrite(XA_TABLE_WRITE, disk.fd, 0u64, mbr)?
+    for (lba, other, table) in [(1u64, total - 1u64, 2u64), (total - 1u64, 1u64, total - span - 1u64)] {
+        let header = xa_zeros(disk.sector)
+        let signature: Vec<u8> = Vec.new()
+        signature.push_bytes(XA_GPT_SIGNATURE)
+        xa_overwrite(mut header, 0u64, signature)
+        for (at, value) in [(8u64, 65536u64), (12u64, 92u64), (24u64, lba), (32u64, other), (40u64, span + 2u64), (48u64, total - span - 2u64), (72u64, table)] { xa_overwrite_word(mut header, at, value, if at < 24u64 { 4u64 } else { 8u64 }) }
+        for (at, value) in [(80u64, 128u64), (84u64, 128u64), (88u64, sum)] { xa_overwrite_word(mut header, at, value, 4u64) }
+        xa_overwrite(mut header, 56u64, disk_id)
+        let crc = std.hash.crc32(header.slice(0u64, 92u64)).to_u64()
+        xa_overwrite_word(mut header, 16u64, crc, 4u64)
+        xa_pwrite(XA_TABLE_WRITE, disk.fd, table * disk.sector, entries)?
+        xa_pwrite(XA_TABLE_WRITE, disk.fd, lba * disk.sector, header)?
+    }
+}
