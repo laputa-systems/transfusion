@@ -1,0 +1,286 @@
+namespace bxsh
+
+// What /proc says of other processes: their open files and the namespaces they are in.
+
+/// The target of a symbolic link, "" when it cannot be read.
+fn xa_link_text(path: str) -> str needs { XaFsSys } {
+    let buf = xa_zeros(4096u64)
+    let got = xa_sys_path(89i64, path, xa_at(mut buf), buf.len(), 0u64)
+    if got <= 0i64 { return "" }
+    xa_utf8_lossy(buf.view_of()[0u64..got.to_u64()])
+}
+
+/// The process ids in /proc, in order.
+fn xa_pids(kind: str) -> Vec<i64> needs { std.sys.Fs } fails { XaSysErr } {
+    let pids: Vec<i64> = Vec.new()
+    for name in xa_names(kind, "/proc")? {
+        if xa_all_digits(name) { pids.push(xa_parse_i64(name).value) }
+    }
+    pids.sort()
+    pids
+}
+
+/// The number in a link such as `socket:[123]`, 0 when it has none.
+fn xa_link_inode(target: str) -> i64 {
+    let at = xa_find_byte(target, 91u8, 0u64)
+    if at < 0i64 || !std.text.ends_with(target, "]") { return 0i64 }
+    let number = xa_parse_i64(target[at.to_u64() + 1u64..target.len() - 1u64].clone())
+    if number.ok { number.value } else { 0i64 }
+}
+
+// ---- open files ----
+
+struct XaSocketRow {
+    inode: i64,
+    protocol: str,
+    local: str,
+    remote: str,
+}
+
+/// The number that hex digits give.
+fn xa_hex_word(text: view str) -> i64 {
+    let word: i64 = 0i64
+    for i in 0u64..text.len() {
+        let b = std.text.byte(text, i).to_i64()
+        word = word * 16i64 + (if b <= 57i64 { b - 48i64 } else { (b | 32i64) - 87i64 })
+    }
+    word
+}
+
+fn xa_proc_address(text: str) -> str {
+    let colon = xa_find_byte(text, 58u8, 0u64)
+    if colon < 0i64 { return text.clone() }
+    let address: str = text[0u64..colon.to_u64()]
+    let port = xa_hex_word(text[colon.to_u64() + 1u64..text.len()])
+    if address.len() != 8u64 { return "${address}:${port}" }
+    let word = xa_hex_word(address)
+    "${word & 255i64}.${word / 256i64 & 255i64}.${word / 65536i64 & 255i64}.${word / 16777216i64}:${port}"
+}
+
+/// The sockets of this network namespace, by the tables in /proc/net: name, column of the inode.
+fn xa_socket_rows() -> Vec<XaSocketRow> needs { XaFsSys } {
+    let rows: Vec<XaSocketRow> = Vec.new()
+    for (name, column) in [("tcp", 9u64), ("tcp6", 9u64), ("udp", 9u64), ("udp6", 9u64), ("udplite", 9u64), ("udplite6", 9u64), ("raw", 9u64), ("raw6", 9u64), ("icmp", 9u64), ("icmp6", 9u64), ("unix", 6u64), ("netlink", 9u64), ("packet", 8u64)] {
+        let first = true
+        for line in std.text.lines(xa_peek("/proc/net/${name}")) {
+            if first { first = false; continue }
+            let words = x12a_fields_parts(line, "", false)
+            if words.len() <= column { continue }
+            let inode = xa_parse_i64(words[column])
+            if !inode.ok { continue }
+            let local = ""
+            let remote = ""
+            if name == "unix" {
+                if words.len() > 7u64 { local = words[7u64].clone() }
+            } else if name == "netlink" {
+                local = words[2u64].clone()
+            } else if name != "packet" {
+                local = xa_proc_address(words[1u64])
+                remote = xa_proc_address(words[2u64])
+            }
+            rows.push(XaSocketRow { inode: inode.value, protocol: name.clone(), local: local, remote: remote })
+        }
+    }
+    rows
+}
+
+/// `r`, `w` or `u` as the descriptor was opened, `?` when the kernel does not say.
+fn xa_descriptor_access(pid: i64, fd: i64) -> str needs { XaFsSys } {
+    for line in std.text.lines(xa_peek("/proc/${pid}/fdinfo/${fd}")) {
+        if !std.text.starts_with(line, "flags:") || line.len() == 0u64 { continue }
+        let mode = std.text.byte(line, line.len() - 1u64) & 3u8
+        return if mode == 0u8 { "r" } else if mode == 1u8 { "w" } else if mode == 2u8 { "u" } else { "?" }
+    }
+    "?"
+}
+
+fn xa_descriptor_kind(target: str, stat: XaStatRead) -> str {
+    if std.text.starts_with(target, "anon_inode:") { return "anon" }
+    if !stat.ok { return if std.text.starts_with(target, "socket:[") { "socket" } else if std.text.starts_with(target, "pipe:[") { "pipe" } else { "file" } }
+    let format = std.sys.stat_mode(stat.st).to_i64() & 61440i64
+    for (code, name) in [(49152i64, "socket"), (8192i64, "character"), (24576i64, "block"), (16384i64, "directory"), (4096i64, "pipe")] {
+        if format == code { return name.clone() }
+    }
+    "file"
+}
+
+fn xa_linux_open_files(mut m: Machine, a: XaCallArgs) -> u32 needs { XaFsSys, std.os.Libc, std.sys.Fs } fails { XaSysErr } {
+    let pids: Vec<i64> = Vec.new()
+    if a.at[0u64] == 0u32 { pids = xa_pids(a.kind)? } else {
+        if a.int(m, 0u64, 0i64) < 0i64 { fail xa_plain_err(a.kind, "pid cannot be negative") }
+        pids.push(a.int(m, 0u64, 0i64))
+    }
+    let sockets = xa_socket_rows()
+    let items: Vec<u32> = Vec.new()
+    for pid in pids {
+        let fds: Vec<i64> = Vec.new()
+        let listed = try { for name in xa_names("", "/proc/${pid}/fd")? { fds.push(xa_parse_i64(name).value) }; true } catch { XaSysErr { .. } => false }
+        if !listed { continue }
+        fds.sort()
+        let command = xa_peek("/proc/${pid}/comm")
+        for (link, label) in [("cwd", "cwd"), ("root", "rtd"), ("exe", "txt")] {
+            xa_open_file_push(mut m, sockets, pid, command, "/proc/${pid}/${link}", -1i64, label, mut items)
+        }
+        for fd in fds { xa_open_file_push(mut m, sockets, pid, command, "/proc/${pid}/fd/${fd}", fd, "${fd}", mut items) }
+    }
+    xa_ok_stream(mut m, items)
+}
+
+fn xa_open_file_push(mut m: Machine, sockets: Vec<XaSocketRow>, pid: i64, command: str, path: str, fd: i64, label: str, mut items: Vec<u32>) needs { XaFsSys, std.os.Libc } {
+    let target = xa_link_text(path)
+    if target == "" { return }
+    let stat = xa_read_stat(path, true)
+    let kind = xa_descriptor_kind(target, stat)
+    let inode = if stat.ok { std.sys.stat_ino(stat.st).to_i64() } else { xa_link_inode(target) }
+    let rec = m.store.new_map()
+    rec = xa_put_int(mut m, rec, "pid", pid)
+    rec = xa_put_str(mut m, rec, "command", command)
+    rec = xa_put_int(mut m, rec, "fd", fd)
+    rec = xa_put_str(mut m, rec, "fd_label", label)
+    rec = xa_put_str(mut m, rec, "access", if fd < 0i64 { "" } else { xa_descriptor_access(pid, fd) })
+    rec = xa_put_str(mut m, rec, "type", kind)
+    rec = xa_put_path(mut m, rec, "path", target)
+    rec = xa_put_int(mut m, rec, "inode", inode)
+    let dev = if stat.ok { m.store.new_int(std.sys.stat_dev(stat.st).to_i64()) } else { m.store.new_option_none() }
+    rec = xa_put_take(mut m, rec, "dev", dev)
+    let protocol = ""
+    let local = ""
+    let remote = ""
+    // Only a socket looks in the tables: their rows with inode 0 belong to no descriptor.
+    if kind == "socket" {
+        for row in sockets {
+            if row.inode != inode { continue }
+            protocol = row.protocol.clone()
+            local = row.local.clone()
+            remote = row.remote.clone()
+        }
+    }
+    rec = xa_put_str(mut m, rec, "protocol", protocol)
+    rec = xa_put_str(mut m, rec, "local", local)
+    rec = xa_put_str(mut m, rec, "remote", remote)
+    items.push(rec)
+}
+
+// ---- namespaces ----
+
+fn xa_namespace_names() -> [str; 8] {
+    ["mnt", "uts", "ipc", "net", "pid", "user", "cgroup", "time"]
+}
+
+struct XaNamespace {
+    inode: i64,
+    name: str,
+    pid: i64,
+    ppid: i64,
+    uid: i64,
+    command: str,
+    count: i64,
+}
+
+fn xa_namespace_inode(pid: i64, name: view str) -> i64 needs { XaFsSys } {
+    let target = xa_link_text("/proc/${pid}/ns/${name}")
+    if target == "" { -1i64 } else { xa_link_inode(target) }
+}
+
+/// The arguments of a process joined by spaces, or its name in brackets when it has none.
+fn xa_process_command(pid: i64) -> str needs { XaFsSys } {
+    let data: Vec<u8> = try { xa_slurp("", "/proc/${pid}/cmdline")? } catch { XaSysErr { .. } => Vec.new() }
+    while data.len() > 0u64 && (data[data.len() - 1u64] == 0u8 || data[data.len() - 1u64] == 32u8) { data.truncate(data.len() - 1u64) }
+    if data.len() == 0u64 { return "[${xa_peek("/proc/${pid}/comm")}]" }
+    for i in 0u64..data.len() { if data[i] == 0u8 { data[i] = 32u8 } }
+    xa_utf8_lossy(data.view_of())
+}
+
+fn xa_parent_pid(pid: i64) -> i64 needs { XaFsSys } {
+    let stat = xa_peek("/proc/${pid}/stat")
+    let close = 0u64
+    for i in 0u64..stat.len() { if std.text.byte(stat, i) == 41u8 { close = i + 1u64 } }
+    let words = x12a_fields_parts(stat[close..stat.len()].clone(), "", false)
+    if words.len() < 2u64 { return -1i64 }
+    xa_parse_i64(words[1u64]).value
+}
+
+fn xa_linux_namespaces(mut m: Machine, a: XaCallArgs) -> u32 needs { XaFsSys, std.os.Libc, std.sys.Fs } fails { XaSysErr } {
+    let found: Vec<XaNamespace> = Vec.new()
+    for pid in xa_pids(a.kind)? {
+        let ppid = -2i64
+        for name in xa_namespace_names() {
+            let inode = xa_namespace_inode(pid, name)
+            if inode < 0i64 { continue }
+            let known = false
+            for i in 0u64..found.len() {
+                if found[i].inode == inode && found[i].name == name { found[i].count = found[i].count + 1i64; known = true }
+            }
+            if known { continue }
+            if ppid == -2i64 { ppid = xa_parent_pid(pid) }
+            let stat = xa_read_stat("/proc/${pid}", true)
+            if ppid < 0i64 || !stat.ok { break }
+            found.push(XaNamespace { inode: inode, name: name.clone(), pid: pid, ppid: ppid, uid: std.sys.stat_uid(stat.st).to_i64(), command: xa_process_command(pid), count: 1i64 })
+        }
+    }
+    found.sort_by(|a: XaNamespace, b: XaNamespace| -> Ordering { if a.inode < b.inode { Ordering.Less } else if a.inode > b.inode { Ordering.Greater } else { std.text.cmp(a.name, b.name) } })
+    let mounts = xa_mount_info()?
+    let items: Vec<u32> = Vec.new()
+    for entry in found {
+        if a.at[0u64] != 0u32 && xa_namespace_inode(a.int(m, 0u64, 0i64), entry.name) != entry.inode { continue }
+        let path = "/proc/${entry.pid}/ns/${entry.name}"
+        let fd = xa_open(path, 0i64)
+        defer xa_close(fd)
+        // NS_GET_USERNS and NS_GET_PARENT; only pid and user namespaces have a parent.
+        let owner = xa_related_namespace(fd, 46849i64)
+        let parent = if entry.name == "pid" || entry.name == "user" { xa_related_namespace(fd, 46850i64) } else { 0i64 }
+        let rec = m.store.new_map()
+        rec = xa_put_int(mut m, rec, "ns", entry.inode)
+        rec = xa_put_str(mut m, rec, "type", entry.name)
+        rec = xa_put_path(mut m, rec, "path", path)
+        rec = xa_put_int(mut m, rec, "nprocs", entry.count)
+        rec = xa_put_int(mut m, rec, "pid", entry.pid)
+        rec = xa_put_int(mut m, rec, "ppid", entry.ppid)
+        rec = xa_put_int(mut m, rec, "uid", entry.uid)
+        rec = xa_put_str(mut m, rec, "command", entry.command)
+        rec = xa_put_int(mut m, rec, "pns", parent)
+        rec = xa_put_int(mut m, rec, "ons", owner)
+        let id = if fd >= 0i64 && entry.name == "net" { xa_network_namespace_id(fd) } else { -1i64 }
+        let id_h = if id < 0i64 { m.store.new_option_none() } else { m.store.new_int(id) }
+        rec = xa_put_take(mut m, rec, "netnsid", id_h)
+        let bound: Vec<u32> = Vec.new()
+        for row in mounts { if row.fstype == "nsfs" && row.root == "${entry.name}:[${entry.inode}]" { bound.push(m.store.new_path(row.target)) } }
+        let bound_h = xa_list_take(mut m, bound)
+        rec = xa_put_take(mut m, rec, "nsfs", bound_h)
+        items.push(rec)
+    }
+    let list = xa_list_take(mut m, items)
+    xa_ok_take(mut m, list)
+}
+
+fn xa_related_namespace(fd: i64, request: i64) -> i64 needs { XaFsSys, std.os.Libc } {
+    let related = xa_ioctl_word(fd, request, 0u64)
+    if fd < 0i64 || related < 0i64 { return 0i64 }
+    defer xa_close(related)
+    let stat = xa_read_stat("/proc/self/fd/${related}", true)
+    if stat.ok { std.sys.stat_ino(stat.st).to_i64() } else { 0i64 }
+}
+
+/// The id this network namespace gave the one `fd` names, or -1. RTM_GETNSID by NETNSA_FD.
+fn xa_network_namespace_id(fd: i64) -> i64 needs { XaFsSys } {
+    try {
+        let socket = xa_netlink_open("", 0i64, 0i64)?
+        defer xa_close(socket)
+        let payload = xa_zeros(4u64)
+        xa_le_push(mut payload, 8u64, 2u64)
+        xa_le_push(mut payload, 3u64, 2u64)
+        xa_le_push(mut payload, fd.to_u64(), 4u64)
+        let answer = -1i64
+        for reply in xa_netlink_exchange("", socket, 90i64, 1i64, payload, 1i64, 1000i64)? {
+            let data: [u8] = reply.payload.view_of()
+            let at: u64 = 4u64
+            while at + 4u64 <= data.len {
+                let length = xa_le(data, at, 2u64)
+                if length < 4u64 { break }
+                if xa_le(data, at + 2u64, 2u64) == 1u64 { answer = xa_le_i32(data, at + 4u64); break }
+                at = at + (length + 3u64) / 4u64 * 4u64
+            }
+        }
+        answer
+    } catch { XaSysErr { .. } => -1i64 }
+}

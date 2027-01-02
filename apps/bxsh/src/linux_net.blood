@@ -1,0 +1,436 @@
+namespace bxsh
+
+// Sockets, netlink and the guarded ioctl. These move bytes and addresses between a script and the
+// kernel; packet layouts stay with the script.
+
+const XA_MAX_RECEIVE: i64 = 67108864i64
+const XA_MAX_OPTION: i64 = 65536i64
+const XA_CONTROL_BYTES: u64 = 4096u64
+const XA_U16: i64 = 65535i64
+const XA_U32: i64 = 4294967295i64
+
+// Member, error kind, parameters in order.
+fn xa_linux_net_ops() -> [(str, str, str); 20] {
+    [
+        ("socket", "linux-socket", "family kind protocol"),
+        ("connect", "linux-connect", "fd address"),
+        ("bind", "linux-bind", "fd address"),
+        ("listen", "linux-listen", "fd backlog"),
+        ("accept", "linux-accept", "fd nonblock"),
+        ("sendto", "linux-sendto", "fd data address flags rights credentials"),
+        ("recvfrom", "linux-recvfrom", "fd max_bytes flags rights"),
+        ("shutdown", "linux-shutdown", "fd how"),
+        ("getsockname", "linux-getsockname", "fd"),
+        ("getpeername", "linux-getpeername", "fd"),
+        ("setsockopt_int", "linux-setsockopt", "fd level option value"),
+        ("setsockopt_bytes", "linux-setsockopt", "fd level option value"),
+        ("getsockopt_int", "linux-getsockopt", "fd level option"),
+        ("getsockopt_bytes", "linux-getsockopt", "fd level option length"),
+        ("set_socket_timeout", "linux-set-socket-timeout", "fd option timeout_ms"),
+        ("netlink_open", "linux-netlink-open", "protocol groups"),
+        ("netlink_request", "linux-netlink-request", "fd message_type flags payload seq timeout_ms"),
+        ("netlink_route_request", "linux-netlink-route-request", "message_type flags payload timeout_ms"),
+        ("genl_family_id", "linux-genl-family-id", "name"),
+        ("ioctl", "linux-ioctl", "fd request input out_len"),
+    ]
+}
+
+/// The answer to a member of this file, or 0 when it is not one.
+fn xa_linux_net_call(p: Program, mut m: Machine, member: view str, names: Vec<u32>, vals: Vec<u32>) -> u32 needs { XaFsSys, std.os.Libc, std.sys.Fs } {
+    for (name, kind, params) in xa_linux_net_ops() {
+        if name != member { continue }
+        if std.os.target() is .Linux {
+            let a = xa_call_args(p, m, kind, params, names, vals)
+            defer xa_fixture_drop(mut m)
+            return try {
+                let recorded = if m.linux_fake.active { xa_linux_netlink_fake(mut m, member, a)? } else { 0u32 }
+                if recorded != 0u32 { recorded } else { xa_linux_net(mut m, member, a)? }
+            } catch { XaSysErr { kind, message, code } => m.host_result_err(message, kind, code) }
+        }
+        return m.store.x12a_make_err_kind(HOST_ERR_FAMILY, "${kind} requires Linux", "unsupported")
+    }
+    0u32
+}
+
+fn xa_linux_net(mut m: Machine, member: view str, a: XaCallArgs) -> u32 needs { XaFsSys, std.os.Libc } fails { XaSysErr } {
+    if member == "socket" {
+        let family = a.int_in(m, 0u64, "address family", 0i64, XA_U16, 0i64)?
+        let kind = a.int_in(m, 1u64, "socket type", 0i64, XA_U32, 0i64)?
+        let protocol = a.int_in(m, 2u64, "protocol", 0i64, XA_U32, 0i64)?
+        // Always close-on-exec, so the descriptor never leaks into commands spawned later.
+        return xa_ok_int(mut m, xa_sys_ok(a.kind, xa_sys(41i64, family.to_u64(), (kind | 524288i64).to_u64(), protocol.to_u64(), 0u64, 0u64, 0u64))?)
+    }
+    if member == "netlink_open" {
+        let protocol = a.int_in(m, 0u64, "protocol", 0i64, XA_U32, 0i64)?
+        let groups = a.int_in(m, 1u64, "groups", 0i64, XA_U32, 0i64)?
+        return xa_ok_int(mut m, xa_netlink_open(a.kind, protocol, groups)?)
+    }
+    if member == "netlink_route_request" { return xa_route_request(mut m, a)? }
+    if member == "genl_family_id" { return xa_genl_family_id(mut m, a)? }
+    let fd = a.fd(m, 0u64)?
+    let at = fd.to_u64()
+    if member == "connect" || member == "bind" {
+        let address = xa_sockaddr(m, a, 1u64)?
+        defer xa_keep(address)
+        // connect is not repeated after a signal: the kernel goes on connecting.
+        let number = if member == "connect" { 42i64 } else { 49i64 }
+        let _ = xa_sys_ok(a.kind, xa_sys(number, at, xa_at(mut address), address.len(), 0u64, 0u64, 0u64))?
+        return xa_ok_unit(mut m)
+    }
+    if member == "listen" {
+        let backlog = a.int_in(m, 1u64, "backlog", -2147483648i64, 2147483647i64, 128i64)?
+        let _ = xa_sys_ok(a.kind, xa_sys(50i64, at, xa_word(backlog), 0u64, 0u64, 0u64, 0u64))?
+        return xa_ok_unit(mut m)
+    }
+    if member == "accept" {
+        let buf = xa_zeros(128u64)
+        defer xa_keep(buf)
+        let size = xa_sockaddr_size()
+        let flags = if a.flag(m, 1u64) { 526336u64 } else { 524288u64 }
+        xa_linux_wait(mut m, fd, 1i64)
+        let accepted = xa_sys_ok(a.kind, xa_sys_retry(288i64, at, xa_at(mut buf), xa_at(mut size), flags, 0u64, 0u64))?
+        let rec = m.store.new_map()
+        rec = xa_put_int(mut m, rec, "fd", accepted)
+        let peer = xa_sockaddr_record(mut m, mut buf, size)
+        rec = xa_put_take(mut m, rec, "peer", peer)
+        return xa_ok_take(mut m, rec)
+    }
+    if member == "getsockname" || member == "getpeername" {
+        let buf = xa_zeros(128u64)
+        defer xa_keep(buf)
+        let size = xa_sockaddr_size()
+        let number = if member == "getsockname" { 51i64 } else { 52i64 }
+        let _ = xa_sys_ok(a.kind, xa_sys(number, at, xa_at(mut buf), xa_at(mut size), 0u64, 0u64, 0u64))?
+        let rec = xa_sockaddr_record(mut m, mut buf, size)
+        return xa_ok_take(mut m, rec)
+    }
+    if member == "sendto" { return xa_socket_send(mut m, a, fd)? }
+    if member == "recvfrom" { return xa_socket_receive(mut m, a, fd)? }
+    if member == "shutdown" {
+        let how = a.int(m, 1u64, 0i64)
+        if how < 0i64 || how > 2i64 { fail xa_invalid("how ${how} is not SHUT_RD, SHUT_WR, or SHUT_RDWR") }
+        let _ = xa_sys_ok(a.kind, xa_sys(48i64, at, how.to_u64(), 0u64, 0u64, 0u64, 0u64))?
+        return xa_ok_unit(mut m)
+    }
+    if member == "set_socket_timeout" {
+        let option = a.int(m, 1u64, 0i64)
+        if option != 20i64 && option != 21i64 { fail xa_invalid("option must be SO_RCVTIMEO or SO_SNDTIMEO") }
+        let millis = a.int(m, 2u64, 0i64)
+        if millis < 0i64 { fail xa_invalid("timeout_ms must be non-negative") }
+        let value: Vec<u8> = Vec.new()
+        xa_le_push(mut value, (millis / 1000i64).to_u64(), 8u64)
+        xa_le_push(mut value, (millis % 1000i64 * 1000i64).to_u64(), 8u64)
+        return xa_set_option(mut m, a.kind, fd, 1i64, option, mut value)?
+    }
+    if member == "netlink_request" { return xa_netlink_request(mut m, a, fd)? }
+    if member == "ioctl" { return xa_guarded_ioctl(mut m, a, fd)? }
+    let level = a.c_int(m, 1u64, "level")?
+    let option = a.c_int(m, 2u64, "option")?
+    if member == "setsockopt_int" {
+        let value: Vec<u8> = Vec.new()
+        xa_le_push(mut value, xa_word(a.c_int(m, 3u64, "value")?), 4u64)
+        return xa_set_option(mut m, a.kind, fd, level, option, mut value)?
+    }
+    if member == "setsockopt_bytes" {
+        let value = xa_byte_data(m, a.at[3u64])
+        if value.len().to_i64() > XA_MAX_OPTION { fail xa_invalid("option value is limited to ${XA_MAX_OPTION} bytes") }
+        return xa_set_option(mut m, a.kind, fd, level, option, mut value)?
+    }
+    let whole = member == "getsockopt_bytes"
+    let size = if whole { a.int(m, 3u64, 0i64) } else { 4i64 }
+    if size < 1i64 || size > XA_MAX_OPTION { fail xa_invalid("length must be between 1 and ${XA_MAX_OPTION}") }
+    let value = xa_get_option(a.kind, fd, level, option, size.to_u64())?
+    if whole { return xa_ok_bytes_vec(mut m, move value) }
+    if value.len() != 4u64 { fail xa_sys_err(a.kind, std.os.EINVAL.to_i64()) }
+    xa_ok_int(mut m, xa_le_i32(value.view_of(), 0u64))
+}
+
+fn xa_set_option(mut m: Machine, kind: str, fd: i64, level: i64, option: i64, mut value: Vec<u8>) -> u32 needs { XaFsSys } fails { XaSysErr } {
+    let _ = xa_sys_ok(kind, xa_sys(54i64, fd.to_u64(), xa_word(level), xa_word(option), xa_at(mut value), value.len(), 0u64))?
+    xa_ok_unit(mut m)
+}
+
+fn xa_get_option(kind: str, fd: i64, level: i64, option: i64, size: u64) -> Vec<u8> needs { XaFsSys } fails { XaSysErr } {
+    let value = xa_zeros(size)
+    let length: Vec<u8> = Vec.new()
+    xa_le_push(mut length, size, 4u64)
+    let _ = xa_sys_ok(kind, xa_sys(55i64, fd.to_u64(), xa_word(level), xa_word(option), xa_at(mut value), xa_at(mut length), 0u64))?
+    let got = xa_le(length.view_of(), 0u64, 4u64)
+    if got < size { value.truncate(got) }
+    value
+}
+
+/// Inside a `within` block, waits for `events` no longer than its deadline allows.
+fn xa_linux_wait(mut m: Machine, fd: i64, events: i64) needs { std.os.Libc } {
+    if m.within_nearest_deadline() == XA_WITHIN_NONE_MS { return }
+    let _ = m.xa_net_wait_fd(fd.to_i32(), events.to_i16(), xa_net_deadline_ms(m, 0i64, false))
+}
+
+// ---- socket addresses ----
+
+fn xa_sockaddr_size() -> Vec<u8> {
+    let size: Vec<u8> = Vec.new()
+    xa_le_push(mut size, 128u64, 4u64)
+    size
+}
+
+fn xa_netlink_address(port: i64, groups: i64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.new()
+    xa_le_push(mut out, 16u64, 4u64)
+    xa_le_push(mut out, port.to_u64(), 4u64)
+    xa_le_push(mut out, groups.to_u64(), 4u64)
+    out
+}
+
+fn xa_address_text(m: Machine, a: XaCallArgs, rec: u32, name: str) -> str fails { XaSysErr } {
+    let h = xa_map_get(m, rec, name)
+    if h == 0u32 || m.store.kind(h) == VK_UNIT { return "" }
+    if m.store.kind(h) != VK_STR { fail xa_type_err(m, a, "Str for ${name}", h) }
+    xa_text_of(m, h)
+}
+
+fn xa_address_number(m: Machine, a: XaCallArgs, rec: u32, name: str, high: i64) -> i64 fails { XaSysErr } {
+    let h = xa_map_get(m, rec, name)
+    if h == 0u32 || m.store.kind(h) == VK_UNIT { return 0i64 }
+    if m.store.kind(h) != VK_INT { fail xa_type_err(m, a, "Int for ${name}", h) }
+    let value = m.store.int(h)
+    if value < 0i64 || value > high { fail xa_invalid("address field ${name} ${value} is out of range") }
+    value
+}
+
+/// A script address as `sockaddr` bytes: a `{family, address, port, scope_id}` record, or the bytes.
+fn xa_sockaddr(m: Machine, a: XaCallArgs, index: u64) -> Vec<u8> fails { XaSysErr } {
+    let h = a.at[index]
+    if h == 0u32 { fail xa_plain_err("arity", "${a.kind} expected an argument") }
+    if m.store.kind(h) == VK_BYTES {
+        let raw = xa_byte_data(m, h)
+        if raw.len() < 2u64 || raw.len() > 128u64 { fail xa_invalid("a raw socket address must be 2 to 128 bytes, not ${raw.len()}") }
+        return raw
+    }
+    if m.store.kind(h) != VK_MAP { fail xa_type_err(m, a, "a socket address record or Bytes", h) }
+    if xa_map_get(m, h, "family") == 0u32 { fail xa_invalid("address needs a family field") }
+    let family = xa_address_text(m, a, h, "family")?
+    let host = xa_address_text(m, a, h, "address")?
+    if family == "netlink" { return xa_netlink_address(xa_address_number(m, a, h, "port", XA_U32)?, xa_address_number(m, a, h, "scope_id", XA_U32)?) }
+    let out: Vec<u8> = Vec.new()
+    if family == "unix" {
+        xa_le_push(mut out, 1u64, 2u64)
+        let abstract_name = std.text.starts_with(host, "@")
+        let name: view str = if abstract_name { host[1u64..host.len()] } else { host[0u64..host.len()] }
+        if name.len() >= 108u64 || xa_has_nul(name.to_owned()) { fail xa_invalid("unix socket name is too long or contains NUL") }
+        if abstract_name { out.push(0u8) }
+        out.append_copy(xa_cpath_bytes(name.to_owned()))
+        if abstract_name { out.truncate(out.len() - 1u64) }
+        return out
+    }
+    if family != "inet" && family != "inet6" {
+        fail xa_invalid("unsupported address family ${xa_quoted(family)}; use inet, inet6, unix, netlink, or raw sockaddr bytes")
+    }
+    let four = family == "inet"
+    let octets: Vec<u8> = Vec.new()
+    let ok: bool = try {
+        if four { octets.push_bytes(std.sys.Ipv4Addr.octets(std.sys.Ipv4Addr.parse(host)?)) } else { octets.push_bytes(std.sys.Ipv6Addr.octets(std.sys.Ipv6Addr.parse(host)?)) }
+        true
+    } catch { std.Malformed { .. } => false }
+    if !ok { fail xa_invalid("${xa_quoted(host)} is not an ${if four { "IPv4" } else { "IPv6" }} address") }
+    let port = xa_address_number(m, a, h, "port", XA_U16)?
+    xa_le_push(mut out, if four { 2u64 } else { 10u64 }, 2u64)
+    out.push((port / 256i64).to_u8())
+    out.push((port % 256i64).to_u8())
+    if !four { xa_le_push(mut out, 0u64, 4u64) }
+    out.append_copy(octets)
+    if four { xa_le_push(mut out, 0u64, 8u64) } else { xa_le_push(mut out, xa_address_number(m, a, h, "scope_id", XA_U32)?.to_u64(), 4u64) }
+    out
+}
+
+/// IPv4 or IPv6 text of an address of 4 or 16 bytes.
+fn xa_ip_text(data: [u8]) -> str {
+    if data.len == 4u64 { return "${data[0]}.${data[1]}.${data[2]}.${data[3]}" }
+    let octets: [u8; 16] = [0u8; 16]
+    for i in 0u64..16u64 { octets[i] = data[i] }
+    std.sys.Ipv6Addr.text(std.sys.Ipv6Addr.from_octets(octets))
+}
+
+/// The record of the address the kernel left in `buf`, whose length word is `size`.
+fn xa_sockaddr_record(mut m: Machine, mut buf: Vec<u8>, size: Vec<u8>) -> u32 {
+    let length = xa_le(size.view_of(), 0u64, 4u64)
+    if length < buf.len() { buf.truncate(length) }
+    let raw: [u8] = buf.view_of()
+    let n = raw.len
+    let family = xa_le(raw, 0u64, 2u64)
+    let name = "${family}"
+    let address = ""
+    let port = 0i64
+    let scope = 0i64
+    if n >= 4u64 { port = raw[2].to_i64() * 256i64 + raw[3].to_i64() }
+    if family == 2u64 && n >= 8u64 {
+        name = "inet"
+        address = xa_ip_text(raw[4u64..8u64])
+    } else if family == 10u64 && n >= 24u64 {
+        name = "inet6"
+        address = xa_ip_text(raw[8u64..24u64])
+        scope = xa_le(raw, 24u64, 4u64).to_i64()
+    } else if family == 16u64 && n >= 12u64 {
+        name = "netlink"
+        port = xa_le(raw, 4u64, 4u64).to_i64()
+        scope = xa_le(raw, 8u64, 4u64).to_i64()
+    } else {
+        port = 0i64
+        if family == 0u64 { name = "unspec" }
+        if family == 17u64 { name = "packet" }
+        if family == 1u64 {
+            name = "unix"
+            if n > 2u64 && raw[2] == 0u8 { address = "@${xa_utf8_lossy(raw[3u64..n])}" }
+            if n > 2u64 && raw[2] != 0u8 { address = xa_utf8_lossy(xa_until_nul(raw[2u64..n])) }
+        }
+    }
+    let rec = m.store.new_map()
+    rec = xa_put_str(mut m, rec, "family", name)
+    rec = xa_put_str(mut m, rec, "address", address)
+    rec = xa_put_int(mut m, rec, "port", port)
+    rec = xa_put_int(mut m, rec, "scope_id", scope)
+    xa_put_bytes(mut m, rec, "raw", raw)
+}
+
+fn xa_until_nul(data: [u8]) -> [u8] {
+    for i in 0u64..data.len { if data[i] == 0u8 { return data[0u64..i] } }
+    data
+}
+
+// ---- messages ----
+
+/// A `msghdr` over one data buffer, an optional address and a control buffer.
+fn xa_message_header(name: u64, name_len: u64, iov: u64, control: u64, control_len: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.new()
+    for word in [name, name_len, iov, 1u64, control, control_len, 0u64] { xa_le_push(mut out, word, 8u64) }
+    out
+}
+
+fn xa_iovec(address: u64, length: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.new()
+    xa_le_push(mut out, address, 8u64)
+    xa_le_push(mut out, length, 8u64)
+    out
+}
+
+/// Appends one SOL_SOCKET control message, padded to a word.
+fn xa_control_push(mut out: Vec<u8>, kind: u64, data: Vec<u8>) {
+    xa_le_push(mut out, 16u64 + data.len(), 8u64)
+    xa_le_push(mut out, 1u64, 4u64)
+    xa_le_push(mut out, kind, 4u64)
+    out.append_copy(data)
+    while out.len() % 8u64 != 0u64 { out.push(0u8) }
+}
+
+fn xa_socket_send(mut m: Machine, a: XaCallArgs, fd: i64) -> u32 needs { XaFsSys, std.os.Libc } fails { XaSysErr } {
+    let data = xa_byte_data(m, a.at[1u64])
+    defer xa_keep(data)
+    let address: Vec<u8> = if a.at[2u64] == 0u32 { Vec.new() } else { xa_sockaddr(m, a, 2u64)? }
+    defer xa_keep(address)
+    // MSG_NOSIGNAL: a vanished peer is an EPIPE the script handles, not a signal.
+    let flags = (a.int_in(m, 3u64, "flags", 0i64, XA_U32, 0i64)? | 16384i64).to_u64()
+    let rights = a.at[4u64]
+    let credentials = a.flag(m, 5u64)
+    let count = if rights == 0u32 { 0u32 } else { m.store.list_len(rights) }
+    if count > 253u32 { fail xa_invalid("rights must carry at most 253 descriptors") }
+    let control: Vec<u8> = Vec.new()
+    defer xa_keep(control)
+    if count > 0u32 {
+        let numbers: Vec<u8> = Vec.new()
+        for i in 0u32..count {
+            let number = xa_int_of(m, m.store.list_at(rights, i))
+            if number < 0i64 || number > 2147483647i64 { fail xa_invalid("rights must contain non-negative descriptor numbers") }
+            xa_le_push(mut numbers, number.to_u64(), 4u64)
+        }
+        xa_control_push(mut control, 1u64, numbers)
+    }
+    if credentials {
+        let identity: Vec<u8> = Vec.new()
+        for number in [39i64, 102i64, 104i64] { xa_le_push(mut identity, xa_sys(number, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64).to_u64(), 4u64) }
+        xa_control_push(mut control, 2u64, identity)
+    }
+    xa_linux_wait(mut m, fd, 4i64)
+    if control.len() == 0u64 {
+        let sent = xa_sys_retry(44i64, fd.to_u64(), xa_at(mut data), data.len(), flags, xa_at(mut address), address.len())
+        return xa_ok_int(mut m, xa_sys_ok(a.kind, sent)?)
+    }
+    let domain = xa_get_option(a.kind, fd, 1i64, 39i64, 4u64)?
+    if domain[0u64] != 1u8 { fail xa_sys_err(a.kind, 97i64) }
+    let iov = xa_iovec(xa_at(mut data), data.len())
+    defer xa_keep(iov)
+    let header = xa_message_header(xa_at(mut address), address.len(), xa_at(mut iov), xa_at(mut control), control.len())
+    defer xa_keep(header)
+    let sent = xa_sys_retry(46i64, fd.to_u64(), xa_at(mut header), flags, 0u64, 0u64, 0u64)
+    xa_ok_int(mut m, xa_sys_ok(a.kind, sent)?)
+}
+
+fn xa_socket_receive(mut m: Machine, a: XaCallArgs, fd: i64) -> u32 needs { XaFsSys, std.os.Libc } fails { XaSysErr } {
+    let max = a.int(m, 1u64, 0i64)
+    if max < 1i64 || max > XA_MAX_RECEIVE { fail xa_invalid("max_bytes must be between 1 and ${XA_MAX_RECEIVE}") }
+    let flags = a.int_in(m, 2u64, "flags", 0i64, XA_U32, 0i64)?
+    let policy = a.text(m, 3u64)
+    if a.at[3u64] != 0u32 && policy != "keep" && policy != "close" { fail xa_invalid("rights must be \"keep\" or \"close\"") }
+    // A datagram socket reports the whole length of a message it cut short.
+    let kind = try { xa_get_option(a.kind, fd, 1i64, 3i64, 4u64)?[0u64] } catch { XaSysErr { .. } => 1u8 }
+    let datagram = kind != 1u8
+    let data = xa_zeros(max.to_u64())
+    let control = xa_zeros(XA_CONTROL_BYTES)
+    let address = xa_zeros(128u64)
+    let iov = xa_iovec(xa_at(mut data), data.len())
+    defer xa_keep(iov)
+    if flags & 64i64 == 0i64 { xa_linux_wait(mut m, fd, 1i64) }
+    let header = xa_message_header(xa_at(mut address), 128u64, xa_at(mut iov), xa_at(mut control), XA_CONTROL_BYTES)
+    // MSG_CMSG_CLOEXEC, and MSG_TRUNC to measure a datagram.
+    let wanted = flags.to_u64() | 1073741824u64 | (if datagram { 32u64 } else { 0u64 })
+    let got = xa_sys_ok(a.kind, xa_sys_retry(47i64, fd.to_u64(), xa_at(mut header), wanted, 0u64, 0u64, 0u64))?
+    let size = if got > max && !datagram { max } else { got }
+    if got < max { data.truncate(got.to_u64()) }
+    let head: [u8] = header.view_of()
+    let name_len: Vec<u8> = Vec.new()
+    xa_le_push(mut name_len, xa_le(head, 8u64, 4u64), 4u64)
+    let used = xa_le(head, 40u64, 8u64)
+    if used < control.len() { control.truncate(used) }
+    let messages: Vec<u32> = Vec.new()
+    let closed = xa_control_messages(mut m, control.view_of(), policy == "close", mut messages)
+    if closed < 0i64 { fail xa_invalid("malformed control message after closing ${-1i64 - closed} received descriptors") }
+    let rec = m.store.new_map()
+    rec = xa_put_bytes(mut m, rec, "data", data.view_of())
+    rec = xa_put_int(mut m, rec, "size", size)
+    let source = xa_sockaddr_record(mut m, mut address, name_len)
+    rec = xa_put_take(mut m, rec, "address", source)
+    rec = xa_put_int(mut m, rec, "flags", xa_le_i32(head, 48u64))
+    let list = xa_list_take(mut m, messages)
+    rec = xa_put_take(mut m, rec, "control", list)
+    rec = xa_put_int(mut m, rec, "rights_closed", closed)
+    xa_ok_take(mut m, rec)
+}
+
+/// Decodes the kernel's control messages into `out`. With `close`, descriptors passed by
+/// SCM_RIGHTS are closed and counted in place of being listed; a message that cannot be framed
+/// then gives -1 less the count closed so far.
+fn xa_control_messages(mut m: Machine, data: [u8], close: bool, mut out: Vec<u32>) -> i64 needs { XaFsSys } {
+    let closed = 0i64
+    let at: u64 = 0u64
+    while at + 16u64 <= data.len {
+        let length = xa_le(data, at, 8u64)
+        if length == 0u64 { break }
+        if length < 16u64 { return if close { -1i64 - closed } else { closed } }
+        let end = if length > data.len - at { data.len } else { at + length }
+        let level = xa_le_i32(data, at + 8u64)
+        let kind = xa_le_i32(data, at + 12u64)
+        if close && level == 1i64 && kind == 1i64 {
+            for slot in 0u64..(end - at - 16u64) / 4u64 {
+                xa_close(xa_le_i32(data, at + 16u64 + slot * 4u64))
+                closed = closed + 1i64
+            }
+        } else if at + length <= data.len {
+            let rec = m.store.new_map()
+            rec = xa_put_int(mut m, rec, "level", level)
+            rec = xa_put_int(mut m, rec, "type", kind)
+            out.push(xa_put_bytes(mut m, rec, "data", data[at + 16u64..end]))
+        }
+        if end < at + length { return if close { -1i64 - closed } else { closed } }
+        at = at + (length + 7u64) / 8u64 * 8u64
+    }
+    closed
+}
