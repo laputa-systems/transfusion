@@ -266,7 +266,6 @@ fn xa_fs_punch_hole(fd: i32, start: i64, length: i64) -> i64 needs { XaFsSys, Xa
 
 pub shareable extern service XaExecSys {
     fn chdir(@ptr path: [u8]) -> i32 fails { std.os.Errno } = "chdir";
-    fn spawn_dir(mut actions: std.sys.SpawnActions, @ptr path: [u8]) -> i32 = "posix_spawn_file_actions_addchdir_np";
     fn fork() -> i32 fails { std.os.Errno } = "fork";
     fn exit_now(status: i32) = "_exit";
     fn execve(@ptr path: [u8], @ptr argv: [u64], @ptr envp: [u64]) -> i32 fails { std.os.Errno } = "execve";
@@ -15784,29 +15783,10 @@ fn xa_exec_seek_start(fd: i32) -> i64 needs { std.os.Libc } {
     r
 }
 
-// std.sys.actions_dir looks its symbol up with dlsym, which a static executable
-// does not have, so this names the symbol itself.
-fn xa_spawn_dir(mut actions: std.sys.SpawnActions, path: str) -> i32 needs { XaExecSys } {
-    let pb = xa_cpath_bytes(path)
-    XaExecSys.spawn_dir(mut actions, pb.view_of())
-}
-
 fn xa_exec_chdir(path: str) -> i64 needs { std.os.Libc, XaExecSys } {
     if xa_has_nul(path) { return 0i64 - std.os.EINVAL.to_i64() }
-    let pb = xa_cpath_bytes(path)
-    let out: i64 = 0i64
-    let done = false
-    while !done {
-        let step: i64 = try {
-            let _ = XaExecSys.chdir(pb.view_of())?
-            0i64
-        } catch {
-            std.os.Errno { code } => code.to_i64(),
-        }
-        out = step
-        done = true
-    }
-    out
+    let name = xa_cpath_bytes(path)
+    try { let _ = XaExecSys.chdir(name.view_of())?; 0i64 } catch { std.os.Errno { code } => code.to_i64() }
 }
 
 fn xa_exec_write_temp_bytes(path: str, bytes: [u8]) -> XaExecOpen needs { std.os.Libc } {
@@ -15848,258 +15828,74 @@ fn xa_exec_sigset(mask: u64) -> std.sys.SigSet {
     std.sys.SigSet { words: [mask, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64] }
 }
 
+/// The descriptors an exec's redirections name, its given input among them.
+fn Machine.xa_exec_stdio(mut m: Machine, plan: XaProcPlan) -> XaPlanStdio needs { std.os.Libc, std.sys.Env, std.sys.Fs } {
+    let own = xa_plan_stdio(plan)
+    if own.code != 0i64 || plan.stdin_kind != 1i64 { return own }
+    let path = xa_run_temp_path(mut m, "exin")
+    let opened = xa_exec_write_temp_bytes(path, plan.stdin_bytes.view_of())
+    xa_exec_unlink_quiet(path)
+    own.fds[0] = opened.fd
+    own.code = opened.code
+    own
+}
+
+/// An exec inside a script that runs in this process: the command runs as a child, and the script ends with its status.
 fn Machine.xa_exec_nested(mut m: Machine, plan: XaProcPlan, exec_path: str, argv_words: Vec<str>, entries: Vec<str>, ec: XaExecCwd, block_mask: u64, kind: str) -> u32 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.os.Libc, XaExecSys, XaFsSys, std.sys.Stdio } {
-    let in_fd: i32 = -1i32
-    let out_fd: i32 = -1i32
-    let err_fd: i32 = -1i32
-    let shared_out = false
-    let out_capture_path = ""
-    let out_path = plan.stdout_path.clone()
-    if out_path.len() == 0u64 && m.cap_active {
-        out_capture_path = xa_run_temp_path(mut m, "eout")
-        out_path = out_capture_path.clone()
+    let run = plan.clone()
+    let captured_out = if m.cap_active && run.stdout_path == "" { xa_run_temp_path(mut m, "eout") } else { "" }
+    let captured_err = if m.cap_active && run.stderr_path == "" { xa_run_temp_path(mut m, "eerr") } else { "" }
+    defer { xa_exec_unlink_quiet(captured_out); xa_exec_unlink_quiet(captured_err) }
+    if captured_out != "" { run.stdout_path = captured_out.clone() }
+    if captured_err != "" { run.stderr_path = captured_err.clone() }
+    if run.stdin_kind == 0i64 && m.stdin_active {
+        run.stdin_kind = 1i64
+        run.stdin_bytes = m.stdin_data[m.stdin_pos..m.stdin_data.len()].to_vec()
+        m.stdin_pos = m.stdin_data.len()
     }
-    let err_capture_path = ""
-    let err_path = plan.stderr_path.clone()
-    if err_path.len() == 0u64 && m.cap_active {
-        err_capture_path = xa_run_temp_path(mut m, "eerr")
-        err_path = err_capture_path.clone()
-    }
-    let failed = false
-    let fail_code: i64 = -1i64
-    if plan.stdin_kind == 1i64 {
-        let p = xa_run_temp_path(mut m, "exin")
-        let bytes = plan.stdin_bytes.clone()
-        let op = xa_exec_write_temp_bytes(p, bytes.view_of())
-        xa_exec_unlink_quiet(p)
-        if !op.ok { fail_code = op.code; failed = true } else { in_fd = op.fd }
-    } else if plan.stdin_kind == 2i64 {
-        let op = xa_exec_open_input(plan.stdin_path.clone())
-        if !op.ok { fail_code = op.code; failed = true } else { in_fd = op.fd }
-    } else if m.stdin_active {
-        let rem: Vec<u8> = Vec.new()
-        let pos = m.stdin_pos
-        let n = m.stdin_data.len()
-        while pos < n {
-            rem.push(m.stdin_data[pos])
-            pos = pos + 1u64
-        }
-        m.stdin_pos = pos
-        let p = xa_run_temp_path(mut m, "exin")
-        let op = xa_exec_write_temp_bytes(p, rem.view_of())
-        xa_exec_unlink_quiet(p)
-        if !op.ok { fail_code = op.code; failed = true } else { in_fd = op.fd }
-    }
-    if !failed && out_path.len() > 0u64 {
-        if err_path.len() > 0u64 && out_path == err_path && plan.stdout_append == plan.stderr_append {
-            let op = xa_exec_open_output(out_path.clone(), plan.stdout_append)
-            if !op.ok { fail_code = op.code; failed = true } else { out_fd = op.fd; err_fd = op.fd; shared_out = true }
-        } else {
-            let op = xa_exec_open_output(out_path.clone(), plan.stdout_append)
-            if !op.ok { fail_code = op.code; failed = true } else { out_fd = op.fd }
-        }
-    }
-    if !failed && !shared_out && err_path.len() > 0u64 {
-        let op = xa_exec_open_output(err_path.clone(), plan.stderr_append)
-        if !op.ok { fail_code = op.code; failed = true } else { err_fd = op.fd }
-    }
-    if failed {
-        xa_close_raw_if(in_fd)
-        xa_close_raw_if(out_fd)
-        if err_fd != out_fd { xa_close_raw_if(err_fd) }
-        xa_exec_unlink_quiet(out_capture_path)
-        xa_exec_unlink_quiet(err_capture_path)
-        return m.host_result_err(xa_oserr_text(fail_code), "redirection", fail_code)
-    }
-    let actions: std.sys.SpawnActions = std.sys.SpawnActions { words: [0u64; 12] }
-    let attrs: std.sys.SpawnAttrs = std.sys.SpawnAttrs { words: [0u64; 48] }
-    let actions_ready = false
-    let attrs_ready = false
-    let stage_failed = false
-    let stage_kind = "spawn".clone()
-    let stage_code: i64 = -1i64
-    let stage_msg = "".clone()
-    let ir: i32 = provide { std.sys.ProcSys } { std.sys.ProcSys.actions_init(mut actions) }
-    if ir != 0i32 {
-        stage_failed = true
-        stage_code = ir.to_i64()
-        stage_msg = xa_oserr_text(stage_code)
-    } else {
-        actions_ready = true
-    }
-    if !stage_failed && in_fd >= 0i32 {
-        let rc: i32 = provide { std.sys.ProcSys } { std.sys.ProcSys.actions_dup(mut actions, in_fd, 0i32) }
-        if rc != 0i32 { stage_failed = true; stage_code = rc.to_i64(); stage_msg = xa_oserr_text(stage_code) }
-    }
-    if !stage_failed && out_fd >= 0i32 {
-        let rc: i32 = provide { std.sys.ProcSys } { std.sys.ProcSys.actions_dup(mut actions, out_fd, 1i32) }
-        if rc != 0i32 { stage_failed = true; stage_code = rc.to_i64(); stage_msg = xa_oserr_text(stage_code) }
-    }
-    if !stage_failed && err_fd >= 0i32 {
-        let rc: i32 = provide { std.sys.ProcSys } { std.sys.ProcSys.actions_dup(mut actions, err_fd, 2i32) }
-        if rc != 0i32 { stage_failed = true; stage_code = rc.to_i64(); stage_msg = xa_oserr_text(stage_code) }
-    }
-    if !stage_failed && ec.has {
-        let crc = xa_spawn_dir(mut actions, ec.abs.clone())
-        if crc != 0i32 {
-            stage_failed = true
-            stage_kind = kind.clone()
-            stage_code = crc.to_i64()
-            stage_msg = xa_oserr_text(stage_code)
-        }
-    }
-    if !stage_failed {
-        let ar: i32 = provide { std.sys.ProcSys } { std.sys.ProcSys.attrs_init(mut attrs) }
-        if ar != 0i32 {
-            stage_failed = true
-            stage_code = ar.to_i64()
-            stage_msg = xa_oserr_text(stage_code)
-        } else {
-            attrs_ready = true
-            let af: i32 = provide { std.sys.ProcSys } { std.sys.ProcSys.attrs_flags(mut attrs, std.sys.SPAWN_SETSIGMASK) }
-            if af != 0i32 {
-                stage_failed = true
-                stage_code = af.to_i64()
-                stage_msg = xa_oserr_text(stage_code)
-            } else {
-                let sset = xa_exec_sigset(block_mask)
-                let am: i32 = provide { std.sys.ProcSys } { std.sys.ProcSys.attrs_sigmask(mut attrs, mut sset) }
-                if am != 0i32 {
-                    stage_failed = true
-                    stage_code = am.to_i64()
-                    stage_msg = xa_oserr_text(stage_code)
-                }
-            }
-        }
-    }
-    m.send_output()
-    let pidv: std.sys.SpawnPid = std.sys.SpawnPid { value: 0i32 }
-    if !stage_failed && plan.place.any() {
-        let job = xa_launch_job(exec_path, xa_raw_words(argv_words), entries, if ec.has { ec.abs } else { "" })
-        job.stdio = [in_fd, out_fd, err_fd]
-        job.blocked = block_mask
-        job.place = plan.place.clone()
-        let started = m.xa_launch(job)
-        pidv.value = started.pid.to_i32()
-        if started.pid < 0i64 {
-            stage_failed = true
-            stage_kind = if started.kind == "credentials" { "unix-credentials" } else if started.kind != "" { started.kind } else { kind.clone() }
-            stage_code = started.code
-            stage_msg = started.msg
-        }
-    } else if !stage_failed {
-        let got: i32 = try {
-            provide { std.sys.ProcSys } {
-                std.sys.ProcSys.spawn_attrs(mut pidv, exec_path.clone(), std.Option.Some { value: actions }, std.Option.Some { value: attrs }, argv_words.clone(), entries.clone())?
-            }
-        } catch {
-            std.os.Errno { code } => code,
-        }
-        if got != 0i32 || pidv.value <= 0i32 {
-            stage_failed = true
-            stage_kind = kind.clone()
-            stage_code = if got != 0i32 { got.to_i64() } else { std.os.EINVAL.to_i64() }
-            stage_msg = xa_oserr_text(stage_code)
-        }
-    }
-    if actions_ready { let _ = provide { std.sys.ProcSys } { std.sys.ProcSys.actions_destroy(mut actions) } }
-    if attrs_ready { let _ = provide { std.sys.ProcSys } { std.sys.ProcSys.attrs_destroy(mut attrs) } }
-    xa_close_raw_if(in_fd)
-    xa_close_raw_if(out_fd)
-    if err_fd != out_fd { xa_close_raw_if(err_fd) }
-    if stage_failed {
-        xa_exec_unlink_quiet(out_capture_path)
-        xa_exec_unlink_quiet(err_capture_path)
-        return m.host_result_err(stage_msg, stage_kind, stage_code)
-    }
-    let w = xa_proc_wait_pid(pidv.value, 0i64, false)
-    if !w.ok {
-        xa_exec_unlink_quiet(out_capture_path)
-        xa_exec_unlink_quiet(err_capture_path)
-        return m.host_result_err("failed to wait for exec target".clone(), kind, -1i64)
-    }
-    if out_capture_path.len() > 0u64 {
-        let outb = xa_run_read_file(out_capture_path.clone())
-        if outb.len() > 0u64 { m.cap_out.push(raw_text(outb.view_of())) }
-        xa_exec_unlink_quiet(out_capture_path)
-    }
-    if err_capture_path.len() > 0u64 {
-        let errb = xa_run_read_file(err_capture_path.clone())
-        if errb.len() > 0u64 { m.cap_err.push(raw_text(errb.view_of())) }
-        xa_exec_unlink_quiet(err_capture_path)
-    }
-    if w.code >= 0i64 && w.code <= 255i64 { m.exit_code = w.code.to_u8() }
-    else if w.signal >= 0i64 && w.signal <= 127i64 { m.exit_code = (128i64 + w.signal).to_u8() }
+    let own = m.xa_exec_stdio(run)
+    if own.code != 0i64 { return m.host_result_err(xa_oserr_text(own.code), "redirection", own.code) }
+    let job = xa_launch_job(exec_path, xa_raw_words(argv_words), entries, if ec.has { ec.abs } else { "" })
+    job.session = XA_LAUNCH_SAME
+    job.sigpipe_ignored = x12a_sigpipe_disposition_ignored()
+    job.stdio = own.fds
+    job.blocked = block_mask
+    job.place = run.place.clone()
+    let started = m.xa_launch(job)
+    for fd in own.fds { xa_close_raw_if(fd) }
+    if started.code != 0i64 { return xa_unix_launch_err(mut m, started, kind) }
+    let ended = xa_proc_wait_pid(started.pid.to_i32(), 0i64, false)
+    if !ended.ok { return m.host_result_err("failed to wait for exec target", kind, -1i64) }
+    let out = if captured_out != "" { xa_run_read_file(captured_out) } else { Vec.new() }
+    if out.len() > 0u64 { m.cap_out.push(raw_text(out.view_of())) }
+    let err = if captured_err != "" { xa_run_read_file(captured_err) } else { Vec.new() }
+    if err.len() > 0u64 { m.cap_err.push(raw_text(err.view_of())) }
+    if ended.code >= 0i64 && ended.code <= 255i64 { m.exit_code = ended.code.to_u8() }
+    else if ended.signal >= 0i64 && ended.signal <= 127i64 { m.exit_code = (128i64 + ended.signal).to_u8() }
     m.exited = true
     xa_ok_unit(mut m)
 }
 
 fn Machine.xa_exec_real(mut m: Machine, plan: XaProcPlan, exec_path: str, argv_words: Vec<str>, entries: Vec<str>, ec: XaExecCwd, block_mask: u64, kind: str) -> u32 needs { XaExecSys, std.sys.Fs, std.sys.Env, std.sys.Process, std.os.Libc, XaFsSys, std.sys.Stdio } {
-    let in_fd: i32 = -1i32
-    let out_fd: i32 = -1i32
-    let err_fd: i32 = -1i32
-    let shared_out = false
-    let failed = false
-    let fail_code: i64 = -1i64
-    if plan.stdin_kind == 1i64 {
-        let p = xa_run_temp_path(mut m, "exin")
-        let bytes = plan.stdin_bytes.clone()
-        let op = xa_exec_write_temp_bytes(p, bytes.view_of())
-        xa_exec_unlink_quiet(p)
-        if !op.ok { fail_code = op.code; failed = true } else { in_fd = op.fd }
-    } else if plan.stdin_kind == 2i64 {
-        let op = xa_exec_open_input(plan.stdin_path.clone())
-        if !op.ok { fail_code = op.code; failed = true } else { in_fd = op.fd }
-    }
-    if !failed && plan.stdout_path.len() > 0u64 {
-        if plan.stderr_path.len() > 0u64 && plan.stdout_path == plan.stderr_path && plan.stdout_append == plan.stderr_append {
-            let op = xa_exec_open_output(plan.stdout_path.clone(), plan.stdout_append)
-            if !op.ok { fail_code = op.code; failed = true } else { out_fd = op.fd; err_fd = op.fd; shared_out = true }
-        } else {
-            let op = xa_exec_open_output(plan.stdout_path.clone(), plan.stdout_append)
-            if !op.ok { fail_code = op.code; failed = true } else { out_fd = op.fd }
-        }
-    }
-    if !failed && !shared_out && plan.stderr_path.len() > 0u64 {
-        let op = xa_exec_open_output(plan.stderr_path.clone(), plan.stderr_append)
-        if !op.ok { fail_code = op.code; failed = true } else { err_fd = op.fd }
-    }
-    if failed {
-        xa_close_raw_if(in_fd)
-        xa_close_raw_if(out_fd)
-        if err_fd != out_fd { xa_close_raw_if(err_fd) }
-        return m.host_result_err(xa_oserr_text(fail_code), "redirection", fail_code)
-    }
-    let install_code: i64 = 0i64
-    if install_code == 0i64 && in_fd >= 0i32 { install_code = xa_exec_install_one(in_fd, 0i32) }
-    if install_code == 0i64 && shared_out {
-        let rc1 = xa_dup_to(out_fd, 1i32)
-        if rc1 < 0i64 { install_code = 0i64 - rc1 }
-        else {
-            let src2 = out_fd
-            let rc2 = xa_dup_to(src2, 2i32)
-            if rc2 < 0i64 { install_code = 0i64 - rc2 }
-            else if out_fd != 1i32 && out_fd != 2i32 { let _ = xa_libc_close_raw(out_fd) }
-        }
-    }
-    if install_code == 0i64 && !shared_out && out_fd >= 0i32 { install_code = xa_exec_install_one(out_fd, 1i32) }
-    if install_code == 0i64 && !shared_out && err_fd >= 0i32 { install_code = xa_exec_install_one(err_fd, 2i32) }
-    if install_code != 0i64 {
-        return m.host_result_err(xa_oserr_text(install_code), kind, install_code)
+    let own = m.xa_exec_stdio(plan)
+    if own.code != 0i64 { return m.host_result_err(xa_oserr_text(own.code), "redirection", own.code) }
+    for at in 0u64..3u64 {
+        let code = if own.fds[at] < 0i32 { 0i64 } else { xa_exec_install_one(own.fds[at], at.to_i32()) }
+        if code != 0i64 { return m.host_result_err(xa_oserr_text(code), kind, code) }
     }
     if ec.has {
-        let crc = xa_exec_chdir(ec.abs.clone())
-        if crc != 0i64 { return m.host_result_err(xa_oserr_text(crc), kind, crc) }
+        let code = xa_exec_chdir(ec.abs)
+        if code != 0i64 { return m.host_result_err(xa_oserr_text(code), kind, code) }
     }
-    let sset = xa_exec_sigset(block_mask)
-    let sold = xa_exec_sigset(0u64)
-    let smrc: i32 = provide { std.sys.ProcSys } { std.sys.ProcSys.sigmask(std.sys.SIG_SETMASK, mut sset, mut sold) }
-    if smrc != 0i32 { return m.host_result_err("failed to set the signal mask".clone(), kind, -1i64) }
+    let blocked = xa_exec_sigset(block_mask)
+    let before = xa_exec_sigset(0u64)
+    let masked: i32 = provide { std.sys.ProcSys } { std.sys.ProcSys.sigmask(std.sys.SIG_SETMASK, mut blocked, mut before) }
+    if masked != 0i32 { return m.host_result_err("failed to set the signal mask", kind, -1i64) }
     let placed = m.xa_place_self(plan.place)
     if placed.pid < 0i64 { return xa_unix_launch_err(mut m, placed, kind) }
     m.send_output()
-    let err_code = xa_execve(exec_path, argv_words, entries)
-    m.host_result_err(xa_oserr_text(err_code), kind, err_code)
+    let code = xa_execve(exec_path, argv_words, entries)
+    m.host_result_err(xa_oserr_text(code), kind, code)
 }
 
 /// Replaces the process with `plan`'s command and exactly `entries`; returns only on a failure.
@@ -18704,314 +18500,39 @@ fn Machine.xa_pipe_spawn(mut m: Machine, target: str, argv: Vec<str>, envp: Vec<
     stdin_kind: i64, stdin_path: str, stdin_fd: i64,
     stdout_kind: i64, stdout_path: str, stdout_append: bool, stdout_fd: i64,
     stderr_kind: i64, stderr_path: str, stderr_append: bool, stderr_fd: i64) -> XaPipeSpawnOut needs { XaExecSys, std.os.Libc, std.sys.Fs, XaFsSys, std.sys.Stdio } {
-    let fail_kind = "spawn"
-    let fail_msg = ""
-    let ok = false
-    let pid_val: i64 = -1i64
-    let in_fd: i32 = -1i32
-    let out_fd: i32 = -1i32
-    let err_fd: i32 = -1i32
-    let in_src: i32 = -1i32
-    let out_src: i32 = -1i32
-    let err_src: i32 = -1i32
-    let stage: u32 = 0u32
-    if xa_has_nul(target) {
-        fail_kind = "nul-target"
-        fail_msg = "target contains NUL"
-        stage = 1u32
+    let fds: [i32; 3] = [-1i32, -1i32, -1i32]
+    defer { for at in 0u64..3u64 { if ([stdin_kind, stdout_kind, stderr_kind])[at] == 1i64 { xa_close_raw_if(fds[at]) } } }
+    let refused = XaPipeSpawnOut { ok: false, pid: -1i64, kind: "nul-target", msg: "arguments cannot contain NUL" }
+    if xa_has_nul(target) { refused.msg = "target contains NUL"; return refused }
+    for word in argv { if xa_has_nul(word) { return refused } }
+    let at = xa_exec_effective_cwd(m, cwd)
+    let program = xa_exec_resolve(target, at, envp)
+    if !program.ok { refused.kind = program.kind; refused.msg = program.msg; return refused }
+    let code: i64 = 0i64
+    for (slot, kind, path, append, fd) in [(0u64, stdin_kind, stdin_path.clone(), false, stdin_fd), (1u64, stdout_kind, stdout_path.clone(), stdout_append, stdout_fd), (2u64, stderr_kind, stderr_path.clone(), stderr_append, stderr_fd)] {
+        if code != 0i64 || kind == 0i64 { continue }
+        if kind == 1i64 {
+            let opened = if slot == 0u64 { xa_exec_open_input(path) } else { xa_exec_open_output(path, append) }
+            if opened.ok { fds[slot] = opened.fd } else { code = opened.code }
+            continue
+        }
+        fds[slot] = fd.to_i32()
+        let held: i64 = if kind == 2i64 { xa_fd_open_check(fd) } else { 0i64 }
+        if held < 0i64 { code = 0i64 - held }
     }
-    let ai: u64 = 0u64
-    while stage == 0u32 && ai < argv.len() {
-        if xa_has_nul(argv[ai]) {
-            fail_kind = "nul-target"
-            fail_msg = "arguments cannot contain NUL"
-            stage = 1u32
-        }
-        ai = ai + 1u64
+    if code != 0i64 {
+        if m.trace_on { m.trace_emit("redirection.setup", "redirection", "redirection.setup", ",\"error\":{\"kind\":\"redirection\",\"message\":\"redirection failed\"}", " error={kind:b\"redirection\" message:b\"\"}") }
+        refused.kind = "redirection"
+        refused.msg = xa_oserr_text(code)
+        return refused
     }
-    if stage == 0u32 {
-        let has_sl = std.text.find_byte_in(target, 0u64, target.len(), 47u8) < target.len()
-        if has_sl {
-            let cand = if target.len() > 0u64 && std.text.byte(target, 0u64) == 47u8 { target.clone() } else {
-                let base = if cwd.len() > 0u64 { cwd.clone() } else { m.current_cwd() }
-                let joined = base
-                if joined.len() > 0u64 && std.text.byte(joined, joined.len() - 1u64) != 47u8 { joined.push("/") }
-                joined.push(target)
-                joined
-            }
-            let st = xa_proc_exec_status(cand.clone())
-            if st != "ok" {
-                if st == "not-found" {
-                    fail_kind = "not-found"
-                    fail_msg = "executable not found: \""
-                    fail_msg.push(target)
-                    fail_msg.push("\"")
-                } else if st == "not-executable" {
-                    fail_kind = "not-executable"
-                    fail_msg = "path is not an executable file"
-                } else {
-                    fail_kind = "permission-denied"
-                    fail_msg = "permission denied: \""
-                    fail_msg.push(target)
-                    fail_msg.push("\"")
-                }
-                stage = 1u32
-            } else {
-                let fdata: Vec<u8> = Vec.new()
-                let fread: bool = try { fdata = std.sys.Fs.read_os(std.path.OsPath.from_str(cand))?; true } catch { std.sys.IoError { .. } => false }
-                if fread && fdata.len() >= 2u64 {
-                    let b0 = fdata[0u64]
-                    let b1 = fdata[1u64]
-                    let mut_okf = b0 == 35u8 && b1 == 33u8
-                    if fdata.len() >= 4u64 {
-                        let b2 = fdata[2u64]
-                        let b3 = fdata[3u64]
-                        if b0 == 127u8 && b1 == 69u8 && b2 == 76u8 && b3 == 70u8 { mut_okf = true }
-                        if (b0 == 254u8 && b1 == 237u8) || (b0 == 206u8 && b1 == 250u8) || (b0 == 207u8 && b1 == 250u8) || (b0 == 202u8 && b1 == 254u8) || (b0 == 190u8 && b1 == 186u8) || (b0 == 191u8 && b1 == 186u8) { mut_okf = true }
-                    }
-                    if !mut_okf {
-                        fail_kind = "exec-format"
-                        fail_msg = "executable format error"
-                        stage = 1u32
-                    }
-                }
-            }
-        }
-    }
-    if stage == 0u32 {
-        if stdin_kind == 1i64 {
-            let flags: i32 = std.os.O_RDONLY | std.os.O_CLOEXEC
-            let raw = xa_libc_open_raw(stdin_path, flags, 0u32)
-            if raw < 0i64 {
-                fail_kind = "redirection"
-                fail_msg = xa_oserr_text(0i64 - raw)
-                stage = 1u32
-            } else {
-                in_fd = raw.to_i32()
-                in_src = in_fd
-            }
-        } else if stdin_kind == 2i64 {
-            let chk = xa_fd_open_check(stdin_fd)
-            if chk < 0i64 {
-                fail_kind = "redirection"
-                fail_msg = xa_oserr_text(0i64 - chk)
-                stage = 1u32
-            } else {
-                in_src = stdin_fd.to_i32()
-            }
-        }
-    }
-    if stage == 0u32 {
-        if stdout_kind == 1i64 {
-            let mut_flags: i32 = std.os.O_WRONLY | std.os.O_CREAT | std.os.O_CLOEXEC
-            if stdout_append { mut_flags = mut_flags | std.os.O_APPEND } else { mut_flags = mut_flags | std.os.O_TRUNC }
-            let raw = xa_libc_open_raw(stdout_path, mut_flags, 438u32)
-            if raw < 0i64 {
-                fail_kind = "redirection"
-                fail_msg = xa_oserr_text(0i64 - raw)
-                stage = 1u32
-            } else {
-                out_fd = raw.to_i32()
-                out_src = out_fd
-            }
-        } else if stdout_kind == 2i64 {
-            let chk = xa_fd_open_check(stdout_fd)
-            if chk < 0i64 {
-                fail_kind = "redirection"
-                fail_msg = xa_oserr_text(0i64 - chk)
-                stage = 1u32
-            } else {
-                out_src = stdout_fd.to_i32()
-            }
-        } else if stdout_kind == 3i64 {
-            out_src = stdout_fd.to_i32()
-        }
-    }
-    if stage == 0u32 {
-        if stderr_kind == 1i64 {
-            let mut_flags: i32 = std.os.O_WRONLY | std.os.O_CREAT | std.os.O_CLOEXEC
-            if stderr_append { mut_flags = mut_flags | std.os.O_APPEND } else { mut_flags = mut_flags | std.os.O_TRUNC }
-            let raw = xa_libc_open_raw(stderr_path, mut_flags, 438u32)
-            if raw < 0i64 {
-                fail_kind = "redirection"
-                fail_msg = xa_oserr_text(0i64 - raw)
-                stage = 1u32
-            } else {
-                err_fd = raw.to_i32()
-                err_src = err_fd
-            }
-        } else if stderr_kind == 2i64 {
-            let chk = xa_fd_open_check(stderr_fd)
-            if chk < 0i64 {
-                fail_kind = "redirection"
-                fail_msg = xa_oserr_text(0i64 - chk)
-                stage = 1u32
-            } else {
-                err_src = stderr_fd.to_i32()
-            }
-        } else if stderr_kind == 3i64 {
-            err_src = stderr_fd.to_i32()
-        }
-    }
-    let actions: std.sys.SpawnActions = std.sys.SpawnActions { words: [0u64; 12] }
-    let attrs: std.sys.SpawnAttrs = std.sys.SpawnAttrs { words: [0u64; 48] }
-    let actions_ready = false
-    let attrs_ready = false
-    if stage == 0u32 {
-        let init_rc: i32 = provide { std.sys.ProcSys } {
-            std.sys.ProcSys.actions_init(mut actions)
-        }
-        if init_rc != 0i32 {
-            fail_kind = "spawn"
-            fail_msg = "spawn action setup failed"
-            stage = 2u32
-        } else {
-            actions_ready = true
-        }
-    }
-    if stage == 0u32 {
-        if in_src >= 0i32 && in_src != 0i32 {
-            let rc: i32 = provide { std.sys.ProcSys } {
-                std.sys.ProcSys.actions_dup(mut actions, in_src, 0i32)
-            }
-            if rc != 0i32 { fail_kind = "redirection"; fail_msg = xa_oserr_text(rc.to_i64()); stage = 2u32 }
-        }
-    }
-    if stage == 0u32 {
-        if out_src >= 0i32 && out_src != 1i32 {
-            let rc: i32 = provide { std.sys.ProcSys } {
-                std.sys.ProcSys.actions_dup(mut actions, out_src, 1i32)
-            }
-            if rc != 0i32 { fail_kind = "redirection"; fail_msg = xa_oserr_text(rc.to_i64()); stage = 2u32 }
-        }
-    }
-    if stage == 0u32 {
-        if err_src >= 0i32 && err_src != 2i32 {
-            let rc: i32 = provide { std.sys.ProcSys } {
-                std.sys.ProcSys.actions_dup(mut actions, err_src, 2i32)
-            }
-            if rc != 0i32 { fail_kind = "redirection"; fail_msg = xa_oserr_text(rc.to_i64()); stage = 2u32 }
-        }
-    }
-    if stage == 0u32 && cwd.len() > 0u64 {
-        let crc = xa_spawn_dir(mut actions, cwd)
-        if crc != 0i32 {
-            fail_kind = "spawn"
-            fail_msg = "working directory is not accessible"
-            stage = 2u32
-        }
-    }
-    if stage == 0u32 {
-        let ar: i32 = provide { std.sys.ProcSys } {
-            std.sys.ProcSys.attrs_init(mut attrs)
-        }
-        if ar != 0i32 {
-            fail_kind = "spawn"
-            fail_msg = "spawn attributes setup failed"
-            stage = 2u32
-        } else {
-            attrs_ready = true
-        }
-    }
-    if stage == 0u32 {
-        let af: i32 = provide { std.sys.ProcSys } {
-            std.sys.ProcSys.attrs_flags(mut attrs, std.sys.SPAWN_SETPGROUP | std.sys.SPAWN_SETSIGDEF)
-        }
-        if af != 0i32 {
-            fail_kind = "spawn"
-            fail_msg = "spawn attributes setup failed"
-            stage = 2u32
-        }
-    }
-    if stage == 0u32 {
-        let ap: i32 = provide { std.sys.ProcSys } {
-            std.sys.ProcSys.attrs_pgroup(mut attrs, 0i32)
-        }
-        if ap != 0i32 {
-            fail_kind = "spawn"
-            fail_msg = "spawn attributes setup failed"
-            stage = 2u32
-        }
-    }
-    if stage == 0u32 {
-        let dset: std.sys.SigSet = std.sys.SigSet { words: [if x12a_sigpipe_disposition_ignored() { 0u64 } else { 4096u64 }, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64] }
-        let sd: i32 = provide { std.sys.ProcSys } {
-            std.sys.ProcSys.attrs_sigdefault(mut attrs, mut dset)
-        }
-        if sd != 0i32 {
-            fail_kind = "spawn"
-            fail_msg = "spawn attributes setup failed"
-            stage = 2u32
-        }
-    }
-    m.send_output()
-    let pid: std.sys.SpawnPid = std.sys.SpawnPid { value: 0i32 }
-    if stage == 0u32 {
-        let rc: i32 = try {
-            if raw_has(target) || xa_any_raw(argv) || xa_any_raw(envp) || m.max_depth > SCRIPT_DEPTH {
-                let started = m.xa_launch_raw(target, argv, envp, cwd, [in_src, out_src, err_src])
-                pid.value = started.pid.to_i32()
-                started.code.to_i32()
-            } else {
-                provide { std.sys.ProcSys } {
-                    std.sys.ProcSys.spawn_attrs(mut pid, target.clone(), std.Option.Some { value: actions }, std.Option.Some { value: attrs }, argv, envp)?
-                }
-            }
-        } catch {
-            std.os.Errno { code } => code,
-        }
-        if rc == 0i32 && pid.value > 0i32 {
-            ok = true
-            pid_val = pid.value.to_i64()
-        } else {
-            fail_kind = "spawn"
-            fail_msg = xa_errno_message(rc.to_i64())
-            if rc == std.os.ENOENT {
-                fail_kind = "not-found"
-                fail_msg = "executable not found: \""
-                fail_msg.push(target)
-                fail_msg.push("\"")
-            } else if rc == std.os.EACCES {
-                let has_slash = std.text.find_byte_in(target, 0u64, target.len(), 47u8) < target.len()
-                let mut_nexec = false
-                if has_slash {
-                    let cand = if target.len() > 0u64 && std.text.byte(target, 0u64) == 47u8 { target.clone() } else {
-                        let base = m.current_cwd()
-                        let joined = base
-                        if joined.len() > 0u64 && std.text.byte(joined, joined.len() - 1u64) != 47u8 { joined.push("/") }
-                        joined.push(target)
-                        joined
-                    }
-                    if xa_proc_exec_status(cand) == "not-executable" { mut_nexec = true }
-                }
-                if mut_nexec {
-                    fail_kind = "not-executable"
-                    fail_msg = "path is not an executable file"
-                } else {
-                    fail_kind = "permission-denied"
-                    fail_msg = "permission denied: \""
-                    fail_msg.push(target)
-                    fail_msg.push("\"")
-                }
-            } else if rc == 8i32 || rc == 86i32 {
-                fail_kind = "exec-format"
-                fail_msg = "executable format error"
-            }
-        }
-    }
-    if actions_ready {
-        let _ = provide { std.sys.ProcSys } { std.sys.ProcSys.actions_destroy(mut actions) }
-    }
-    if attrs_ready {
-        let _ = provide { std.sys.ProcSys } { std.sys.ProcSys.attrs_destroy(mut attrs) }
-    }
-    xa_close_raw_if(in_fd)
-    xa_close_raw_if(out_fd)
-    xa_close_raw_if(err_fd)
-    if !ok && fail_kind == "redirection" && m.trace_on {
-        m.trace_emit("redirection.setup", "redirection", "redirection.setup", ",\"error\":{\"kind\":\"redirection\",\"message\":\"redirection failed\"}", " error={kind:b\"redirection\" message:b\"\"}")
-    }
-    XaPipeSpawnOut { ok: ok, pid: pid_val, kind: fail_kind, msg: fail_msg }
+    let job = xa_launch_job(program.path, xa_raw_words(argv), envp, if at.has { at.abs } else { "" })
+    job.sigpipe_ignored = x12a_sigpipe_disposition_ignored()
+    job.stdio = fds
+    let started = m.xa_launch(job)
+    if started.code == 0i64 { return XaPipeSpawnOut { ok: true, pid: started.pid, kind: "", msg: "" } }
+    let why = xa_launch_failure(target, started)
+    XaPipeSpawnOut { ok: false, pid: -1i64, kind: why.kind, msg: why.msg }
 }
 
 fn Machine.xa_reap_seg(mut m: Machine, mut segs: Vec<XaPipeSeg>, idx: u64) needs { std.sys.Process } {
