@@ -1,0 +1,492 @@
+namespace bxsh
+
+// What /proc says of other processes: their open files and the namespaces they are in.
+
+/// The target of a symbolic link, "" when it cannot be read.
+fn xa_link_text(path: str) -> str needs { XaFsSys } {
+    let buf = xa_zeros(4096u64)
+    let got = xa_sys_path(89i64, path, xa_at(mut buf), buf.len(), 0u64)
+    if got <= 0i64 { return "" }
+    xa_utf8_lossy(buf.view_of()[0u64..got.to_u64()])
+}
+
+/// The process ids in /proc, in order.
+fn xa_pids(kind: str) -> Vec<i64> needs { std.sys.Fs } fails { XaSysErr } {
+    let pids: Vec<i64> = Vec.new()
+    for name in xa_names(kind, "/proc")? {
+        if xa_all_digits(name) { pids.push(xa_parse_i64(name).value) }
+    }
+    pids.sort()
+    pids
+}
+
+/// The number in a link such as `socket:[123]`, 0 when it has none.
+fn xa_link_inode(target: str) -> i64 {
+    let at = xa_find_byte(target, 91u8, 0u64)
+    if at < 0i64 || !std.text.ends_with(target, "]") { return 0i64 }
+    let number = xa_parse_i64(target[at.to_u64() + 1u64..target.len() - 1u64].clone())
+    if number.ok { number.value } else { 0i64 }
+}
+
+// ---- open files ----
+
+struct XaSocketRow {
+    inode: i64,
+    protocol: str,
+    local: str,
+    remote: str,
+}
+
+/// The number that hex digits give.
+fn xa_hex_word(text: view str) -> i64 {
+    let word: i64 = 0i64
+    for i in 0u64..text.len() {
+        let b = std.text.byte(text, i).to_i64()
+        word = word * 16i64 + (if b <= 57i64 { b - 48i64 } else { (b | 32i64) - 87i64 })
+    }
+    word
+}
+
+fn xa_proc_address(text: str) -> str {
+    let colon = xa_find_byte(text, 58u8, 0u64)
+    if colon < 0i64 { return text.clone() }
+    let address: str = text[0u64..colon.to_u64()]
+    let port = xa_hex_word(text[colon.to_u64() + 1u64..text.len()])
+    if address.len() != 8u64 { return "${address}:${port}" }
+    let word = xa_hex_word(address)
+    "${word & 255i64}.${word / 256i64 & 255i64}.${word / 65536i64 & 255i64}.${word / 16777216i64}:${port}"
+}
+
+/// The sockets of this network namespace, by the tables in /proc/net: name, column of the inode.
+fn xa_socket_rows() -> Vec<XaSocketRow> needs { XaFsSys } {
+    let rows: Vec<XaSocketRow> = Vec.new()
+    for (name, column) in [("tcp", 9u64), ("tcp6", 9u64), ("udp", 9u64), ("udp6", 9u64), ("udplite", 9u64), ("udplite6", 9u64), ("raw", 9u64), ("raw6", 9u64), ("icmp", 9u64), ("icmp6", 9u64), ("unix", 6u64), ("netlink", 9u64), ("packet", 8u64)] {
+        let first = true
+        for line in std.text.lines(xa_peek("/proc/net/${name}")) {
+            if first { first = false; continue }
+            let words = x12a_fields_parts(line, "", false)
+            if words.len() <= column { continue }
+            let inode = xa_parse_i64(words[column])
+            if !inode.ok { continue }
+            let local = ""
+            let remote = ""
+            if name == "unix" {
+                if words.len() > 7u64 { local = words[7u64].clone() }
+            } else if name == "netlink" {
+                local = words[2u64].clone()
+            } else if name != "packet" {
+                local = xa_proc_address(words[1u64])
+                remote = xa_proc_address(words[2u64])
+            }
+            rows.push(XaSocketRow { inode: inode.value, protocol: name.clone(), local: local, remote: remote })
+        }
+    }
+    rows
+}
+
+/// `r`, `w` or `u` as the descriptor was opened, `?` when the kernel does not say.
+fn xa_descriptor_access(pid: i64, fd: i64) -> str needs { XaFsSys } {
+    for line in std.text.lines(xa_peek("/proc/${pid}/fdinfo/${fd}")) {
+        if !std.text.starts_with(line, "flags:") || line.len() == 0u64 { continue }
+        let mode = std.text.byte(line, line.len() - 1u64) & 3u8
+        return if mode == 0u8 { "r" } else if mode == 1u8 { "w" } else if mode == 2u8 { "u" } else { "?" }
+    }
+    "?"
+}
+
+fn xa_descriptor_kind(target: str, stat: XaStatRead) -> str {
+    if std.text.starts_with(target, "anon_inode:") { return "anon" }
+    if !stat.ok { return if std.text.starts_with(target, "socket:[") { "socket" } else if std.text.starts_with(target, "pipe:[") { "pipe" } else { "file" } }
+    let format = std.sys.stat_mode(stat.st).to_i64() & 61440i64
+    for (code, name) in [(49152i64, "socket"), (8192i64, "character"), (24576i64, "block"), (16384i64, "directory"), (4096i64, "pipe")] {
+        if format == code { return name.clone() }
+    }
+    "file"
+}
+
+fn xa_linux_open_files(mut m: Machine, a: XaCallArgs) -> u32 needs { XaFsSys, std.os.Libc, std.sys.Fs } fails { XaSysErr } {
+    let pids: Vec<i64> = Vec.new()
+    if a.at[0u64] == 0u32 { pids = xa_pids(a.kind)? } else {
+        if a.int(m, 0u64, 0i64) < 0i64 { fail xa_plain_err(a.kind, "pid cannot be negative") }
+        pids.push(a.int(m, 0u64, 0i64))
+    }
+    let sockets = xa_socket_rows()
+    let items: Vec<u32> = Vec.new()
+    for pid in pids {
+        let fds: Vec<i64> = Vec.new()
+        let listed = try { for name in xa_names("", "/proc/${pid}/fd")? { fds.push(xa_parse_i64(name).value) }; true } catch { XaSysErr { .. } => false }
+        if !listed { continue }
+        fds.sort()
+        let command = xa_peek("/proc/${pid}/comm")
+        for (link, label) in [("cwd", "cwd"), ("root", "rtd"), ("exe", "txt")] {
+            xa_open_file_push(mut m, sockets, pid, command, "/proc/${pid}/${link}", -1i64, label, mut items)
+        }
+        for fd in fds { xa_open_file_push(mut m, sockets, pid, command, "/proc/${pid}/fd/${fd}", fd, "${fd}", mut items) }
+    }
+    xa_ok_stream(mut m, items)
+}
+
+fn xa_open_file_push(mut m: Machine, sockets: Vec<XaSocketRow>, pid: i64, command: str, path: str, fd: i64, label: str, mut items: Vec<u32>) needs { XaFsSys, std.os.Libc } {
+    let target = xa_link_text(path)
+    if target == "" { return }
+    let stat = xa_read_stat(path, true)
+    let kind = xa_descriptor_kind(target, stat)
+    let inode = if stat.ok { std.sys.stat_ino(stat.st).to_i64() } else { xa_link_inode(target) }
+    let rec = m.store.new_map()
+    rec = xa_put_int(mut m, rec, "pid", pid)
+    rec = xa_put_str(mut m, rec, "command", command)
+    rec = xa_put_int(mut m, rec, "fd", fd)
+    rec = xa_put_str(mut m, rec, "fd_label", label)
+    rec = xa_put_str(mut m, rec, "access", if fd < 0i64 { "" } else { xa_descriptor_access(pid, fd) })
+    rec = xa_put_str(mut m, rec, "type", kind)
+    rec = xa_put_path(mut m, rec, "path", target)
+    rec = xa_put_int(mut m, rec, "inode", inode)
+    let dev = if stat.ok { m.store.new_int(std.sys.stat_dev(stat.st).to_i64()) } else { m.store.new_option_none() }
+    rec = xa_put_take(mut m, rec, "dev", dev)
+    let protocol = ""
+    let local = ""
+    let remote = ""
+    // Only a socket looks in the tables: their rows with inode 0 belong to no descriptor.
+    if kind == "socket" {
+        for row in sockets {
+            if row.inode != inode { continue }
+            protocol = row.protocol.clone()
+            local = row.local.clone()
+            remote = row.remote.clone()
+        }
+    }
+    rec = xa_put_str(mut m, rec, "protocol", protocol)
+    rec = xa_put_str(mut m, rec, "local", local)
+    rec = xa_put_str(mut m, rec, "remote", remote)
+    items.push(rec)
+}
+
+// ---- namespaces ----
+
+fn xa_namespace_names() -> [str; 8] {
+    ["mnt", "uts", "ipc", "net", "pid", "user", "cgroup", "time"]
+}
+
+struct XaNamespace {
+    inode: i64,
+    name: str,
+    pid: i64,
+    ppid: i64,
+    uid: i64,
+    command: str,
+    count: i64,
+}
+
+fn xa_namespace_inode(pid: i64, name: view str) -> i64 needs { XaFsSys } {
+    let target = xa_link_text("/proc/${pid}/ns/${name}")
+    if target == "" { -1i64 } else { xa_link_inode(target) }
+}
+
+/// The arguments of a process joined by spaces, or its name in brackets when it has none.
+fn xa_process_command(pid: i64) -> str needs { XaFsSys } {
+    let data: Vec<u8> = try { xa_slurp("", "/proc/${pid}/cmdline")? } catch { XaSysErr { .. } => Vec.new() }
+    while data.len() > 0u64 && (data[data.len() - 1u64] == 0u8 || data[data.len() - 1u64] == 32u8) { data.truncate(data.len() - 1u64) }
+    if data.len() == 0u64 { return "[${xa_peek("/proc/${pid}/comm")}]" }
+    for i in 0u64..data.len() { if data[i] == 0u8 { data[i] = 32u8 } }
+    xa_utf8_lossy(data.view_of())
+}
+
+fn xa_parent_pid(pid: i64) -> i64 needs { XaFsSys } {
+    let stat = xa_peek("/proc/${pid}/stat")
+    let close = 0u64
+    for i in 0u64..stat.len() { if std.text.byte(stat, i) == 41u8 { close = i + 1u64 } }
+    let words = x12a_fields_parts(stat[close..stat.len()].clone(), "", false)
+    if words.len() < 2u64 { return -1i64 }
+    xa_parse_i64(words[1u64]).value
+}
+
+fn xa_linux_namespaces(mut m: Machine, a: XaCallArgs) -> u32 needs { XaFsSys, std.os.Libc, std.sys.Fs } fails { XaSysErr } {
+    let found: Vec<XaNamespace> = Vec.new()
+    for pid in xa_pids(a.kind)? {
+        let ppid = -2i64
+        for name in xa_namespace_names() {
+            let inode = xa_namespace_inode(pid, name)
+            if inode < 0i64 { continue }
+            let known = false
+            for i in 0u64..found.len() {
+                if found[i].inode == inode && found[i].name == name { found[i].count = found[i].count + 1i64; known = true }
+            }
+            if known { continue }
+            if ppid == -2i64 { ppid = xa_parent_pid(pid) }
+            let stat = xa_read_stat("/proc/${pid}", true)
+            if ppid < 0i64 || !stat.ok { break }
+            found.push(XaNamespace { inode: inode, name: name.clone(), pid: pid, ppid: ppid, uid: std.sys.stat_uid(stat.st).to_i64(), command: xa_process_command(pid), count: 1i64 })
+        }
+    }
+    found.sort_by(|a: XaNamespace, b: XaNamespace| -> Ordering { if a.inode < b.inode { Ordering.Less } else if a.inode > b.inode { Ordering.Greater } else { std.text.cmp(a.name, b.name) } })
+    let mounts = xa_mount_info()?
+    let items: Vec<u32> = Vec.new()
+    for entry in found {
+        if a.at[0u64] != 0u32 && xa_namespace_inode(a.int(m, 0u64, 0i64), entry.name) != entry.inode { continue }
+        let path = "/proc/${entry.pid}/ns/${entry.name}"
+        let fd = xa_open(path, 0i64)
+        defer xa_close(fd)
+        // NS_GET_USERNS and NS_GET_PARENT; only pid and user namespaces have a parent.
+        let owner = xa_related_namespace(fd, 46849i64)
+        let parent = if entry.name == "pid" || entry.name == "user" { xa_related_namespace(fd, 46850i64) } else { 0i64 }
+        let rec = m.store.new_map()
+        rec = xa_put_int(mut m, rec, "ns", entry.inode)
+        rec = xa_put_str(mut m, rec, "type", entry.name)
+        rec = xa_put_path(mut m, rec, "path", path)
+        rec = xa_put_int(mut m, rec, "nprocs", entry.count)
+        rec = xa_put_int(mut m, rec, "pid", entry.pid)
+        rec = xa_put_int(mut m, rec, "ppid", entry.ppid)
+        rec = xa_put_int(mut m, rec, "uid", entry.uid)
+        rec = xa_put_str(mut m, rec, "command", entry.command)
+        rec = xa_put_int(mut m, rec, "pns", parent)
+        rec = xa_put_int(mut m, rec, "ons", owner)
+        let id = if fd >= 0i64 && entry.name == "net" { xa_network_namespace_id(fd) } else { -1i64 }
+        let id_h = if id < 0i64 { m.store.new_option_none() } else { m.store.new_int(id) }
+        rec = xa_put_take(mut m, rec, "netnsid", id_h)
+        let bound: Vec<u32> = Vec.new()
+        for row in mounts { if row.fstype == "nsfs" && row.root == "${entry.name}:[${entry.inode}]" { bound.push(m.store.new_path(row.target)) } }
+        let bound_h = xa_list_take(mut m, bound)
+        rec = xa_put_take(mut m, rec, "nsfs", bound_h)
+        items.push(rec)
+    }
+    let list = xa_list_take(mut m, items)
+    xa_ok_take(mut m, list)
+}
+
+fn xa_related_namespace(fd: i64, request: i64) -> i64 needs { XaFsSys, std.os.Libc } {
+    let related = xa_ioctl_word(fd, request, 0u64)
+    if fd < 0i64 || related < 0i64 { return 0i64 }
+    defer xa_close(related)
+    let stat = xa_read_stat("/proc/self/fd/${related}", true)
+    if stat.ok { std.sys.stat_ino(stat.st).to_i64() } else { 0i64 }
+}
+
+/// The id this network namespace gave the one `fd` names, or -1. RTM_GETNSID by NETNSA_FD.
+fn xa_network_namespace_id(fd: i64) -> i64 needs { XaFsSys } {
+    try {
+        let socket = xa_netlink_open("", 0i64, 0i64)?
+        defer xa_close(socket)
+        let payload = xa_zeros(4u64)
+        xa_le_push(mut payload, 8u64, 2u64)
+        xa_le_push(mut payload, 3u64, 2u64)
+        xa_le_push(mut payload, fd.to_u64(), 4u64)
+        let answer = -1i64
+        for reply in xa_netlink_exchange("", socket, 90i64, 1i64, payload, 1i64, 1000i64)? {
+            let data: [u8] = reply.payload.view_of()
+            let at: u64 = 4u64
+            while at + 4u64 <= data.len {
+                let length = xa_le(data, at, 2u64)
+                if length < 4u64 { break }
+                if xa_le(data, at + 2u64, 2u64) == 1u64 { answer = xa_le_i32(data, at + 4u64); break }
+                at = at + (length + 3u64) / 4u64 * 4u64
+            }
+        }
+        answer
+    } catch { XaSysErr { .. } => -1i64 }
+}
+
+// ---- counters ----
+
+/// A kernel counter: decimal digits only.
+fn xa_counter(text: str) -> i64 fails { XaSysErr } {
+    if text == "" || !xa_all_digits(text) { fail xa_plain_err("linux-sample", "invalid decimal kernel counter `${text}`") }
+    let number = xa_parse_i64(text)
+    if !number.ok { fail xa_plain_err("linux-sample", "invalid nonnegative kernel counter `${text}`") }
+    number.value
+}
+
+/// The lines of a counter table, each its words. A name appears once.
+fn xa_counter_rows(root: str, table: str) -> Vec<Vec<str>> needs { XaFsSys } fails { XaSysErr } {
+    let rows: Vec<Vec<str>> = Vec.new()
+    for line in std.text.lines(xa_slurp_text("linux-sample", "${root}/${table}")?) {
+        let words = x12a_fields_parts(line, "", false)
+        if words.len() == 0u64 { continue }
+        if table != "diskstats" { for row in rows { if row[0u64] == words[0u64] { fail xa_plain_err("linux-sample", "duplicate kernel counter `${words[0u64]}`") } } }
+        rows.push(words)
+    }
+    rows
+}
+
+fn xa_counter_of(rows: Vec<Vec<str>>, name: str) -> i64 fails { XaSysErr } {
+    for row in rows {
+        if row[0u64] != name { continue }
+        if row.len() < 2u64 { fail xa_plain_err("linux-sample", "empty kernel counter `${name}`") }
+        return xa_counter(row[1u64])?
+    }
+    fail xa_plain_err("linux-sample", "missing kernel counter `${name}`")
+}
+
+/// One snapshot of the kernel's counters. They come from several files, so not from one instant.
+fn xa_linux_sample(mut m: Machine, a: XaCallArgs) -> u32 needs { XaFsSys, std.os.Libc, std.sys.Fs, std.sys.Process } fails { XaSysErr } {
+    let root = if a.at[0u64] == 0u32 { "/proc" } else { a.path(m, 0u64) }
+    let stat = xa_counter_rows(root, "stat")?
+    let paging = xa_counter_rows(root, "vmstat")?
+    let boot = xa_counter_of(stat, "btime")?
+    let ticks = host_clock_ticks()
+    let numbers: Vec<(str, i64)> = Vec.new()
+    numbers.push(("sampled_at_ms", xa_net_mono_ms()))
+    let clock = x12a_fields_parts(xa_slurp_text(a.kind, "${root}/uptime")?, "", false)
+    if clock.len() == 0u64 { fail xa_plain_err(a.kind, "empty uptime") }
+    let parts = x12a_split_parts(clock[0u64], ".")
+    let fraction = if parts.len() > 1u64 { parts[1u64].clone() } else { "" }
+    if !xa_all_digits(fraction) { fail xa_plain_err(a.kind, "malformed uptime fraction") }
+    while fraction.len() < 3u64 { fraction.push("0") }
+    numbers.push(("uptime_ms", xa_counter(parts[0u64])? * 1000i64 + xa_counter(fraction[0u64..3u64].clone())?))
+    numbers.push(("ticks_per_second", ticks))
+    numbers.push(("page_size", host_page_size()))
+    for (name, key) in [("context_switches", "ctxt"), ("processes_created", "processes"), ("running", "procs_running"), ("blocked", "procs_blocked"), ("interrupts", "intr")] { numbers.push((name.clone(), xa_counter_of(stat, key)?)) }
+    for (name, key) in [("page_in_kib", "pgpgin"), ("page_out_kib", "pgpgout"), ("swap_in_pages", "pswpin"), ("swap_out_pages", "pswpout")] { numbers.push((name.clone(), xa_counter_of(paging, key)?)) }
+    let busy: Vec<i64> = Vec.new()
+    for row in stat {
+        if row[0u64] != "cpu" { continue }
+        if row.len() < 9u64 { fail xa_plain_err(a.kind, "incomplete aggregate CPU counters") }
+        for i in 1u64..9u64 { busy.push(xa_counter(row[i])?) }
+    }
+    if busy.len() == 0u64 { fail xa_plain_err(a.kind, "missing aggregate CPU counters") }
+    let disks: Vec<(str, Vec<i64>)> = Vec.new()
+    for row in xa_counter_rows(root, "diskstats")? {
+        if row.len() < 14u64 { fail xa_plain_err(a.kind, "incomplete diskstats record") }
+        let counts: Vec<i64> = Vec.new()
+        for i in 0u64..14u64 { if i != 2u64 { counts.push(xa_counter(row[i])?) } }
+        disks.push((row[2u64].clone(), counts))
+    }
+    disks.sort_by(|a: (str, Vec<i64>), b: (str, Vec<i64>)| -> Ordering {
+        let left = a.1[0u64] * 4294967296i64 + a.1[1u64]
+        let right = b.1[0u64] * 4294967296i64 + b.1[1u64]
+        if left < right { Ordering.Less } else if left > right { Ordering.Greater } else { Ordering.Equal }
+    })
+    let pids: Vec<i64> = Vec.new()
+    for name in xa_names(a.kind, root)? { if xa_all_digits(name) { pids.push(xa_parse_i64(name).value) } }
+    pids.sort()
+    let live: Vec<i64> = Vec.new()
+    for pid in pids {
+        let text = try { xa_slurp_text(a.kind, "${root}/${pid}/stat")? } catch { XaSysErr { kind, message, code } => {
+            // The process ended since the directory was read, or is not ours to see.
+            if code == 2i64 || code == 3i64 || code == 13i64 { continue }
+            fail XaSysErr { kind: kind, message: message, code: code }
+        } }
+        let close = 0u64
+        for i in 0u64..text.len() { if std.text.byte(text, i) == 41u8 { close = i + 1u64 } }
+        let words = x12a_fields_parts(text[close..text.len()].clone(), "", false)
+        if words.len() > 0u64 && words[0u64] == "X" { continue }
+        if words.len() < 37u64 { fail xa_plain_err(a.kind, "malformed stat for pid ${pid}") }
+        live.push(pid)
+    }
+    // Nothing below fails, so the handles need no cleanup.
+    let memory = xa_linux_meminfo(mut m, a.kind, root)?
+    let rec = m.store.new_map()
+    rec = xa_put_take(mut m, rec, "memory", memory)
+    for (name, number) in numbers { rec = xa_put_int(mut m, rec, name, number) }
+    let cpu = m.store.new_map()
+    let at: u64 = 0u64
+    for name in ["user", "nice", "system", "idle", "iowait", "irq", "softirq", "steal"] { cpu = xa_put_int(mut m, cpu, name, busy[at]); at = at + 1u64 }
+    rec = xa_put_take(mut m, rec, "cpu", cpu)
+    let items: Vec<u32> = Vec.new()
+    for (name, counts) in disks {
+        let disk = m.store.new_map()
+        disk = xa_put_str(mut m, disk, "name", name)
+        let index: u64 = 0u64
+        for field in ["major", "minor", "reads_completed", "reads_merged", "sectors_read", "read_ms", "writes_completed", "writes_merged", "sectors_written", "write_ms", "in_flight", "io_ms", "weighted_io_ms"] { disk = xa_put_int(mut m, disk, field, counts[index]); index = index + 1u64 }
+        items.push(disk)
+    }
+    let disk_list = xa_list_take(mut m, items)
+    rec = xa_put_take(mut m, rec, "disks", disk_list)
+    let keys = xa_proc_list_keys(mut m)
+    let now = xa_now_ms(m)
+    let processes: Vec<u32> = Vec.new()
+    for pid in live {
+        let process = m.xa_linux_proc_record(root, pid, keys, boot, now)
+        if process != 0u32 { processes.push(process) }
+    }
+    for key in keys { let _ = m.store.destroy(key) }
+    let process_list = xa_list_take(mut m, processes)
+    rec = xa_put_take(mut m, rec, "processes", process_list)
+    xa_ok_take(mut m, rec)
+}
+
+// ---- listening ports ----
+
+struct XaListener { inode: i64, protocol: str, local: Vec<str>, remote: Vec<str>, state: str }
+
+/// Address, port and both together of an endpoint in /proc/net, or nothing when it is malformed.
+fn xa_endpoint(text: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    let colon = xa_find_byte(text, 58u8, 0u64)
+    if colon != 8i64 && colon != 32i64 { return out }
+    let raw: Vec<u8> = Vec.new()
+    for word in 0u64..colon.to_u64() / 8u64 {
+        for i in 0u64..4u64 { let from = word * 8u64 + 6u64 - i * 2u64; raw.push(xa_hex_word(text[from..from + 2u64]).to_u8()) }
+    }
+    let address = xa_ip_text(raw.view_of())
+    let port = xa_hex_word(text[colon.to_u64() + 1u64..text.len()])
+    let host = if colon == 32i64 { "[${address}]" } else { address.clone() }
+    out.push(address)
+    out.push("${port}")
+    out.push(if port == 0i64 { "${host}:*" } else { "${host}:${port}" })
+    out
+}
+
+/// `process.port(port)` and `process.ports(pid?)`: every descriptor of a listening TCP or bound UDP socket.
+fn xa_linux_ports(mut m: Machine, member: view str, h: u32) -> u32 needs { XaFsSys, std.os.Libc, std.sys.Fs, std.sys.Process } {
+    let kind = "process-port"
+    let wanted = xa_opt_int(m, h)
+    let by_port = member == "port"
+    if by_port && (wanted.value < 1i64 || wanted.value > 65535i64) { return m.host_result_err("port must be between 1 and 65535", "port-range", -1i64) }
+    if !by_port && wanted.has && (wanted.value < 1i64 || wanted.value > 2147483647i64) { return m.host_result_err("pid must be a positive process id", "pid-range", -1i64) }
+    let listeners: Vec<XaListener> = Vec.new()
+    for protocol in ["tcp", "tcp6", "udp", "udp6"] {
+        let first = true
+        let stream = std.text.starts_with(protocol, "tcp")
+        for line in std.text.lines(xa_peek("/proc/net/${protocol}")) {
+            if first { first = false; continue }
+            let words = x12a_fields_parts(line, "", false)
+            if words.len() == 0u64 { continue }
+            if words.len() < 10u64 { return m.host_result_err("malformed socket table entry", kind, -1i64) }
+            if stream && words[3u64] != "0A" { continue }
+            let local = xa_endpoint(words[1u64])
+            let remote = xa_endpoint(words[2u64])
+            if local.len() == 0u64 || remote.len() == 0u64 { return m.host_result_err("malformed socket address", kind, -1i64) }
+            let port = xa_parse_i64(local[1u64]).value
+            if port == 0i64 || (by_port && port != wanted.value) { continue }
+            listeners.push(XaListener { inode: xa_parse_i64(words[9u64]).value, protocol: protocol.clone(), local: local, remote: remote, state: if stream { "LISTEN" } else { "" } })
+        }
+    }
+    let pids: Vec<i64> = Vec.new()
+    if listeners.len() > 0u64 {
+        if !by_port && wanted.has { pids.push(wanted.value) } else { pids = try { xa_pids(kind)? } catch { XaSysErr { message, code, .. } => { return m.host_result_err(message, kind, code) } } }
+    }
+    let keys = xa_proc_list_keys(mut m)
+    let items: Vec<u32> = Vec.new()
+    for pid in pids {
+        let fds: Vec<i64> = Vec.new()
+        let listed = try { for name in xa_names("", "/proc/${pid}/fd")? { fds.push(xa_parse_i64(name).value) }; true } catch { XaSysErr { .. } => false }
+        if !listed { continue }
+        fds.sort()
+        let held: Vec<(i64, i64)> = Vec.new()
+        for fd in fds {
+            let target = xa_link_text("/proc/${pid}/fd/${fd}")
+            if std.text.starts_with(target, "socket:[") { held.push((fd, xa_link_inode(target))) }
+        }
+        for row in listeners {
+            for (fd, inode) in held {
+                if inode != row.inode { continue }
+                let process = m.xa_linux_proc_record("/proc", pid, keys, 0i64, 0i64)
+                if process == 0u32 { continue }
+                let rec = m.store.new_map()
+                for name in ["pid", "parent_pid", "command", "argv", "argv0", "user", "uid"] { rec = xa_map_put_keep(mut m, rec, name, xa_map_get(m, process, name)) }
+                let _ = m.store.destroy(process)
+                rec = xa_put_str(mut m, rec, "protocol", row.protocol)
+                for (name, end) in [("local", row.local.clone()), ("remote", row.remote.clone())] {
+                    rec = xa_put_str(mut m, rec, "${name}_address", end[0u64])
+                    rec = xa_put_int(mut m, rec, "${name}_port", xa_parse_i64(end[1u64]).value)
+                    rec = xa_put_str(mut m, rec, name, end[2u64])
+                }
+                rec = xa_put_str(mut m, rec, "state", row.state)
+                rec = xa_put_int(mut m, rec, "fd", fd)
+                items.push(xa_put_int(mut m, rec, "inode", inode))
+            }
+        }
+    }
+    for key in keys { let _ = m.store.destroy(key) }
+    xa_ok_stream(mut m, items)
+}

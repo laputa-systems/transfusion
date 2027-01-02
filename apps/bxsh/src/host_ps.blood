@@ -1,7 +1,7 @@
 namespace bxsh
 
-// Process observations read from /proc: sizes, threads, the owners of listening sockets, and the
-// children that ended without a handle waiting for them.
+// Process observations read from /proc: sizes, threads, and the children that
+// ended without a handle waiting for them.
 
 fn xa_linux_boot_secs() -> i64 needs { std.os.Libc } {
     for line in std.text.lines(xa_read_proc_text("/proc/stat")) {
@@ -39,7 +39,7 @@ struct XaPsSource { keys: Vec<u32>, boot: i64, now_ms: i64 }
 
 /// A record with `fields` of a process, or 0 when it is gone.
 fn Machine.xa_ps_owner(mut m: Machine, source: XaPsSource, pid: i64, fields: Vec<str>) -> u32 needs { std.sys.Process, std.os.Libc, XaFsSys } {
-    let whole = m.xa_linux_proc_record(pid, source.keys, source.boot, source.now_ms)
+    let whole = m.xa_linux_proc_record("/proc", pid, source.keys, source.boot, source.now_ms)
     if whole == 0u32 { return 0u32 }
     let rec = m.store.new_map()
     for key in fields { rec = xa_put_handle(mut m, rec, key, xa_map_get(m, whole, key)) }
@@ -75,90 +75,6 @@ fn Machine.xa_ps_threads(mut m: Machine, only: XaOptInt) -> u32 needs { std.sys.
             rec = xa_put_str(mut m, rec, "status", stat[close.to_u64() + 2u64..close.to_u64() + 3u64].clone())
             rec = xa_put_int(mut m, rec, "thread_id", thread)
             rec = xa_put_str(mut m, rec, "thread_name", stat[open.to_u64() + 1u64..close.to_u64()].clone())
-            items.push(rec)
-        }
-        let _ = m.store.destroy(base)
-    }
-    m.xa_ps_stream(source, items)
-}
-
-struct XaPsSocket { protocol: str, local: str, local_port: i64, remote: str, remote_port: i64, state: str, inode: i64 }
-
-/// An address and port as /proc/net spells them: words of the address in host byte order, in hex.
-fn xa_ps_endpoint(text: str) -> (str, i64) {
-    let octets: Vec<u8> = Vec.new()
-    let colon = x12a_str_find(text, ":", 0i64)
-    if colon != 8i64 && colon != 32i64 { return ("", -1i64) }
-    let digits = colon.to_u64()
-    for word in 0u64..digits / 8u64 {
-        for byte in 0u64..4u64 {
-            let at = word * 8u64 + 6u64 - byte * 2u64
-            octets.push((xa_num_hexval(std.text.byte(text, at)) * 16i64 + xa_num_hexval(std.text.byte(text, at + 1u64))).to_u8())
-        }
-    }
-    let port: i64 = 0i64
-    for i in digits + 1u64..text.len() { port = port * 16i64 + xa_num_hexval(std.text.byte(text, i)) }
-    (xa_ip_text(octets), port)
-}
-
-fn xa_ps_sockets(port: i64) -> Vec<XaPsSocket> needs { std.os.Libc } {
-    let states = ["ESTABLISHED", "SYN_SENT", "SYN_RECV", "FIN_WAIT1", "FIN_WAIT2", "TIME_WAIT", "CLOSE", "CLOSE_WAIT", "LAST_ACK", "LISTEN", "CLOSING"]
-    let out: Vec<XaPsSocket> = Vec.new()
-    for protocol in ["tcp", "tcp6", "udp", "udp6"] {
-        let first = true
-        for line in std.text.lines(xa_read_proc_text("/proc/net/${protocol}")) {
-            if first { first = false; continue }
-            let fields = x12a_fields_parts(line.clone(), "", false)
-            if fields.len() < 10u64 { continue }
-            let (local, local_port) = xa_ps_endpoint(fields[1])
-            let (remote, remote_port) = xa_ps_endpoint(fields[2])
-            let code = xa_num_hexval(std.text.byte(fields[3], 1u64))
-            let udp = std.text.starts_with(protocol, "udp")
-            if local_port <= 0i64 || (port > 0i64 && local_port != port) || (!udp && code != 10i64) { continue }
-            out.push(XaPsSocket { protocol: protocol.clone(), local: local, local_port: local_port, remote: remote, remote_port: remote_port, state: if udp || code < 1i64 || code > 11i64 { "" } else { states[code.to_u64() - 1u64].clone() }, inode: xa_parse_i64(fields[9]).value })
-        }
-    }
-    out
-}
-
-fn xa_ps_place(address: str, port: i64) -> str {
-    let host = if address.contains(":") { "[${address}]" } else { address.clone() }
-    if port == 0i64 { "${host}:*" } else { "${host}:${port}" }
-}
-
-fn Machine.xa_ps_ports(mut m: Machine, port: i64, only: XaOptInt) -> u32 needs { std.sys.Process, std.sys.Fs, std.os.Libc, XaFsSys } {
-    let source = XaPsSource { keys: xa_proc_list_keys(mut m), boot: xa_linux_boot_secs(), now_ms: 0i64 }
-    let fields = std_split_owned("argv argv0 command parent_pid pid uid user")
-    let sockets = xa_ps_sockets(port)
-    let items: Vec<u32> = Vec.new()
-    let one: Vec<i64> = Vec.new()
-    one.push(only.value)
-    if sockets.len() == 0u64 { return m.xa_ps_stream(source, items) }
-    for pid in (if only.has { one } else { xa_numbered("/proc") }) {
-        let held: Vec<(u64, i64)> = Vec.new()
-        for fd in xa_numbered("/proc/${pid}/fd") {
-            let target: str = try { std.sys.Fs.read_link("/proc/${pid}/fd/${fd}")? } catch { std.sys.IoError { .. } => "" }
-            for at in 0u64..sockets.len() { if target == "socket:[${sockets[at].inode}]" { held.push((at, fd)) } }
-        }
-        if held.len() == 0u64 { continue }
-        held.sort_by(|a: (u64, i64), b: (u64, i64)| -> std.Ordering {
-            let named = std.text.cmp(sockets[a.0].protocol, sockets[b.0].protocol)
-            if !(named is .Equal) { named } else if a.1 < b.1 { std.Ordering.Less } else if a.1 > b.1 { std.Ordering.Greater } else { std.Ordering.Equal }
-        })
-        let base = m.xa_ps_owner(source, pid, fields)
-        if base == 0u32 { continue }
-        for (at, fd) in held {
-            let socket = sockets[at].clone()
-            let rec = xa_put_int(mut m, m.store.alias(base), "fd", fd)
-            rec = xa_put_int(mut m, rec, "inode", socket.inode)
-            rec = xa_put_str(mut m, rec, "local", xa_ps_place(socket.local, socket.local_port))
-            rec = xa_put_str(mut m, rec, "local_address", socket.local)
-            rec = xa_put_int(mut m, rec, "local_port", socket.local_port)
-            rec = xa_put_str(mut m, rec, "protocol", socket.protocol)
-            rec = xa_put_str(mut m, rec, "remote", xa_ps_place(socket.remote, socket.remote_port))
-            rec = xa_put_str(mut m, rec, "remote_address", socket.remote)
-            rec = xa_put_int(mut m, rec, "remote_port", socket.remote_port)
-            rec = xa_put_str(mut m, rec, "state", socket.state)
             items.push(rec)
         }
         let _ = m.store.destroy(base)
@@ -221,13 +137,7 @@ fn xa_cpu_features() -> Vec<str> needs { std.os.Libc } {
 }
 
 fn Machine.xa_ps_call(mut m: Machine, p: Program, member: view str, names: Vec<u32>, vals: Vec<u32>) -> u32 needs { std.sys.Process, std.sys.Fs, std.os.Libc, XaFsSys } {
-    let given = xa_opt_int(m, xa_arg(p, names, vals, 0u64, if member == "port" { "port" } else { "pid" }))
-    if member == "port" {
-        if given.value < 1i64 || given.value > 65535i64 { return m.host_result_err("port must be between 1 and 65535", "port-range", -1i64) }
-        return m.xa_ps_ports(given.value, XaOptInt { has: false, value: 0i64 })
-    }
+    let given = xa_opt_int(m, xa_arg(p, names, vals, 0u64, "pid"))
     if given.has && (given.value < 1i64 || given.value > 2147483647i64) { return m.host_result_err("pid must be a positive process id", "pid-range", -1i64) }
-    if member == "stats" { return xa_ps_stats(mut m, given.value) }
-    if member == "threads" { return m.xa_ps_threads(given) }
-    m.xa_ps_ports(0i64, given)
+    if member == "stats" { xa_ps_stats(mut m, given.value) } else { m.xa_ps_threads(given) }
 }
