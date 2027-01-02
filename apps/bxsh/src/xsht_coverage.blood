@@ -1,0 +1,806 @@
+namespace bxsh
+
+// Coverage. A program that is lowered for coverage has a point at every statement, decision and
+// function entry; the evaluator counts them and the standard operations it runs, and writes them
+// as JSON Lines. `xsht test --cov` reads the rows of every test and of the scripts it started.
+
+const COV_STATEMENT: u32 = 0u32;
+const COV_IF: u32 = 1u32;
+const COV_ELSE: u32 = 2u32;
+const COV_MATCH: u32 = 3u32;
+const COV_LOOP: u32 = 4u32;
+/// Points that a value decides: a Bool, and a Result at `?`.
+const COV_BOOL: u32 = 5u32;
+const COV_TRY: u32 = 6u32;
+const COV_ENTER: u32 = 7u32;
+
+/// How often an instruction ran a standard operation. `next` is another operation of it.
+struct CovCall { kind: str, api: str, count: u64, next: u32 }
+
+/// Gives a program its counters: two for each instruction.
+fn Machine.cov_add(mut m: Machine, mut p: Program) needs { std.sys.Fs } {
+    if p.profile { m.prof.enabled = true; m.trace_on = true }
+    if !p.coverage { return }
+    m.cov_on = true
+    m.trace_on = true
+    m.cov_cwd = path_canonical(".")
+    p.cov_base = m.cov_counts.len()
+    for _ in p.ir_op { m.cov_counts.push(0u64); m.cov_counts.push(0u64); m.cov_calls_at.push(NONE); m.cov_calls_at.push(NONE) }
+}
+
+fn Machine.cov_call(mut m: Machine, kind: view str, api: view str) {
+    if api.len() == 0u64 || m.cov_at >= m.cov_calls_at.len() || !(std.text.ends_with(kind, ".call") || std.text.ends_with(kind, ".start") || std.text.ends_with(kind, ".enter")) { return }
+    let at = m.cov_calls_at[m.cov_at]
+    while at != NONE {
+        if xs_eq(m.cov_calls[at.to_u64()].api, api) { m.cov_calls[at.to_u64()].count = m.cov_calls[at.to_u64()].count + 1u64; return }
+        at = m.cov_calls[at.to_u64()].next
+    }
+    m.cov_calls.push(CovCall { kind: kind.to_owned(), api: api.to_owned(), count: 1u64, next: m.cov_calls_at[m.cov_at] })
+    m.cov_calls_at[m.cov_at] = (m.cov_calls.len() - 1u64).to_u32()
+}
+
+/// Every row of a finished evaluation.
+fn Machine.cov_rows(m: Machine) -> str {
+    let out = ""
+    if !m.cov_on { return out }
+    m.cov_program_rows(m.main_prog, mut out)
+    for i in 0u32..m.store.dyn_prog_count() { m.cov_program_rows(m.store.dyn_prog(i + 1u32), mut out) }
+    out
+}
+
+/// A source file as rows name it. A working directory of `.` is one that the host cannot name.
+fn cov_path(cwd: str, path: str) -> str { if cwd == "." { path.clone() } else { xs_absolute_from(cwd, path) } }
+
+/// The files of a program as its rows name them, and where their lines start.
+struct CovFiles { labels: Vec<str>, lines: Vec<Vec<u64>> }
+
+fn cov_files(p: Program, cwd: str) -> CovFiles {
+    let out = CovFiles { labels: Vec.new(), lines: Vec.new() }
+    for file in 0u64..p.file_names.len() {
+        let text = p.file_texts[file]
+        let starts: Vec<u64> = [0u64]
+        for i in 0u64..text.len() { if std.text.byte(text, i) == 10u8 { starts.push(i + 1u64) } }
+        out.lines.push(starts)
+        out.labels.push(cov_path(cwd, p.file_label(file.to_u32())))
+    }
+    out
+}
+
+/// The line of an offset, from 1.
+fn CovFiles.line(f: CovFiles, file: u64, offset: u64) -> u64 {
+    let low: u64 = 0u64
+    let high = f.lines[file].len()
+    while low + 1u64 < high {
+        let middle = (low + high) / 2u64
+        if f.lines[file][middle] <= offset { low = middle } else { high = middle }
+    }
+    low + 1u64
+}
+
+fn cov_row(mut out: str, p: Program, files: CovFiles, kind: view str, count: u64, field: view str, text: view str, span_field: view str, span: u32) {
+    let file = p.span_file[span.to_u64()].to_u64()
+    let start = p.span_start[span.to_u64()].to_u64()
+    let end = p.span_end[span.to_u64()].to_u64()
+    if file >= files.labels.len() { return }
+    out.push("{\"count\":${count}")
+    api_json_text(mut out, "kind", kind)
+    if field.len() > 0u64 { api_json_text(mut out, field, text) }
+    api_json_key(mut out, span_field)
+    out.push("{")
+    api_json_text(mut out, "file", files.labels[file])
+    api_json_count(mut out, "start_line", files.line(file, start))
+    api_json_count(mut out, "end_line", files.line(file, end))
+    api_json_count(mut out, "start_offset", start)
+    api_json_count(mut out, "end_offset", end)
+    out.push("}}\n")
+}
+
+fn Machine.cov_program_rows(m: Machine, p: Program, mut out: str) {
+    if !p.coverage { return }
+    let files = cov_files(p, m.cov_cwd)
+    for file in p.mod_file { out.push("{\"kind\":\"source.file\""); api_json_text(mut out, "file", files.labels[file.to_u64()]); out.push("}\n") }
+    for at in 0u64..p.ir_op.len() {
+        let span = p.ir_span[at]
+        let call = m.cov_calls_at[p.cov_base + 2u64 * at]
+        while call != NONE {
+            let site = m.cov_calls[call.to_u64()]
+            cov_row(mut out, p, files, site.kind, site.count, "api_id", site.api, "source_span", span)
+            call = site.next
+        }
+        if p.ir_op[at] != OP_COV { continue }
+        let no = m.cov_counts[p.cov_base + 2u64 * at]
+        let yes = m.cov_counts[p.cov_base + 2u64 * at + 1u64]
+        if no + yes == 0u64 { continue }
+        let point = p.ir_a[at]
+        if point == COV_STATEMENT { cov_row(mut out, p, files, "coverage.statement", no, "", "", "source_span", span); continue }
+        if point == COV_ENTER { cov_row(mut out, p, files, "proc.enter", no, "name", p.text(p.ir_b[at]), "definition_span", span); continue }
+        if point == COV_BOOL || point == COV_TRY {
+            cov_row(mut out, p, files, "coverage.branch", no, "outcome", if point == COV_BOOL { "bool:false" } else { "try:exit" }, "source_span", span)
+            cov_row(mut out, p, files, "coverage.branch", yes, "outcome", if point == COV_BOOL { "bool:true" } else { "try:continue" }, "source_span", span)
+            continue
+        }
+        let arm = p.ir_i[at]
+        let outcome = if point == COV_IF { "if:arm:${arm}" } else if point == COV_ELSE { "if:else" } else if point == COV_MATCH { "match:arm:${arm}" } else { "loop:${arm != 0i64}" }
+        cov_row(mut out, p, files, "coverage.branch", no, "outcome", outcome, "source_span", span)
+    }
+}
+
+/// Where the rows of this process go, for a script or a test that `xsht test --cov` started.
+fn cov_directory() -> str needs { std.sys.Env } { std.sys.Env.var("XSH_COVERAGE_TRACE_DIR") ?? "" }
+
+/// Writes the rows of a finished script or test. A reader that did not ask for counts of calls
+/// gets one row for each call.
+fn cov_publish(directory: str, rows: str) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let text = rows.clone()
+    if (std.sys.Env.var("XSH_COVERAGE_COUNTED_V1_DIR") ?? "") != directory {
+        text = ""
+        for line in std.text.split(rows, "\n") {
+            if line.len() == 0u64 { continue }
+            let comma = std.text.find(line, ",") catch { _ => 0u64 }
+            if !std.text.starts_with(line, "{\"count\":") || xs_contains(line, "\"kind\":\"coverage.") { text.push("${line}\n"); continue }
+            for _ in 0u64..(xs_count(line[9u64..comma].clone()) ?? 0u64) { text.push("{${line[comma + 1u64..line.len()]}\n") }
+        }
+    }
+    let path = "${directory}/xsh-${std.sys.Process.pid()}-${std.perf.now_ns()}-0.jsonl"
+    try { std.sys.Fs.make_dir_all(directory)?; std.sys.write_text(path, text)?; "" } catch { std.sys.IoError { kind, .. } => "failed to write coverage trace '${path}': ${xa_io_err_text(kind)}" }
+}
+
+/// One decision: its arms in the order of their names, and the lines that an `if` tests in turn.
+struct XcBranch { start: u64, end: u64, line: u64, kind: str, arms: Vec<str>, counts: Vec<u64>, tests: Vec<u64>, hidden: bool }
+struct XcProc { name: str, line: u64, hit: bool }
+
+struct XcFile {
+    name: str,
+    path: str,
+    /// Whether the syntax of the file, not only its lines, says what can run.
+    ast: bool,
+    described: bool,
+    observed: bool,
+    /// By line from 1: whether it can run, and the tests that ran it.
+    executable: Vec<bool>,
+    tests: Vec<Vec<u32>>,
+    procs: Vec<XcProc>,
+    branches: Vec<XcBranch>,
+}
+
+struct XcApi { id: str, tests: Vec<u32>, events: u64 }
+
+struct XcReport {
+    api: bool,
+    root: str,
+    excludes: Vec<str>,
+    files: Vec<XcFile>,
+    apis: Vec<XcApi>,
+    ids: Vec<str>,
+    states: Vec<str>,
+    /// The file that was looked for last, and where it is.
+    last: str,
+    last_at: i64,
+}
+
+fn XcFile.grow(mut f: XcFile, line: u64) {
+    while f.executable.len() <= line { f.executable.push(false); f.tests.push(Vec.new()) }
+}
+
+fn XcFile.can_run(mut f: XcFile, from: u64, to: u64) {
+    f.grow(to)
+    for line in from..to + 1u64 { f.executable[line] = true }
+}
+
+fn XcFile.ran(mut f: XcFile, line: u64, id: u32) {
+    f.grow(line)
+    for known in f.tests[line] { if known == id { return } }
+    f.tests[line].push(id)
+}
+
+fn XcFile.branch(mut f: XcFile, start: u64, end: u64, line: u64, kind: str) -> u64 {
+    for i in 0u64..f.branches.len() { if f.branches[i].start == start && f.branches[i].end == end && f.branches[i].kind == kind { return i } }
+    f.branches.push(XcBranch { start: start, end: end, line: line, kind: kind.clone(), arms: Vec.new(), counts: Vec.new(), tests: Vec.new(), hidden: false })
+    f.branches.len() - 1u64
+}
+
+fn XcBranch.arm(mut b: XcBranch, name: str, count: u64) {
+    for i in 0u64..b.arms.len() { if b.arms[i] == name { b.counts[i] = b.counts[i] + count; return } }
+    b.arms.push(name.clone())
+    b.counts.push(count)
+}
+
+/// The place of a source file, or -1 for one that the report leaves out.
+fn XcReport.file(mut r: XcReport, path: str) -> i64 needs { std.sys.Fs } {
+    if path == r.last { return r.last_at }
+    r.last = path.clone()
+    r.last_at = -1i64
+    if std.text.starts_with(path, "<") && std.text.ends_with(path, ">") { return -1i64 }
+    let prefix = "${r.root}/"
+    let name = if std.text.starts_with(path, prefix) { path[prefix.len()..path.len()].clone() } else { path.clone() }
+    for i in 0u64..r.files.len() { if r.files[i].name == name { r.last_at = i.to_i64(); return r.last_at } }
+    if name.len() < path.len() && xs_tool_any_glob(r.excludes, name) { return -1i64 }
+    if !std.text.ends_with(path, ".xsh") {
+        if xs_read_text(path) is Result.Ok { value: text } {
+            let script = false
+            if std.text.starts_with(text, "#!") { for word in std.text.split(xs_first_line(text), " ") { if word == "xsh" || std.text.ends_with(word, "/xsh") { script = true } } }
+            if !script { return -1i64 }
+        }
+    }
+    r.files.push(XcFile { name: name, path: path.clone(), ast: false, described: false, observed: false, executable: Vec.new(), tests: Vec.new(), procs: Vec.new(), branches: Vec.new() })
+    r.last_at = r.files.len().to_i64() - 1i64
+    r.last_at
+}
+
+/// Learns what can run in a script and its modules. A file that does not load counts its lines.
+fn XcReport.describe(mut r: XcReport, path: str) needs { std.sys.Fs } {
+    let at = r.file(path)
+    if at < 0i64 || r.files[at.to_u64()].described { return }
+    let p = program_new()
+    if load_program(mut p, path) && !p.has_errors() {
+        let files = cov_files(p, r.root)
+        for m in 0u64..p.mod_root.len() {
+            let file = p.mod_file[m].to_u64()
+            let known = r.file(files.labels[file])
+            if known < 0i64 || r.files[known.to_u64()].described { continue }
+            r.files[known.to_u64()].described = true
+            r.files[known.to_u64()].ast = true
+            for item in p.children(p.mod_root[m]) {
+                xc_statement(p, files, item, mut r.files[known.to_u64()])
+                xc_decisions(mut p, files, item, mut r.files[known.to_u64()], false)
+            }
+        }
+        return
+    }
+    let here = at.to_u64()
+    r.files[here].described = true
+    let text: str = match xs_read_text(path) { Result.Ok { value } => value, Result.Err { .. } => return }
+    let number: u64 = 0u64
+    for line in std.text.split(text, "\n") {
+        number = number + 1u64
+        let body = std.text.trim(line)
+        if body.len() == 0u64 || std.text.starts_with(body, "#") || std.text.starts_with(body, "//") { continue }
+        r.files[here].can_run(number, number)
+        for head in ["export proc ", "export pure ", "proc ", "pure "] {
+            if !std.text.starts_with(body, head) { continue }
+            let rest = body[head.len()..body.len()].clone()
+            let end: u64 = 0u64
+            while end < rest.len() && std.text.byte(rest, end) != 40u8 && std.text.byte(rest, end) > 32u8 { end = end + 1u64 }
+            if end > 0u64 { r.files[here].procs.push(XcProc { name: rest[0u64..end].clone(), line: number, hit: false }) }
+            break
+        }
+    }
+}
+
+/// The lines of an expression or a statement. The span of a simple statement ends with its newline.
+fn xc_lines(p: Program, files: CovFiles, node: u32, whole: bool, mut f: XcFile) {
+    if node == NONE { return }
+    let span = p.ast_span[node.to_u64()].to_u64()
+    let file = p.span_file[span].to_u64()
+    let end = p.span_end[span].to_u64()
+    if whole && end < p.file_texts[file].len() && std.text.byte(p.file_texts[file], end) == 10u8 { end = end + 1u64 }
+    f.can_run(files.line(file, p.span_start[span].to_u64()), files.line(file, end))
+}
+
+fn xc_block(p: Program, files: CovFiles, block: u32, mut f: XcFile) {
+    if block == NONE { return }
+    if p.ast_kind[block.to_u64()] != NK_BLOCK { xc_statement(p, files, block, mut f); return }
+    for item in p.children(block) { if p.ast_kind[item.to_u64()] != NK_PARAM { xc_statement(p, files, item, mut f) } }
+}
+
+fn xc_statement(p: Program, files: CovFiles, item: u32, mut f: XcFile) {
+    let node = item
+    let k = p.ast_kind[node.to_u64()]
+    if k == NK_USE || k == NK_TYPEDECL || k == NK_ENUMDECL || k == NK_ERRORFAM { return }
+    if k == NK_EXPRSTMT {
+        let inner = p.child(node, 0u32)
+        let ik = if inner == NONE { k } else { p.ast_kind[inner.to_u64()] }
+        if ik == NK_IF || ik == NK_IFLET || ik == NK_MATCH || ik == NK_WHILE { node = inner; k = ik }
+    }
+    if k == NK_FN || k == NK_TEST {
+        let span = p.ast_span[node.to_u64()].to_u64()
+        if k == NK_TEST || (p.ast_b[node.to_u64()].to_u8() & FN_STREAM) == 0u8 { f.procs.push(XcProc { name: p.text(p.ast_a[node.to_u64()]).to_owned(), line: files.line(p.span_file[span].to_u64(), p.span_start[span].to_u64()), hit: false }) }
+        for part in p.children(node) { if p.ast_kind[part.to_u64()] == NK_BLOCK { xc_block(p, files, part, mut f) } }
+    } else if k == NK_SIGNAL_HOOK {
+        for part in p.children(node) { if p.ast_kind[part.to_u64()] == NK_BLOCK { xc_block(p, files, part, mut f) } }
+    } else if k == NK_IF || k == NK_IFLET {
+        xc_lines(p, files, p.child(node, 0u32), false, mut f)
+        xc_block(p, files, p.child(node, 1u32), mut f)
+        xc_block(p, files, p.child(node, 2u32), mut f)
+    } else if k == NK_WHILE && p.ast_a[node.to_u64()] == 1u32 {
+        xc_block(p, files, p.child(node, 0u32), mut f)
+    } else if k == NK_WHILE || k == NK_FOR {
+        xc_lines(p, files, p.child(node, 0u32), false, mut f)
+        xc_block(p, files, p.child(node, 1u32), mut f)
+    } else if k == NK_GUARD {
+        xc_lines(p, files, node, false, mut f)
+        xc_block(p, files, p.child(node, 1u32), mut f)
+    } else if k == NK_ASSERT {
+        for part in p.children(node) { xc_lines(p, files, part, false, mut f) }
+    } else if k == NK_WHEN {
+        xc_block(p, files, p.child(node, 0u32), mut f)
+        xc_lines(p, files, p.child(node, 1u32), false, mut f)
+    } else if k == NK_MATCH {
+        for part in p.children(node) {
+            if p.ast_kind[part.to_u64()] != NK_ARM { xc_lines(p, files, part, false, mut f); continue }
+            xc_lines(p, files, p.ast_b[part.to_u64()], false, mut f)
+            let body = p.child(part, 0u32)
+            if body != NONE && p.ast_kind[body.to_u64()] != NK_BLOCK && !nk_is_stmt_kind(p.ast_kind[body.to_u64()]) && p.ast_kind[body.to_u64()] != NK_IF && p.ast_kind[body.to_u64()] != NK_IFLET { xc_lines(p, files, body, p.ast_kind[body.to_u64()] != NK_FAIL, mut f) } else { xc_block(p, files, body, mut f) }
+        }
+    } else { xc_lines(p, files, node, k != NK_FAIL && (p.child(node, 0u32) == NONE || p.ast_kind[p.child(node, 0u32).to_u64()] != NK_FAIL), mut f) }
+}
+
+fn xc_point(p: Program, files: CovFiles, span: u32, kind: str, arms: Vec<str>, mut f: XcFile) -> u64 {
+    let file = p.span_file[span.to_u64()].to_u64()
+    let start = p.span_start[span.to_u64()].to_u64()
+    let at = f.branch(start, p.span_end[span.to_u64()].to_u64(), files.line(file, start), kind)
+    for arm in arms { f.branches[at].arm(arm.clone(), 0u64) }
+    at
+}
+
+/// Registers every decision below a node with arms that nothing took yet. `chained` is an `if` in
+/// the `else` of another, and `optional` a `?` that only guards the field or item after it.
+fn xc_decisions(mut p: Program, files: CovFiles, node: u32, mut f: XcFile, chained: bool, optional: bool = false) {
+    let n = node.to_u64()
+    let k = p.ast_kind[n]
+    let span = p.ast_span[n]
+    if k == NK_BIN && (p.ast_a[n].to_i64() == SYM_ANDAND || p.ast_a[n].to_i64() == SYM_OROR) {
+        for operand in p.children(node) { let _ = xc_point(p, files, whole_span(mut p, p.ast_span[operand.to_u64()]), "bool", ["false", "true"], mut f) }
+    } else if k == NK_QUESTION {
+        let at = xc_point(p, files, whole_span(mut p, span), "try", ["continue", "exit"], mut f)
+        if optional { f.branches[at].hidden = true }
+    } else if k == NK_FOR {
+        let _ = xc_point(p, files, whole_span(mut p, span), "loop", ["false", "true"], mut f)
+    } else if k == NK_WHILE && p.ast_a[n] == 0u32 && p.child(node, 0u32) != NONE {
+        let _ = xc_point(p, files, whole_span(mut p, p.ast_span[p.child(node, 0u32).to_u64()]), "loop", ["false", "true"], mut f)
+    } else if k == NK_WHILE && p.ast_a[n] == 2u32 {
+        let pattern = binding_span(mut p, p.ast_b[n], p.child(node, 0u32))
+        let _ = xc_point(p, files, whole_span(mut p, pattern), "loop", ["false", "true"], mut f)
+    } else if k == NK_MATCH {
+        let arms: Vec<str> = Vec.new()
+        for part in p.children(node) { if p.ast_kind[part.to_u64()] == NK_ARM { arms.push("arm:${arms.len()}") } }
+        let _ = xc_point(p, files, span, "match", arms, mut f)
+    } else if k == NK_WHEN || k == NK_GUARD {
+        let at = xc_point(p, files, if k == NK_WHEN { line_span(mut p, span) } else { span }, "if", ["arm:0", "else"], mut f)
+        f.branches[at].hidden = true
+    } else if (k == NK_IF || k == NK_IFLET) && !chained {
+        let arms: Vec<str> = Vec.new()
+        let tests: Vec<u64> = Vec.new()
+        let next = node
+        while next != NONE && (p.ast_kind[next.to_u64()] == NK_IF || p.ast_kind[next.to_u64()] == NK_IFLET) {
+            let asked = p.ast_span[p.child(next, 0u32).to_u64()].to_u64()
+            tests.push(files.line(p.span_file[asked].to_u64(), p.span_start[asked].to_u64()))
+            arms.push("arm:${arms.len()}")
+            next = p.child(next, 2u32)
+        }
+        arms.push("else")
+        let at = xc_point(p, files, span, "if", arms, mut f)
+        f.branches[at].tests = tests
+    }
+    let nth: u32 = 0u32
+    for part in p.children(node) {
+        xc_decisions(mut p, files, part, mut f, (k == NK_IF || k == NK_IFLET) && nth == 2u32, nth == 0u32 && (k == NK_DOT || k == NK_INDEX || k == NK_SLICE))
+        nth = nth + 1u32
+    }
+    if k == NK_ARM && p.ast_b[n] != NONE && p.ast_b[n] != 0u32 { xc_decisions(mut p, files, p.ast_b[n], mut f, false) }
+    if k == NK_FSTR || k == NK_PATHFMT {
+        for i in p.ast_a[n]..p.ast_a[n] + p.ast_b[n] { if p.fpart_kind[i.to_u64()] == FPART_EXPR { xc_decisions(mut p, files, p.fpart_val[i.to_u64()], mut f, false) } }
+    }
+}
+
+fn xc_none() -> XcReport { XcReport { api: false, root: "", excludes: Vec.new(), files: Vec.new(), apis: Vec.new(), ids: Vec.new(), states: Vec.new(), last: "", last_at: -1i64 } }
+
+/// Starts a report with every source file of the project and the tests of the run.
+fn xc_start(ids: Vec<str>, api: bool) -> XcReport needs { std.sys.Fs } {
+    let r = xc_none()
+    r.api = api
+    r.root = path_canonical(".")
+    r.excludes = try { config_list(config_read("xsht-config.ini")?, "coverage", "exclude") } catch { _ => Vec.new() }
+    r.ids = ids.clone()
+    for _ in ids { r.states.push("missing") }
+    let found: Vec<str> = Vec.new()
+    let problems: Vec<str> = Vec.new()
+    xs_tool_discover(Vec.new(), false, mut found, mut problems)
+    for path in found { r.describe(cov_path(r.root, path)) }
+    r
+}
+
+/// Adds the rows that a test and its scripts left in a directory, and returns what was wrong.
+fn XcReport.ingest(mut r: XcReport, at: u64, directory: str) -> str needs { std.sys.Fs } {
+    let names: Vec<str> = Vec.new()
+    let entries: Vec<std.fs_ops.WalkEntry> = try { std.fs_ops.walk_dir(directory)? } catch { std.sys.IoError { .. } => return "" }
+    for entry in entries { if !entry.is_dir { names.push(entry.path.clone()) } }
+    if names.len() == 0u64 { return "" }
+    names.sort_by(|a: str, b: str| -> Ordering { std.text.cmp(a, b) })
+    let problem = ""
+    for name in names {
+        let found: str = match xs_read_text(name) {
+            Result.Ok { value: text } => if std.text.ends_with(text, "\n") { r.add(at, text) } else { let _ = r.add(at, text); "truncated nested coverage trace '${name}'" },
+            Result.Err { error } => "failed to read nested coverage trace '${name}': ${error}",
+        }
+        if problem.len() == 0u64 { problem = found }
+    }
+    r.states[at] = if problem.len() > 0u64 { "incomplete" } else { "complete" }
+    problem
+}
+
+/// Adds the whole rows of one trace.
+fn XcReport.add(mut r: XcReport, at: u64, text: str) -> str needs { std.sys.Fs } {
+    let problem = ""
+    let rows = std.text.split(text, "\n")
+    for i in 0u64..rows.len() - 1u64 {
+        let wrong = r.row(at.to_u32(), rows[i])
+        if wrong.len() > 0u64 && problem.len() == 0u64 { problem = "trace JSONL line ${i + 1u64} ${wrong}" }
+    }
+    r.states[at] = "complete"
+    problem
+}
+
+fn XcReport.row(mut r: XcReport, id: u32, text: str) -> str needs { std.sys.Fs } {
+    if std.text.trim(text).len() == 0u64 { return "is empty" }
+    let store = store_init()
+    let row: u32 = match xs_json_read(mut store, text) { Result.Ok { value } => value, Result.Err { error } => return "cannot be parsed: ${error}" }
+    let kind = xc_text(store, row, "kind")
+    if kind.len() == 0u64 { return "has no event kind" }
+    if kind == "source.file" {
+        let path = xc_text(store, row, "file")
+        let at = r.file(path)
+        if at >= 0i64 { r.files[at.to_u64()].observed = true; r.describe(path) }
+        return ""
+    }
+    let count: u64 = 1u64
+    let given = xp_field(store, row, "count")
+    if given != 0u32 {
+        if store.kind(given) != VK_INT || store.int(given) < 0i64 { return "has an invalid event count" }
+        count = store.int(given).to_u64()
+    }
+    if count == 0u64 && kind != "coverage.branch" { return "" }
+    let api = xc_text(store, row, "api_id")
+    if r.api && api.len() > 0u64 && (std.text.ends_with(kind, ".call") || std.text.ends_with(kind, ".start") || std.text.ends_with(kind, ".enter")) { r.call(api, id, count) }
+    let defined = xp_field(store, row, "definition_span")
+    let span = if defined != 0u32 { defined } else { xp_field(store, row, "source_span") }
+    if span == 0u32 { return "" }
+    let at = r.file(xc_text(store, span, "file"))
+    if at < 0i64 { return "" }
+    let here = at.to_u64()
+    let line = xc_number(store, span, "start_line")
+    if kind == "coverage.statement" { r.files[here].ran(line, id) }
+    else if kind == "proc.enter" || kind == "pure.enter" {
+        let name = xc_text(store, row, "name")
+        for i in 0u64..r.files[here].procs.len() {
+            let known = r.files[here].procs[i].name.clone()
+            if r.files[here].procs[i].line == line || known == name || std.text.ends_with(name, ".${known}") { r.files[here].procs[i].hit = true }
+        }
+    } else if kind == "coverage.branch" {
+        let outcome = xc_text(store, row, "outcome")
+        let colon = std.text.find(outcome, ":") catch { _ => return "" }
+        let arm = outcome[colon + 1u64..outcome.len()].clone()
+        let b = r.files[here].branch(xc_number(store, span, "start_offset"), xc_number(store, span, "end_offset"), line, outcome[0u64..colon].clone())
+        r.files[here].branches[b].arm(arm.clone(), count)
+        let tests = r.files[here].branches[b].tests.clone()
+        if count > 0u64 && tests.len() > 0u64 {
+            let asked = if arm == "else" { tests.len() } else { (xs_count(arm[4u64..arm.len()].clone()) ?? 0u64) + 1u64 }
+            for i in 0u64..tests.len() { if i < asked { r.files[here].ran(tests[i], id) } }
+        }
+    }
+    ""
+}
+
+fn XcReport.call(mut r: XcReport, api: str, id: u32, count: u64) {
+    for i in 0u64..r.apis.len() {
+        if r.apis[i].id != api { continue }
+        r.apis[i].events = r.apis[i].events + count
+        let tests = r.apis[i].tests.len()
+        if r.apis[i].tests[tests - 1u64] != id { r.apis[i].tests.push(id) }
+        return
+    }
+    r.apis.push(XcApi { id: api.clone(), tests: [id], events: count })
+}
+
+fn xc_text(store: Store, record: u32, key: view str) -> str {
+    let value = xp_field(store, record, key)
+    if value != 0u32 && store.kind(value) == VK_STR { store.text(value).to_owned() } else { "" }
+}
+
+fn xc_number(store: Store, record: u32, key: view str) -> u64 {
+    let value = xp_field(store, record, key)
+    if value != 0u32 && store.kind(value) == VK_INT && store.int(value) > 0i64 { store.int(value).to_u64() } else { 0u64 }
+}
+
+/// The IDs of the standard library that a test can cover, in order.
+fn xc_standard_apis() -> Vec<str> {
+    let out: Vec<str> = ["core.cd", "core.env", "core.eprint", "core.print", "run", "run.pipeline"]
+    for stage in std.text.split("where map par-map each batch sort sort-by take drop first last unique-by enumerate zip range repeat tee sum min max group-by fold reduce flat-map any all shuffle table.print text.lines bytes.chunks json.lines json.stream count", " ") { out.push("stream.${stage}") }
+    for line in std.text.split(API_REGISTRY, "\n") {
+        if !std.text.starts_with(line, "module.") && !std.text.starts_with(line, "method.") { continue }
+        let id = std.text.split(line, "\t")[0].clone()
+        if std.text.split(id, ".").len() < 3u64 || std.text.ends_with(id, ".constructor") { continue }
+        out.push(if id == "method.Path.parse_bytes" { "method.PathConstructor.parse_bytes" } else { id })
+    }
+    out.sort_by(|a: str, b: str| -> Ordering { std.text.cmp(a, b) })
+    out
+}
+
+struct XcTotals { files: u64, lines: u64, covered_lines: u64, procs: u64, covered_procs: u64 }
+
+fn XcFile.totals(f: XcFile) -> XcTotals {
+    let out = XcTotals { files: 1u64, lines: 0u64, covered_lines: 0u64, procs: 0u64, covered_procs: 0u64 }
+    for line in 0u64..f.executable.len() { if f.executable[line] { out.lines = out.lines + 1u64; if f.tests[line].len() > 0u64 { out.covered_lines = out.covered_lines + 1u64 } } }
+    for i in 0u64..f.procs.len() {
+        // A later declaration of a name takes the place of the earlier one.
+        let replaced = false
+        for j in i + 1u64..f.procs.len() { if f.procs[j].name == f.procs[i].name { replaced = true } }
+        if !replaced { out.procs = out.procs + 1u64; if f.procs[i].hit { out.covered_procs = out.covered_procs + 1u64 } }
+    }
+    out
+}
+
+/// What both forms of the report are made of, in the order that they print it.
+struct XcSummary { files: Vec<u64>, unreadable: Vec<u64>, apis: Vec<u64>, standard: Vec<str>, covered: Vec<bool>, groups: Vec<str>, counts: Vec<(u64, u64)> }
+
+fn XcReport.summary(r: XcReport) -> XcSummary needs { std.sys.Fs } {
+    let out = XcSummary { files: Vec.new(), unreadable: Vec.new(), apis: Vec.new(), standard: Vec.new(), covered: Vec.new(), groups: Vec.new(), counts: Vec.new() }
+    let order: Vec<u64> = Vec.new()
+    for i in 0u64..r.files.len() { order.push(i) }
+    order.sort_by(|a: u64, b: u64| -> Ordering { std.text.cmp(r.files[a].name, r.files[b].name) })
+    for i in order { if xs_read_text(r.files[i].path) is Result.Ok { .. } { out.files.push(i) } else { out.unreadable.push(i) } }
+    if !r.api { return out }
+    for i in 0u64..r.apis.len() { out.apis.push(i) }
+    out.apis.sort_by(|a: u64, b: u64| -> Ordering { std.text.cmp(r.apis[a].id, r.apis[b].id) })
+    out.standard = xc_standard_apis()
+    for id in out.standard {
+        let hit = false
+        for api in r.apis { if api.id == id { hit = true } }
+        out.covered.push(hit)
+        let group = std.text.split(id, ".")[0].clone()
+        let n = out.groups.len()
+        if n == 0u64 || out.groups[n - 1u64] != group { out.groups.push(group); out.counts.push((0u64, 0u64)); n = n + 1u64 }
+        out.counts[n - 1u64] = (out.counts[n - 1u64].0 + (if hit { 1u64 } else { 0u64 }), out.counts[n - 1u64].1 + 1u64)
+    }
+    out
+}
+
+/// Adds `key` and the totals by API group, the APIs that no test ran, and those that tests ran.
+fn XcReport.api_json(r: XcReport, s: XcSummary, mut out: str, wire: bool) {
+    let uncovered: Vec<str> = Vec.new()
+    for i in 0u64..s.standard.len() { if !s.covered[i] { uncovered.push(s.standard[i].clone()) } }
+    api_json_key(mut out, "covered")
+    out.push("[")
+    for i in s.apis {
+        api_json_key(mut out, "")
+        out.push("{")
+        api_json_text(mut out, "api_id", r.apis[i].id)
+        if !wire { api_json_count(mut out, "tests", r.apis[i].tests.len()) }
+        api_json_count(mut out, "total", r.apis[i].tests.len())
+        out.push("}")
+    }
+    out.push("]")
+    if !wire {
+        r.sources_json(s, mut out)
+        api_json_list(mut out, "standard_apis", s.standard)
+        r.states_json(mut out)
+    }
+    api_json_key(mut out, "totals")
+    out.push("[")
+    for i in 0u64..s.groups.len() {
+        api_json_key(mut out, "")
+        out.push("{")
+        api_json_count(mut out, "covered", s.counts[i].0)
+        api_json_text(mut out, "group", s.groups[i])
+        api_json_count(mut out, "total", s.counts[i].1)
+        out.push("}")
+    }
+    out.push("]")
+    if !wire { r.unavailable_json(s, mut out) }
+    api_json_list(mut out, "uncovered", uncovered)
+}
+
+fn XcReport.tests_json(r: XcReport, key: view str, tests: Vec<Vec<u32>>, mut out: str) {
+    api_json_key(mut out, key)
+    out.push("{")
+    let lines: Vec<str> = Vec.new()
+    for line in 0u64..tests.len() { if tests[line].len() > 0u64 { lines.push("${line}") } }
+    lines.sort_by(|a: str, b: str| -> Ordering { std.text.cmp(a, b) })
+    for line in lines {
+        let ids: Vec<str> = Vec.new()
+        for id in tests[xs_count(line.clone()) ?? 0u64] { ids.push(r.ids[id.to_u64()].clone()) }
+        ids.sort_by(|a: str, b: str| -> Ordering { std.text.cmp(a, b) })
+        api_json_list(mut out, line, ids)
+    }
+    out.push("}")
+}
+
+fn XcReport.file_json(r: XcReport, f: XcFile, mut out: str) {
+    let branches: Vec<XcBranch> = Vec.new()
+    let arms: u64 = 0u64
+    let taken: u64 = 0u64
+    let fused: u64 = 0u64
+    for branch in f.branches {
+        let hits: u64 = 0u64
+        for i in 0u64..branch.arms.len() {
+            hits = hits + branch.counts[i]
+            if branch.arms[i] == "fused" { if branch.counts[i] > 0u64 { fused = fused + 1u64 } }
+            else if branch.counts[i] > 0u64 { taken = taken + 1u64 }
+        }
+        if hits == 0u64 && branch.hidden { continue }
+        for arm in branch.arms { if arm != "fused" { arms = arms + 1u64 } }
+        branches.push(branch.clone())
+    }
+    branches.sort_by(|a: XcBranch, b: XcBranch| -> Ordering {
+        if a.start != b.start { return if a.start < b.start { Ordering.Less } else { Ordering.Greater } }
+        if a.end != b.end { return if a.end < b.end { Ordering.Less } else { Ordering.Greater } }
+        std.text.cmp(a.kind, b.kind)
+    })
+    let sum = f.totals()
+    api_json_key(mut out, "")
+    out.push("{")
+    api_json_key(mut out, "branches")
+    out.push("[")
+    for branch in branches {
+        api_json_key(mut out, "")
+        out.push("{")
+        api_json_key(mut out, "arms")
+        out.push("{")
+        let names = branch.arms.clone()
+        names.sort_by(|a: str, b: str| -> Ordering { std.text.cmp(a, b) })
+        for name in names { for i in 0u64..branch.arms.len() { if branch.arms[i] == name { api_json_count(mut out, name, branch.counts[i]) } } }
+        out.push("}")
+        api_json_count(mut out, "end_offset", branch.end)
+        api_json_text(mut out, "kind", branch.kind)
+        api_json_count(mut out, "line", branch.line)
+        api_json_count(mut out, "start_offset", branch.start)
+        out.push("}")
+    }
+    out.push("]")
+    api_json_text(mut out, "category", if std.text.starts_with(f.name, "/") { "outside_root" } else { "root" })
+    api_json_count(mut out, "covered_branch_arms", taken)
+    api_json_count(mut out, "covered_lines", sum.covered_lines)
+    api_json_count(mut out, "covered_procs", sum.covered_procs)
+    api_json_text(mut out, "denominator_basis", if f.ast { "ast" } else { "lines" })
+    api_json_key(mut out, "executable_line_numbers")
+    out.push("[")
+    for line in 0u64..f.executable.len() { if f.executable[line] { api_json_key(mut out, ""); out.push_u64(line) } }
+    out.push("]")
+    api_json_count(mut out, "executable_lines", sum.lines)
+    api_json_text(mut out, "file", f.name)
+    api_json_count(mut out, "fused_branch_points", fused)
+    r.tests_json("line_tests", f.tests, mut out)
+    api_json_count(mut out, "total_branch_arms", arms)
+    api_json_count(mut out, "total_procs", sum.procs)
+    out.push("}")
+}
+
+fn XcReport.sources_json(r: XcReport, s: XcSummary, mut out: str) {
+    api_json_key(mut out, "source_coverage")
+    out.push("[")
+    for i in s.files { r.file_json(r.files[i], mut out) }
+    out.push("]")
+    api_json_key(mut out, "source_scope")
+    let observed: u64 = 0u64
+    for file in r.files { if file.observed { observed = observed + 1u64 } }
+    out.push("{\"files\":${s.files.len()},\"observed_files\":${observed}}")
+    api_json_key(mut out, "source_totals_by_basis")
+    out.push("{")
+    for ast in [true, false] {
+        let all = XcTotals { files: 0u64, lines: 0u64, covered_lines: 0u64, procs: 0u64, covered_procs: 0u64 }
+        let fused: u64 = 0u64
+        for i in s.files {
+            if r.files[i].ast != ast { continue }
+            let one = r.files[i].totals()
+            all.lines = all.lines + one.lines; all.covered_lines = all.covered_lines + one.covered_lines
+            all.procs = all.procs + one.procs; all.covered_procs = all.covered_procs + one.covered_procs
+            for branch in r.files[i].branches { for a in 0u64..branch.arms.len() { if branch.arms[a] == "fused" && branch.counts[a] > 0u64 { fused = fused + 1u64 } } }
+        }
+        api_json_key(mut out, if ast { "ast" } else { "lines" })
+        out.push("{\"covered_lines\":${all.covered_lines},\"covered_procs\":${all.covered_procs},\"executable_lines\":${all.lines},\"fused_branch_points\":${fused},\"total_procs\":${all.procs}}")
+    }
+    out.push("}")
+}
+
+fn XcReport.states_json(r: XcReport, mut out: str) {
+    let order: Vec<u64> = Vec.new()
+    for i in 0u64..r.ids.len() { order.push(i) }
+    order.sort_by(|a: u64, b: u64| -> Ordering { std.text.cmp(r.ids[a], r.ids[b]) })
+    api_json_key(mut out, "test_collection")
+    out.push("{")
+    for i in order { api_json_text(mut out, r.ids[i], r.states[i]) }
+    out.push("}")
+}
+
+fn XcReport.unavailable_json(r: XcReport, s: XcSummary, mut out: str) {
+    api_json_key(mut out, "unavailable_sources")
+    out.push("[")
+    for i in s.unreadable {
+        api_json_key(mut out, "")
+        out.push("{\"category\":\"unreadable\"")
+        api_json_text(mut out, "file", r.files[i].name)
+        r.tests_json("line_tests", r.files[i].tests, mut out)
+        out.push("}")
+    }
+    out.push("]")
+}
+
+/// Writes the whole report as JSON, its keys in order, and returns what went wrong.
+fn XcReport.write_json(r: XcReport, path: str) -> str needs { std.sys.Fs } {
+    let s = r.summary()
+    let out = "{"
+    if r.api {
+        api_json_key(mut out, "api_hits")
+        out.push("{")
+        for i in s.apis { api_json_key(mut out, r.apis[i].id); out.push("{\"events\":${r.apis[i].events},\"tests\":${r.apis[i].tests.len()}}") }
+        out.push("}")
+        r.api_json(s, mut out, false)
+    } else {
+        r.sources_json(s, mut out)
+        r.states_json(mut out)
+        r.unavailable_json(s, mut out)
+    }
+    out.push(",\"unobserved_children_possible\":true}")
+    let parent = path_dir_of(path)
+    try {
+        if parent.len() > 0u64 { std.sys.Fs.make_dir_all(parent)? }
+        std.sys.write_text(path, "${xs_json_pretty(out)}\n")?
+        ""
+    } catch { std.sys.IoError { kind, .. } => "failed to write coverage JSON '${path}': ${xa_io_err_text(kind)}" }
+}
+
+/// Compact JSON with two spaces of indentation.
+fn xs_json_pretty(text: str) -> str {
+    let out = ""
+    let depth: u64 = 0u64
+    let quoted = false
+    let i: u64 = 0u64
+    while i < text.len() {
+        let c = std.text.byte(text, i)
+        let next = if i + 1u64 < text.len() { std.text.byte(text, i + 1u64) } else { 0u8 }
+        if quoted {
+            std.text.push_byte(mut out, c)
+            if c == 92u8 { std.text.push_byte(mut out, next); i = i + 1u64 }
+            if c == 34u8 { quoted = false }
+        } else {
+            let closes = c == 93u8 || c == 125u8
+            if closes { depth = depth - 1u64; out.push("\n"); for _ in 0u64..depth { out.push("  ") } }
+            std.text.push_byte(mut out, c)
+            if c == 34u8 { quoted = true }
+            if c == 58u8 { out.push(" ") }
+            if (c == 91u8 && next == 93u8) || (c == 123u8 && next == 125u8) { std.text.push_byte(mut out, next); i = i + 1u64 }
+            else if c == 91u8 || c == 123u8 || c == 44u8 {
+                if c != 44u8 { depth = depth + 1u64 }
+                out.push("\n")
+                for _ in 0u64..depth { out.push("  ") }
+            }
+        }
+        i = i + 1u64
+    }
+    out
+}
+
+/// The report for people. Its layout is the reference's own XSH script, which BXSH runs.
+fn XcReport.render(r: XcReport) -> Result<str, str> needs { XaExecSys, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.os.Libc, XaFsSys, XaNetSys } {
+    let s = r.summary()
+    let wire = "{"
+    for state in ["complete", "incomplete", "missing"] {
+        let count: u64 = 0u64
+        for known in r.states { if known == state { count = count + 1u64 } }
+        api_json_count(mut wire, state, count)
+    }
+    let observed: u64 = 0u64
+    for file in r.files { if file.observed { observed = observed + 1u64 } }
+    api_json_count(mut wire, "observed", observed)
+    api_json_key(mut wire, "files")
+    wire.push("[")
+    for i in s.files {
+        let sum = r.files[i].totals()
+        api_json_key(mut wire, "")
+        wire.push("{")
+        api_json_text(mut wire, "file", r.files[i].name)
+        api_json_text(mut wire, "basis", if r.files[i].ast { "ast" } else { "lines" })
+        api_json_text(mut wire, "category", if std.text.starts_with(r.files[i].name, "/") { "outside_root" } else { "root" })
+        wire.push(",\"executable_lines\":${sum.lines},\"covered_lines\":${sum.covered_lines},\"total_procs\":${sum.procs},\"covered_procs\":${sum.covered_procs}}")
+    }
+    wire.push("]")
+    let unavailable: Vec<str> = Vec.new()
+    for i in s.unreadable { unavailable.push(r.files[i].name.clone()) }
+    api_json_list(mut wire, "unavailable", unavailable)
+    api_json_key(mut wire, "api")
+    if r.api { wire.push("{"); r.api_json(s, mut wire, true); wire.push("}") } else { wire.push("null") }
+    wire.push("}")
+    let script = "${xs_page("coverage-report.xsh")}\nlet report = json.decode(args[0])?.require(NativeReport)?\nprint $${render_native(report)}\n"
+    let ran = x12a_run_nested(script, [wire], Vec.new(), Vec.new(), Vec.new(), "<xsht:coverage-report>", "", 0i64, false)
+    if ran.status == 0i64 { Result.Ok { value: ran.stdout[0u64..ran.stdout.len() - 1u64].clone() } } else { Result.Err { error: ran.stderr } }
+}

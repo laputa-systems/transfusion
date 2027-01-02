@@ -27,7 +27,7 @@ const NONE_U32: u32 = 4294967295u32;
 const HOST_ERR_FAMILY: u32 = 4294967295u32;
 const DEFAULT_MAX_STEPS: u64 = 64000000u64;
 const DEFAULT_MAX_DEPTH: u32 = 128u32;
-const DEFAULT_MAX_LIVE: u64 = 1048576u64;
+const DEFAULT_MAX_LIVE: u64 = 4194304u64;
 
 fn eval_value_type_match(p: Program, ty: u32, vk: u8) -> bool {
     let tk: u8 = if ty.to_u64() < p.ty_kind.len() { p.ty_kind[ty.to_u64()] } else { TY_ANY }
@@ -326,8 +326,19 @@ pub struct Outcome {
     cap_out: str,
     cap_err: str,
     temp_root: str,
-    trace_text: str,
-    trace_dropped: u64,
+    /// The limit that a timed-out test had.
+    timeout_ms: u64 = 0u64,
+    /// Why the temporary directory of a test could not be removed.
+    cleanup_error: str = "",
+    /// Whether every path that a watched test looked at is in `looked_at`.
+    observed: bool = false,
+    looked_at: Vec<str> = Vec.new(),
+    /// The coverage rows of a program that was lowered for coverage.
+    coverage: str = "",
+    /// What a traced program did.
+    trace: Option<TraceLog> = Option.None,
+    /// What a program that `profile` marks did.
+    profile: Option<ProfResult> = Option.None,
 }
 
 pub struct XaProcPlan {
@@ -439,6 +450,9 @@ struct XaProcStream {
     fail_kind: str,
     fail_msg: str,
     target: str,
+    /// When it started, and the program and place that started it.
+    opened: u64,
+    origin: (u32, u32),
 }
 
 struct XaYieldStep {
@@ -512,6 +526,22 @@ pub struct Machine {
     within_deadlines: Vec<i64>,
     within_targets: Vec<u32>,
     within_depths: Vec<u32>,
+    /// A test run's own limit: the first `within` deadline belongs to no frame. 0 is no limit.
+    test_limit_ms: u64,
+    test_started_ms: i64,
+    /// A signal ends the test that runs in this process.
+    test_ends_on_signal: bool,
+    /// Records the paths that the test looks at, until an operation that no path can describe.
+    watch_paths: bool,
+    watch_complete: bool,
+    looked_at: Vec<str>,
+    /// Counts coverage points and standard operations; see xsht_coverage.blood.
+    cov_on: bool,
+    cov_cwd: str,
+    cov_at: u64,
+    cov_counts: Vec<u64>,
+    cov_calls_at: Vec<u32>,
+    cov_calls: Vec<CovCall>,
     try_err: u32,
     raising: bool,
     raise_eh: u32,
@@ -621,14 +651,12 @@ pub struct Machine {
     active_hook_owned: Vec<u8>,
     proc_hook_owned: Vec<u8>,
     hooks: Vec<XaSignalHook>,
+    prof: Profiler,
+    /// The modules that `module.load` prepared, and what each load gives.
+    dyn_cache: Vec<DynLoaded>,
+    /// The modules of literal loads whose initializers ran.
+    lazy_ready: Vec<(u32, u32)>,
     trace_on: bool,
-    trace_raw: bool,
-    trace_jsonl: bool,
-    trace_limit: u64,
-    trace_text: str,
-    trace_count: u64,
-    trace_dropped: u64,
-    trace_stages: Vec<str>,
     stage_err_names: Vec<str>,
     stage_err_items: Vec<u64>,
     stage_err_wrapped: bool,
@@ -674,6 +702,18 @@ fn machine_new(limits: Limits) -> Machine {
         within_deadlines: Vec.new(),
         within_targets: Vec.new(),
         within_depths: Vec.new(),
+        test_limit_ms: 0u64,
+        test_started_ms: 0i64,
+        test_ends_on_signal: false,
+        watch_paths: false,
+        watch_complete: true,
+        looked_at: Vec.new(),
+        cov_on: false,
+        cov_cwd: "",
+        cov_at: 0u64,
+        cov_counts: Vec.new(),
+        cov_calls_at: Vec.new(),
+        cov_calls: Vec.new(),
         try_err: 0u32,
         raising: false,
         raise_eh: 0u32,
@@ -783,14 +823,10 @@ fn machine_new(limits: Limits) -> Machine {
         active_hook_owned: Vec.new(),
         proc_hook_owned: Vec.new(),
         hooks: Vec.new(),
+        prof: prof_new(),
+        dyn_cache: Vec.new(),
+        lazy_ready: Vec.new(),
         trace_on: false,
-        trace_raw: false,
-        trace_jsonl: false,
-        trace_limit: 1000000u64,
-        trace_text: "",
-        trace_count: 0u64,
-        trace_dropped: 0u64,
-        trace_stages: Vec.new(),
         stage_err_names: Vec.new(),
         stage_err_items: Vec.new(),
         stage_err_wrapped: false,
@@ -798,46 +834,42 @@ fn machine_new(limits: Limits) -> Machine {
 }
 
 
+/// Logs an event that is no call; a call is an operation or a function below.
 fn Machine.trace_emit(mut m: Machine, kind: str, name: str, api_id: str, extra_json: str, extra_text: str) {
     if !m.trace_on { return }
-    if m.trace_limit > 0u64 && m.trace_count >= m.trace_limit {
-        m.trace_dropped = m.trace_dropped + 1u64
-        return
-    }
-    let idn = m.trace_count
-    m.trace_count = m.trace_count + 1u64
-    if m.trace_raw && m.trace_jsonl {
-        let line = "{\"event_id\":"
-        line.push_u64(idn)
-        line.push(",\"parent_event_id\":null,\"depth\":0,\"kind\":\"")
-        line.push(kind)
-        line.push("\"")
-        if name.len() > 0u64 { line.push(",\"name\":\""); line.push(name); line.push("\"") }
-        if api_id.len() > 0u64 { line.push(",\"api_id\":\""); line.push(api_id); line.push("\"") }
-        line.push(extra_json)
-        line.push("}\n")
-        m.trace_text.push(line)
-    } else if m.trace_raw {
-        let line = "id="
-        line.push_u64(idn)
-        line.push(" parent=- depth=0 kind=")
-        line.push(kind)
-        if name.len() > 0u64 { line.push(" name=\""); line.push(name); line.push("\"") }
-        if api_id.len() > 0u64 { line.push(" api_id=\""); line.push(api_id); line.push("\"") }
-        line.push(extra_text)
-        line.push("\n")
-        m.trace_text.push(line)
-    } else {
-        let line = "id="
-        line.push_u64(idn)
-        line.push(" kind=")
-        line.push(kind)
-        line.push("\n")
-        m.trace_text.push(line)
-    }
+    if m.cov_on { m.cov_call(kind, api_id); return }
+    if m.prof.log { m.prof.instant(kind, name, api_id, (m.cur_prog, m.cur_span), TraceNote { json: extra_json.clone(), text: extra_text.clone() }) }
 }
 
-fn Machine.trace_recv_name(m: Machine, h: u32) -> str {
+/// A standard operation starts; it ends where the frame goes on.
+fn Machine.trace_operation(mut m: Machine, kind: u8, name: view str) {
+    if m.cov_on { m.cov_call(PROF_ENTER[kind.to_u64()], "${PROF_API[kind.to_u64()]}${name}") } else { m.prof_operation(kind, name) }
+}
+
+/// Starts to log events for a trace, of which the first `limit` are kept.
+fn Machine.trace_start(mut m: Machine, limit: u64) needs { std.sys.Fs } {
+    if limit == 0u64 { return }
+    m.cov_cwd = path_canonical(".")
+    m.trace_on = true
+    m.prof.enabled = true
+    m.prof.log = true
+    m.prof.limit = limit
+    let wall = xa_monotonic_ns(mut m)
+    let now = (m.wall_offset_ns + wall.ns) / 1000i64
+    if m.wall_set && wall.ok && now > (std.perf.now_ns() / 1000u64).to_i64() { m.prof.epoch = now.to_u64() - std.perf.now_ns() / 1000u64 }
+    let _ = m.prof.open_named(PROF_SCRIPT, (0u32, NONE), "script", 0u32)
+}
+
+/// Ends the trace of a finished script.
+fn Machine.trace_end(mut m: Machine, status: u8) -> Option<TraceLog> {
+    if !m.prof.log { return Option.None }
+    if m.code != 0u8 || status != EVAL_OK { m.trace_emit("runtime.error", "", "", ",\"error\":${trace_error_json(m.message)}", " error=${trace_error_text(m.message)}") }
+    m.prof.close_to(0u64)
+    Option.Some { value: m.trace_log() }
+}
+
+/// The type that the catalog lists a method of a value under.
+fn Machine.trace_recv_name(m: Machine, h: u32, member: view str) -> str {
     if h == 0u32 { return "Unit".clone() }
     let k = m.store.kind(h)
     if k == VK_PATH { return "Path".clone() }
@@ -845,7 +877,11 @@ fn Machine.trace_recv_name(m: Machine, h: u32) -> str {
     if k == VK_BYTES { return "Bytes".clone() }
     if k == VK_LIST { return "List".clone() }
     if k == VK_INT { return "Int".clone() }
-    if k == VK_MAP { return "FsRoot".clone() }
+    if k == VK_REGEX { return "Regex".clone() }
+    if k == VK_FLOAT { return "Float".clone() }
+    if k == VK_BOOL { return "Bool".clone() }
+    if k == VK_DIGEST { return "Digest".clone() }
+    if k == VK_MAP { for name in ["Record", "Map", "FsRoot", "FsFile", "FsTree", "Status"] { if api_has("method.${name}.${member}") { return name.clone() } } }
     "Value".clone()
 }
 
@@ -904,57 +940,48 @@ fn Machine.trace_error_kind(m: Machine, p: Program, h: u32) -> str {
     "error".clone()
 }
 
+fn trace_item_note(stage: view str, item: u64) -> TraceNote {
+    TraceNote { json: ",\"error\":null,\"item_index\":${item},\"stage\":\"${stage}\"", text: " stage=b\"${stage}\" item_index=${item}" }
+}
+
+fn trace_error_text(message: str) -> str {
+    let out = "{kind:b\"runtime\" message:b"
+    xa_debug_quote(mut out, message)
+    out.push("}")
+    out
+}
+
+fn trace_error_json(message: str) -> str {
+    let out = "{"
+    api_json_text(mut out, "kind", "runtime")
+    api_json_text(mut out, "message", message)
+    out.push("}")
+    out
+}
+
+fn trace_stage_note(name: view str, count: u64) -> TraceNote {
+    TraceNote { json: ",\"error\":null,\"item_count\":${if count > 0u64 { "${count}" } else { "null" }},\"stage\":\"${name}\"", text: " stage=b\"${name}\"${if count > 0u64 { " item_count=${count}" } else { "" }}" }
+}
+
 fn Machine.trace_stage_enter(mut m: Machine, name: str, count: u64) {
-    if !m.trace_on { return }
-    m.trace_stages.push(name.clone())
-    let extra = " stage=b\""
-    extra.push(name)
-    extra.push("\"")
-    if count > 0u64 { extra.push(" item_count="); extra.push_u64(count) }
-    let api = "stream."
-    api.push(name)
-    m.trace_emit("stream.stage.enter", name, api, "", extra)
+    if m.cov_on { m.cov_call("stream.stage.enter", "stream.${name}"); return }
+    if !m.prof.log { return }
+    let at = m.prof.open_named(PROF_STAGE, (m.cur_prog, m.cur_span), name, m.depth - 1u32, 1u64, trace_stage_note(name, count))
+    m.prof.stack[at].end = trace_stage_note(name, count)
 }
 
 fn Machine.trace_stage_exit(mut m: Machine, name: str, count: u64) {
-    if !m.trace_on { return }
-    let sn = m.trace_stages.len()
-    let i: u64 = 0u64
-    let found: i64 = -1i64
-    while i < sn {
-        if m.trace_stages[sn - 1u64 - i] == name { found = (sn - 1u64 - i).to_i64(); break }
-        i = i + 1u64
-    }
-    if found >= 0i64 {
-        let f = found.to_u64()
-        if f < m.trace_stages.len() { m.trace_stages.truncate(f) }
-    }
-    let extra = " stage=b\""
-    extra.push(name)
-    extra.push("\"")
-    if count > 0u64 { extra.push(" item_count="); extra.push_u64(count) }
-    let api = "stream."
-    api.push(name)
-    m.trace_emit("stream.stage.exit", name, api, "", extra)
-}
-
-fn Machine.trace_stage_close_all(mut m: Machine, depth_base: u64) {
-    if !m.trace_on { return }
-    while m.trace_stages.len() > depth_base {
-        let n = m.trace_stages.len()
-        let nm = m.trace_stages[n - 1u64].clone()
-        m.trace_stages.truncate(n - 1u64)
-        let extra = " stage=b\""
-        extra.push(nm)
-        extra.push("\"")
-        let api = "stream."
-        api.push(nm)
-        m.trace_emit("stream.stage.exit", nm, api, "", extra)
+    if !m.prof.log { return }
+    let at = m.prof.stack.len()
+    while at > 0u64 {
+        at = at - 1u64
+        let site = m.prof.stack[at].site.to_u64()
+        if m.prof.sites[site].kind == PROF_STAGE && m.prof.sites[site].name == name { m.prof.stack[at].end = trace_stage_note(name, count); m.prof.close_to(at); return }
     }
 }
 
 fn Machine.trace_run_start(mut m: Machine, argv: Vec<str>, env_entries: Vec<str>) {
-    if !m.trace_on { return }
+    if !m.prof.log { return }
     let tx = " target="
     if argv.len() > 0u64 {
         tx.push("b")
@@ -994,9 +1021,30 @@ fn Machine.trace_run_start(mut m: Machine, argv: Vec<str>, env_entries: Vec<str>
         }
         tx.push("}")
     }
-    let jx = ",\"target\":\"run\",\"argv\":[]"
-    m.trace_emit("run.start", "run", "run", jx, tx)
-    m.trace_emit("run.end", "run", "run", ",\"status\":{\"kind\":\"exit\",\"success\":true,\"code\":0}", " status={kind:exit success:true code:0}")
+    let jx = "{"
+    api_json_list(mut jx, "argv", argv)
+    api_json_text(mut jx, "target", if argv.len() > 0u64 { argv[0u64] } else { "" })
+    let json: str = ",${jx[1u64..jx.len()]}"
+    let _ = m.prof.open_named(PROF_RUN, (m.cur_prog, m.cur_span), if argv.len() > 0u64 { argv[0u64] } else { "run" }, m.depth, 1u64, TraceNote { json: json, text: tx })
+}
+
+/// The command that started last has finished; its event is logged where the frame goes on.
+fn Machine.trace_run_end(mut m: Machine, run: XaPipeRun) {
+    let top = m.prof.stack.len()
+    if !m.prof.log || top == 0u64 || m.prof.sites[m.prof.stack[top - 1u64].site.to_u64()].kind != PROF_RUN { return }
+    let text = ""
+    let json = ""
+    if run.status_ok || run.rejected {
+        let signal = !run.status_ok && run.rej_signal > 0i64
+        let code = if run.status_ok { 0i64 } else if signal { run.rej_signal } else { run.rej_code }
+        let kind = if signal { "signal" } else { "exit" }
+        text = " status={kind:${kind} success:${run.status_ok} code:${code}}"
+        json = ",\"status\":{\"code\":${code},\"kind\":\"${kind}\",\"success\":${run.status_ok}}"
+    } else if run.err_msg.len() > 0u64 {
+        text = " error=${trace_error_text(run.err_msg)}"
+        json = ",\"error\":${trace_error_json(run.err_msg)}"
+    }
+    m.prof.stack[top - 1u64].end = TraceNote { json: json, text: text }
 }
 
 fn Machine.trace_retry_emit(mut m: Machine, attempt: u64, max_attempts: u64, has_delay: bool, delay_ms: i64, ekind: str, mode: u32, stop: str) {
@@ -1021,35 +1069,7 @@ fn Machine.trace_retry_emit(mut m: Machine, attempt: u64, max_attempts: u64, has
     m.trace_emit("retry.attempt", "retry", "retry.attempt", jx, tx)
 }
 
-fn Machine.trace_module_pair(mut m: Machine, modname: view str, member: view str) {
-    let tnm = modname.to_owned()
-    tnm.push(".")
-    tnm.push(member)
-    let tapi = "module.".clone()
-    tapi.push(tnm)
-    m.trace_emit("module.call", tnm, tapi, "", "")
-    m.trace_emit("module.result", tnm, tapi, "", "")
-}
-
-fn Machine.trace_method_pair(mut m: Machine, member: view str, rh: u32) {
-    let tmname = member.to_owned()
-    let tmap = "method.".clone()
-    tmap.push(m.trace_recv_name(rh))
-    tmap.push(".")
-    tmap.push(tmname)
-    m.trace_emit("method.call", tmname, tmap, "", "")
-    m.trace_emit("method.result", tmname, tmap, "", "")
-}
-
-fn Machine.trace_std_pair(mut m: Machine, sel: u32, r0: u32) {
-    let smn = trace_std_name(sel)
-    let smt = "method.".clone()
-    smt.push(m.trace_recv_name(r0))
-    smt.push(".")
-    smt.push(smn)
-    m.trace_emit("method.call", smn, smt, "", "")
-    m.trace_emit("method.result", smn, smt, "", "")
-}
+fn Machine.trace_method(mut m: Machine, member: view str, receiver: u32) { m.trace_operation(PROF_METHOD, "${m.trace_recv_name(receiver, member)}.${member}") }
 
 fn Machine.trace_stage_enter_code(mut m: Machine, code: u32, v0: u32) {
     let lbl = trace_stage_label(code)
@@ -1071,11 +1091,9 @@ fn Machine.trace_stage_op(mut m: Machine, p: Program, ia: u32, ib: u32, inst: u3
         let r0j = p.ir_arg_at(inst, 0u32)
         let hbj = vals[(r0j - start).to_u64()]
         let idxj: u64 = if hbj != 0u32 && m.store.kind(hbj) == VK_INT && m.store.int(hbj) >= 0i64 { m.store.int(hbj).to_u64() } else { 0u64 }
-        let extra = " stage=b\""
-        extra.push(nm)
-        extra.push("\" item_index=")
-        extra.push_u64(idxj)
-        m.trace_emit(if ia == 5u32 { "parallel.job.start" } else { "parallel.job.end" }, nm, "", "", extra)
+        if m.prof.enabled && !m.prof.log { m.prof_stage(ia); return }
+        let note = trace_item_note(nm, idxj)
+        m.trace_emit(if ia == 5u32 { "parallel.job.start" } else { "parallel.job.end" }, nm, "", note.json, note.text)
         return
     }
     if ia == 3u32 {
@@ -1115,6 +1133,7 @@ fn Machine.trace_stage_op(mut m: Machine, p: Program, ia: u32, ib: u32, inst: u3
         let ch = vals[(cr - start).to_u64()]
         if ch != 0u32 && m.store.kind(ch) == VK_LIST { m.store.list_len(ch).to_u64() } else { 0u64 }
     } else { 0u64 }
+    if m.prof.enabled && !m.prof.log { if nm == "par-map" { m.prof_stage(ia) }; return }
     if ia == 0u32 { m.trace_stage_enter(nm, cnt) } else { m.trace_stage_exit(nm, cnt) }
 }
 
@@ -1145,22 +1164,12 @@ fn Machine.trace_retry_op(mut m: Machine, p: Program, ia: u32, inst: u32, start:
     m.trace_retry_emit(att, maxa, has_d, delv, ek, ia, "")
 }
 
-fn Machine.trace_print_pair(mut m: Machine) {
-    m.trace_emit("core.call", "print", "core.print", "", "")
-    m.trace_emit("core.result", "print", "core.print", "", "")
-}
-
 fn Machine.trace_cwd_enter(mut m: Machine) {
     m.trace_emit("cwd.enter", "cd", "core.cd", "", " previous=b\"\" current=b\"\"")
 }
 
 fn Machine.trace_cwd_exit(mut m: Machine) {
     m.trace_emit("cwd.exit", "cd", "core.cd", "", "")
-}
-
-fn Machine.trace_process_signal_pair(mut m: Machine) {
-    m.trace_emit("module.call", "process.signal", "module.process.signal", "", "")
-    m.trace_emit("module.result", "process.signal", "module.process.signal", "", "")
 }
 
 fn Machine.trace_pipeline_enter(mut m: Machine) {
@@ -1173,32 +1182,12 @@ fn Machine.trace_pipeline_seg_end(mut m: Machine) {
     m.trace_emit("pipeline.exit", "pipeline", "run.pipeline", "", "")
 }
 
-fn Machine.trace_fn_enter(mut m: Machine, p: Program, fn_id: u32) {
-    if !m.trace_on { return }
-    let fi = fn_id.to_u64()
-    if fi >= p.fn_name.len() { return }
-    let fl = p.fn_flags[fi]
-    if (fl & FN_STREAM) != 0u8 { return }
-    let nm = p.text(p.fn_name[fi]).to_owned()
-    if (fl & FN_PURE) != 0u8 {
-        m.trace_emit("pure.enter", nm, "", "", "")
-    } else {
-        m.trace_emit("proc.enter", nm, "", "", "")
-    }
+fn Machine.trace_fn_enter(mut m: Machine, p: Program, program: u32, fn_id: u32) {
+    if m.prof.enabled && (p.fn_flags[fn_id.to_u64()] & FN_STREAM) == 0u8 { m.prof_enter(p, program, fn_id) }
 }
 
 fn Machine.trace_fn_exit(mut m: Machine, p: Program, fn_id: u32) {
-    if !m.trace_on { return }
-    let fi = fn_id.to_u64()
-    if fi >= p.fn_name.len() { return }
-    let fl = p.fn_flags[fi]
-    if (fl & FN_STREAM) != 0u8 { return }
-    let nm = p.text(p.fn_name[fi]).to_owned()
-    if (fl & FN_PURE) != 0u8 {
-        m.trace_emit("pure.exit", nm, "", "", "")
-    } else {
-        m.trace_emit("proc.exit", nm, "", "", "")
-    }
+    if m.prof.enabled && (p.fn_flags[fn_id.to_u64()] & FN_STREAM) == 0u8 { m.prof_exit() }
 }
 
 fn trace_stage_label(code: u32) -> str {
@@ -1546,7 +1535,11 @@ fn Machine.stream_pull_host(mut m: Machine, p: Program, stream_h: u32) -> XaPull
         return XaPull { ok: true, done: true, failed: false, value: 0u32, err: 0u32 }
     }
     if m.stream_frames[fni].deleg_mode == 7u8 {
-        return m.proc_stream_pull(fid)
+        if !m.prof.enabled { return m.proc_stream_pull(fid) }
+        let since = std.perf.now_ns()
+        let pulled = m.proc_stream_pull(fid)
+        m.prof_pulled(m.stream_frames[fni].fn_id, since)
+        return pulled
     }
     let frame_fn = m.stream_frames[fni].fn_id
     m.stream_paused = false
@@ -2029,23 +2022,9 @@ fn Machine.set_status(mut m: Machine, code: u8, msg: str) {
             }
             m.stage_err_wrapped = true
             if m.trace_on {
-                if m.trace_count < m.trace_limit || m.trace_limit == 0u64 {
-                    let extra = " stage=b\""
-                    extra.push(sn)
-                    extra.push("\" item_index=")
-                    extra.push_u64(si)
-                    extra.push(" error={kind:b\"runtime\" message:b\"")
-                    extra.push(msg)
-                    extra.push("\"}")
-                    m.trace_emit("stream.item.error", sn, "", "", extra)
-                    if sn == "par-map" {
-                        let pextra = " stage=b\""
-                        pextra.push(sn)
-                        pextra.push("\" item_index=")
-                        pextra.push_u64(si)
-                        m.trace_emit("parallel.job.end", sn, "", "", pextra)
-                    }
-                }
+                let note = trace_item_note(sn, si)
+                m.trace_emit("stream.item.error", sn, "", std.text.replace(note.json, "\"error\":null", "\"error\":${trace_error_json(msg)}"), "${note.text} error=${trace_error_text(msg)}")
+                if sn == "par-map" { m.trace_emit("parallel.job.end", sn, "", note.json, note.text) }
             }
             m.message = wrapped
         } else {
@@ -13604,7 +13583,14 @@ fn Machine.call_module_core(mut m: Machine, p: Program, modname: view str, membe
             let mm = if msg.len() > 0u64 { msg } else { "test skipped".clone() }
             return m.store.x12a_make_err_kind(HOST_ERR_FAMILY, mm, "test-skip")
         }
-        if member == "timeout" { return 0u32 }
+        if member == "timeout" {
+            if m.test_limit_ms > 0u64 {
+                let limit = xa_int_of(m, xa_arg(p, names, vals, 1u64, "duration"))
+                m.test_limit_ms = if limit > 0i64 { limit.to_u64() } else { 1u64 }
+                m.within_deadlines[0u64] = m.test_started_ms + m.test_limit_ms.to_i64()
+            }
+            return xa_ok_unit(mut m)
+        }
         if member == "linux_fake" { return xa_test_fake_setting(mut m, p, names, vals, true) }
         if member == "unix_fake" { return xa_test_fake_setting(mut m, p, names, vals, false) }
         if member == "mock" {
@@ -13629,69 +13615,7 @@ fn Machine.call_module_core(mut m: Machine, p: Program, modname: view str, membe
             let op_h = xa_arg(p, names, vals, 1u64, "op")
             return xa_test_calls_list(mut m, ctx_h, op_h)
         }
-        if member == "run_xsht_trace" {
-            let ctx_h = xa_arg(p, names, vals, 0u64, "ctx")
-            let sh = xa_arg(p, names, vals, 1u64, "source")
-            if sh == 0u32 || m.store.kind(sh) != VK_STR { return m.host_result_err("test.run_xsht_trace source is not a Str", "test-run-xsht-trace", -1i64) }
-            let trace_h = xa_arg(p, names, vals, 2u64, "trace_args")
-            let trace_args = xa_args_from_reg(m, trace_h)
-            let t_raw = false
-            let t_fmt = "text".clone()
-            let t_file = ""
-            let t_limit = 1000000u64
-            let t_i: u64 = 0u64
-            while t_i < trace_args.len() {
-                let t_arg = trace_args[t_i]
-                if t_arg == "--trace" { t_i = t_i + 1u64; continue }
-                if t_arg == "--raw" { t_raw = true; t_i = t_i + 1u64; continue }
-                if t_arg == "--trace-format" {
-                    if t_i + 1u64 >= trace_args.len() { return m.host_result_err("`--trace-format` requires FORMAT", "test-run-xsht-trace", -1i64) }
-                    t_fmt = trace_args[t_i + 1u64].clone()
-                    t_i = t_i + 2u64
-                    continue
-                }
-                if t_arg == "--trace-file" {
-                    if t_i + 1u64 >= trace_args.len() { return m.host_result_err("`--trace-file` requires PATH", "test-run-xsht-trace", -1i64) }
-                    t_file = trace_args[t_i + 1u64].clone()
-                    t_i = t_i + 2u64
-                    continue
-                }
-                if t_arg == "--trace-limit" {
-                    if t_i + 1u64 >= trace_args.len() { return m.host_result_err("`--trace-limit` requires N", "test-run-xsht-trace", -1i64) }
-                    let limtxt = trace_args[t_i + 1u64].clone()
-                    let lr = xa_parse_i64(limtxt)
-                    if !lr.ok || lr.value <= 0i64 { return m.host_result_err("`--trace-limit` must be a positive integer", "test-run-xsht-trace", -1i64) }
-                    t_limit = lr.value.to_u64()
-                    t_i = t_i + 2u64
-                    continue
-                }
-                return m.host_result_err("unknown `xsht trace` option", "test-run-xsht-trace", -1i64)
-            }
-            let args_h = xa_arg(p, names, vals, 3u64, "script_args")
-            let script_args = xa_args_from_reg(m, args_h)
-            let env_h = xa_arg(p, names, vals, 4u64, "env")
-            let envp = xa_parse_env_overlay(m, env_h)
-            if !envp.ok { return m.host_result_err(envp.message, "test-run-xsht-trace", -1i64) }
-            let stdin_h = xa_arg(p, names, vals, 5u64, "stdin")
-            let stdin: Vec<u8> = Vec.new()
-            if stdin_h != 0u32 {
-                let sk = m.store.kind(stdin_h)
-                if sk == VK_BYTES { stdin = m.store.byte_owned(stdin_h) }
-                else if sk == VK_STR { stdin = xa_byte_data(m, stdin_h) }
-            }
-            let name_h = xa_arg(p, names, vals, 6u64, "name")
-            let name = if name_h != 0u32 && m.store.kind(name_h) == VK_STR { xa_text_of(m, name_h) } else { "".clone() }
-            let script_path = m.test_script_path(ctx_h, name)
-            let test_file = xa_ctx_path_or_empty(m, ctx_h, "file")
-            if ctx_h != 0u32 && m.store.kind(ctx_h) == VK_MAP {
-                let _ = host_fs_write(script_path, xa_text_of(m, sh), 420u32)
-            }
-            let nr = x12a_run_nested_traced(xa_text_of(m, sh), script_args, envp.keys, envp.vals, stdin, script_path, test_file, m.wall_offset_ns, m.wall_set, t_raw, t_fmt.clone(), t_limit, t_file.clone())
-            let out_map = m.store.x12a_test_output_map(nr.status == 0, nr.status, nr.stdout, nr.stderr)
-            let h = m.store.new_result_ok(out_map)
-            let _ = m.store.destroy(out_map)
-            return h
-        }
+        if member == "run_xsht_trace" { return xa_test_xsht_trace_host(mut m, p, names, vals) }
     }
     if modname == "env" {
         if m.env_stack.len() == 0u64 && m.env_overlay_keys.len() == 0u64 && !m.stdin_active {
@@ -16994,17 +16918,10 @@ fn xa_compression_transform(mut m: Machine, p: Program, names: Vec<u32>, vals: V
     xa_ok_unit(mut m)
 }
 
-struct XaTraceCfg {
-    ok: bool,
-    msg: str,
-    raw: bool,
-    fmt: str,
-    file: str,
-    limit: u64,
-}
+struct XaTraceCfg { ok: bool = true, msg: str = "", raw: bool = false, fmt: str = "text", file: str = "", limit: u64 = 1000000u64 }
 
 fn xa_parse_trace_cfg(trace_args: Vec<str>) -> XaTraceCfg {
-    let out = XaTraceCfg { ok: true, msg: "", raw: false, fmt: "text".clone(), file: "", limit: 1000000u64 }
+    let out = XaTraceCfg { }
     let ti: u64 = 0u64
     while ti < trace_args.len() {
         let ta = trace_args[ti]
@@ -17064,7 +16981,7 @@ fn xa_test_xsht_trace_host(mut m: Machine, p: Program, names: Vec<u32>, vals: Ve
     if ctx_h != 0u32 && m.store.kind(ctx_h) == VK_MAP {
         let _ = host_fs_write(script_path, xa_text_of(m, sh), 420u32)
     }
-    let nr = x12a_run_nested_traced(xa_text_of(m, sh), script_args, envp.keys, envp.vals, stdin, script_path, test_file, m.wall_offset_ns, m.wall_set, cfg.raw, cfg.fmt.clone(), cfg.limit, cfg.file.clone())
+    let nr = x12a_run_nested_traced(xa_text_of(m, sh), script_args, envp.keys, envp.vals, stdin, script_path, test_file, m.wall_offset_ns, m.wall_set, cfg)
     let out_map = m.store.x12a_test_output_map(nr.status == 0, nr.status, nr.stdout, nr.stderr)
     let h = m.store.new_result_ok(out_map)
     let _ = m.store.destroy(out_map)
@@ -21134,8 +21051,6 @@ fn xa_hook_open_failure() -> Outcome {
         cap_out: "",
         cap_err: "",
         temp_root: "",
-        trace_text: "",
-        trace_dropped: 0u64,
     }
 }
 
@@ -21644,7 +21559,10 @@ fn Machine.xa_service_signals(mut m: Machine, p: Program) -> bool needs { XaExec
         if m.hooks[i].sig == num { idx = i.to_i64() }
         i = i + 1u64
     }
-    if idx < 0i64 { return did }
+    if idx < 0i64 {
+        if m.test_ends_on_signal { m.xa_unhooked_shutdown(num); return true }
+        return did
+    }
     let hi = idx.to_u64()
     let bit2 = xa_hook_number_bit(num)
     if m.hooks[hi].ignore_pending {
@@ -22506,6 +22424,8 @@ fn Machine.xa_start_proc_stream(mut m: Machine, argv: Vec<str>, scfg: XaSegCfg, 
         fail_kind: mut_fail_kind,
         fail_msg: mut_fail_msg,
         target: target,
+        opened: std.perf.now_ns(),
+        origin: (m.cur_prog, m.cur_span),
     })
     let h = m.new_live_stream(psi)
     let fid = (m.stream_frames.len() - 1u64).to_u32()
@@ -22520,6 +22440,7 @@ fn Machine.proc_stream_cancel(mut m: Machine, fid: u32) needs { std.os.Libc } {
     if psi >= m.proc_streams.len() { return }
     if m.proc_streams[psi].done { return }
     m.proc_streams[psi].done = true
+    m.prof_stream_over(psi)
     let pid = m.proc_streams[psi].pid
     if pid > 0i32 { xa_proc_kill(pid, true, 9i32) }
     if m.proc_streams[psi].has_fd {
@@ -24331,7 +24252,7 @@ fn Machine.call_value_host(mut m: Machine, p: Program, ch: u32, argv: Vec<u32>) 
         m.set_status(EVAL_UNSUPPORTED, "call to unknown function id")
         return 0u32
     }
-    if m.trace_on { m.trace_fn_enter(cp, callee) }
+    if m.trace_on { m.trace_fn_enter(cp, ctag, callee) }
     let h = m.eval_fn_host(cp, ctag, callee, argv)
     if m.trace_on { m.trace_fn_exit(cp, callee) }
     h
@@ -24393,7 +24314,7 @@ fn Machine.call_spread_host(mut m: Machine, p: Program, ch: u32, inst: u32, star
             mj = mj + 1u64
         }
     }
-    if m.trace_on { m.trace_fn_enter(cp, callee) }
+    if m.trace_on { m.trace_fn_enter(cp, ctag, callee) }
     let h = m.eval_fn_host(cp, ctag, callee, argv)
     if m.trace_on { m.trace_fn_exit(cp, callee) }
     h
@@ -24691,7 +24612,8 @@ struct XaStdOut {
 }
 
 fn Machine.eval_std_method(mut m: Machine, p: Program, sel: u32, inst: u32, start: u32, vals: Vec<u32>, fi: u64) -> XaStdOut needs { std.sys.Fs, std.sys.Stdio, std.os.Libc, XaFsSys, XaNetSys, std.sys.Env } {
-    if m.trace_on { m.trace_std_pair(sel, vals[(p.ir_arg_at(inst, 0u32) - start).to_u64()]) }
+    if m.trace_on { m.trace_method(trace_std_name(sel), vals[(p.ir_arg_at(inst, 0u32) - start).to_u64()]) }
+    if m.watch_paths && m.store.kind(vals[(p.ir_arg_at(inst, 0u32) - start).to_u64()]) == VK_PATH { m.note_path_method(trace_std_name(sel), vals[(p.ir_arg_at(inst, 0u32) - start).to_u64()]) }
     let argc = p.ir_arg_count(inst)
     let r0 = vals[(p.ir_arg_at(inst, 0u32) - start).to_u64()]
     let r1: u32 = if argc >= 2u32 { vals[(p.ir_arg_at(inst, 1u32) - start).to_u64()] } else { 0u32 }
@@ -25089,7 +25011,8 @@ fn Machine.eval_fn_host(mut m: Machine, p: Program, prog: u32, fn_id: u32, argv:
             inst = t
             continue
         }
-        if m.code == 0u8 && m.within_deadlines.len() > 0u64 {
+        // A test's own limit is checked now and then: reading the clock costs more than a step.
+        if m.code == 0u8 && m.within_deadlines.len() > 0u64 && (m.within_deadlines.len() > 1u64 || m.test_limit_ms == 0u64 || m.steps % 256u64 == 0u64) {
             let wi = m.within_nearest_due()
             if wi >= 0i64 {
                 if m.within_depths[wi.to_u64()] == m.depth {
@@ -25128,6 +25051,9 @@ fn Machine.eval_fn_host(mut m: Machine, p: Program, prog: u32, fn_id: u32, argv:
         let ri = (inst - start).to_u64()
         m.cur_span = p.ir_span[ii]
         let op = p.ir_op[ii]
+        if m.prof.enabled { m.prof_step(op) }
+        if m.cov_on && p.coverage { m.cov_at = p.cov_base + 2u64 * ii }
+        if m.watch_paths && (op == OP_CALL_HOST_PATH_WRITE || op == OP_LOAD_MODULE || op == OP_LOAD_MODULE_DYN || op == OP_TEMPDIR_OPEN || op == OP_PATH_REMOVE_TREE || op == OP_TEST_RUN || op == OP_TEST_TEMP || op == OP_TEST_EXPECT || op == OP_RUN_CAPTURE || op == OP_RUN_PIPELINE || op == OP_SPAWN) { m.watch_complete = false }
         let ia = p.ir_a[ii]
         let ib = p.ir_b[ii]
         let iv = p.ir_i[ii]
@@ -25603,7 +25529,7 @@ fn Machine.eval_fn_host(mut m: Machine, p: Program, prog: u32, fn_id: u32, argv:
                 seq[ri] = m.steps
                 inst = inst + 1u32
             } else {
-            if m.trace_on { m.trace_fn_enter(p, callee) }
+            if m.trace_on { m.trace_fn_enter(p, prog, callee) }
             let h = m.eval_fn_host(p, prog, callee, argv)
             if m.trace_on { m.trace_fn_exit(p, callee) }
             if m.exited {
@@ -25630,6 +25556,7 @@ fn Machine.eval_fn_host(mut m: Machine, p: Program, prog: u32, fn_id: u32, argv:
             inst = inst + 1u32
             }
         } else if op == OP_CALL_HOST_CPU_COUNT {
+            if m.trace_on { m.trace_operation(PROF_NATIVE, "cpu.count") }
             let n: u64 = std.os.cpu_count()
             let h = m.store.new_int(n.to_i64())
             vals[ri] = h
@@ -25725,7 +25652,7 @@ fn Machine.eval_fn_host(mut m: Machine, p: Program, prog: u32, fn_id: u32, argv:
                     m.set_status(EVAL_UNSUPPORTED, "call to unknown function id")
                     0u32
                 } else {
-                    if m.trace_on { m.trace_fn_enter(p, callee) }
+                    if m.trace_on { m.trace_fn_enter(p, prog, callee) }
                     let hh = m.eval_fn_host(p, prog, callee, argv)
                     if m.trace_on { m.trace_fn_exit(p, callee) }
                     hh
@@ -25788,6 +25715,7 @@ fn Machine.eval_fn_host(mut m: Machine, p: Program, prog: u32, fn_id: u32, argv:
         } else if op == OP_CALL_HOST_TRIM {
             let arg = p.ir_arg_at(inst, 0u32)
             let h0 = vals[(arg - start).to_u64()]
+            if m.trace_on { m.trace_method("trim", h0) }
             if m.store.kind(h0) != VK_STR {
                 m.set_status(EVAL_TRAP, "trim on non-Str value")
                 break
@@ -25869,6 +25797,7 @@ fn Machine.eval_fn_host(mut m: Machine, p: Program, prog: u32, fn_id: u32, argv:
             m.hosts.note(HOST_FS_READ)
             let arg = p.ir_arg_at(inst, 0u32)
             let ph = vals[(arg - start).to_u64()]
+            if m.watch_paths { m.note_path_method("read_text", ph) }
             let pk = m.store.kind(ph)
             if pk != VK_PATH && pk != VK_STR {
                 m.set_status(EVAL_TRAP, "read receiver is not a Path")
@@ -25904,7 +25833,7 @@ fn Machine.eval_fn_host(mut m: Machine, p: Program, prog: u32, fn_id: u32, argv:
             seq[ri] = m.steps
             inst = inst + 1u32
         } else if op == OP_PRINT {
-            if m.trace_on { m.trace_print_pair() }
+            if m.trace_on { m.trace_operation(PROF_CORE, "print") }
             let argc = p.ir_arg_count(inst).to_u64()
             let out = ""
             let k: u64 = 0u64
@@ -26600,6 +26529,7 @@ fn Machine.eval_fn_host(mut m: Machine, p: Program, prog: u32, fn_id: u32, argv:
             seq[ri] = m.steps
             inst = inst + 1u32
         } else if op == OP_JSON_DECODE {
+            if m.trace_on { m.trace_operation(PROF_NATIVE, "json.decode") }
             let a0 = p.ir_arg_at(inst, 0u32)
             let vh = vals[(a0 - start).to_u64()]
             if m.store.kind(vh) != VK_STR {
@@ -26687,6 +26617,7 @@ fn Machine.eval_fn_host(mut m: Machine, p: Program, prog: u32, fn_id: u32, argv:
             let flags_here: u32 = (if try_mode { 1u32 } else { 0u32 }) | (if prop_flag { 2u32 } else { 0u32 })
             let seg_argv0: Vec<str> = if inp.seg_args.len() > 0u64 { inp.seg_args[0u64].clone() } else { Vec.new() }
             let res = m.xa_exec_pipeline(p, inp.seg_args, inp.seg_cfgs, inp.seg_accept, inp.seg_has_accept, inp.temp_paths, head_code, flags_here)
+            m.trace_run_end(res)
             if m.code == EVAL_WITHIN {
                 if res.status_h != 0u32 { let _ = m.store.destroy(res.status_h) }
                 continue
@@ -26794,6 +26725,7 @@ fn Machine.eval_fn_host(mut m: Machine, p: Program, prog: u32, fn_id: u32, argv:
             }
             inst = inst + 1u32
         } else if op == OP_EPRINT {
+            if m.trace_on { m.trace_operation(PROF_CORE, "eprint") }
             let argc = p.ir_arg_count(inst).to_u64()
             let out = ""
             let k: u64 = 0u64
@@ -26876,14 +26808,29 @@ fn Machine.eval_fn_host(mut m: Machine, p: Program, prog: u32, fn_id: u32, argv:
             seq[ri] = m.steps
             inst = inst + 1u32
         } else if op == OP_LOAD_MODULE {
-            let mh = m.build_module_map_host(p, prog, ia)
+            if program_drifted(p, 1u64) {
+                let fresh = m.dyn_load_module(p, prog, p.text(p.mod_name[ia.to_u64()]).to_owned(), p.ir_span[ii])
+                if m.code != 0u8 || m.exited {
+                    if fresh != 0u32 { let _ = m.store.destroy(fresh) }
+                    break
+                }
+                vals[ri] = fresh
+                seq[ri] = m.steps
+                inst = inst + 1u32
+                continue
+            }
+            let _ = m.prof_module(PROF_MODULE, p.text(p.mod_name[ia.to_u64()]))
+            let started = m.start_lazy_module(p, prog, ia)
+            let mh = if started { m.build_module_map_host(p, prog, ia) } else { m.dyn_init_failed(p.text(p.mod_name[ia.to_u64()]).to_owned()) }
             if m.code != 0u8 || m.exited {
                 if mh != 0u32 { let _ = m.store.destroy(mh) }
                 break
             }
-            let rh = m.store.new_result_ok(mh)
-            let _ = m.store.destroy(mh)
-            vals[ri] = rh
+            vals[ri] = mh
+            if started {
+                vals[ri] = m.store.new_result_ok(mh)
+                let _ = m.store.destroy(mh)
+            }
             seq[ri] = m.steps
             inst = inst + 1u32
         } else if op == OP_LOAD_MODULE_DYN {
@@ -26928,11 +26875,13 @@ fn Machine.eval_fn_host(mut m: Machine, p: Program, prog: u32, fn_id: u32, argv:
                     continue
                 }
             }
-            if m.trace_on { m.trace_module_pair(modname, member) }
+            if m.trace_on { m.trace_operation(PROF_NATIVE, "${modname}.${member}") }
+            if m.watch_paths { m.note_module_call(p, modname, member, mnames, margs) }
             let ch = m.call_module_host(p, modname, member, mnames, margs)
             if m.within_expired_here() { continue }
             if m.code != 0u8 { break }
             if m.hook_armed_mask != 0u8 || m.hook_running {
+                if m.prof.enabled { m.prof_step(0u8) }
                 let _ = m.xa_service_signals(p)
                 if m.xa_abort_due() {
                     if ch != 0u32 { let _ = m.store.destroy(ch) }
@@ -26970,7 +26919,9 @@ fn Machine.eval_fn_host(mut m: Machine, p: Program, prog: u32, fn_id: u32, argv:
             } else if m.store.kind(rh) == VK_LIST && (member == "append" || member == "prepend" || member == "pop") {
                 ch = m.env_path_call(p, member, mnames, margs)
             } else {
-                if m.trace_on { m.trace_method_pair(member, rh) }
+                if m.trace_on { m.trace_method(member, rh) }
+                if m.watch_paths && m.store.kind(rh) == VK_PATH { m.note_path_method(member, rh) }
+                if m.watch_paths && m.store.kind(rh) == VK_MAP { m.watch_complete = false }
                 ch = m.call_method_core(p, member, rh, mnames, margs)
             }
             if m.within_expired_here() { continue }
@@ -27192,6 +27143,13 @@ fn Machine.eval_fn_host(mut m: Machine, p: Program, prog: u32, fn_id: u32, argv:
                 break
             }
             vals[ri] = ch
+            seq[ri] = m.steps
+            inst = inst + 1u32
+        } else if op == OP_COV {
+            let decides = if p.ir_arg_count(inst) > 0u32 { vals[(p.ir_arg_at(inst, 0u32) - start).to_u64()] } else { 0u32 }
+            let took = if decides == 0u32 { false } else if ia == COV_TRY { m.store.kind(decides) == VK_RESULT && m.store.result_tag(decides) == 0u32 } else { m.store.flag_bool(decides) }
+            let counter = p.cov_base + 2u64 * ii + (if took { 1u64 } else { 0u64 })
+            m.cov_counts[counter] = m.cov_counts[counter] + 1u64
             seq[ri] = m.steps
             inst = inst + 1u32
         } else if op == OP_TRACE_STAGE {
@@ -27482,7 +27440,7 @@ fn Machine.eval_fn_host(mut m: Machine, p: Program, prog: u32, fn_id: u32, argv:
                 inst = inst + 1u32
             }
         } else if op == OP_PROCESS_SIGNAL {
-            if m.trace_on { m.trace_process_signal_pair() }
+            if m.trace_on { m.trace_operation(PROF_NATIVE, "process.signal") }
             let a0 = p.ir_arg_at(inst, 0u32)
             let nh = vals[(a0 - start).to_u64()]
             if m.store.kind(nh) != VK_STR {
@@ -27976,6 +27934,8 @@ fn Machine.release_mock_state(mut m: Machine) {
 }
 
 fn Machine.release_root_lets(mut m: Machine) {
+    for loaded in m.dyn_cache { if loaded.value != 0u32 { let _ = m.store.destroy(loaded.value) } }
+    m.dyn_cache = Vec.new()
     while m.root_lets.len() > 0u64 {
         let rn = m.root_lets.len()
         let rh = m.root_lets[rn - 1u64]
@@ -28003,16 +27963,7 @@ fn Machine.release_root_lets(mut m: Machine) {
 }
 
 fn outcome_from(mut m: Machine, status_in: u8, exit_in: u8, msg_in: str) -> Outcome needs { std.os.Libc } {
-    if m.trace_on {
-        m.trace_stage_close_all(0u64)
-        if m.code != 0u8 || status_in != EVAL_OK {
-            let ex = ",\"error\":{\"kind\":\"runtime\",\"message\":\""
-            ex.push(m.message.clone())
-            ex.push("\"}")
-            m.trace_emit("runtime.error", "", "", ex, " error={kind:\"runtime\"}")
-        }
-        m.trace_emit("script.exit", "", "", "", "")
-    }
+    let traced = m.trace_end(status_in)
     m.xa_hook_teardown()
     if m.tb_err_h != 0u32 { let eh_tb = m.tb_err_h; m.tb_err_h = 0u32; let _ = m.store.destroy(eh_tb) }
     m.release_root_lets()
@@ -28050,8 +28001,9 @@ fn outcome_from(mut m: Machine, status_in: u8, exit_in: u8, msg_in: str) -> Outc
         cap_out: m.cap_out.clone(),
         cap_err: m.cap_err.clone(),
         temp_root: m.test_root.clone(),
-        trace_text: m.trace_text.clone(),
-        trace_dropped: m.trace_dropped,
+        trace: traced,
+        coverage: m.cov_rows(),
+        profile: m.prof_result(mut_exit),
     }
 }
 
@@ -28062,15 +28014,15 @@ pub fn eval_program(mut p: Program, limits: Limits) -> Outcome needs { XaExecSys
 }
 
 pub fn eval_program_args(mut p: Program, limits: Limits, args: Vec<str>) -> Outcome needs { XaExecSys, std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, std.os.Libc, XaFsSys, XaNetSys } {
-    eval_program_run_host(mut p, limits, args, 0i64, false, false, "", 1000000u64)
+    eval_program_run_host(mut p, limits, args, 0i64, false, 0u64)
 }
 
 pub fn eval_program_args_clock(mut p: Program, limits: Limits, args: Vec<str>, wall_offset_ns: i64, wall_set: bool) -> Outcome needs { XaExecSys, std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, std.os.Libc, XaFsSys, XaNetSys } {
-    eval_program_run_host(mut p, limits, args, wall_offset_ns, wall_set, false, "", 1000000u64)
+    eval_program_run_host(mut p, limits, args, wall_offset_ns, wall_set, 0u64)
 }
 
-pub fn eval_program_args_clock_trace(mut p: Program, limits: Limits, args: Vec<str>, wall_offset_ns: i64, wall_set: bool, trace_raw: bool, trace_fmt: str, trace_limit: u64) -> Outcome needs { XaExecSys, std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, std.os.Libc, XaFsSys, XaNetSys } {
-    eval_program_run_host(mut p, limits, args, wall_offset_ns, wall_set, trace_raw, trace_fmt, trace_limit)
+pub fn eval_program_args_clock_trace(mut p: Program, limits: Limits, args: Vec<str>, wall_offset_ns: i64, wall_set: bool, trace_limit: u64) -> Outcome needs { XaExecSys, std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, std.os.Libc, XaFsSys, XaNetSys } {
+    eval_program_run_host(mut p, limits, args, wall_offset_ns, wall_set, trace_limit)
 }
 
 pub fn program_main_accepts_bytes(p: Program) -> bool {
@@ -28125,10 +28077,10 @@ fn Machine.dyn_module_roots(mut m: Machine, script_path: str) -> Vec<str> needs 
     }
     if has_mp {
         xa_split_into_roots(mut roots, mp)
-        xa_push_config_roots(mut roots, script_path)
+        xa_push_roots(mut roots, project_roots_for(script_path))
         return roots
     }
-    xa_push_config_roots(mut roots, script_path)
+    xa_push_roots(mut roots, project_roots_for(script_path))
     roots
 }
 
@@ -28141,7 +28093,7 @@ fn Machine.dyn_load_module(mut m: Machine, p: Program, prog: u32, raw_path: str,
         msg.push("` failed to load: cannot read module file")
         return m.host_result_err(msg, "module-load", -1i64)
     }
-    let canon_self = xa_nested_canonical(text_path)
+    let canon_self = path_canonical(text_path)
     let li: u64 = 0u64
     while li < m.dyn_loading.len() {
         if m.dyn_loading[li] == canon_self {
@@ -28152,23 +28104,62 @@ fn Machine.dyn_load_module(mut m: Machine, p: Program, prog: u32, raw_path: str,
         }
         li = li + 1u64
     }
-    m.dyn_loading.push(canon_self)
-    let res = m.dyn_load_module_inner(p, prog, raw_path, text_path, span)
-    let dln = m.dyn_loading.len()
-    if dln > 0u64 { m.dyn_loading.truncate(dln - 1u64) }
-    res
+    let site = m.prof_module(PROF_MODULE, raw_path)
+    let value = m.dyn_loaded(canon_self)
+    if value == 0u32 {
+        m.dyn_loading.push(canon_self.clone())
+        value = m.dyn_load_module_inner(p, prog, raw_path, text_path, span)
+        let dln = m.dyn_loading.len()
+        if dln > 0u64 { m.dyn_loading.truncate(dln - 1u64) }
+        if m.code == 0u8 && value != 0u32 && m.store.kind(value) == VK_RESULT && m.store.result_tag(value) == 0u32 {
+            m.dyn_cache.push(DynLoaded { canon: canon_self, program: m.store.dyn_prog_count(), value: m.store.alias(value) })
+        }
+    }
+    if m.code == 0u8 { m.prof.close_to(site) }
+    value
+}
+
+/// A module that `module.load` prepared: its program, and the result of the load.
+struct DynLoaded { canon: str, program: u32, value: u32 }
+
+/// The result of an earlier load of this file, or 0 if there is none or a file of the module changed.
+fn Machine.dyn_loaded(mut m: Machine, canon: str) -> u32 needs { std.sys.Fs } {
+    for i in 0u64..m.dyn_cache.len() {
+        if m.dyn_cache[i].canon != canon { continue }
+        if !program_drifted(m.store.dyn_prog(m.dyn_cache[i].program), 0u64) { return m.store.alias(m.dyn_cache[i].value) }
+        let _ = m.store.destroy(m.dyn_cache[i].value)
+        m.dyn_cache[i].value = 0u32
+        m.dyn_cache[i].canon = ""
+        return 0u32
+    }
+    0u32
+}
+
+/// The error of a module whose initializer failed, which the loading script can handle.
+fn Machine.dyn_init_failed(mut m: Machine, raw_path: str) -> u32 {
+    let msg = "module `${raw_path}` failed to initialize: ${if m.unwind != 0u32 { m.unwind_message() } else { m.message.clone() }}"
+    if m.code == EVAL_TRAP && !m.exited {
+        m.code = 0u8
+        m.message = ""
+        if m.unwind != 0u32 { let _ = m.store.destroy(m.unwind); m.unwind = 0u32 }
+    }
+    m.host_result_err(msg, "module-load", -1i64)
 }
 
 fn Machine.dyn_load_module_inner(mut m: Machine, p: Program, prog: u32, raw_path: str, text_path: str, span: u32) -> u32 needs { std.sys.Fs, std.sys.Stdio, std.os.Libc, XaFsSys, XaNetSys, std.sys.Env, std.sys.Process, XaExecSys } {
     let _ = p
     let _ = prog
     let _ = span
+    let prepared = m.prof_module(PROF_PREPARE, raw_path)
+    let phase = m.prof_module(PROF_PHASE, raw_path, "parse")
     let text = xa_nested_file_text(text_path)
     let dp = program_new()
     let _ = load_source(mut dp, text_path, text)
     let eroot = dp.mod_root[0u64]
     let roots = m.dyn_module_roots(text_path)
-    xa_nested_load_use_items(mut dp, roots, eroot, text_path, xa_path_dir_of(text_path), 0u32, Vec.new())
+    dp.project_roots = roots
+    load_imports(mut dp, eroot, text_path, [Loading { canon: path_canonical(text_path), path: text_path.clone(), at: NONE }])
+    dp.profile = m.prof.enabled
     preload_literal_module_loads(mut dp)
     if dp.has_errors() {
         let msg = "module `"
@@ -28195,6 +28186,8 @@ fn Machine.dyn_load_module_inner(mut m: Machine, p: Program, prog: u32, raw_path
         msg.push("` needs a doc comment")
         return m.host_result_err(msg, "module-check", -1i64)
     }
+    m.prof.close_to(phase)
+    let _ = m.prof_module(PROF_PHASE, raw_path, "check")
     check_program(mut dp)
     if dp.has_errors() {
         let msg = "module `"
@@ -28203,6 +28196,9 @@ fn Machine.dyn_load_module_inner(mut m: Machine, p: Program, prog: u32, raw_path
         msg.push(dp.render_diag_causes_check(3u32))
         return m.host_result_err(msg, "module-load", -1i64)
     }
+    m.prof.close_to(phase)
+    let _ = m.prof_module(PROF_PHASE, raw_path, "lower")
+    dp.coverage = m.cov_on
     let lowered = lower_program(mut dp)
     if !lowered || dp.has_errors() {
         let msg = "module `"
@@ -28217,30 +28213,14 @@ fn Machine.dyn_load_module_inner(mut m: Machine, p: Program, prog: u32, raw_path
         msg.push("` failed IR verification")
         return m.host_result_err(msg, "module-load", -1i64)
     }
+    m.cov_add(mut dp)
+    m.prof.close_to(phase)
     let tag = m.store.add_dyn_prog(dp)
     while m.dyn_roots.len() < tag.to_u64() { m.dyn_roots.push(Vec.new()) }
+    m.prof.close_to(prepared)
+    let _ = m.prof_module(PROF_INIT, raw_path)
     let dpm = m.store.dyn_prog(tag)
-    let dmods = dpm.mod_name.len()
-    let dmi: u64 = dmods
-    while dmi > 0u64 {
-        dmi = dmi - 1u64
-        let msf = xa_module_script_fn(dpm, dmi.to_u32())
-        if msf != NONE_U32 {
-            let argv: Vec<u32> = Vec.new()
-            m.module_init_depth = m.module_init_depth + 1u32
-            let h = m.eval_fn_host(dpm, tag, msf, argv)
-            m.module_init_depth = m.module_init_depth - 1u32
-            if h != 0u32 { let _ = m.store.destroy(h) }
-            if m.exited || m.code != 0u8 {
-                let em = if m.unwind != 0u32 { m.unwind_message() } else { m.message.clone() }
-                let msg = "module `"
-                msg.push(raw_path)
-                msg.push("` failed to initialize: ")
-                msg.push(em)
-                return m.host_result_err(msg, "module-load", -1i64)
-            }
-        }
-    }
+    if !m.run_module_scripts_host(dpm, true, tag) { return m.dyn_init_failed(raw_path) }
     let mh = m.store.new_map()
     let i: u64 = 0u64
     while i < dpm.ex_module.len() {
@@ -28261,12 +28241,7 @@ fn Machine.dyn_load_module_inner(mut m: Machine, p: Program, prog: u32, raw_path
             if m.code != 0u8 || m.exited {
                 if vh != 0u32 { let _ = m.store.destroy(vh) }
                 let _ = m.store.destroy(mh)
-                let em = if m.unwind != 0u32 { m.unwind_message() } else { m.message.clone() }
-                let msg = "module `"
-                msg.push(raw_path)
-                msg.push("` failed to initialize: ")
-                msg.push(em)
-                return m.host_result_err(msg, "module-load", -1i64)
+                return m.dyn_init_failed(raw_path)
             }
             let kh = m.store.new_str(dpm.text(dpm.ex_name[i]))
             let nm = m.store.new_map_with(mh, -1i64, kh, vh)
@@ -28317,17 +28292,27 @@ fn Machine.build_module_map_host(mut m: Machine, p: Program, prog: u32, mod_id: 
     mh
 }
 
-fn Machine.run_module_scripts_host(mut m: Machine, p: Program, include_zero: bool) -> bool needs { XaExecSys, std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, std.os.Libc, XaFsSys, XaNetSys } {
+/// Runs the initializers of a module that a literal `module.load` names, once they succeed.
+fn Machine.start_lazy_module(mut m: Machine, p: Program, prog: u32, module: u32) -> bool needs { XaExecSys, std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, std.os.Libc, XaFsSys, XaNetSys } {
+    if p.mod_lazy[module.to_u64()] != module + 1u32 { return true }
+    for ready in m.lazy_ready { if ready.0 == prog && ready.1 == module { return true } }
+    if !m.run_module_scripts_host(p, true, prog, module + 1u32) { return false }
+    m.lazy_ready.push((prog, module))
+    true
+}
+
+/// Runs the initializers of the modules with this `lazy` owner, those of a module before those of its importers.
+fn Machine.run_module_scripts_host(mut m: Machine, p: Program, include_zero: bool, prog: u32 = 0u32, lazy: u32 = 0u32) -> bool needs { XaExecSys, std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, std.os.Libc, XaFsSys, XaNetSys } {
     let mods = p.mod_name.len()
     let mi: u64 = mods
     while mi > 0u64 {
         mi = mi - 1u64
-        if include_zero || mi != 0u64 {
+        if (include_zero || mi != 0u64) && p.mod_lazy[mi] == lazy {
             let sf = xa_module_script_fn(p, mi.to_u32())
             if sf != NONE_U32 {
                 let argv: Vec<u32> = Vec.new()
                 m.module_init_depth = m.module_init_depth + 1u32
-                let h = m.eval_fn_host(p, 0u32, sf, argv)
+                let h = m.eval_fn_host(p, prog, sf, argv)
                 m.module_init_depth = m.module_init_depth - 1u32
                 if h != 0u32 { let _ = m.store.destroy(h) }
                 if m.exited || m.code != 0u8 || m.test_failed { return false }
@@ -28436,6 +28421,7 @@ fn eval_program_run_host_bytes(mut p: Program, limits: Limits, args: Vec<Vec<u8>
         let pr = xa_parse_i64(colsenv)
         if pr.ok && pr.value >= 20i64 { m.columns_width = pr.value }
     }
+    m.cov_add(mut p)
     m.main_prog = p.clone()
     if !m.xa_hook_setup(p) { return xa_hook_open_failure() }
     defer m.xa_hook_teardown()
@@ -28518,7 +28504,7 @@ fn eval_program_run_host_bytes(mut p: Program, limits: Limits, args: Vec<Vec<u8>
     outcome_from(mut m, EVAL_OK, 0u8, "")
 }
 
-fn eval_program_run_host(mut p: Program, limits: Limits, args: Vec<str>, wall_offset_ns: i64, wall_set: bool, trace_raw: bool, trace_fmt: str, trace_limit: u64) -> Outcome needs { XaExecSys, std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, std.os.Libc, XaFsSys, XaNetSys } {
+fn eval_program_run_host(mut p: Program, limits: Limits, args: Vec<str>, wall_offset_ns: i64, wall_set: bool, trace_limit: u64) -> Outcome needs { XaExecSys, std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, std.os.Libc, XaFsSys, XaNetSys } {
     if !verify_program(mut p) {
         return invalid_ir_outcome()
     }
@@ -28528,14 +28514,8 @@ fn eval_program_run_host(mut p: Program, limits: Limits, args: Vec<str>, wall_of
         let pr = xa_parse_i64(colsenv)
         if pr.ok && pr.value >= 20i64 { m.columns_width = pr.value }
     }
+    m.cov_add(mut p)
     m.main_prog = p.clone()
-    if trace_raw || trace_fmt.len() > 0u64 {
-        m.trace_on = true
-        m.trace_raw = trace_raw
-        m.trace_jsonl = trace_fmt == "jsonl"
-        if trace_limit > 0u64 { m.trace_limit = trace_limit }
-        m.trace_emit("script.enter", "", "", "", "")
-    }
     if !m.xa_hook_setup(p) { return xa_hook_open_failure() }
     defer m.xa_hook_teardown()
     m.xacli_set_command_name(p)
@@ -28544,6 +28524,7 @@ fn eval_program_run_host(mut p: Program, limits: Limits, args: Vec<str>, wall_of
         m.wall_offset_ns = wall_offset_ns
         m.wall_set = true
     }
+    m.trace_start(trace_limit)
     m.args = args.clone()
     if cli_has_entries(p) {
         let pre = m.x12a_cli_prevalidate(p, args.clone())
@@ -28625,8 +28606,6 @@ fn invalid_ir_outcome() -> Outcome {
         cap_out: "",
         cap_err: "",
         temp_root: "",
-        trace_text: "",
-        trace_dropped: 0u64,
     }
 }
 
@@ -29171,41 +29150,6 @@ fn xa_path_join(dir: view str, name: view str) -> str {
     out
 }
 
-fn xa_use_rel_path(use_path: view str) -> str {
-    let out = ""
-    let n = use_path.len()
-    let i: u64 = 0u64
-    while i < n {
-        while i < n && std.text.byte(use_path, i) == 46u8 { i = i + 1u64 }
-        let s = i
-        while i < n && std.text.byte(use_path, i) != 46u8 { i = i + 1u64 }
-        if i > s {
-            if out.len() > 0u64 { out.push("/") }
-            out.push(use_path[s..i])
-        }
-    }
-    out.push(".xsh")
-    out
-}
-
-fn xa_use_has_dot(use_path: view str) -> bool {
-    let i: u64 = 0u64
-    while i < use_path.len() {
-        if std.text.byte(use_path, i) == 46u8 { return true }
-        i = i + 1u64
-    }
-    false
-}
-
-fn xa_find_loaded_module(p: Program, name: view str) -> u32 {
-    let i: u64 = 0u64
-    while i < p.mod_name.len() {
-        if p.text(p.mod_name[i]) == name { return i.to_u32() }
-        i = i + 1u64
-    }
-    NONE_U32
-}
-
 fn xa_overlay_lookup_vec(keys: Vec<str>, vals: Vec<str>, name: view str) -> str {
     let i = keys.len()
     while i > 0u64 {
@@ -29214,6 +29158,8 @@ fn xa_overlay_lookup_vec(keys: Vec<str>, vals: Vec<str>, name: view str) -> str 
     }
     ""
 }
+
+fn xa_push_roots(mut out: Vec<str>, roots: Vec<str>) { for root in roots { xa_push_root(mut out, root) } }
 
 fn xa_push_root(mut out: Vec<str>, root: str) {
     let i: u64 = 0u64
@@ -29234,40 +29180,6 @@ fn xa_split_into_roots(mut out: Vec<str>, text: str) {
     }
 }
 
-fn xa_config_dir_above(importer_path: str) -> XaPathParent needs { std.sys.Fs } {
-    let d = xa_path_dir_of(importer_path)
-    let searching = true
-    while searching {
-        let cfg = xa_path_join(d, "xsht-config.ini")
-        if xa_nested_file_exists(cfg) { return XaPathParent { ok: true, text: d } }
-        if d.len() == 0u64 || d == "/" {
-            searching = false
-        } else {
-            let p = xa_path_parent_ok(d)
-            if !p.ok { searching = false } else { d = p.text }
-        }
-    }
-    XaPathParent { ok: false, text: "" }
-}
-
-fn xa_push_config_roots(mut out: Vec<str>, importer_path: str) needs { std.sys.Fs } {
-    let pp = program_new()
-    let found = project_roots_for(mut pp, importer_path)
-    if found.len() > 0u64 {
-        let i: u64 = 0u64
-        while i < found.len() {
-            xa_push_root(mut out, found[i].clone())
-            i = i + 1u64
-        }
-        return
-    }
-    let cfg = xa_config_dir_above(importer_path)
-    if cfg.ok {
-        if cfg.text.len() == 0u64 { xa_push_root(mut out, ".".clone()) }
-        else { xa_push_root(mut out, cfg.text.clone()) }
-    }
-}
-
 fn xa_nested_module_roots(env_keys: Vec<str>, env_vals: Vec<str>, test_file: str, script_path: str, inherited: str) -> Vec<str> needs { std.sys.Fs } {
     let roots: Vec<str> = Vec.new()
     let has_mp = false
@@ -29279,159 +29191,30 @@ fn xa_nested_module_roots(env_keys: Vec<str>, env_vals: Vec<str>, test_file: str
     if has_mp {
         let mp = xa_overlay_lookup_vec(env_keys, env_vals, "XSH_MODULE_PATH")
         xa_split_into_roots(mut roots, mp)
-        xa_push_config_roots(mut roots, script_path)
+        xa_push_roots(mut roots, project_roots_for(script_path))
         return roots
     }
     xa_split_into_roots(mut roots, inherited)
-    xa_push_config_roots(mut roots, test_file)
-    xa_push_config_roots(mut roots, script_path)
+    xa_push_roots(mut roots, project_roots_for(test_file))
+    xa_push_roots(mut roots, project_roots_for(script_path))
     roots
 }
 
-fn xa_nested_resolve_use(mut p: Program, roots: Vec<str>, importer: str, importer_dir: str, use_path: str) -> str needs { std.sys.Fs } {
-    let _ = p
-    let rel = xa_use_rel_path(use_path)
-    let cand = xa_path_join(importer_dir, rel)
-    if xa_nested_file_exists(cand) && cand != importer { return cand }
-    let r: u64 = 0u64
-    while r < roots.len() {
-        let c = xa_path_join(roots[r], rel)
-        if xa_nested_file_exists(c) && c != importer { return c }
-        r = r + 1u64
-    }
-    ""
-}
-
-fn xa_nested_canonical(path: str) -> str needs { std.sys.Fs } {
-    let r: str = try { std.sys.Fs.resolve(path.clone())? } catch { _ => path.clone() }
-    if r.len() == 0u64 { return path.clone() }
-    r
-}
-
-fn xa_active_has(active: Vec<str>, canon: str) -> bool {
-    let i: u64 = 0u64
-    while i < active.len() {
-        if active[i] == canon { return true }
-        i = i + 1u64
-    }
-    false
-}
-
-fn xa_nested_load_use_items(mut p: Program, roots: Vec<str>, root: u32, importer: str, importer_dir: str, depth: u32, active: Vec<str>) needs { std.sys.Fs } {
-    if depth > 64u32 { return }
-    let stack: Vec<str> = Vec.new()
-    let ai: u64 = 0u64
-    while ai < active.len() { stack.push(active[ai].clone()); ai = ai + 1u64 }
-    let here = xa_nested_canonical(importer)
-    if !xa_active_has(stack.clone(), here) { stack.push(here) }
-    p.mark_use_tails(root)
-    let n = p.child_count(root)
-    let i: u32 = 0u32
-    while i < n {
-        let it = p.child(root, i)
-        if p.ast_kind[it.to_u64()] == NK_USE {
-            let use_path = p.use_path(it)
-            let skip_std = !xa_use_has_dot(use_path) && p.has_std_module(use_path)
-            let already = xa_find_loaded_module(p, use_path)
-            if !skip_std && already != NONE_U32 {
-                let canon_a = p.mod_canon[already.to_u64()].clone()
-                if canon_a.len() > 0u64 && xa_active_has(stack.clone(), canon_a) {
-                    p.diag("parse.module-cycle", "module cycle through imported file", p.ast_span[it.to_u64()], "module cycle")
-                }
-            } else if !skip_std {
-                let found = xa_nested_resolve_use(mut p, roots.clone(), importer, importer_dir, use_path)
-                if found.len() == 0u64 {
-                    let rel = xa_use_rel_path(use_path)
-                    let primary = xa_path_join(importer_dir, rel)
-                    let msg = "cannot read module file "
-                    msg.push(primary)
-                    p.diag("load.file-not-found", msg, NONE, "")
-                } else {
-                    let canon = xa_nested_canonical(found)
-                    if xa_active_has(stack.clone(), canon) {
-                        p.diag("parse.module-cycle", "module cycle through imported file", p.ast_span[it.to_u64()], "module cycle")
-                    } else {
-                    let existing = p.find_module_canon(canon)
-                    if existing != NONE_U32 {
-                        let alias = p.add_module(use_path, p.mod_file[existing.to_u64()], xa_path_dir_of(found))
-                        p.mod_root[alias.to_u64()] = p.mod_root[existing.to_u64()]
-                        let canon_ex = p.mod_canon[existing.to_u64()].clone()
-                        p.set_module_canon(alias, canon_ex)
-                    } else {
-                        let text = xa_nested_file_text(found)
-                        let probe = program_new()
-                        let _ = load_source(mut probe, found, text.clone())
-                        if probe.has_errors() {
-                            let pm = "failed to load module (`"
-                            pm.push(found)
-                            pm.push("` has parse errors)")
-                            p.diag("parse.module-load", pm, p.ast_span[it.to_u64()], "")
-                        }
-                        let file = p.add_file(found, text)
-                        let mroot = p.parse_source(file)
-                        let mdir = xa_path_dir_of(found)
-                        let mid = p.add_module(use_path, file, mdir)
-                        p.set_module_canon(mid, canon)
-                        p.mod_root[mid.to_u64()] = mroot
-                        xa_nested_load_use_items(mut p, roots.clone(), mroot, found, mdir, depth + 1u32, stack.clone())
-                    }
-                    }
-                }
-            }
-        }
-        i = i + 1u32
-    }
-}
-
-fn trace_finish_nested(mut m: Machine, status: i64, out: str, err: str, trace_file: str) -> NestedRun needs { std.sys.Fs, std.os.Libc } {
+fn trace_finish_nested(mut m: Machine, status: i64, out: str, err: str, cfg: XaTraceCfg) -> NestedRun needs { std.sys.Fs, std.os.Libc } {
     m.xa_hook_teardown()
-    let eo = err.clone()
-    if m.trace_on {
-        m.trace_stage_close_all(0u64)
-        if m.code != 0u8 {
-            let ex = ",\"error\":{\"kind\":\"runtime\",\"message\":\""
-            ex.push(m.message.clone())
-            ex.push("\"}")
-            let tx = " error={kind:\"runtime\" message:\""
-            tx.push(m.message.clone())
-            tx.push("\"}")
-            m.trace_emit("runtime.error", "", "", ex, tx)
-        }
-        m.trace_emit("script.exit", "", "", "", "")
-        let t = m.trace_text.clone()
-        if m.trace_dropped > 0u64 {
-            if m.trace_jsonl {
-                let extra = "{\"type\":\"trace.incomplete\",\"limit\":"
-                extra.push_u64(m.trace_limit)
-                extra.push(",\"stored_event_count\":")
-                extra.push_u64(m.trace_count)
-                extra.push(",\"dropped_event_count\":")
-                extra.push_u64(m.trace_dropped)
-                extra.push("}\n")
-                t.push(extra)
-            } else {
-                let extra = "trace incomplete: kept the first "
-                extra.push_u64(m.trace_count)
-                extra.push(" events and dropped ")
-                extra.push_u64(m.trace_dropped)
-                extra.push("; raise --trace-limit\n")
-                t.push(extra)
-            }
-        }
-        if trace_file.len() > 0u64 {
-            let _ = host_fs_write(trace_file, t, 420u32)
-            return NestedRun { status: status, stdout: out.clone(), stderr: eo }
-        }
-        eo.push(t)
+    let shown = err.clone()
+    if m.trace_end(EVAL_OK) is Option.Some { value: log } {
+        let text = trace_render(log, cfg)
+        if cfg.file.len() > 0u64 { let _ = host_fs_write(cfg.file, text, 420u32) } else { shown.push(text) }
     }
-    NestedRun { status: status, stdout: out.clone(), stderr: eo }
+    NestedRun { status: status, stdout: out.clone(), stderr: shown }
 }
 
 fn x12a_run_nested(source: str, args: Vec<str>, env_keys: Vec<str>, env_vals: Vec<str>, stdin: Vec<u8>, script_path: str, test_file: str, wall_offset_ns: i64, wall_set: bool) -> NestedRun needs { XaExecSys, std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, std.os.Libc, XaFsSys, XaNetSys } {
-    x12a_run_nested_traced(source, args, env_keys, env_vals, stdin, script_path, test_file, wall_offset_ns, wall_set, false, "", 1000000u64, "")
+    x12a_run_nested_traced(source, args, env_keys, env_vals, stdin, script_path, test_file, wall_offset_ns, wall_set, XaTraceCfg { limit: 0u64 })
 }
 
-fn x12a_run_nested_traced(source: str, args: Vec<str>, env_keys: Vec<str>, env_vals: Vec<str>, stdin: Vec<u8>, script_path: str, test_file: str, wall_offset_ns: i64, wall_set: bool, trace_raw: bool, trace_fmt: str, trace_limit: u64, trace_file: str) -> NestedRun needs { XaExecSys, std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, std.os.Libc, XaFsSys, XaNetSys } {
+fn x12a_run_nested_traced(source: str, args: Vec<str>, env_keys: Vec<str>, env_vals: Vec<str>, stdin: Vec<u8>, script_path: str, test_file: str, wall_offset_ns: i64, wall_set: bool, cfg: XaTraceCfg) -> NestedRun needs { XaExecSys, std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, std.os.Libc, XaFsSys, XaNetSys } {
     let p = program_new()
     let inherited = std.sys.Env.var("XSH_MODULE_PATH") ?? ""
     let roots = xa_nested_module_roots(env_keys.clone(), env_vals.clone(), test_file, script_path, inherited)
@@ -29440,7 +29223,8 @@ fn x12a_run_nested_traced(source: str, args: Vec<str>, env_keys: Vec<str>, env_v
         return NestedRun { status: 2, stdout: "", stderr: p.render_diags() }
     }
     let eroot = p.mod_root[0u64]
-    xa_nested_load_use_items(mut p, roots, eroot, script_path, xa_path_dir_of(script_path), 0u32, Vec.new())
+    p.project_roots = roots
+    load_imports(mut p, eroot, script_path, [Loading { canon: path_canonical(script_path), path: script_path.clone(), at: NONE }])
     preload_literal_module_loads(mut p)
     if p.has_errors() {
         return NestedRun { status: 2, stdout: "", stderr: p.render_diags() }
@@ -29457,6 +29241,7 @@ fn x12a_run_nested_traced(source: str, args: Vec<str>, env_keys: Vec<str>, env_v
         return NestedRun { status: 4, stdout: "", stderr: "bxsh.unsupported: IR verification failed\n" }
     }
     let m = machine_new(default_limits())
+    m.cov_add(mut p)
     m.main_prog = p.clone()
     if !m.xa_hook_setup(p) {
         return NestedRun { status: 4, stdout: "", stderr: "bxsh.unsupported: signal watcher setup failed\n" }
@@ -29474,31 +29259,25 @@ fn x12a_run_nested_traced(source: str, args: Vec<str>, env_keys: Vec<str>, env_v
     m.stdin_data = stdin.clone()
     m.stdin_pos = 0u64
     m.set_test_env(env_keys, env_vals)
-    if trace_raw || trace_fmt.len() > 0u64 {
-        m.trace_on = true
-        m.trace_raw = trace_raw
-        m.trace_jsonl = trace_fmt == "jsonl"
-        if trace_limit > 0u64 { m.trace_limit = trace_limit }
-        m.trace_emit("script.enter", "", "", "", "")
-    }
+    m.trace_start(cfg.limit)
     if cli_has_entries(p) {
         let pre = m.x12a_cli_prevalidate(p, args.clone())
         if pre == 10u8 {
-            return trace_finish_nested(mut m, 0, m.cap_out.clone(), m.cap_err.clone(), trace_file)
+            return trace_finish_nested(mut m, 0, m.cap_out.clone(), m.cap_err.clone(), cfg)
         }
         if pre != 0u8 {
-            return trace_finish_nested(mut m, pre.to_i64(), m.cap_out.clone(), m.cap_err.clone(), trace_file)
+            return trace_finish_nested(mut m, pre.to_i64(), m.cap_out.clone(), m.cap_err.clone(), cfg)
         }
     }
     if !m.run_module_scripts_host(p, false) {
-        if m.exited { return trace_finish_nested(mut m, m.exit_code.to_i64(), m.cap_out.clone(), m.cap_err.clone(), trace_file) }
+        if m.exited { return trace_finish_nested(mut m, m.exit_code.to_i64(), m.cap_out.clone(), m.cap_err.clone(), cfg) }
         if m.code == EVAL_TRAP && m.unwind != 0u32 {
             let st = m.xacli_stop_error(m.unwind)
             if st >= 0i64 {
                 let eh = m.unwind
                 m.unwind = 0u32
                 let _ = m.store.destroy(eh)
-                return trace_finish_nested(mut m, st, m.cap_out.clone(), m.cap_err.clone(), trace_file)
+                return trace_finish_nested(mut m, st, m.cap_out.clone(), m.cap_err.clone(), cfg)
             }
         }
         let out = m.cap_out.clone()
@@ -29507,10 +29286,10 @@ fn x12a_run_nested_traced(source: str, args: Vec<str>, env_keys: Vec<str>, env_v
             err.push("bxsh.unsupported: ")
             err.push(m.message.clone())
             err.push("\n")
-            return trace_finish_nested(mut m, 4, out, err, trace_file)
+            return trace_finish_nested(mut m, 4, out, err, cfg)
         }
         let rep = x12a_nested_error_report(mut m, p, err)
-        return trace_finish_nested(mut m, 3, out, rep, trace_file)
+        return trace_finish_nested(mut m, 3, out, rep, cfg)
     }
     let mut_status: i64 = 0
     let entry = find_entry_fn(p)
@@ -29542,7 +29321,7 @@ fn x12a_run_nested_traced(source: str, args: Vec<str>, env_keys: Vec<str>, env_v
                         let main_stop = m.xacli_finish_main_value(mh)
                         if main_stop >= 0i64 {
                             let _ = m.store.destroy(mh)
-                            return trace_finish_nested(mut m, main_stop, m.cap_out.clone(), m.cap_err.clone(), trace_file)
+                            return trace_finish_nested(mut m, main_stop, m.cap_out.clone(), m.cap_err.clone(), cfg)
                         }
                         if m.code == 0u8 && m.store.kind(mh) == VK_INT {
                             let v = m.store.int(mh)
@@ -29561,7 +29340,7 @@ fn x12a_run_nested_traced(source: str, args: Vec<str>, env_keys: Vec<str>, env_v
         if m.exited { mut_status = m.exit_code.to_i64() } else if m.code == 0u8 { mut_status = ccode.to_i64() }
     }
     if m.exited {
-        return trace_finish_nested(mut m, m.exit_code.to_i64(), m.cap_out.clone(), m.cap_err.clone(), trace_file)
+        return trace_finish_nested(mut m, m.exit_code.to_i64(), m.cap_out.clone(), m.cap_err.clone(), cfg)
     }
     if m.code != 0u8 {
         if m.code == EVAL_TRAP && m.unwind != 0u32 {
@@ -29570,7 +29349,7 @@ fn x12a_run_nested_traced(source: str, args: Vec<str>, env_keys: Vec<str>, env_v
                 let eh = m.unwind
                 m.unwind = 0u32
                 let _ = m.store.destroy(eh)
-                return trace_finish_nested(mut m, st, m.cap_out.clone(), m.cap_err.clone(), trace_file)
+                return trace_finish_nested(mut m, st, m.cap_out.clone(), m.cap_err.clone(), cfg)
             }
         }
         let out = m.cap_out.clone()
@@ -29579,12 +29358,12 @@ fn x12a_run_nested_traced(source: str, args: Vec<str>, env_keys: Vec<str>, env_v
             err.push("bxsh.unsupported: ")
             err.push(m.message.clone())
             err.push("\n")
-            return trace_finish_nested(mut m, 4, out, err, trace_file)
+            return trace_finish_nested(mut m, 4, out, err, cfg)
         }
         let rep = x12a_nested_error_report(mut m, p, err)
-        return trace_finish_nested(mut m, 3, out, rep, trace_file)
+        return trace_finish_nested(mut m, 3, out, rep, cfg)
     }
-    trace_finish_nested(mut m, mut_status, m.cap_out.clone(), m.cap_err.clone(), trace_file)
+    trace_finish_nested(mut m, mut_status, m.cap_out.clone(), m.cap_err.clone(), cfg)
 }
 
 fn finish_error(mut m: Machine) -> Outcome needs { std.sys.Stdio, std.os.Libc } {
@@ -29770,51 +29549,24 @@ pub fn eval_fn_entry(mut p: Program, fn_id: u32, limits: Limits) -> Outcome need
 }
 
 pub fn eval_fn_entry_clock(mut p: Program, fn_id: u32, limits: Limits, wall_offset_ns: i64, wall_set: bool) -> Outcome needs { XaExecSys, std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, std.os.Libc, XaFsSys, XaNetSys } {
-    eval_fn_entry_test(mut p, fn_id, limits, wall_offset_ns, wall_set, true, false)
+    eval_fn_entry_test(mut p, fn_id, limits, wall_offset_ns, wall_set, true, false, 0u64)
 }
 
-pub fn eval_fn_entry_test(mut p: Program, fn_id: u32, limits: Limits, wall_offset_ns: i64, wall_set: bool, capture: bool, keep_temp: bool) -> Outcome needs { XaExecSys, std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, std.os.Libc, XaFsSys, XaNetSys } {
+/// The declared name of a test's function, which is registered as `test NAME`.
+fn test_fn_name(p: Program, fn_id: u32) -> str {
+    let name = p.text(p.fn_name[fn_id.to_u64()]).to_owned()
+    if std.text.starts_with(name, "test ") { name[5u64..name.len()].clone() } else { name }
+}
+
+pub fn eval_fn_entry_test(mut p: Program, fn_id: u32, limits: Limits, wall_offset_ns: i64, wall_set: bool, capture: bool, keep_temp: bool, timeout_ms: u64, apart: bool = false, watch: bool = false) -> Outcome needs { XaExecSys, std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, std.os.Libc, XaFsSys, XaNetSys } {
     if fn_id == NONE_U32 || fn_id.to_u64() >= p.fn_name.len() {
-        return Outcome {
-            status: EVAL_UNSUPPORTED,
-            exit_code: 4u8,
-            message: "no such function",
-            report: "",
-            steps: 0u64,
-            created: 0u64,
-            destroyed: 0u64,
-            peak_live: 0u64,
-            elem_capacity: 0u64,
-            clean: true,
-            double_frees: 0u64,
-            host_calls: 0u64,
-            cap_out: "",
-            cap_err: "",
-            temp_root: "",
-            trace_text: "",
-            trace_dropped: 0u64,
-        }
+        let refused = invalid_ir_outcome()
+        refused.status = EVAL_UNSUPPORTED
+        refused.message = "no such function"
+        return refused
     }
     if !verify_program(mut p) {
-        return Outcome {
-            status: EVAL_INVALID_IR,
-            exit_code: 4u8,
-            message: "IR verification failed",
-            report: "",
-            steps: 0u64,
-            created: 0u64,
-            destroyed: 0u64,
-            peak_live: 0u64,
-            elem_capacity: 0u64,
-            clean: true,
-            double_frees: 0u64,
-            host_calls: 0u64,
-            cap_out: "",
-            cap_err: "",
-            temp_root: "",
-            trace_text: "",
-            trace_dropped: 0u64,
-        }
+        return invalid_ir_outcome()
     }
     let m = machine_new(limits)
     let colsenv = std.sys.Env.var("COLUMNS") ?? ""
@@ -29822,6 +29574,7 @@ pub fn eval_fn_entry_test(mut p: Program, fn_id: u32, limits: Limits, wall_offse
         let pr = xa_parse_i64(colsenv)
         if pr.ok && pr.value >= 20i64 { m.columns_width = pr.value }
     }
+    m.cov_add(mut p)
     m.main_prog = p.clone()
     m.xacli_set_command_name(p)
     m.script_operand = p.entry_operand.clone()
@@ -29863,7 +29616,7 @@ pub fn eval_fn_entry_test(mut p: Program, fn_id: u32, limits: Limits, wall_offse
                 troot.push("-")
                 troot.push_u64(std.perf.now_ns())
                 troot.push("-0-")
-                troot.push(p.text(p.fn_name[fn_id.to_u64()]))
+                troot.push(test_fn_name(p, fn_id))
                 let _ = try { std.sys.Fs.make_dir_all(troot)?; true } catch { std.sys.IoError { .. } => false }
                 let resolved_root = troot.clone()
                 let _ = try { resolved_root = std.sys.Fs.resolve(troot)?; true } catch { std.sys.IoError { .. } => false }
@@ -29880,7 +29633,7 @@ pub fn eval_fn_entry_test(mut p: Program, fn_id: u32, limits: Limits, wall_offse
                 file_path.push(fbase)
                 let tname = file_path.clone()
                 tname.push("::")
-                tname.push(p.text(p.fn_name[fn_id.to_u64()]))
+                tname.push(test_fn_name(p, fn_id))
                 let core_dir = xa_test_core_dir(file_path, cwd_abs)
                 let selfp = ""
                 let oksp: bool = try { selfp = std.os.self_path()?; true } catch { std.os.Errno { .. } => false }
@@ -29900,13 +29653,74 @@ pub fn eval_fn_entry_test(mut p: Program, fn_id: u32, limits: Limits, wall_offse
             }
         }
     }
+    m.watch_paths = watch
+    if apart { m.end_test_on_signal() }
+    if timeout_ms > 0u64 {
+        m.test_limit_ms = timeout_ms
+        m.test_started_ms = xa_now_ms(m)
+        m.within_deadlines.push(m.test_started_ms + timeout_ms.to_i64())
+        m.within_targets.push(NONE_U32)
+        m.within_depths.push(NONE_U32)
+    }
     let rh = m.eval_fn_host(p, 0u32, fn_id, argv)
+    let observed = m.watch_paths && m.watch_complete
+    let looked_at = m.looked_at.clone()
+    let out = m.finish_test(p, rh, ct_handle)
+    out.observed = observed
+    out.looked_at = looked_at
+    out.timeout_ms = m.test_limit_ms
+    if cleanup_root.len() > 0u64 && !keep_temp { out.cleanup_error = xa_remove_test_root(cleanup_root) }
+    out
+}
+
+/// Lets INT and TERM end the test, its children and its cleanup, rather than this process.
+fn Machine.end_test_on_signal(mut m: Machine) needs { std.os.Libc } {
+    let nums: Vec<i64> = [15i64, 2i64]
+    for num in nums {
+        let was = x12a_sigaction_get(num)
+        let _ = x12a_sigaction_install_action(num, x12a_sigact(std.os.SIG_IGN))
+        m.hook_saved_nums.push(num)
+        m.hook_saved_acts.push(was.act)
+    }
+    let opened = x12a_signal_watch_open(nums)
+    if !opened.ok { return }
+    m.hook_fd = opened.fd
+    m.hook_watch_mask = 10u8
+    m.hook_armed_mask = 10u8
+    m.test_ends_on_signal = true
+}
+
+/// Records what a Path method looks at. Reading a file or asking what it is depends on that path
+/// alone; any other method that touches the file system depends on more than paths can say.
+fn Machine.note_path_method(mut m: Machine, member: view str, h: u32) {
+    if member == "read_text" || member == "read_bytes" || member == "exists" || member == "is_file" || member == "is_dir" || member == "stat" || member == "lstat" {
+        m.looked_at.push(m.abs_path(m.store.text(h).to_owned()))
+    } else if effect_path_method_fs(member) { m.watch_complete = false }
+}
+
+fn Machine.note_module_call(mut m: Machine, p: Program, modname: view str, member: view str, names: Vec<u32>, vals: Vec<u32>) needs { std.os.Libc } {
+    if effect_module_bit(modname, member) == 0u32 && modname != "test" { return }
+    if modname == "error" { return }
+    let h = if modname == "fs" && (member == "stat" || member == "lstat" || member == "exists") { xa_arg(p, names, vals, 0u64, "path") } else { 0u32 }
+    if h != 0u32 && m.store.kind(h) == VK_PATH { m.looked_at.push(m.abs_path(m.store.text(h).to_owned())) } else { m.watch_complete = false }
+}
+
+/// Removes the temporary directory of a test and says why it could not.
+fn xa_remove_test_root(root: str) -> str needs { std.sys.Fs } {
+    try {
+        let info = std.sys.Fs.lstat(root)?
+        if info.kind is std.sys.FileKind.Dir || info.kind is std.sys.FileKind.Symlink { std.sys.Fs.remove_tree(root)?; return "" }
+        "cannot remove native test directory ${root}: Not a directory (os error 20)"
+    } catch {
+        std.sys.IoError { kind, .. } => if kind is std.sys.IoKind.NotFound { "" } else { "cannot remove native test directory ${root}: ${xa_io_err_text(kind)}" },
+    }
+}
+
+/// The outcome of a test whose body returned `rh`.
+fn Machine.finish_test(mut m: Machine, p: Program, rh: u32, ct_handle: u32) -> Outcome needs { XaExecSys, std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, std.os.Libc, XaFsSys, XaNetSys } {
     m.xa_apply_shutdown_outcome()
     if ct_handle != 0u32 {
         let _ = m.store.destroy(ct_handle)
-    }
-    if cleanup_root.len() > 0u64 && !keep_temp {
-        let _ = try { std.sys.Fs.remove_tree(cleanup_root)?; true } catch { std.sys.IoError { .. } => false }
     }
     if m.code == 0u8 && m.test_failed {
         if rh != 0u32 {

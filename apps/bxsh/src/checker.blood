@@ -6796,6 +6796,11 @@ fn Checker.assign_stmt(mut c: Checker, mut p: Program, node: u32) -> u32 {
     }
     let name = p.ast_a[lhs.to_u64()]
     let slot = c.lookup(p, name)
+    if slot != NONE && !c.cur_is_script && c.cur_fn != NONE && slot < p.fn_param_len[c.cur_fn.to_u64()] {
+        let am = "cannot assign to `${p.text(name)}`: it is not a `var`; declare with `var` to allow reassignment"
+        p.diag("check.assign-let", am, p.ast_span[node.to_u64()], am)
+        c.errs = c.errs + 1u64
+    }
     if slot == NONE {
         let limit: u32 = if c.cur_is_script { c.cur_top_decl } else { c.cur_fn_decl }
         let tl = p.find_top_let(c.cur_mod, name, limit)
@@ -7947,6 +7952,7 @@ fn Checker.stmt(mut c: Checker, mut p: Program, node: u32) {
             if want != NONE && !ty_ctx_ok(p, g, want) {
                 c.type_mismatch(mut p, init, want, g)
             }
+            c.check_dynamic_binding(mut p, init, want)
             if type_depth_over(p, g, 0u32, 64u32) {
                 let msg = "type exceeds the supported nesting depth"
                 p.diag("check.type-nesting", msg, p.ast_span[node.to_u64()], msg)
@@ -10685,6 +10691,7 @@ fn Checker.expr(mut c: Checker, mut p: Program, node: u32, expected: u32) -> u32
         let child = p.child(node, 0u32)
         let hint: u32 = if expected == NONE { NONE } else { p.ty_result(expected, p.ty_error()) }
         let ct = c.expr(mut p, child, hint)
+        c.check_question(mut p, node, ct)
         let ty: u32 = ct
         if (p.ast_flags[node.to_u64()] & 4u8) != 0u8 {
             if ty_kind_is(p, ct, TY_RESULT) { ty = p.ty_a[ct.to_u64()] }
@@ -10700,7 +10707,9 @@ fn Checker.expr(mut c: Checker, mut p: Program, node: u32, expected: u32) -> u32
         return c.run_expr(mut p, node, expected)
     }
     if k == NK_CALL {
-        return c.call_expr(mut p, node, expected)
+        let called = c.call_expr(mut p, node, expected)
+        c.check_api_arity(mut p, node)
+        return called
     }
     if k == NK_ENUM {
         return c.enum_expr(mut p, node, expected)
@@ -13526,6 +13535,13 @@ fn Checker.call_expr(mut c: Checker, mut p: Program, node: u32, expected: u32) -
         let name_id = p.ast_a[callee.to_u64()]
         if p.str_is(name_id, "reveal_type") && c.lookup(p, name_id) == NONE {
             let msg = "`reveal_type` is available only through `xsht check`"
+            if p.reveal && argc == 1u32 && p.ast_a[p.child(node, 1u32).to_u64()] == 0u32 {
+                let _ = c.expr(mut p, p.child(p.child(node, 1u32), 0u32), NONE)
+                p.revealed.push(node)
+                let unit = p.ty_unit()
+                p.set_ty(node, unit)
+                return unit
+            }
             if argc != 1u32 {
                 p.diag("check.arity", "reveal_type expects one argument", p.ast_span[node.to_u64()], "")
                 c.errs = c.errs + 1u64
@@ -15557,9 +15573,55 @@ fn Program.fn_arity_estimate(p: Program, fn_node: u32) -> u32 {
     count
 }
 
+fn Checker.duplicate_name(mut c: Checker, mut p: Program, node: u32, message: str) {
+    p.diag("check.duplicate-name", message, p.ast_span[node.to_u64()], message)
+    c.errs = c.errs + 1u64
+}
+
+/// The names that a pattern binds.
+fn pattern_names(p: Program, pat: u32, mut out: Vec<str>) {
+    if pat == NONE || pat == 0u32 { return }
+    let pk = p.ast_a[pat.to_u64()]
+    if p.ast_kind[pat.to_u64()] == NK_PAT && (pk == PK_BIND || pk == PK_ALIAS || pk == PK_IS) && p.ast_b[pat.to_u64()] != 0u32 { out.push(p.text(p.ast_b[pat.to_u64()]).to_owned()) }
+    for part in p.children(pat) { pattern_names(p, part, mut out) }
+}
+
+/// Two declarations of one top-level name, and names that a `test` declaration takes.
+fn Checker.report_duplicate_names(mut c: Checker, mut p: Program, mod_id: u32) {
+    let tests: Vec<str> = Vec.new()
+    let declared: Vec<str> = Vec.new()
+    let types: Vec<str> = Vec.new()
+    let items = p.children(p.mod_root[mod_id.to_u64()])
+    for it in items {
+        if p.ast_kind[it.to_u64()] != NK_TEST { continue }
+        let name = p.text(p.ast_a[it.to_u64()]).to_owned()
+        if xs_in_list(tests, name) && mod_id != 0u32 { c.duplicate_name(mut p, it, "duplicate module test name") }
+        tests.push(name)
+    }
+    for it in items {
+        let k = p.ast_kind[it.to_u64()]
+        let declares = k == NK_FN || k == NK_TYPEDECL || k == NK_ENUMDECL || k == NK_ERRORFAM
+        let names: Vec<str> = Vec.new()
+        if k == NK_USE || (k == NK_LET && p.ast_a[it.to_u64()] != 0u32) { names.push(p.text(p.ast_a[it.to_u64()]).to_owned()) }
+        else if k == NK_LET { pattern_names(p, p.ast_c[it.to_u64()], mut names) }
+        else if declares && mod_id != 0u32 { names.push(p.text(p.ast_a[it.to_u64()]).to_owned()) }
+        for name in names { if name != "_" && xs_in_list(tests, name) { c.duplicate_name(mut p, it, "name conflicts with a test declaration"); break } }
+        if (declares && (k != NK_FN || (p.ast_flags[it.to_u64()] & FN_CLI) == 0u8)) || (k == NK_TEST && mod_id == 0u32) {
+            let name = p.text(p.ast_a[it.to_u64()]).to_owned()
+            if k == NK_TYPEDECL || k == NK_ENUMDECL {
+                if xs_in_list(types, name) { c.duplicate_name(mut p, it, "type name conflicts with an imported type") }
+                types.push(name.clone())
+            }
+            if xs_in_list(declared, name) { c.duplicate_name(mut p, it, "duplicate top-level name") }
+            declared.push(name)
+        }
+    }
+}
+
 fn Checker.register_module(mut c: Checker, mut p: Program, mod_id: u32) {
     c.cur_mod = mod_id
     let root = p.mod_root[mod_id.to_u64()]
+    c.report_duplicate_names(mut p, mod_id)
     let n = p.child_count(root)
     // Module-level constants become zero-argument pure getter functions so
     // functions and the script body resolve them through the same call path.
@@ -15605,7 +15667,8 @@ fn Checker.register_module(mut c: Checker, mut p: Program, mod_id: u32) {
             let arity: u32 = if header_id != 0u32 { 1u32 } else { 0u32 }
             let body = if p.child_count(it) > 0u32 { p.child(it, 0u32) } else { NONE }
             let test_ret = p.ty_result(p.ty_unit(), p.ty_error())
-            let f = p.add_fn(tname_id, mod_id, arity, test_ret, body, FN_PROC, 0u8, 0u32)
+            // A name that no call can spell, so that a test is never a callable.
+            let f = p.add_fn(p.add_str("test ${p.text(tname_id)}"), mod_id, arity, test_ret, body, FN_PROC, 0u8, 0u32)
             if header_id != 0u32 {
                 let ctx_rec = ensure_builtin_record(mut p, "TestContext")
                 p.fn_param(f, header_id, p.ty_record(ctx_rec))
@@ -16138,15 +16201,17 @@ fn effect_method_bit(p: Program, recv_ty: u32, member: view str) -> u32 {
     // Process; NetJob/TcpListener/TcpConnection/UdpSocket Net.
     if recv_ty == NONE || recv_ty.to_u64() >= p.ty_kind.len() { return 0u32 }
     let rn = p.ty_name(recv_ty)
-    if rn == "Path" {
-        if member == "display" || member == "name" || member == "basename" || member == "dirname" || member == "ext" || member == "ext_or" || member == "normalize" || member == "parent" || member == "strip_prefix" || member == "relative_to" || member == "with_ext" || member == "starts_with" || member == "ends_with" || member == "components" || member == "bytes" || member == "require" || member == "require_exact" || member == "require_stripped" { return 0u32 }
-        return 1u32
-    }
+    if rn == "Path" { return if effect_path_method_fs(member) { 1u32 } else { 0u32 } }
     if rn == "FsRoot" || rn == "SqliteDb" { return 1u32 }
     if rn == "EnvPathList" { return 4u32 }
     if rn == "ProcessHandle" { return 2u32 }
     if rn == "NetJob" || rn == "TcpListener" || rn == "TcpConnection" || rn == "UdpSocket" { return 64u32 }
     return 0u32
+}
+
+/// Whether a method of Path needs the `fs` effect.
+fn effect_path_method_fs(member: view str) -> bool {
+    !(member == "display" || member == "name" || member == "basename" || member == "dirname" || member == "ext" || member == "ext_or" || member == "normalize" || member == "parent" || member == "strip_prefix" || member == "relative_to" || member == "with_ext" || member == "starts_with" || member == "ends_with" || member == "components" || member == "bytes" || member == "require" || member == "require_exact" || member == "require_stripped")
 }
 
 fn effect_callable_name(p: Program, ty: u32) -> str {
@@ -17380,6 +17445,7 @@ fn Checker.infer_return_types(mut c: Checker, mut p: Program) {
 }
 
 pub fn check_program(mut p: Program) {
+    report_imports(mut p)
     let c = checker_new()
     register_std_families(mut p)
     let mods = p.mod_name.len()
@@ -17410,6 +17476,7 @@ pub fn check_program(mut p: Program) {
         }
         m = m + 1u64
     }
+    c.check_main_parameters(mut p)
     c.infer_return_types(mut p)
     c.prepass_env_params(mut p)
     let fcount = p.fn_name.len()

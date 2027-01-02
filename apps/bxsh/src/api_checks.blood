@@ -1,0 +1,139 @@
+namespace bxsh
+
+// Checks that need the standard library's catalog or its rules for script entry points.
+
+fn Checker.reject(mut c: Checker, mut p: Program, code: view str, message: str, span: u32, label: str, help: str = "") {
+    if help.len() == 0u64 { p.diag(code, message, span, label) } else { p.diag_with_help(code, message, span, label, help) }
+    c.errs = c.errs + 1u64
+}
+
+/// The catalog ID of a call such as `json.decode(...)`, when the name before the dot is no value.
+fn Checker.api_call(c: Checker, p: Program, call: u32) -> str {
+    if call == NONE || p.ast_kind[call.to_u64()] != NK_CALL { return "" }
+    let dot = p.child(call, p.child_count(call) - 1u32)
+    for part in p.children(call) { if p.ast_kind[part.to_u64()] == NK_DOT { dot = part; break } }
+    if dot == NONE || p.ast_kind[dot.to_u64()] != NK_DOT { return "" }
+    let module = p.child(dot, 0u32)
+    if module == NONE || p.ast_kind[module.to_u64()] != NK_IDENT || c.lookup(p, p.ast_a[module.to_u64()]) != NONE { return "" }
+    "module.${p.text(p.ast_a[module.to_u64()])}.${p.text(p.ast_a[dot.to_u64()])}"
+}
+
+/// `let NAME: T = json.decode(...)?`: a dynamic value does not become a T without validation.
+fn Checker.check_dynamic_binding(mut c: Checker, mut p: Program, value: u32, want: u32) {
+    if c.scratch || want == NONE || ty_kind_is(p, want, TY_ANY) || ty_kind_is(p, want, TY_ERROR) || ty_kind_is(p, want, TY_INFER) || p.ast_kind[value.to_u64()] != NK_QUESTION { return }
+    let call = p.child(value, 0u32)
+    let id = c.api_call(p, call)
+    if id.len() == 0u64 || !xs_contains(api_signature(id), ") -> Result[Any, ") { return }
+    let some = if ty_kind_is(p, want, TY_OPTION) { p.ty_a[want.to_u64()] } else { want }
+    let rest = "; validate with `.require(Type)` or use a checked type pattern"
+    let inner = "unchecked Any cannot establish ${dynamic_type_name(p, some)}${rest}"
+    c.reject(mut p, "check.dynamic-boundary", inner, p.ast_span[call.to_u64()], inner)
+    let shown = dynamic_type_name(p, want)
+    let outer = "unchecked Any cannot establish ${shown}${rest}"
+    c.reject(mut p, "check.dynamic-boundary", outer, p.ast_span[value.to_u64()], outer, "validate the dynamic value as ${shown} -> .require()?")
+}
+
+fn dynamic_type_name(p: Program, ty: u32) -> str {
+    if ty_kind_is(p, ty, TY_RECORD) { return "Record" }
+    if ty_kind_is(p, ty, TY_LIST) { return "List[${dynamic_type_name(p, p.ty_a[ty.to_u64()])}]" }
+    if ty_kind_is(p, ty, TY_OPTION) { return "${dynamic_type_name(p, p.ty_a[ty.to_u64()])}?" }
+    p.ty_name(ty)
+}
+
+/// `VALUE?` where the value may be null but never an error. `VALUE?.field` reads an optional field.
+fn Checker.check_question(mut c: Checker, mut p: Program, node: u32, ty: u32) {
+    if c.scratch || !ty_kind_is(p, ty, TY_OPTION) { return }
+    let span = p.ast_span[node.to_u64()]
+    let file = p.span_file[span.to_u64()].to_u64()
+    let end = p.span_end[span.to_u64()].to_u64()
+    if end == 0u64 || std.text.byte(p.file_texts[file], end - 1u64) != 63u8 { return }
+    if end < p.file_texts[file].len() && (std.text.byte(p.file_texts[file], end) == 46u8 || std.text.byte(p.file_texts[file], end) == 91u8) { return }
+    let shown = p.ty_name(ty)
+    let help = "note: the rule: `?` unwraps a Result, giving its value or handing its error to the caller, and leaves a plain value as it is; a value of type ${shown} may be null, so handle the null with `??` or `?.`"
+    let plain = std.text.byte(p.file_texts[file], p.span_start[span.to_u64()].to_u64()) != 40u8 && (p.span_start[span.to_u64()] == 0u32 || std.text.byte(p.file_texts[file], end - 2u64) != 41u8 || p.ast_kind[p.child(node, 0u32).to_u64()] == NK_CALL)
+    let subject = if p.ast_kind[p.child(node, 0u32).to_u64()] == NK_CALL { "this call" } else { "this value" }
+    c.reject(mut p, "check.try-result", "`?` does not apply to a value that may be null", span, "${subject} has type ${shown}, not Result", help)
+    if plain { p.diag_edit(end - 1u64, end, "drop the `?`", "") } else { p.diag_line("drop the `?`") }
+}
+
+/// More positional arguments than a function of the standard library has parameters.
+fn Checker.check_api_arity(mut c: Checker, mut p: Program, call: u32) {
+    if c.scratch { return }
+    let id = c.api_call(p, call)
+    if id.len() == 0u64 { return }
+    let signature = api_signature(id)
+    if signature.len() == 0u64 || xs_contains(signature, "\n") || xs_contains(signature, "...") { return }
+    let limit: u64 = 0u64
+    let depth: u64 = 0u64
+    let blank = true
+    let at = std.text.find(signature, "(") catch { _ => return }
+    for i in at + 1u64..signature.len() {
+        let b = std.text.byte(signature, i)
+        if b == 41u8 && depth == 0u64 { break }
+        if b == 40u8 || b == 91u8 || b == 123u8 { depth = depth + 1u64 }
+        if b == 41u8 || b == 93u8 || b == 125u8 { depth = depth - 1u64 }
+        if b == 44u8 && depth == 0u64 { limit = limit + 1u64; blank = true } else if b != 32u8 { blank = false }
+    }
+    if !blank { limit = limit + 1u64 }
+    let given: u64 = 0u64
+    for part in p.children(call) {
+        if p.ast_kind[part.to_u64()] != NK_ARG || p.ast_a[part.to_u64()] != 0u32 { continue }
+        let value = p.child(part, 0u32)
+        if value == NONE || p.ast_kind[value.to_u64()] == NK_SPREAD || p.ast_kind[value.to_u64()] == NK_BLOCK { return }
+        given = given + 1u64
+        if given <= limit { continue }
+        let span = p.ast_span[value.to_u64()]
+        for old in p.diag_span { if old != NONE && p.span_start[old.to_u64()] == p.span_start[span.to_u64()] && p.span_file[old.to_u64()] == p.span_file[span.to_u64()] { return } }
+        c.reject(mut p, "check.arity", "too many positional arguments", span, "too many positional arguments")
+        return
+    }
+}
+
+/// What a `proc main` that the runtime starts can take: script words as text or paths, or one list
+/// of byte strings.
+fn Checker.check_main_parameters(mut c: Checker, mut p: Program) {
+    let root = p.mod_root[0u64]
+    if root == NONE || cli_has_entries(p) { return }
+    let main = NONE
+    let last = NONE
+    for item in p.children(root) {
+        last = item
+        if p.ast_kind[item.to_u64()] == NK_FN && p.str_is(p.ast_a[item.to_u64()], "main") && (p.ast_b[item.to_u64()].to_u8() & FN_PROC) != 0u8 { main = p.ast_aux[item.to_u64()] }
+    }
+    if main == NONE || calls_main(p, last) { return }
+    let span = p.fn_body[main.to_u64()]
+    if span == NONE { return }
+    span = p.ast_span[span.to_u64()]
+    let count = p.fn_param_len[main.to_u64()]
+    let rest = p.fn_variadic[main.to_u64()] != 0u8
+    let bytes = false
+    let unbound = false
+    for i in 0u32..count {
+        let ty = p.fn_param_type[(p.fn_param_start[main.to_u64()] + i).to_u64()]
+        let spread = rest && i + 1u32 == count
+        let optional = p.fn_param_default[(p.fn_param_start[main.to_u64()] + i).to_u64()] != NONE
+        if ty_kind_is(p, ty, TY_BYTES) || (ty_kind_is(p, ty, TY_LIST) && ty_kind_is(p, p.ty_a[ty.to_u64()], TY_BYTES)) { bytes = true }
+        if !spread && !optional && !ty_kind_is(p, ty, TY_STR) && !ty_kind_is(p, ty, TY_PATH) && !ty_kind_is(p, ty, TY_INFER) { unbound = true }
+    }
+    if unbound {
+        let message = "proc main must use the spread form `(...argv: List[Str])` to receive script arguments; a fixed parameter of this type cannot bind script arguments in the compact runtime"
+        c.reject(mut p, "compact.main-missing-spread", message, span, message)
+    }
+    if bytes && !(count == 1u32 && rest) {
+        let message = "byte script arguments require a single spread parameter `(...argv: List[Bytes])`"
+        c.reject(mut p, "compact.main-args", message, span, message)
+    }
+}
+
+/// Whether a script's last statement calls `main` itself. `main(@args)` binds the words as the runtime does.
+fn calls_main(p: Program, item: u32) -> bool {
+    let node = item
+    while node != NONE && (p.ast_kind[node.to_u64()] == NK_EXPRSTMT || p.ast_kind[node.to_u64()] == NK_QUESTION) { node = p.child(node, 0u32) }
+    if node == NONE || p.ast_kind[node.to_u64()] != NK_CALL { return false }
+    let named = false
+    for part in p.children(node) {
+        if p.ast_kind[part.to_u64()] == NK_IDENT && p.str_is(p.ast_a[part.to_u64()], "main") { named = true }
+        if p.ast_kind[part.to_u64()] == NK_ARG && p.ast_kind[p.child(part, 0u32).to_u64()] == NK_SPREAD { return false }
+    }
+    named
+}

@@ -1,0 +1,169 @@
+namespace bxsh
+
+// `xsht module-graph`: the files that entry modules load. The loader that runs a program
+// resolves every import, here from the one root and without the environment or a config.
+
+struct XgNode { path: str, module: u32 }
+
+/// Whether an entry is already spelled as the graph spells a module path.
+fn xg_plain_path(path: str) -> bool {
+    for part in std.text.split(path, "/") { if part.len() == 0u64 || part == "." || part == ".." { return false } }
+    true
+}
+
+fn xg_fail(message: view str) -> u8 needs { std.sys.Stdio } {
+    let _ = bxsht_err("xsht module-graph: ${message}")
+    2u8
+}
+
+pub fn xsht_module_graph(args_start: u64) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    let args = xs_args("module-graph", args_start)
+    if args.done { return args.status }
+    if args.positionals.len() > 0u64 { return xs_fail("`xsht module-graph` takes its modules from `--entry MODULE`") }
+    if args.value("--format", "json") != "json" { return xs_fail("`xsht module-graph --format` accepts json") }
+    if args.values("--root").len() != 1u64 { return xs_fail("`xsht module-graph` requires one `--root DIR`") }
+    let entries = args.values("--entry")
+    if entries.len() == 0u64 { return xs_fail("`xsht module-graph` requires at least one `--entry MODULE`") }
+    let given: Vec<str> = Vec.new()
+    for entry in entries { if !xs_add_path(mut given, entry.clone()) { return xs_fail("`xsht module-graph --entry ${entry}` is given twice") } }
+
+    let named = args.value("--root", "")
+    let directory = false
+    let problem: str = try { directory = std.sys.Fs.stat(named)?.kind is std.sys.FileKind.Dir; "" } catch { std.sys.IoError { kind, .. } => xa_io_err_text(kind) }
+    if problem.len() > 0u64 { return xg_fail("cannot read module root `${named}`: ${problem}\n") }
+    if !directory { return xg_fail("module root `${named}` is not a directory\n") }
+    let root = path_canonical(named)
+
+    let p = program_new()
+    p.project_roots.push(root.clone())
+    let pending: Vec<XgNode> = Vec.new()
+    for entry in entries {
+        if !xg_plain_path(entry) { return xg_fail("entry `${entry}` is not a plain slash path below the module root\n") }
+        let path = path_join(root, entry)
+        if xs_read_text(path) is Result.Err { error: message } && message != XS_NOT_UTF8 { return xg_fail("cannot read entry `${entry}`: ${message}\n") }
+        let link: bool = try { std.sys.Fs.lstat(path)?.kind is std.sys.FileKind.Symlink } catch { _ => false }
+        if link { path = path_canonical(path) }
+        let module = p.find_module_canon(path_canonical(path))
+        if module == NONE {
+            module = p.mod_name.len().to_u32()
+            let _ = load_module_file(mut p, path, entry)
+        }
+        pending.push(XgNode { path: entry.clone(), module: module })
+    }
+
+    let nodes: Vec<XgNode> = Vec.new()
+    let rows: Vec<str> = Vec.new()
+    let missing: Vec<u64> = Vec.new()
+    let next: u64 = 0u64
+    while next < pending.len() {
+        let node = pending[next].clone()
+        next = next + 1u64
+        let known = false
+        for earlier in nodes { if earlier.path == node.path { known = true } }
+        let tree = p.mod_root[node.module.to_u64()]
+        if known || tree == NONE { continue }
+        nodes.push(node.clone())
+        let row = "["
+        let i: u32 = 0u32
+        while i < p.child_count(tree) {
+            let statement = p.child(tree, i)
+            i = i + 1u32
+            if p.ast_kind[statement.to_u64()] != NK_USE { continue }
+            let name = p.use_path(statement)
+            let resolution = "standard"
+            let key = ""
+            let target = ""
+            let at: u64 = 0u64
+            while at < p.import_node.len() && p.import_node[at] != statement { at = at + 1u64 }
+            if library_digest(name).len() > 0u64 {
+                resolution = "library"
+                key = "library"
+                target = name[7u64..name.len()].clone()
+            } else if use_has_dot(name) || !p.has_std_module(name) {
+                if at == p.import_node.len() || p.import_path[at].len() == 0u64 { continue }
+                let module = p.import_module[at]
+                if module == NONE { missing.push(at); continue }
+                let path = p.import_path[at].clone()
+                let span = p.ast_span[statement.to_u64()]
+                if !std.text.starts_with(path, "${root}/") {
+                    p.diag("parse.module-read", "module is outside the module root", span, "this names `${path}`")
+                    continue
+                }
+                resolution = "file"
+                key = "path"
+                target = path[root.len() + 1u64..path.len()].clone()
+                pending.push(XgNode { path: target.clone(), module: module })
+                xg_refuse_cli(mut p, module)
+            }
+            api_json_key(mut row, "")
+            row.push("{")
+            api_json_text(mut row, "name", name)
+            api_json_text(mut row, "resolution", resolution)
+            if key.len() > 0u64 { api_json_text(mut row, key, target) }
+            row.push("}")
+        }
+        row.push("]")
+        rows.push(row)
+    }
+    for at in missing { p.report_missing_import(at) }
+    if p.has_errors() { return xg_fail(xg_render(p)) }
+
+    let order: Vec<u64> = Vec.new()
+    let n: u64 = 0u64
+    while n < nodes.len() {
+        let at = order.len()
+        order.push(n)
+        while at > 0u64 && xs_tool_less(nodes[n].path, nodes[order[at - 1u64]].path) { order[at] = order[at - 1u64]; at = at - 1u64 }
+        order[at] = n
+        n = n + 1u64
+    }
+    let out = "{\"schema_version\":1,\"runtime_revision\":null"
+    api_json_list(mut out, "entries", entries)
+    out.push(",\"modules\":[")
+    for at in order {
+        api_json_key(mut out, "")
+        out.push("{")
+        api_json_text(mut out, "path", nodes[at].path)
+        out.push(",\"imports\":${rows[at]}}")
+    }
+    out.push("]}\n")
+    let _ = bxsht_out(out)
+    0u8
+}
+
+fn xg_refuse_cli(mut p: Program, module: u32) {
+    let root = p.mod_root[module.to_u64()]
+    if root == NONE { return }
+    let i: u32 = 0u32
+    while i < p.child_count(root) {
+        let item = p.child(root, i)
+        if p.ast_kind[item.to_u64()] == NK_FN && (p.ast_flags[item.to_u64()] & FN_CLI) != 0u8 {
+            let why = "`cli main` is only permitted in the entry module"
+            p.diag("check.cli-entry", why, p.ast_span[item.to_u64()], why)
+        }
+        i = i + 1u32
+    }
+}
+
+/// Every diagnostic once, in source order.
+fn xg_render(p: Program) -> str {
+    let order: Vec<u32> = Vec.new()
+    let d: u32 = 0u32
+    while d < p.diag_len() {
+        let at = order.len()
+        order.push(d)
+        while at > 0u64 && xg_before(p, d, order[at - 1u64]) { order[at] = order[at - 1u64]; at = at - 1u64 }
+        order[at] = d
+        d = d + 1u32
+    }
+    let pieces: Vec<str> = Vec.new()
+    for at in order { let _ = xs_add_path(mut pieces, p.render_diag(at)) }
+    std.text.join(pieces, "\n")
+}
+
+fn xg_before(p: Program, a: u32, b: u32) -> bool {
+    let sa = p.diag_span[a.to_u64()].to_u64()
+    let sb = p.diag_span[b.to_u64()].to_u64()
+    if p.span_file[sa] != p.span_file[sb] { return p.span_file[sa] < p.span_file[sb] }
+    p.span_start[sa] < p.span_start[sb]
+}

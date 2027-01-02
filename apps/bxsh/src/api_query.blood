@@ -1,0 +1,510 @@
+namespace bxsh
+
+// `xsht api`: selectors over API_REGISTRY and the text and JSON Lines renderers. The registry
+// holds each item once; summaries, counts and module signatures are derived from it here.
+
+const API_CALLING: str = "Write named arguments as `name: value`. Parameters with defaults may be omitted. Some parameters require their name."
+
+struct ApiVariant { name: str, payload: str, summary: str }
+
+struct ApiItem {
+    id: str,
+    kind: str,
+    summary: str,
+    contract: str,
+    example: str,
+    effects: Vec<str>,
+    tags: Vec<str>,
+    signatures: Vec<str>,
+    variants: Vec<ApiVariant>,
+}
+
+/// A named set of summary entries: a module, a method receiver or a language group.
+struct ApiGroup { name: str, items: Vec<str>, overloads: Vec<u64>, references: Vec<str> }
+
+fn api_line_end(at: u64) -> u64 {
+    let end = at
+    while end < API_REGISTRY.len() && std.text.byte(API_REGISTRY, end) != 10u8 { end = end + 1u64 }
+    end
+}
+
+fn api_id(at: u64) -> str {
+    let end = at
+    while std.text.byte(API_REGISTRY, end) != 9u8 { end = end + 1u64 }
+    API_REGISTRY[at..end].clone()
+}
+
+/// The offset of the first registry line whose ID does not sort before `id`.
+fn api_seek(id: view str) -> u64 {
+    let lo: u64 = 0u64
+    let hi = API_REGISTRY.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        while mid > lo && std.text.byte(API_REGISTRY, mid - 1u64) != 10u8 { mid = mid - 1u64 }
+        if xs_tool_less(api_id(mid), id) { lo = api_line_end(mid) + 1u64 } else { hi = mid }
+    }
+    lo
+}
+
+fn api_fields(at: u64) -> Vec<str> { std.text.split(API_REGISTRY[at..api_line_end(at)].clone(), "\t") }
+
+fn api_words(text: str, sep: str) -> Vec<str> {
+    if text.len() == 0u64 { Vec.new() } else { std.text.split(text, sep) }
+}
+
+fn api_decode(text: str) -> str {
+    std.text.replace(std.text.replace(text, "␤", "\n"), "␉", "\t")
+}
+
+/// Whether the registry has an item with this ID.
+pub fn api_has(id: view str) -> bool {
+    let at = api_seek(id)
+    at < API_REGISTRY.len() && xs_eq(api_id(at), id)
+}
+
+/// The signatures of `module.NAME.MEMBER`, `method.RECEIVER.MEMBER` or `record.NAME`, one per
+/// line; empty for an ID the registry does not have.
+pub fn api_signature(id: view str) -> str {
+    if !api_has(id) { return "" }
+    std.text.join(api_load(api_seek(id)).signatures, "\n")
+}
+
+fn api_load(at: u64) -> ApiItem {
+    let fields = api_fields(at)
+    let id = fields[0]
+    let parts = std.text.split(id, ".")
+    let item = ApiItem {
+        id: id.clone(), kind: parts[0].clone(), summary: api_decode(fields[3]), contract: api_decode(fields[4]),
+        example: api_decode(fields[5]), effects: api_words(fields[1], ","), tags: api_words(fields[2], ","),
+        signatures: Vec.new(), variants: Vec.new(),
+    }
+    if item.kind == "enum" || item.kind == "error" {
+        let v: u64 = 6u64
+        while v < fields.len() {
+            item.variants.push(ApiVariant { name: fields[v].clone(), payload: fields[v + 1u64].clone(), summary: api_decode(fields[v + 2u64]) })
+            v = v + 3u64
+        }
+        return item
+    }
+    if item.kind == "module" && parts.len() == 2u64 {
+        for name in std.text.split(fields[6], " ") {
+            let member = api_load(api_seek("${id}.${name}"))
+            for signature in member.signatures { item.signatures.push(signature.clone()) }
+            for effect in member.effects { let _ = xs_add_path(mut item.effects, effect.clone()) }
+        }
+        item.effects.sort_by(|a: str, b: str| -> Ordering { std.text.cmp(a, b) })
+    } else {
+        if item.kind == "module" { item.kind = "module-function" }
+        let s: u64 = 6u64
+        while s < fields.len() { item.signatures.push(api_decode(fields[s])); s = s + 1u64 }
+    }
+    if item.kind != "language" && item.kind != "record" {
+        for signature in item.signatures {
+            if xs_contains(signature, " = ") {
+                if item.contract.len() > 0u64 { item.contract.push(" ") }
+                item.contract.push(API_CALLING)
+                break
+            }
+        }
+    }
+    item
+}
+
+/// Appends the items of one line: a receiver's constructor entry stands for one item per
+/// module function that returns the receiver.
+fn api_expand(at: u64, mut out: Vec<ApiItem>) {
+    let id = api_id(at)
+    if !std.text.ends_with(id, ".constructor") { out.push(api_load(at)); return }
+    let fields = api_fields(at)
+    let i: u64 = 1u64
+    while i < fields.len() {
+        let item = api_load(api_seek(fields[i]))
+        item.id = id.clone()
+        item.kind = "constructor-reference"
+        item.contract.push(" This constructor is indexed from the Map type so type-first discovery finds it.")
+        out.push(item)
+        i = i + 1u64
+    }
+}
+
+fn api_exact(id: view str, mut out: Vec<ApiItem>) {
+    if api_has(id) { api_expand(api_seek(id), mut out) }
+}
+
+fn api_under(prefix: view str, mut out: Vec<ApiItem>) {
+    let at = api_seek(prefix)
+    while at < API_REGISTRY.len() && std.text.matches_at(API_REGISTRY, at, prefix) {
+        api_expand(at, mut out)
+        at = api_line_end(at) + 1u64
+    }
+}
+
+/// Items whose ID, purpose, contract or tags hold every term, ignoring ASCII case.
+fn api_search(text: str, mut out: Vec<ApiItem>) {
+    let terms = std.text.split_whitespace(std.text.ascii_lower_str(text))
+    let at: u64 = 0u64
+    while at < API_REGISTRY.len() {
+        let items: Vec<ApiItem> = Vec.new()
+        if !std.text.matches_at(API_REGISTRY, at, "enum.") && !std.text.matches_at(API_REGISTRY, at, "error.") { api_expand(at, mut items) }
+        for item in items {
+            let hay = std.text.ascii_lower_str("${item.id}\n${item.summary}\n${item.contract}\n${std.text.join(item.tags, "\n")}")
+            let all = true
+            for term in terms { if !xs_contains(hay, term) { all = false } }
+            if all { out.push(item.clone()) }
+        }
+        at = api_line_end(at) + 1u64
+    }
+}
+
+/// Fills the matches of one selector; a nonempty result is the error.
+fn api_select(raw: view str, mut out: Vec<ApiItem>, mut full: bool) -> str {
+    let colon: u64 = 0u64
+    while colon < raw.len() && std.text.byte(raw, colon) != 58u8 { colon = colon + 1u64 }
+    if colon == raw.len() { return "invalid API query '${raw}'; expected KIND:VALUE" }
+    let kind: str = raw[0u64..colon].clone()
+    let value = std.text.trim(raw[colon + 1u64..raw.len()])
+    if value.len() == 0u64 { return "invalid API query '${raw}'; selector value is empty" }
+    full = true
+    let parts = std.text.split(value, ".")
+    let member = parts.len() == 2u64 && parts[0].len() > 0u64 && parts[1].len() > 0u64
+    if kind == "module" {
+        api_exact("module.${value}", mut out)
+        api_under("module.${value}.", mut out)
+        full = out.len() == 1u64 && out[0].kind == "module-function"
+    } else if kind == "api" || (kind == "method" && parts.len() > 1u64) {
+        if !member { return "invalid API query '${raw}'; expected NAME.MEMBER" }
+        let space = if kind == "api" { "module" } else { "method" }
+        if kind == "api" || parts[1] != "constructor" { api_exact("${space}.${value}", mut out) }
+    } else if kind == "method" {
+        api_under("method.${value}.", mut out)
+        full = false
+        for item in out { if item.kind == "constructor-reference" { full = true } }
+    } else if kind == "record" || kind == "error" {
+        api_exact("${kind}.${value}", mut out)
+    } else if kind == "enum" {
+        api_exact("enum.${value}", mut out)
+        if parts.len() == 1u64 { api_under("enum.${value}.", mut out) }
+    } else if kind == "language" {
+        api_exact("language.${value}", mut out)
+        api_under("language.${value}.", mut out)
+    } else if kind == "search" {
+        api_search(value, mut out)
+        full = false
+    } else {
+        return "invalid API query '${raw}'; unknown selector kind '${kind}'"
+    }
+    ""
+}
+
+fn api_line(mut out: str, label: view str, text: view str) {
+    out.push(label); out.push(": "); out.push(text); out.push("\n")
+}
+
+fn api_text_item(mut out: str, item: ApiItem, full: bool) {
+    out.push("\n")
+    api_line(mut out, "api", item.id)
+    api_line(mut out, "kind", item.kind)
+    api_line(mut out, "purpose", item.summary)
+    if !full { return }
+    if item.contract.len() > 0u64 { api_line(mut out, "contract", item.contract) }
+    api_line(mut out, "effects", std.text.join(item.effects, ", "))
+    for signature in item.signatures { api_line(mut out, "signature", signature) }
+    if item.variants.len() > 0u64 { api_line(mut out, "variants", "${item.variants.len()}") }
+    for variant in item.variants {
+        api_line(mut out, "variant", variant.name)
+        if variant.payload.len() > 0u64 { api_line(mut out, "variant-payload", variant.payload) }
+        if variant.summary.len() > 0u64 { api_line(mut out, "variant-purpose", variant.summary) }
+    }
+    if item.tags.len() > 0u64 { api_line(mut out, "tags", std.text.join(item.tags, ", ")) }
+    if item.example.len() > 0u64 {
+        out.push("example:\n")
+        let example = item.example.clone()
+        if std.text.ends_with(example, "\n") { example = example[0u64..example.len() - 1u64].clone() }
+        for line in std.text.split(example, "\n") { out.push("  "); out.push(line); out.push("\n") }
+    }
+}
+
+/// `"key":` after a separating comma, unless the object or list just opened.
+fn api_json_key(mut out: str, key: view str) {
+    if out.len() > 0u64 && !std.text.ends_with(out, "{") && !std.text.ends_with(out, "[") { out.push(",") }
+    if key.len() > 0u64 { xs_json_escape(mut out, key); out.push(":") }
+}
+
+fn api_json_text(mut out: str, key: view str, text: view str) {
+    api_json_key(mut out, key)
+    xs_json_escape(mut out, text)
+}
+
+fn api_json_count(mut out: str, key: view str, count: u64) {
+    api_json_key(mut out, key)
+    out.push_u64(count)
+}
+
+fn api_json_list(mut out: str, key: view str, values: Vec<str>) {
+    api_json_key(mut out, key)
+    out.push("[")
+    for value in values { api_json_text(mut out, "", value) }
+    out.push("]")
+}
+
+fn api_json_item(mut out: str, item: ApiItem) {
+    api_json_key(mut out, "")
+    out.push("{")
+    api_json_text(mut out, "id", item.id)
+    api_json_text(mut out, "kind", item.kind)
+    api_json_text(mut out, "summary", item.summary)
+    api_json_text(mut out, "contract", item.contract)
+    api_json_list(mut out, "effects", item.effects)
+    if item.example.len() > 0u64 { api_json_text(mut out, "example", item.example) } else { out.push(",\"example\":null") }
+    api_json_list(mut out, "tags", item.tags)
+    api_json_list(mut out, "signatures", item.signatures)
+    if item.variants.len() > 0u64 {
+        out.push(",\"variants\":[")
+        for variant in item.variants {
+            api_json_key(mut out, "")
+            out.push("{")
+            api_json_text(mut out, "name", variant.name)
+            if variant.payload.len() > 0u64 { api_json_text(mut out, "payload", variant.payload) }
+            api_json_text(mut out, "summary", variant.summary)
+            out.push("}")
+        }
+        out.push("]")
+    }
+    out.push("}")
+}
+
+fn api_group_add(mut groups: Vec<ApiGroup>, name: view str, item: str, overloads: u64) {
+    let last = groups.len()
+    if last == 0u64 || !xs_eq(groups[last - 1u64].name, name) {
+        groups.push(ApiGroup { name: name.to_owned(), items: Vec.new(), overloads: Vec.new(), references: Vec.new() })
+        last = last + 1u64
+    }
+    if item.len() > 0u64 {
+        groups[last - 1u64].items.push(item.clone())
+        groups[last - 1u64].overloads.push(overloads)
+    }
+}
+
+fn api_overloads(groups: Vec<ApiGroup>) -> u64 {
+    let n: u64 = 0u64
+    for group in groups { for count in group.overloads { n = n + count } }
+    n
+}
+
+fn api_members(groups: Vec<ApiGroup>) -> u64 {
+    let n: u64 = 0u64
+    for group in groups { n = n + group.items.len() }
+    n
+}
+
+fn api_json_groups(mut out: str, key: view str, groups: Vec<ApiGroup>, members: view str) {
+    api_json_key(mut out, key)
+    out.push("[")
+    for group in groups {
+        api_json_key(mut out, "")
+        out.push("{")
+        api_json_text(mut out, "name", group.name)
+        if xs_eq(members, "items") {
+            api_json_list(mut out, members, group.items)
+        } else {
+            api_json_key(mut out, members)
+            out.push("[")
+            let i: u64 = 0u64
+            while i < group.items.len() {
+                api_json_key(mut out, "")
+                out.push("{")
+                api_json_text(mut out, "name", group.items[i])
+                api_json_count(mut out, "overloads", group.overloads[i])
+                out.push("}")
+                i = i + 1u64
+            }
+            out.push("]")
+            if xs_eq(members, "methods") { api_json_list(mut out, "references", group.references) }
+        }
+        out.push("}")
+    }
+    out.push("]")
+}
+
+fn api_tree(mut out: str, title: view str, groups: Vec<ApiGroup>) {
+    out.push("\n"); out.push(title); out.push("\n")
+    let g: u64 = 0u64
+    while g < groups.len() {
+        let last = g + 1u64 == groups.len()
+        out.push(if last { "└── " } else { "├── " })
+        out.push("${groups[g].name} (${groups[g].items.len()} items)\n")
+        let i: u64 = 0u64
+        while i < groups[g].items.len() {
+            out.push(if last { "    " } else { "│   " })
+            out.push(if i + 1u64 == groups[g].items.len() { "└── " } else { "├── " })
+            out.push(groups[g].items[i])
+            let count = groups[g].overloads[i]
+            if count == 1u64 { out.push(" (1 overload)") } else if count > 1u64 { out.push(" (${count} overloads)") }
+            out.push("\n")
+            i = i + 1u64
+        }
+        g = g + 1u64
+    }
+}
+
+fn api_summary(jsonl: bool) -> str {
+    let modules: Vec<ApiGroup> = Vec.new()
+    let receivers: Vec<ApiGroup> = Vec.new()
+    let languages: Vec<ApiGroup> = Vec.new()
+    let records: Vec<str> = Vec.new()
+    let path_constructor = api_load(api_seek("method.Path.parse_bytes"))
+    let total: u64 = 0u64
+    let at: u64 = 0u64
+    while at < API_REGISTRY.len() {
+        let fields = api_fields(at)
+        let parts = std.text.split(fields[0], ".")
+        at = api_line_end(at) + 1u64
+        if parts[0] == "enum" || parts[0] == "error" { continue }
+        total = total + 1u64
+        let overloads = if fields.len() > 6u64 { fields.len() - 6u64 } else { 0u64 }
+        if parts[0] == "module" {
+            api_group_add(mut modules, parts[1], if parts.len() > 2u64 { parts[2].clone() } else { "" }, overloads)
+        } else if parts[0] == "method" {
+            // Path's one constructor-side method has an entry of its own.
+            if fields[0] == path_constructor.id { continue }
+            if parts[1] == "Path" && (receivers.len() == 0u64 || receivers[receivers.len() - 1u64].name != "Path methods") {
+                api_group_add(mut receivers, "Path constructor", "parse_bytes", path_constructor.signatures.len())
+            }
+            let name = if parts[1] == "Path" { "Path methods" } else { parts[1].clone() }
+            if parts[2] != "constructor" { api_group_add(mut receivers, name, parts[2].clone(), overloads); continue }
+            total = total + fields.len() - 2u64
+            let sorted: Vec<str> = Vec.new()
+            let r: u64 = 1u64
+            while r < fields.len() { sorted.push(fields[r].clone()); r = r + 1u64 }
+            let references = sorted.clone()
+            sorted.sort_by(|a: str, b: str| -> Ordering { std.text.cmp(a, b) })
+            for reference in sorted { api_group_add(mut receivers, name, "constructor -> ${reference}", 1u64) }
+            receivers[receivers.len() - 1u64].references = references
+        } else if parts[0] == "record" {
+            records.push(parts[1].clone())
+        } else {
+            let id = fields[0]
+            api_group_add(mut languages, parts[1], id[10u64 + parts[1].len()..id.len()].clone(), 0u64)
+        }
+    }
+    let labels = ["standard modules", "module functions", "module overloads", "method receivers", "methods", "method overloads", "standard records", "language reference items", "total queryable items", "documented items"]
+    let keys = ["standard_modules", "module_functions", "module_overloads", "method_receiver_count", "methods", "method_overloads", "standard_records", "language_reference_items", "total_queryable_items", "documented_items"]
+    let counts = [modules.len(), api_members(modules), api_overloads(modules), receivers.len(), api_members(receivers), api_overloads(receivers), records.len(), api_members(languages), total, total]
+    let out = ""
+    let c: u64 = 0u64
+    if jsonl {
+        out.push("{\"schema_version\":1,\"kind\":\"summary\"")
+        while c < 10u64 { api_json_count(mut out, keys[c], counts[c]); c = c + 1u64 }
+        api_json_groups(mut out, "modules", modules, "functions")
+        api_json_groups(mut out, "method_receivers", receivers, "methods")
+        api_json_list(mut out, "records", records)
+        api_json_groups(mut out, "language_groups", languages, "items")
+        out.push("}\n")
+        return out
+    }
+    out.push("XSH API summary\n")
+    while c < 10u64 { api_line(mut out, labels[c], "${counts[c]}"); c = c + 1u64 }
+    api_tree(mut out, "modules", modules)
+    api_tree(mut out, "methods", receivers)
+    for receiver in receivers {
+        if receiver.references.len() > 0u64 { out.push("  ${receiver.name} constructors: ${std.text.join(receiver.references, ", ")}\n") }
+    }
+    out.push("\nrecords\n")
+    let i: u64 = 0u64
+    while i < records.len() {
+        out.push(if i + 1u64 == records.len() { "└── " } else { "├── " })
+        out.push("${records[i]}\n")
+        i = i + 1u64
+    }
+    api_tree(mut out, "language", languages)
+    out
+}
+
+fn api_add_queries(text: str, mut queries: Vec<str>) {
+    for line in std.text.split(text, "\n") {
+        let query = std.text.trim(line)
+        if query.len() > 0u64 { queries.push(query) }
+    }
+}
+
+pub fn xsht_api(args_start: u64) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let args = xs_args("api", args_start)
+    if args.done { return args.status }
+    let queries: Vec<str> = Vec.new()
+    let summary = false
+    for word in args.positionals {
+        if word != "summary" { queries.push(word.clone()) }
+        else if summary { return xs_fail("`xsht api` accepts `summary` at most once") }
+        else { summary = true }
+    }
+    let format = args.value("--format", "text")
+    if format != "text" && format != "jsonl" { return xs_fail("`xsht api --format` must be text or jsonl") }
+    let details = args.value("--details", "")
+    if args.has("--details") && details != "basic" && details != "full" { return xs_fail("`xsht api --details` must be basic or full") }
+    let files = args.values("--query-file")
+    for file in files { if file.len() == 0u64 { return xs_fail("`xsht api --query-file` requires PATH") } }
+    if summary {
+        if queries.len() > 0u64 || files.len() > 0u64 || args.has("--stdin") { return xs_fail("`xsht api summary` cannot be combined with selectors or query inputs") }
+        if args.has("--strict") || args.has("--details") {
+            let _ = bxsht_err("xsht api: `xsht api summary` accepts only the optional --format text|jsonl\n")
+            return 2u8
+        }
+        let _ = bxsht_out(api_summary(format == "jsonl"))
+        return 0u8
+    }
+    let typed = queries.len()
+    for file in files {
+        let text = xs_read_text(file)
+        match text {
+            Result.Ok { value: text } => api_add_queries(text, mut queries),
+            Result.Err { error: message } => {
+                let _ = bxsht_err("xsht api: failed to read API query file '${file}': ${message}\n")
+                return 1u8
+            },
+        }
+    }
+    if args.has("--stdin") {
+        match xs_read_stdin() {
+            Result.Ok { value: text } => api_add_queries(text, mut queries),
+            Result.Err { error: message } => {
+                let _ = bxsht_err("xsht api: failed to read API queries from stdin: ${message}\n")
+                return 1u8
+            },
+        }
+    }
+    if queries.len() == 0u64 {
+        let _ = bxsht_out(xs_page(if format == "jsonl" { "api --format jsonl" } else { "api" }))
+        return 0u8
+    }
+    let out = ""
+    let missing = false
+    let q: u64 = 0u64
+    while q < queries.len() {
+        let matches: Vec<ApiItem> = Vec.new()
+        let full = true
+        let message = api_select(queries[q], mut matches, mut full)
+        if message.len() > 0u64 {
+            let _ = bxsht_err("xsht api: ${message}\n")
+            return if q < typed { 2u8 } else { 1u8 }
+        }
+        if details != "" { full = details == "full" }
+        if matches.len() == 0u64 { missing = true }
+        let status = if matches.len() == 0u64 { "missing" } else if matches.len() == 1u64 { "exact" } else { "matches" }
+        if format == "jsonl" {
+            out.push("{\"schema_version\":1")
+            api_json_text(mut out, "query", queries[q])
+            api_json_text(mut out, "status", status)
+            out.push(",\"matches\":[")
+            for item in matches { api_json_item(mut out, item) }
+            out.push("]}\n")
+        } else {
+            if q > 0u64 { out.push("\n") }
+            api_line(mut out, "query", queries[q])
+            api_line(mut out, "status", status)
+            for item in matches { api_text_item(mut out, item, full) }
+        }
+        q = q + 1u64
+    }
+    let _ = bxsht_out(out)
+    if args.has("--strict") && missing { 1u8 } else { 0u8 }
+}
