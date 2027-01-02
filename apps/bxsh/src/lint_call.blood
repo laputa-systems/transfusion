@@ -1,0 +1,495 @@
+namespace bxsh
+
+// ---------------------------------------------------------------------------
+// Rules that read a call: membership, assertions, constructors, arguments.
+// ---------------------------------------------------------------------------
+
+// The arguments of `call` in the order of `names`; an absent one is NONE, and
+// nothing comes back when an argument fits no name.
+fn xs_slots(p: Program, call: u32, names: Vec<str>) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for _ in names { out.push(NONE) }
+    for i in 1u32..p.xn(call) {
+        let a = p.xc(call, i)
+        let v = p.xc(a, 0)
+        if p.xk(a) != NK_ARG || p.xk(v) == NK_SPREAD { return [] }
+        let at = (i - 1).to_u64()
+        if p.xa(a) != 0 { at = names.len(); for j in 0u64..names.len() { if names[j] == p.xname(a) { at = j } } }
+        if at >= names.len() || out[at] != NONE { return [] }
+        out[at] = v
+    }
+    out
+}
+
+fn xs_inert_literal(p: Program, n: u32) -> bool { xs_scalar_literal(p.xk(n)) && p.xk(n) != NK_REGEX }
+fn xs_inert(p: Program, n: u32) -> bool { xs_inert_literal(p, n) || p.xk(n) == NK_IDENT || p.xk(n) == NK_PLACEHOLDER }
+fn xs_reorders(p: Program, a: u32, b: u32) -> bool { xs_inert_literal(p, a) || xs_inert_literal(p, b) || (xs_inert(p, a) && xs_inert(p, b)) }
+
+// An expression with the parentheses around it.
+fn XsLint.full(l: XsLint, p: Program, n: u32) -> XsParen {
+    let around = xs_pairs(p, l.text, n)
+    if around.len() > 0 { around[around.len() - 1].clone() } else { XsParen { start: p.xs(n), end: p.xe(n) } }
+}
+
+// The source of an operand with the migrations already found inside it.
+fn XsLint.migrated(l: XsLint, p: Program, n: u32) -> str {
+    let at = l.full(p, n)
+    let inside: Vec<XsLintDiag> = []
+    for d in l.out {
+        if d.code != "lint.prefer-in" && d.code != "lint.core-assert" { continue }
+        if d.hints.len() == 0 || !d.hints[0].edit { continue }
+        let sp = d.hints[0].span.to_u64()
+        if p.span_start[sp].to_u64() >= at.start && p.span_end[sp].to_u64() <= at.end { inside.push(d.clone()) }
+    }
+    let out = ""
+    let from = at.start
+    for e in xs_edits(p, inside, l.file, XsSel { has_only: false, only: [], exact: false, fix: true, runless: false }) {
+        out.push(l.text[from..e.start])
+        out.push(e.repl)
+        from = e.end
+    }
+    out.push(l.text[from..at.end])
+    out
+}
+
+fn xs_contains_ok(p: Program, box: u32, item: u32) -> bool {
+    let c = p.xt(box)
+    let i = p.xt(item)
+    let ik = xs_tk(p, i)
+    if ik == TY_ANY || ik == TY_ERROR { return false }
+    let want = match xs_tk(p, c) {
+        TY_STR => return ik == TY_STR,
+        TY_BYTES => return ik == TY_BYTES,
+        TY_RECORD => return ik == TY_STR,
+        TY_LIST | TY_MAP => p.ty_a[c.to_u64()],
+        _ => if ty_collection_name_is(p, c, "Set") { collection_elem_ty(p, c) } else { return false },
+    }
+    xs_tk(p, want) == TY_ANY || xs_same_ty(p, i, want)
+}
+
+// The expression statement `call` makes up, with its `?` or `!`: the node, or
+// NONE where its value is read. A `when` guard keeps it from being replaced by
+// a block.
+fn XsLint.statement(l: XsLint, p: Program) -> u32 {
+    let i = l.up.len() - 1
+    if i > 0 && (p.xk(l.up[i - 1]) == NK_QUESTION || p.not(l.up[i - 1])) { i -= 1 }
+    if i == 0 { return NONE }
+    let k = p.xk(l.up[i - 1])
+    if k == NK_EXPRSTMT || (k == NK_ARM && i > 2 && p.xk(l.up[i - 3]) == NK_EXPRSTMT) { l.up[i] } else { NONE }
+}
+fn XsLint.guarded(l: XsLint, p: Program) -> bool { for n in l.up { if p.xk(n) == NK_WHEN { return true } }; false }
+
+fn XsLint.temporary(l: XsLint, role: view str, start: u64) -> str {
+    let n = start
+    while xs_has(l.text, "membership_${role}_$n") { n += 1 }
+    "membership_${role}_$n"
+}
+
+fn xs_lint_membership(mut l: XsLint, mut p: Program, call: u32, box: u32, item: u32) {
+    let s = p.xs(call)
+    l.warn(mut p, "lint.prefer-in", "use canonical membership syntax", s, p.xe(call), "use `in` or `not in`; bind operands in their original order if necessary")
+    if !xs_contains_ok(p, box, item) { return }
+    let up = l.parent(1)
+    let neg = p.not(up)
+    let op = if neg { "not in" } else { "in" }
+    let b = l.migrated(p, box)
+    let i = l.migrated(p, item)
+    if xs_reorders(p, box, item) {
+        let at = l.full(p, if neg { up } else { call })
+        l.edit(mut p, at.start, at.end, "rewrite membership", "($i) $op ($b)")
+        return
+    }
+    let st = l.statement(p)
+    if st == NONE || l.guarded(p) { return }
+    let at = l.full(p, st)
+    let bn = l.temporary("container", s)
+    let in_ = l.temporary("item", s)
+    l.edit(mut p, at.start, at.end, "preserve operand order with local bindings", "{ let $bn = ($b); let $in_ = ($i); $in_ $op $bn }")
+}
+
+fn xs_lint_prefer_in(mut l: XsLint, mut p: Program, n: u32) {
+    if l.api(p, n, "set", "has") {
+        let a = xs_slots(p, n, ["set", "item"])
+        if a.len() == 2 && a[0] != NONE && a[1] != NONE { xs_lint_membership(mut l, mut p, n, a[0], a[1]) }
+        return
+    }
+    let c = p.xc(n, 0)
+    if p.xk(c) != NK_DOT || !l.removed.contains("${p.xs(n)}:${p.xe(n)}") { return }
+    if p.flag(c, 8) {
+        l.warn(mut p, "lint.prefer-in", "use canonical membership after explicitly handling the Optional or Result", p.xs(n), p.xe(n), "retain null-safe consumption and operand evaluation order")
+        return
+    }
+    let k = p.xtk(p.recv(n))
+    let a = xs_slots(p, n, [if p.dot(c, "has") { if k == TY_MAP { "key" } else { "field" } } else if k == TY_LIST { "item" } else { "needle" }])
+    if a.len() == 1 && a[0] != NONE { xs_lint_membership(mut l, mut p, n, p.recv(n), a[0]) }
+}
+
+fn xs_assert_text(l: XsLint, cond: str, end: u64) -> str {
+    let i = end
+    while i < l.text.len() && (std.text.byte(l.text, i) == 32 || std.text.byte(l.text, i) == 9) { i += 1 }
+    if i < l.text.len() && std.text.byte(l.text, i) == ',' { "{ assert $cond }" } else { "assert $cond" }
+}
+
+// `test.ok`, `test.eq` and the like.
+fn xs_lint_assertion(mut l: XsLint, mut p: Program, n: u32) {
+    let c = p.xc(n, 0)
+    if p.xk(c) != NK_DOT || !p.ident(p.recv(n), "test") || l.decl(p, "test") != NONE { return }
+    let name = p.xname(c)
+    let member = name == "contains" || name == "not_contains"
+    let names: Vec<str> = match name { "ok" => ["condition", "message"], "eq" | "ne" => ["left", "right", "message"], "contains" | "not_contains" => ["haystack", "needle", "message"], _ => return }
+    let a = xs_slots(p, n, names)
+    let need: u64 = if name == "ok" { 1 } else { 2 }
+    if a.len() == 0 { return }
+    for i in 0u64..need { if a[i] == NONE { return } }
+    let message = a[need]
+    let st = l.statement(p)
+    if member && !l.has("lint.prefer-in") { return }
+    if !member && (!l.has("lint.core-assert") || st == NONE || message != NONE) { return }
+    let good = if member { xs_contains_ok(p, a[0], a[1]) } else if name == "ok" { p.xtk(a[0]) == TY_BOOL }
+        else { p.xtk(a[0]) != TY_ANY && p.xtk(a[1]) != TY_ANY && p.xtk(a[0]) != TY_ERROR && xs_same_ty(p, p.xt(a[0]), p.xt(a[1])) && !xs_open_literal(p, a[0]) && !xs_open_literal(p, a[1]) }
+    let s = p.xs(n)
+    l.warn(mut p, if member { "lint.prefer-in" } else { "lint.core-assert" }, if member { "use canonical membership syntax" } else { "use an `assert` statement" }, s, p.xe(n), "preserve custom messages, consumed Results, and argument evaluation order")
+    if !good { return }
+    let written: Vec<u32> = []
+    for i in 1u32..p.xn(n) { written.push(p.xc(p.xc(n, i), 0)) }
+    let straight = true
+    let inert = true
+    let j: u64 = 0
+    for v in written {
+        while j < a.len() && a[j] == NONE { j += 1 }
+        if a[j] != v { straight = false }
+        j += 1
+        if !xs_inert(p, v) { inert = false }
+    }
+    let op = match name { "eq" => "==", "ne" => "!=", "contains" => "in", _ => "not in" }
+    if (straight || inert) && (!member || xs_reorders(p, a[0], a[1])) {
+        let one = l.migrated(p, a[0])
+        let two = if need == 2 { l.migrated(p, a[1]) } else { "" }
+        let cond = if name == "ok" { "($one)" } else if member { "($two) $op ($one)" } else { "($one) $op ($two)" }
+        if message != NONE { let m = l.migrated(p, message); l.edit(mut p, s, p.xe(n), "rewrite assertion", "test.ok($cond, message: $m)") }
+        else if st != NONE { let at = l.full(p, st); let t = xs_assert_text(l, cond, at.end); l.edit(mut p, at.start, at.end, "rewrite assertion", t) }
+        else { l.edit(mut p, s, p.xe(n), "rewrite assertion", "test.ok($cond)") }
+        return
+    }
+    if st == NONE || l.guarded(p) { return }
+    let binds = ""
+    let used: Vec<str> = []
+    for _ in a { used.push("") }
+    for i in 0u64..written.len() {
+        let t = l.temporary("argument_$i", s)
+        binds.push("let $t = (${l.migrated(p, written[i])}); ")
+        for k in 0u64..a.len() { if a[k] == written[i] { used[k] = t.clone() } }
+    }
+    let cond = if name == "ok" { used[0].clone() } else if member { "${used[1]} $op ${used[0]}" } else { "${used[0]} $op ${used[1]}" }
+    let at = l.full(p, st)
+    let tail = if message != NONE { "test.ok($cond, message: ${used[need]})${if p.xk(st) == NK_CALL { "" } else { "?" }}" } else { "assert $cond" }
+    l.edit(mut p, at.start, at.end, "preserve argument order with local bindings", "{ $binds$tail }")
+}
+
+// A literal whose type the place it stands in decides.
+fn xs_open_literal(p: Program, n: u32) -> bool {
+    let k = p.xk(n)
+    k == NK_NULL || ((k == NK_LIST || k == NK_RECORD) && p.xn(n) == 0) || (k == NK_PLACEHOLDER && p.xtk(n) == TY_ERROR)
+}
+
+// `test.ok(C, "why")` as a statement: `assert C, "why"`.
+fn xs_lint_core_assert(mut l: XsLint, mut p: Program, n: u32) {
+    let c = p.xc(n, 0)
+    if p.xk(c) != NK_DOT || !p.ident(p.recv(n), "test") || l.decl(p, "test") != NONE { return }
+    let name = p.xname(c)
+    let arity: u32 = match name { "ok" => 2, "eq" | "ne" => 3, _ => return }
+    let st = l.statement(p)
+    if p.xn(n) != arity + 1 || st == NONE || p.not(st) { return }
+    for u in l.up { if p.xk(u) == NK_TRY || (p.xk(u) == NK_SCOPE && p.xa(u) == 4) { return } }
+    let v: Vec<u32> = []
+    for i in 1u32..p.xn(n) {
+        let a = p.xc(n, i)
+        if p.xk(p.xc(a, 0)) == NK_SPREAD || (p.xa(a) != 0 && !(i == arity && p.xname(a) == "message")) { return }
+        v.push(p.xc(a, 0))
+    }
+    let m = v[v.len() - 1]
+    let k = p.xtk(v[0])
+    if p.xtk(m) != TY_STR { return }
+    if name == "ok" { if k != TY_BOOL { return } }
+    else if !xs_same_ty(p, p.xt(v[0]), p.xt(v[1])) || !(k == TY_BOOL || k == TY_INT || k == TY_STR || k == TY_BYTES || k == TY_PATH) { return }
+    let cond = if name == "ok" { p.src(v[0]) } else { "(${p.src(v[0])}) ${if name == "eq" { "==" } else { "!=" }} (${p.src(v[1])})" }
+    l.warn(mut p, "lint.core-assert", "use a core assertion for statement assertion context", p.xs(st), p.xe(st), "assert condition, message")
+    let i = l.out.len() - 1
+    l.out[i].primary = true
+    if p.xk(m) == NK_STR && l.bare(p, st) { l.edit(mut p, p.xs(st), p.xe(st), "use failure-only assertion context", "assert $cond, ${p.src(m)}") }
+    else { l.note("the existing message runs eagerly; retain this call or bind operands and then the message in their original order before asserting") }
+}
+
+// ---------------------------------------------------------------------------
+// Calls that have another spelling
+// ---------------------------------------------------------------------------
+
+// `f(a: r.a, b: r.b)` as `f(...r)` when those are all of r's fields.
+fn xs_lint_argument_spread(mut l: XsLint, mut p: Program, n: u32) {
+    let i: u32 = 1
+    while i < p.xn(n) {
+        let from = i
+        i += 1
+        let first = p.xc(p.xc(n, from), 0)
+        if p.xa(p.xc(n, from)) == 0 || p.xk(first) != NK_DOT || p.xk(p.xc(first, 0)) != NK_IDENT || p.xtk(p.xc(first, 0)) != TY_RECORD { continue }
+        let who = p.xc(first, 0)
+        let rec = p.ty_a[p.xt(who).to_u64()]
+        let seen: Set<str> = Set.new()
+        let same = true
+        let end = from
+        while end < p.xn(n) {
+            let a = p.xc(n, end)
+            let v = p.xc(a, 0)
+            if p.xa(a) == 0 || !p.dot(v, p.xname(a)) || !p.ident(p.xc(v, 0), p.xname(who)) { break }
+            if seen.contains(p.xname(a)) { same = false }
+            seen.insert(p.xname(a))
+            let f = find_record_field(p, rec, p.xa(v))
+            if f == NONE || !xs_same_ty(p, p.xt(v), p.rec_field_type[(p.rec_field_start[rec.to_u64()] + f).to_u64()]) { same = false }
+            end += 1
+        }
+        if end > i { i = end }
+        if !same || p.rec_field_len[rec.to_u64()] < 2 || seen.len() != p.rec_field_len[rec.to_u64()].to_u64() { continue }
+        let s = p.xs(p.xc(n, from))
+        let e = p.xe(p.xc(n, end - 1))
+        l.warn(mut p, "lint.prefer-named-argument-spread", "record fields can forward through a named argument spread", s, e, "forward exactly the checked visible fields")
+        if l.fixed(p, who) != NONE && !xs_has(l.text[s..e], "#") && l.probe(s, e, "...${p.xname(who)}") { l.edit(mut p, s, e, "spread the checked record fields", "...${p.xname(who)}") }
+    }
+}
+
+// `time.seconds(5)` as `5 * 1s`.
+fn xs_lint_duration(mut l: XsLint, mut p: Program, n: u32) {
+    let unit = if l.api(p, n, "time", "millis") { "1ms" } else if l.api(p, n, "time", "seconds") { "1s" } else { return }
+    let v = p.arg(n, 0)
+    if p.xn(n) != 2 || p.xk(v) != NK_INT || l.assigned.contains("time") || !l.bare(p, n) { return }
+    l.swap(mut p, "lint.duration-arithmetic", "bounded numeric conversion can use Duration arithmetic", n, "multiply by a duration unit", "use checked Duration arithmetic", "(${p.ast_i[v.to_u64()]} * $unit)")
+}
+
+fn xs_lint_join(mut l: XsLint, mut p: Program, n: u32) {
+    let c = p.xc(n, 0)
+    if !p.dot(c, "join") { return }
+    let list = p.recv(n)
+    if p.xk(list) != NK_LIST || p.flag(list, 2) || p.xn(list) == 0 { return }
+    if p.xn(n) > 1 && !(p.xk(p.arg(n, 0)) == NK_STR && p.xname(p.arg(n, 0)) == "") { return }
+    let parts: Vec<str> = []
+    for i in 0u32..p.xn(list) { if p.xk(p.xc(list, i)) == NK_SPREAD { return }; parts.push(p.src(p.xc(list, i))) }
+    l.swap(mut p, "lint.prefer-string-concat", "prefer `+` over `[a, b].join(\"\")` for string concatenation", n, "use `+` instead", "rewrite with `+`", std.text.join(parts, " + "))
+}
+
+// The length a Bytes value is known to have, or -1.
+fn XsLint.byte_length(l: XsLint, p: Program, n: u32) -> i64 {
+    let v = if p.xk(n) == NK_IDENT { l.bound(p, n) } else { n }
+    if p.xk(v) == NK_IDENT && p.xname(v) != p.xname(n) { return l.byte_length(p, v) }
+    if p.xk(v) == NK_BYTES { p.ast_i[v.to_u64()] } else { -1 }
+}
+
+fn xs_own_length(p: Program, base: u32, n: u32) -> bool { p.xk(base) == NK_IDENT && p.method(n, "len", 0) && p.ident(p.recv(n), p.xname(base)) }
+
+// `data.slice(OFFSET, COUNT)` as a range where both mean the same bytes.
+fn xs_byte_slice(l: XsLint, p: Program, n: u32) -> str {
+    let base = p.recv(n)
+    if p.xk(n) != NK_CALL || !p.dot(p.xc(n, 0), "slice") || p.xtk(base) != TY_BYTES { return "" }
+    let a = xs_slots(p, n, ["offset", "length"])
+    if a.len() == 0 || p.xk(a[0]) != NK_INT { return "" }
+    let from = p.ast_i[a[0].to_u64()]
+    let size = l.byte_length(p, base)
+    let len = a[1]
+    let k = p.xk(base)
+    if k != NK_IDENT && k != NK_BYTES && k != NK_CALL && k != NK_DOT && k != NK_INDEX && k != NK_SLICE { return "" }
+    let range = ""
+    if from == 0 && len == NONE { range = ".." }
+    else if from == 0 && p.xk(len) == NK_INT { range = "..${p.ast_i[len.to_u64()]}" }
+    else if from == 0 && xs_own_length(p, base, len) { range = ".." }
+    else if size < 0 || from > size { return "" }
+    else if len == NONE { range = "$from.." }
+    else if p.xk(len) == NK_INT { let to = from + p.ast_i[len.to_u64()]; range = "$from..${if to > size { size } else { to }}" }
+    else if p.op(len, SYM_MINUS) && p.xk(p.xc(len, 1)) == NK_INT && p.ast_i[p.xc(len, 1).to_u64()] == from && xs_own_length(p, base, p.xc(len, 0)) { range = "$from.." }
+    else { return "" }
+    if xs_may_comment(p.src(n)) { return "" }
+    let inner = xs_byte_slice(l, p, base)
+    "${if inner == "" { p.src(base) } else { inner }}[$range]"
+}
+fn xs_lint_slice(mut l: XsLint, mut p: Program, n: u32) {
+    let repl = xs_byte_slice(l, p, n)
+    if repl != "" { l.swap(mut p, "lint.prefer-slice", "prefer half-open slicing where bounds are equivalent", n, "offset/count methods have distinct bounds and error behavior", "rewrite equivalent byte slice", repl) }
+}
+
+fn xs_root_method(name: view str) -> str {
+    match name {
+        "close_root" => "close", "root_path" => "host_path", "root" => "open_root", "root_read" => "read_bytes", "root_read_text" => "read_text", "root_read_result" => "read_result",
+        "root_filesystem_stats" => "filesystem_stats", "root_children" => "children", "root_write" => "write", "root_write_atomic" => "write_atomic", "root_metadata" => "metadata",
+        "root_stat" => "stat", "root_exists" => "exists", "root_mkdir" => "mkdir", "root_remove" => "remove", "root_readlink" => "readlink", "root_readlink_result" => "readlink_result",
+        "root_symlink" => "symlink", "root_chmod" => "chmod", "root_rename" => "rename", "root_fsync" => "fsync", _ => "",
+    }
+}
+
+// `fs.root_mkdir(root, ...)`, a removed function, as `root.mkdir(...)`.
+fn xs_lint_root_receiver(mut l: XsLint, mut p: Program, n: u32) {
+    let c = p.xc(n, 0)
+    if p.xk(c) != NK_DOT || !p.ident(p.recv(n), "fs") || l.decl(p, "fs") != NONE || p.xn(n) < 2 { return }
+    let method = xs_root_method(p.xname(c))
+    let a = p.xc(n, 1)
+    let v = p.xc(a, 0)
+    if method == "" || !l.root_value(p, v) { return }
+    l.warn(mut p, "lint.fs-root-receiver", "use FsRoot.$method for this removed filesystem operation", p.xs(n), p.xe(n), "preserve receiver and argument evaluation order")
+    for i in 1u32..p.xn(n) { if p.xk(p.xc(p.xc(n, i), 0)) == NK_SPREAD { return } }
+    if (p.xa(a) != 0 && p.xname(a) != "root") || xs_may_comment(p.src(n)) { return }
+    let k = p.xk(v)
+    let recv = if k == NK_IDENT || k == NK_DOT || k == NK_CALL { p.src(v) } else { "(${p.src(v)})" }
+    let rest = ")"
+    if p.xn(n) > 2 {
+        rest = l.cut(p.xe(a), p.xe(n))
+        rest = rest[(std.text.find(rest, ",") ?? 0) + 1..rest.len()].clone()
+        if !std.text.starts_with(rest, "\n") { rest = std.text.trim_start(rest) }
+    }
+    l.edit(mut p, p.xs(n), p.xe(n), "promote the first evaluated capability to its receiver", "$recv.$method($rest")
+}
+
+// A name whose declaration says `FsRoot`.
+fn XsLint.root_value(l: XsLint, p: Program, n: u32) -> bool {
+    if p.xtk(n) == TY_RECORD && p.ty_name(p.xt(n)) == "FsRoot" { return true }
+    if p.xk(n) != NK_IDENT { return false }
+    let d = l.decl(p, p.xname(n))
+    let t = if p.xk(d) == NK_PARAM || p.xk(d) == NK_LET { p.ast_b[d.to_u64()] } else { NONE }
+    t != NONE && t != 0 && p.src(t) == "FsRoot"
+}
+
+// ---------------------------------------------------------------------------
+// Schema constructors
+// ---------------------------------------------------------------------------
+
+// The record type a declaration spells, or NONE.
+fn xs_schema_body(p: Program, d: u32) -> u32 { let t = p.xc(d, 0); if p.xk(d) == NK_TYPEDECL && p.xk(t) == NK_TYPE && p.xa(t) == TYK_RECORD { t } else { NONE } }
+// The declaration a type expression names in this module, or NONE.
+fn XsLint.named_type(l: XsLint, p: Program, t: u32) -> u32 {
+    if t == NONE || t == 0 || p.xk(t) != NK_TYPE || p.xa(t) != TYK_NAMED { return NONE }
+    let d = l.decl(p, p.text(p.ast_b[t.to_u64()]))
+    if p.xk(d) == NK_TYPEDECL { d } else { NONE }
+}
+
+fn xs_lint_record_ctor(mut l: XsLint, mut p: Program, s: u32) {
+    let ann = p.ast_b[s.to_u64()]
+    if p.xn(s) == 0 { return }
+    let v = p.xc(s, p.xn(s) - 1)
+    if p.xk(v) == NK_CALL && (ann == NONE || ann == 0) { if l.has("lint.prefer-generic-record-constructor") { xs_lint_generic_ctor(mut l, mut p, v) }; return }
+    if !l.has("lint.prefer-record-constructor") { return }
+    let d = l.named_type(p, ann)
+    let body = xs_schema_body(p, d)
+    if body == NONE || p.xk(v) != NK_RECORD || p.flag(v, 2) || p.xtk(v) != TY_RECORD { return }
+    let spread = false
+    for i in 0u32..p.xn(v) { if p.ast_b[p.xc(v, i).to_u64()] == 1 { spread = true } }
+    if spread && p.xn(v) > 1 {
+        let keys: Set<str> = Set.new()
+        for i in 0u32..p.xn(v) {
+            let f = p.xc(v, i)
+            if p.ast_b[f.to_u64()] != 1 { if p.xn(f) != 1 || keys.contains(p.xname(f)) { return }; keys.insert(p.xname(f)); continue }
+            if p.xtk(p.xc(f, 0)) != TY_RECORD { return }
+            let r = p.ty_a[p.xt(p.xc(f, 0)).to_u64()].to_u64()
+            for k in p.rec_field_start[r]..p.rec_field_start[r] + p.rec_field_len[r] {
+                let name = p.text(p.rec_field_name[k.to_u64()])
+                if keys.contains(name) { return }
+                keys.insert(name.to_owned())
+            }
+        }
+    }
+    l.warn(mut p, "lint.prefer-record-constructor", "schema record can use its named constructor", p.xs(v), p.xe(v), "construct the declared schema")
+    if spread || !l.bare(p, v) { return }
+    let base = xs_indent(l.text, p.xs(v))
+    let multi = false
+    let last = p.xs(v)
+    let parts: Vec<str> = []
+    let pads: Vec<str> = []
+    let given: Set<str> = Set.new()
+    for i in 0u32..p.xn(v) {
+        let f = p.xc(v, i)
+        let x = p.xc(f, 0)
+        if p.xn(f) != 1 || p.xa(f) == 0 || p.xk(x) == NK_RUN || given.contains(p.xname(f)) { return }
+        given.insert(p.xname(f))
+        if xs_has(l.text[last..p.xs(f)], "\n") { multi = true }
+        last = p.xe(f)
+        let decl = NONE
+        for j in 0u32..p.xn(body) { if p.xname(p.xc(body, j)) == p.xname(f) { decl = p.xc(body, j) } }
+        if decl == NONE { return }
+        if p.xk(x) == NK_STR && p.src(p.ast_b[decl.to_u64()]) == "Path" { return }
+        let dflt = p.xc(decl, 0)
+        if dflt != NONE && xs_scalar_literal(p.xk(x)) && p.xk(dflt) == p.xk(x) && p.src(dflt) == p.src(x) { continue }
+        let own = l.cut(xs_line_start(l.text, p.xs(f)), p.xs(f))
+        pads.push(if own != "" && std.text.trim(own) == "" { own } else { "$base  " })
+        parts.push(if p.ident(x, p.xname(f)) { "${p.xname(f)}:" } else { "${p.xname(f)}: ${p.src(x)}" })
+    }
+    for j in 0u32..p.xn(body) { if !given.contains(p.xname(p.xc(body, j))) && p.xn(p.xc(body, j)) == 0 && p.xa(p.ast_b[p.xc(body, j).to_u64()]) != TYK_OPTION { return } }
+    if xs_has(l.text[last..p.xe(v)], "\n") { multi = true }
+    let name = p.text(p.ast_b[ann.to_u64()]).to_owned()
+    let repl = "$name(${std.text.join(parts, ", ")})"
+    if multi && parts.len() > 0 {
+        repl = "$name(\n"
+        for i in 0u64..parts.len() { repl.push("${pads[i]}${parts[i]},\n") }
+        repl.push("$base)")
+    }
+    l.edit(mut p, p.xs(v), p.xe(v), "use the schema constructor", repl)
+}
+
+// A constructor of an alias that only names one instance of a generic schema.
+fn xs_lint_generic_ctor(mut l: XsLint, mut p: Program, n: u32) {
+    let c = p.xc(n, 0)
+    if p.xk(c) != NK_IDENT || p.xtk(n) != TY_RECORD { return }
+    let alias = l.decl(p, p.xname(c))
+    if p.xk(alias) != NK_TYPEDECL || p.xn(alias) != 1 { return }
+    let d = l.named_type(p, p.xc(alias, 0))
+    if d == NONE || d == alias || p.xn(d) < 2 || xs_schema_body(p, d) == NONE || xs_ty_has_any(p, p.xt(n), 0) { return }
+    l.warn(mut p, "lint.prefer-generic-record-constructor", "constructor fields can infer the same concrete schema", p.xs(n), p.xe(n), "use the parameterized schema constructor")
+    let rec = p.ty_a[p.xt(n).to_u64()]
+    if !l.bare(p, n) { return }
+    for i in 1u32..p.xn(n) {
+        let a = p.xc(n, i)
+        let v = p.xc(a, 0)
+        let f = if p.xa(a) == 0 { NONE } else { find_record_field(p, rec, p.xa(a)) }
+        if f == NONE || p.xk(v) == NK_NULL { return }
+        let want = p.rec_field_type[(p.rec_field_start[rec.to_u64()] + f).to_u64()]
+        if !xs_same_ty(p, p.xt(v), want) && !(xs_tk(p, want) == TY_OPTION && xs_same_ty(p, p.xt(v), p.ty_a[want.to_u64()])) { return }
+    }
+    let name = p.xname(d)
+    if l.probe_type(p.xs(c), p.xe(c), name, p.xs(n), NK_CALL) == "" { return }
+    l.edit(mut p, p.xs(c), p.xe(c), "infer the same concrete constructor instance", name)
+}
+
+fn xs_lint_call(mut l: XsLint, mut p: Program, n: u32) {
+    if l.has("lint.prefer-named-argument-spread") { xs_lint_argument_spread(mut l, mut p, n) }
+    if l.has("lint.duration-arithmetic") { xs_lint_duration(mut l, mut p, n) }
+    xs_lint_assertion(mut l, mut p, n)
+    if l.has("lint.core-assert") { xs_lint_core_assert(mut l, mut p, n) }
+    if l.has("lint.prefer-in") { xs_lint_prefer_in(mut l, mut p, n) }
+    if l.has("lint.fs-root-receiver") { xs_lint_root_receiver(mut l, mut p, n) }
+    if l.has("lint.prefer-string-concat") { xs_lint_join(mut l, mut p, n) }
+    if l.has("lint.prefer-slice") { xs_lint_slice(mut l, mut p, n) }
+}
+
+// A stage that takes its condition bare reads `(` as its arguments, so edits
+// inside such a condition become one edit that writes it as a block.
+fn xs_wrap_stage_edits(mut l: XsLint, mut p: Program, pipe: u32, first: u64) {
+    let stage = p.xc(pipe, 1)
+    let arg = p.xc(stage, 1)
+    if p.xk(stage) != NK_CALL || p.xn(stage) != 2 || p.xk(p.xc(arg, 0)) == NK_BLOCK { return }
+    let s = p.xs(arg)
+    let e = p.xe(arg)
+    if std.text.trim(l.cut(p.xe(p.xc(stage, 0)), s)) != "" { return }
+    let inside: Vec<XsLintDiag> = []
+    for i in first..l.out.len() { if l.out[i].code == "lint.prefer-in" || l.out[i].code == "lint.core-assert" { inside.push(l.out[i].clone()) } }
+    let text = ""
+    let from = s
+    for x in xs_edits(p, inside, l.file, XsSel { has_only: false, only: [], exact: false, fix: true, runless: false }) {
+        if x.start < from || x.end > e { continue }
+        text.push(l.text[from..x.start])
+        text.push(x.repl)
+        from = x.end
+    }
+    if from == s { return }
+    text.push(l.text[from..e])
+    let whole = p.add_span(l.file, s.to_u32(), e.to_u32())
+    for i in first..l.out.len() {
+        if (l.out[i].code != "lint.prefer-in" && l.out[i].code != "lint.core-assert") || l.out[i].hints.len() == 0 { continue }
+        let sp = l.out[i].hints[0].span.to_u64()
+        if p.span_start[sp].to_u64() < s || p.span_end[sp].to_u64() > e { continue }
+        l.out[i].hints.clear()
+        l.out[i].fix(whole, "preserve the stream predicate callback", "{ $text }")
+    }
+}
