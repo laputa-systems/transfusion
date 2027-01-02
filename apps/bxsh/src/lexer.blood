@@ -118,13 +118,6 @@ fn Program.emit_tok(mut p: Program, file: u32, kind: u8, text: u32, start: u64, 
     p.file_tok_len[fi] = p.file_tok_len[fi] + 1u32
 }
 
-// One byte as a string (ASCII source bytes only).
-fn str_one(b: u8) -> str {
-    let out = ""
-    std.text.push_byte(mut out, b)
-    out
-}
-
 // Byte length of the UTF-8 scalar starting at `i`, clamped to `end`.
 pub fn source_char_len(text: view str, i: u64, end: u64) -> u64 {
     let b: u8 = std.text.byte(text, i)
@@ -658,6 +651,111 @@ fn lex_interp_close(p: Program, file: u32, start: u64, limit: u64, depth: u32) -
     -1i64
 }
 
+// Layout of a block string: a triple literal whose opening delimiter is followed
+// at once by a line break and whose closing delimiter stands alone on its line. That closing indentation is the margin every line gives up.
+pub struct BlockLayout {
+    on: bool,
+    start: u64,
+    end: u64,
+    margin_off: u64,
+    margin_len: u64,
+}
+
+fn line_break_len(text: view str, i: u64, end: u64) -> u64 {
+    if i >= end { return 0u64 }
+    let c = std.text.byte(text, i)
+    if c == 10u8 { return 1u64 }
+    if c != 13u8 { return 0u64 }
+    if i + 1u64 < end && std.text.byte(text, i + 1u64) == 10u8 { 2u64 } else { 1u64 }
+}
+
+pub fn block_layout(text: view str, start: u64, end: u64) -> BlockLayout {
+    let plain = BlockLayout { on: false, start: start, end: end, margin_off: end, margin_len: 0u64 }
+    let open = line_break_len(text, start, end)
+    if open == 0u64 { return plain }
+    let m = end
+    while m > start && (std.text.byte(text, m - 1u64) == 32u8 || std.text.byte(text, m - 1u64) == 9u8) { m = m - 1u64 }
+    if line_break_len(text, m - 1u64, end) == 0u64 { return plain }
+    let after = end + 3u64
+    while after < text.len() && line_break_len(text, after, text.len()) == 0u64 {
+        let c = std.text.byte(text, after)
+        if c != 32u8 && c != 9u8 { return plain }
+        after = after + 1u64
+    }
+    let stop = m - 1u64
+    if stop > start && std.text.byte(text, stop) == 10u8 && std.text.byte(text, stop - 1u64) == 13u8 { stop = stop - 1u64 }
+    let first = start + open
+    BlockLayout { on: true, start: first, end: if stop < first { first } else { stop }, margin_off: m, margin_len: end - m }
+}
+
+// Whether a line that begins at `i` ended a break just before it.
+pub fn block_line_starts(text: view str, block: BlockLayout, i: u64) -> bool {
+    if !block.on || i >= block.end { return false }
+    if i == block.start { return true }
+    let c = std.text.byte(text, i - 1u64)
+    c == 10u8 || (c == 13u8 && std.text.byte(text, i) != 10u8)
+}
+
+// The offset after the margin of the line at `i`. A blank line may hold less of
+// the margin than the closing delimiter; any other line must hold all of it.
+pub fn block_line_skip(mut p: Program, file: u32, block: BlockLayout, i: u64) -> u64 {
+    let text = p.file_texts[file.to_u64()]
+    let k: u64 = 0u64
+    while k < block.margin_len && i + k < block.end && std.text.byte(text, i + k) == std.text.byte(text, block.margin_off + k) { k = k + 1u64 }
+    if k == block.margin_len { return i + k }
+    let j = i + k
+    while j < block.end && (std.text.byte(text, j) == 32u8 || std.text.byte(text, j) == 9u8) { j = j + 1u64 }
+    if j < block.end && line_break_len(text, j, block.end) == 0u64 && !blank_to_break(text, j, block.end) {
+        let stop = i
+        while stop < block.end && stop - i < block.margin_len && line_break_len(text, stop, block.end) == 0u64 { stop = stop + 1u64 }
+        let sp = p.add_span(file, i.to_u32(), stop.to_u32())
+        p.diag("parse.block-string-margin", "block string line does not start with the closing delimiter's exact indentation", sp, "required space/tab prefix is missing")
+    }
+    i + k
+}
+
+fn blank_to_break(text: view str, from: u64, end: u64) -> bool {
+    let j = from
+    while j < end && line_break_len(text, j, end) == 0u64 {
+        let n = source_char_len(text, j, end)
+        let v: view str = text[j..j + n]
+        if x12a_trim_unicode(v.to_owned(), true, true).len() > 0u64 { return false }
+        j = j + n
+    }
+    true
+}
+
+// The source text of [start, end) with block margins removed; escapes are
+// decoded unless the literal is raw.
+pub fn block_text(mut p: Program, file: u32, block: BlockLayout, start: u64, end: u64, raw: bool, lit_start: u64, lit_end: u64) -> str {
+    if !block.on {
+        if raw { return text_slice(p, file, start, end) }
+        return decode_escapes(mut p, file, start, end, lit_start, lit_end)
+    }
+    let out = ""
+    let i = if start < block.start { block.start } else { start }
+    let stop = if end > block.end { block.end } else { end }
+    while i < stop {
+        if block_line_starts(p.file_texts[file.to_u64()], block, i) { i = block_line_skip(mut p, file, block, i) }
+        let j = i
+        while j < stop && line_break_len(p.file_texts[file.to_u64()], j, stop) == 0u64 { j = j + 1u64 }
+        j = j + line_break_len(p.file_texts[file.to_u64()], j, stop)
+        if raw { out.push(text_slice(p, file, i, j)) } else { out.push(decode_escapes(mut p, file, i, j, lit_start, lit_end)) }
+        i = j
+    }
+    out
+}
+
+fn unterminated_literal(mut p: Program, file: u32, start: u64, end: u64, code: view str, word: view str) {
+    let msg = "unterminated "
+    msg.push(word)
+    msg.push("string literal")
+    let label = word.to_owned()
+    label.push("string literal starts here")
+    let sp = p.add_span(file, start.to_u32(), end.to_u32())
+    p.diag(code, msg, sp, label)
+}
+
 priv fn lex_quoted_content(mut p: Program, mut ls: LexState, kind: u8, raw: bool, plen: u64) {
     let start = ls.pos
     let q = start + plen
@@ -708,17 +806,17 @@ priv fn lex_quoted_content(mut p: Program, mut ls: LexState, kind: u8, raw: bool
         i
     }
     ls.pos = token_end
+    if token_end == content_end {
+        unterminated_literal(mut p, ls.file, start, token_end, if kind == QK_BYTES { "lex.unterminated-bytes" } else { "lex.unterminated-string" }, "")
+    }
     if kind == QK_BYTES && !raw {
         let lit = decode_bytes_escapes(mut p, ls.file, content_start, content_end)
         p.emit_tok(ls.file, TK_BYTES, lit.off, start, token_end, lit.len.to_i64())
         return
     }
-    let id = if raw {
-        p.add_str(text_slice(p, ls.file, content_start, content_end))
-    } else {
-        let decoded = decode_escapes(mut p, ls.file, content_start, content_end, start, token_end)
-        p.add_str(decoded)
-    }
+    let layout = if triple && kind == QK_STR { block_layout(p.file_texts[ls.file.to_u64()], content_start, content_end) } else { BlockLayout { on: false, start: content_start, end: content_end, margin_off: content_end, margin_len: 0u64 } }
+    let value = block_text(mut p, ls.file, layout, content_start, content_end, raw, start, token_end)
+    let id = p.add_str(value)
     let tk: u8 = if kind == QK_PATH { TK_PATH }
         else if kind == QK_REGEX { TK_REGEX }
         else if kind == QK_BYTES { TK_BYTES }
@@ -771,26 +869,6 @@ priv fn try_lex_quoted(mut p: Program, mut ls: LexState) -> bool {
         return true
     }
     false
-}
-
-priv fn lex_path(mut p: Program, mut ls: LexState) {
-    let start: u64 = ls.pos
-    ls.pos = ls.pos + 2u64
-    let inner: u64 = ls.pos
-    while ls.pos < ls.len {
-        let c: u8 = ls.byte_at(p, ls.pos)
-        if c == 92u8 && ls.pos + 1u64 < ls.len {
-            ls.pos = ls.pos + 2u64
-            continue
-        }
-        if c == 34u8 { break }
-        ls.pos = ls.pos + 1u64
-    }
-    let inner_end: u64 = ls.pos
-    if ls.pos < ls.len { ls.pos = ls.pos + 1u64 }
-    let decoded = decode_escapes(mut p, ls.file, inner, inner_end, start, ls.pos)
-    let id = p.add_str(decoded)
-    p.emit_tok(ls.file, TK_PATH, id, start, ls.pos, 0)
 }
 
 priv fn lex_string(mut p: Program, mut ls: LexState) {
@@ -918,63 +996,12 @@ priv fn lex_fmt_literal(mut p: Program, mut ls: LexState, plen: u64, is_path: bo
         content_end
     }
     ls.pos = token_end
+    if token_end == content_end {
+        unterminated_literal(mut p, ls.file, start, token_end, if is_path { "lex.unterminated-path-fmt-string" } else { "lex.unterminated-fmt-string" }, if is_path { "path fmt " } else { "fmt " })
+    }
     let raw = text_slice(p, ls.file, content_start, content_end)
     let id = p.add_str(raw)
     p.emit_tok(ls.file, if is_path { TK_PATHFMT } else { TK_FSTR }, id, start, token_end, 0)
-}
-
-priv fn lex_fstring(mut p: Program, mut ls: LexState) {
-    let start: u64 = ls.pos
-    ls.pos = ls.pos + 2u64
-    let inner: u64 = ls.pos
-    let depth: u32 = 0u32
-    let in_str: bool = false
-    while ls.pos < ls.len {
-        let c: u8 = ls.byte_at(p, ls.pos)
-        if in_str {
-            if c == 92u8 && ls.pos + 1u64 < ls.len {
-                ls.pos = ls.pos + 2u64
-                continue
-            }
-            if c == 34u8 { in_str = false }
-            ls.pos = ls.pos + 1u64
-            continue
-        }
-        if c == 92u8 && ls.pos + 1u64 < ls.len && depth == 0u32 {
-            ls.pos = ls.pos + 2u64
-            continue
-        }
-        if c == 123u8 {
-            if depth == 0u32 && ls.pos + 1u64 < ls.len && ls.byte_at(p, ls.pos + 1u64) == 123u8 {
-                ls.pos = ls.pos + 2u64
-                continue
-            }
-            depth = depth + 1u32
-            ls.pos = ls.pos + 1u64
-            continue
-        }
-        if c == 125u8 {
-            if depth == 0u32 && ls.pos + 1u64 < ls.len && ls.byte_at(p, ls.pos + 1u64) == 125u8 {
-                ls.pos = ls.pos + 2u64
-                continue
-            }
-            if depth > 0u32 { depth = depth - 1u32 }
-            ls.pos = ls.pos + 1u64
-            continue
-        }
-        if c == 34u8 {
-            if depth == 0u32 { break }
-            in_str = true
-            ls.pos = ls.pos + 1u64
-            continue
-        }
-        ls.pos = ls.pos + 1u64
-    }
-    let inner_end: u64 = ls.pos
-    if ls.pos < ls.len { ls.pos = ls.pos + 1u64 }
-    let raw = text_slice(p, ls.file, inner, inner_end)
-    let id = p.add_str(raw)
-    p.emit_tok(ls.file, TK_FSTR, id, start, ls.pos, 0)
 }
 
 priv fn lex_symbol(mut p: Program, mut ls: LexState) {

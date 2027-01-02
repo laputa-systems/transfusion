@@ -22,6 +22,21 @@ Starting point: `receipts/consolidation-inventory/` (2026-12-28). Its dead libra
 
 Run them as `python3 -I receipts/TRF-53/reach.py . arms` from the repository root.
 
+## Landed
+
+2027-01-02, Linux x86-64, owned sources net of the parity fixes in the same change:
+
+- every item in `dead.tsv`, and `libs/unicode` (F02);
+- F01 and F05: `Machine.eval_fn` and its eleven `_core` twins, so one interpreter runs every
+  function. Scripts that pull a stream by hand or load a module at run time now reach processes and
+  the environment like any other code. The owned test that asserted the old refusal
+  (`host service env is not available`) now asserts that `env.get` works.
+
+Checked with the 477 owned tests, IR for macOS arm64, and the strict-v2 judge over all 7,129
+`tests/xsh` bodies: 3,499 matched before, 3,777 after, one lost in the sweep
+(`fs_prims.xsh::test_copy_file_cancels_an_idle_connected_fifo_source`, a signal-timing test that
+passes 3 of 3 alone with both the old and the new binary). `core/tests` was not compared.
+
 ## Totals
 
 | Category | Risk | Lines |
