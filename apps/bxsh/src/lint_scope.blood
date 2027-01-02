@@ -1,0 +1,207 @@
+namespace bxsh
+
+// ---------------------------------------------------------------------------
+// A path that is cleared, used and removed by hand, where `tempdir NAME at
+// PATH` or `atomically replace DEST as NAME` says so.
+// ---------------------------------------------------------------------------
+
+// The one argument of `name.OP(...)` under an optional `?`, as
+// `receiver(argument)`, or "" where the statement is no such call.
+fn xs_path_op(p: Program, s: u32, op: view str) -> u32 {
+    let n = if p.xk(s) == NK_EXPRSTMT { p.xc(s, 0) } else { s }
+    if p.xk(n) == NK_QUESTION { n = p.xc(n, 0) }
+    if p.xk(n) == NK_CALL && p.dot(p.xc(n, 0), op) && p.xk(p.recv(n)) == NK_IDENT && p.xtk(p.recv(n)) == TY_PATH { n } else { NONE }
+}
+fn xs_true_flag(p: Program, arg: u32, name: view str) -> bool { p.xk(arg) == NK_ARG && p.xa(arg) != 0 && p.xname(arg) == name && p.src(p.xc(arg, 0)) == "true" }
+
+// The local a statement removes, where the path may be missing.
+fn xs_cleared(p: Program, s: u32) -> str {
+    let c = xs_path_op(p, s, "remove")
+    if c == NONE || p.xn(c) > 2 || (p.xn(c) == 2 && !xs_true_flag(p, p.xc(c, 1), "missing_ok")) { "" } else { p.xname(p.recv(c)) }
+}
+fn xs_cleared_later(p: Program, s: u32) -> str { if p.xk(s) == NK_DEFER && p.xa(s) == 0 { xs_cleared(p, p.xc(s, 0)) } else { "" } }
+
+// Whether a statement leaves its block nothing to release when it ends.
+fn xs_plain_data(p: Program, ty: u32) -> bool {
+    let k = xs_tk(p, ty)
+    if k == TY_LIST || k == TY_OPTION { return xs_plain_data(p, p.ty_a[ty.to_u64()]) }
+    if k == TY_RESULT { return xs_plain_data(p, p.ty_a[ty.to_u64()]) }
+    match p.ty_name(ty) { "Unit" | "Null" | "Bool" | "Int" | "UInt" | "Float" | "Duration" | "Str" | "Bytes" | "Path" | "Error" => true, _ => false }
+}
+fn xs_owns_nothing(p: Program, n: u32) -> bool {
+    let k = p.xk(n)
+    if k == NK_CALL || k == NK_QUESTION { if !xs_plain_data(p, p.xt(n)) { return false } }
+    else if k != NK_ARG && !xs_scalar_literal(k) && k != NK_FSTR && k != NK_PATHFMT && k != NK_PATH && k != NK_NULL && k != NK_IDENT && k != NK_LIST && k != NK_RECORD && k != NK_FIELDINIT && k != NK_UNARY && k != NK_BIN && k != NK_DOT && k != NK_INDEX { return false }
+    if p.comp(n) { return false }
+    for i in 0u32..p.xn(n) { if !xs_owns_nothing(p, p.xc(n, i)) { return false } }
+    true
+}
+fn xs_leaves_nothing(p: Program, s: u32) -> bool {
+    match p.xk(s) {
+        NK_LET | NK_EXPRSTMT => {
+            let v = p.xc(s, 0)
+            let k = p.xk(v)
+            k == NK_IF || k == NK_IFLET || k == NK_MATCH || xs_owns_nothing(p, v)
+        },
+        NK_WHEN => xs_leaves_nothing(p, p.xc(s, 0)),
+        NK_PRINT | NK_EPRINT | NK_RUN | NK_ASSIGN | NK_ASSERT | NK_IF | NK_IFLET | NK_WHILE | NK_FOR | NK_MATCH | NK_RETURN | NK_BREAK | NK_CONTINUE => true,
+        k => xs_scalar_literal(k),
+    }
+}
+
+// Whether `name` is not assigned to, where statement `at` of `seq` reads it.
+fn XsLint.held(l: XsLint, p: Program, seq: u32, at: u32, name: view str) -> bool {
+    for i in 0u32..at { let s = p.xc(seq, at - 1 - i); if xs_bound(p, s) == name { return !xs_is_var_stmt(p, s) } }
+    !l.is_var(p, name)
+}
+
+// The whole lines `s..e` one level deeper. A line inside a literal stays.
+fn XsLint.deeper(l: XsLint, p: Program, s: u64, e: u64) -> str {
+    let out = ""
+    let at = s
+    let from = p.file_tok_off[l.file.to_u64()].to_u64()
+    let to = from + p.file_tok_len[l.file.to_u64()].to_u64()
+    while at < e {
+        let end = xs_line_end(l.text, at)
+        if end > e { end = e }
+        let line = l.text[at..end]
+        let inside = false
+        for i in from..to { if p.tok_kind[i] != TK_NEWLINE && p.tok_start[i].to_u64() < at && at < p.tok_end[i].to_u64() { inside = true; break } }
+        if !inside && std.text.trim(line) != "" { out.push("  ") }
+        out.push(line)
+        out.push("\n")
+        at = end + 1
+    }
+    out
+}
+
+// Whether every statement from `i` on starts a line at the same indent.
+fn XsLint.aligned(l: XsLint, p: Program, seq: u32, i: u32) -> bool {
+    let pad = xs_indent(l.text, p.xs(p.xc(seq, i)))
+    for j in i..p.xn(seq) { let s = p.xs(p.xc(seq, j)); if l.text[xs_line_start(l.text, s)..s] != pad { return false } }
+    !xs_has(pad, "\t")
+}
+fn XsLint.alone(l: XsLint, a: u64, b: u64) -> bool { std.text.trim(l.text[a..b]) == "" }
+
+fn xs_lint_tempdir(mut l: XsLint, mut p: Program, seq: u32, i: u32) {
+    let name = xs_cleared(p, p.xc(seq, i))
+    let n = p.xn(seq)
+    if name == "" || i + 2 >= n { return }
+    let made = xs_path_op(p, p.xc(seq, i + 1), "mkdir")
+    if made == NONE || p.xn(made) != 1 || p.xname(p.recv(made)) != name || xs_cleared_later(p, p.xc(seq, i + 2)) != name { return }
+    let close = p.xc(seq, i + 2)
+    l.warn(mut p, "lint.prefer-tempdir", "prefer `tempdir NAME at PATH` for a scratch directory", p.xs(p.xc(seq, i)), l.send(p, close), "these three statements are `tempdir NAME at PATH { ... }` around the rest of the block")
+    if p.xk(seq) == NK_PROGRAM || i == 0 { return }
+    let bind = p.xc(seq, i - 1)
+    let path = p.xc(bind, 0)
+    if xs_bound(p, bind) != name || xs_is_var_stmt(p, bind) || p.xtk(path) != TY_PATH || !l.aligned(p, seq, i - 1) { return }
+    for j in 0u32..i - 1 { let s = p.xc(seq, j); if (p.xk(s) != NK_LET && p.xk(s) != NK_EXPRSTMT) || !xs_owns_nothing(p, p.xc(s, 0)) { return } }
+    let s = p.xs(bind)
+    let head = xs_line_end(l.text, p.xe(close))
+    let end = head
+    if i + 3 < n {
+        let last = p.xc(seq, n - 1)
+        end = xs_line_end(l.text, p.xe(last))
+        let rest = std.text.trim(l.text[p.xe(last)..end])
+        if rest != "" && !std.text.starts_with(rest, "#") { return }
+        // A tail that is the block's value would become a `Result` of itself.
+        l.up.push(last)
+        let free = (p.xk(last) != NK_EXPRSTMT && p.xk(last) != NK_RUN) || l.dropped(p, 0)
+        let _ = l.up.pop() ?? 0
+        let owner = l.parent(1)
+        if !free && (p.xk(owner) != NK_FN || !xs_is_type(p, p.returns(owner), TYK_RESULT) || p.xtk(p.xc(last, 0)) == TY_RESULT || p.xtk(p.xc(last, 0)) == TY_ERROR) { return }
+    }
+    if xs_has(l.text[s..head], "#") || !l.alone(p.xe(close), head) { return }
+    let repl = "tempdir $name at ${p.src(path)} {\n${if end > head { l.deeper(p, head + 1, end) } else { "" }}${xs_indent(l.text, s)}}"
+    if xs_one_statement(repl) != NK_WITH { return }
+    l.edit(mut p, s, end, "rewrite as `tempdir ... at ...`", repl)
+}
+
+// Whether `path` names a file in the directory of `dest`: `fp"{dest}.tmp"` or
+// `fp"{dest.parent}/NAME"`.
+fn xs_beside(p: Program, path: u32, dest: str) -> bool {
+    let t = p.src(path)
+    if p.xk(path) != NK_PATHFMT || !std.text.starts_with(t, "fp\"") || std.text.starts_with(t, "fp\"\"\"") || !std.text.ends_with(t, "\"") { return false }
+    let inner = t[3..t.len() - 1].clone()
+    let whole = "{$dest}"
+    if std.text.starts_with(inner, whole) { let rest = inner[whole.len()..inner.len()]; return rest != "" && !xs_has(rest, "/") && !xs_has(rest, "{") && !xs_has(rest, "}") }
+    for call in ["", "()"] {
+        let up = "{$dest.parent$call}/"
+        if !std.text.starts_with(inner, up) { continue }
+        let tail = inner[up.len()..inner.len()].clone()
+        let rest = std.text.replace(tail, "{$dest.name$call}", "n")
+        return rest != "" && !xs_has(rest, "/") && !xs_has(rest, "{") && !xs_has(rest, "}")
+    }
+    false
+}
+
+// The statements `bind..=at` as `atomically replace`, in `repl`; or how they
+// differ from it.
+fn XsLint.replaced(l: XsLint, p: Program, seq: u32, bind: u32, clear: u32, at: u32, dest: u32, mut repl: str) -> str {
+    let layout = "the statements do not each start a line of their own, or a comment sits among them"
+    let name = xs_bound(p, p.xc(seq, bind))
+    if p.xk(seq) == NK_PROGRAM { return "the statements of a file are not moved into a block" }
+    if clear + 1 >= at || xs_cleared_later(p, p.xc(seq, clear + 1)) != name { return "the temporary path is not cleared and then given a deferred removal by two adjacent statements" }
+    if at + 1 != p.xn(seq) { return "statements follow the rename in its block" }
+    let last = p.xc(seq, at)
+    let stack = l.clone()
+    stack.up.push(last)
+    if p.xk(p.xc(last, 0)) != NK_QUESTION && !stack.dropped(p, 0) { return "the result of the rename is the value of its block, not a failure that propagates" }
+    let to = if p.xk(dest) == NK_IDENT { p.xname(dest) } else { "" }
+    if to == "" || !xs_beside(p, p.xc(p.xc(seq, bind), 0), to) { return "the temporary path is not written `fp\"{DEST}SUFFIX\"` or `fp\"{DEST.parent}/NAME\"` for a destination that is a local name" }
+    if clear + 2 == at { return "nothing is produced between the removal and the rename" }
+    let rebound = false
+    for j in bind + 1..at { let b = xs_bound(p, p.xc(seq, j)); if p.xk(p.xc(seq, j)) == NK_LET && (b == "" || b == to || b == name) { rebound = true } }
+    if rebound || !l.held(p, seq, bind, to) { return "the destination is not an immutable local, or a statement in between rebinds it" }
+    for j in clear + 2..at { if !xs_leaves_nothing(p, p.xc(seq, j)) { return "a statement in between registers a defer or may own a handle, which a block would release before the rename" } }
+    let s = p.xs(p.xc(seq, bind))
+    let e = p.xe(last)
+    let head = xs_line_end(l.text, p.xe(p.xc(seq, clear + 1)))
+    let body = xs_line_end(l.text, p.xe(p.xc(seq, at - 1)))
+    if !l.aligned(p, seq, bind) { return layout }
+    let kept = ""
+    let pad = xs_indent(l.text, s)
+    if clear > bind + 1 {
+        kept = l.cut(p.xs(p.xc(seq, bind + 1)), p.xe(p.xc(seq, clear - 1)))
+        if xs_has(kept, name) { return "a statement between the binding and the removal names the temporary path" }
+        kept.push("\n$pad")
+    }
+    if xs_may_comment(l.text[s..xs_line_end(l.text, e)]) || !l.alone(p.xe(p.xc(seq, clear + 1)), head) || !l.alone(body, p.xs(last)) || !l.alone(e, xs_line_end(l.text, e)) { return layout }
+    let text = "atomically replace $to as $name {\n${l.deeper(p, xs_line_start(l.text, p.xs(p.xc(seq, clear + 2))), body)}$pad}"
+    if xs_one_statement(text) != NK_SCOPE { return "the rewritten statement does not parse to the same destination and body" }
+    repl = "$kept$text"
+    ""
+}
+
+// A file produced at a temporary path and renamed over its destination.
+fn xs_lint_published(mut l: XsLint, mut p: Program, seq: u32, at: u32) {
+    let c = xs_path_op(p, p.xc(seq, at), "rename")
+    if c == NONE || p.xk(p.xc(seq, at)) != NK_EXPRSTMT || p.xn(c) != 3 || !xs_true_flag(p, p.xc(c, 2), "overwrite") || (p.xa(p.xc(c, 1)) != 0 && p.xname(p.xc(c, 1)) != "to") { return }
+    let name = p.xname(p.recv(c))
+    let bind = at
+    while bind > 0 {
+        bind -= 1
+        let s = p.xc(seq, bind)
+        if p.xk(s) == NK_LET && xs_bound(p, s) == "" { return }
+        if xs_bound(p, s) == name { break }
+    }
+    let open = p.xc(seq, bind)
+    if xs_bound(p, open) != name || xs_is_var_stmt(p, open) || p.xtk(p.xc(open, 0)) != TY_PATH { return }
+    let clear = bind + 1
+    while clear < at && xs_cleared(p, p.xc(seq, clear)) != name { clear += 1 }
+    if clear >= at { return }
+    l.warn(mut p, "lint.prefer-atomically-replace", "prefer `atomically replace DEST as NAME` for a file renamed into place", p.xs(open), l.send(p, p.xc(seq, at)), "these statements produce a file at a temporary path and rename it over its destination")
+    let repl = ""
+    let why = l.replaced(p, seq, bind, clear, at, p.xc(p.xc(c, 1), 0), mut repl)
+    if why == "" { l.edit(mut p, p.xs(open), p.xe(p.xc(seq, at)), "rewrite as `atomically replace ... as ...`", repl); return }
+    l.note("no automatic rewrite: $why; `atomically replace` names a fresh hidden path beside the destination, removes it however the block ends, and renames it with `overwrite: true` after the block")
+}
+
+// An `atomically replace` whose body leaves on every path.
+fn xs_lint_never_replaces(mut l: XsLint, mut p: Program, n: u32) {
+    let body = p.last(n)
+    if p.xk(n) != NK_SCOPE || p.xa(n) != 2 || (xs_flow_node(p, body) & XS_FLOW_FALL) != 0 { return }
+    l.warn(mut p, "lint.atomically-never-replaces", "this `atomically replace` never replaces its destination", p.xs(n), p.xs(body), "the body leaves on every path, so the rename after it never runs")
+    l.primary()
+    l.note("leaving the body early discards the temporary file and publishes nothing; let the body run to its end on the path that should replace the destination")
+}
