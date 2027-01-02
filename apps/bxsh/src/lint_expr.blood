@@ -1,0 +1,679 @@
+namespace bxsh
+
+// ---------------------------------------------------------------------------
+// Rules that read one expression.
+// ---------------------------------------------------------------------------
+
+// The text a chain of `+` over string literals spells; `links` counts the `+`.
+fn xs_literal_chain(p: Program, n: u32, mut out: str, mut links: u64) -> bool {
+    if p.xk(n) == NK_STR { out.push(p.text(p.xa(n))); return true }
+    if !p.op(n, SYM_PLUS) { return false }
+    links += 1
+    xs_literal_chain(p, p.xc(n, 0), mut out, mut links) && xs_literal_chain(p, p.xc(n, 1), mut out, mut links)
+}
+
+fn xs_lint_block_string(mut l: XsLint, mut p: Program, n: u32) {
+    let value = ""
+    let links: u64 = 0
+    if !xs_literal_chain(p, n, mut value, mut links) || links == 0 || !xs_has(value, "\n") || xs_has(value, "\r") { return }
+    let lines = std.text.split(value, "\n")
+    for line in lines { if std.text.ends_with(line, " ") || std.text.ends_with(line, "\t") { return } }
+    let s = p.xs(n)
+    let e = p.xe(n)
+    for d in l.out { if d.code == "lint.prefer-block-string" && p.span_start[d.span.to_u64()].to_u64() <= s && e <= p.span_end[d.span.to_u64()].to_u64() { return } }
+    l.warn(mut p, "lint.prefer-block-string", "constant multiline concatenation can use a block string", s, e, "all pieces are literal text in source order")
+    let around = xs_pairs(p, l.text, n)
+    if around.len() > 0 { s = around[around.len() - 1].start; e = around[around.len() - 1].end }
+    if xs_may_comment(l.text[s..e]) || std.text.trim(l.text[e..xs_line_end(l.text, e)]) != "" {
+        l.note("comments, trailing code, and expression consumers need a manual rewrite")
+        return
+    }
+    let margin = "${xs_indent(l.text, s)}  "
+    let body = "\"\"\"\n"
+    for line in lines {
+        if line != "" {
+            body.push(margin)
+            for b in std.bytes.of_str(line) {
+                if b == '\\' || b == '"' || b == '$' { body.push("\\") }
+                if b == 0 { body.push("\\0") } else { std.text.push_byte(mut body, b) }
+            }
+        }
+        body.push("\n")
+    }
+    body.push("$margin\"\"\"")
+    let q = program_new()
+    let _ = load_source(mut q, "block.xsh", "let block_value = $body\n")
+    let v = if q.has_errors() { NONE } else { q.xc(q.xc(q.mod_root[0], 0), 0) }
+    if q.xk(v) == NK_STR && q.text(q.xa(v)) == value { l.edit(mut p, s, e, "preserve the exact decoded text", body) }
+    else { l.note("a block literal at this indentation would not reproduce the decoded text") }
+}
+
+// `f(...)` or `f(...)?` with only plain arguments: the call, or NONE.
+fn xs_plain_call(p: Program, n: u32) -> u32 {
+    let c = if p.xk(n) == NK_QUESTION { p.xc(n, 0) } else { n }
+    if p.xk(c) != NK_CALL || p.xk(p.xc(c, 0)) != NK_IDENT { return NONE }
+    for i in 1u32..p.xn(c) { if p.xk(p.xc(p.xc(c, i), 0)) == NK_SPREAD { return NONE } }
+    c
+}
+fn XsLint.steady(l: XsLint, p: Program, n: u32) -> bool { l.fixed(p, n) != NONE || xs_scalar_literal(p.xk(n)) }
+
+// `f(g(x), y)` as `g(x) |> f(_, y)`, where the whole statement is that value.
+fn xs_lint_nested_pipeline(mut l: XsLint, mut p: Program, n: u32) {
+    let up = p.xk(l.parent(1))
+    if up != NK_LET && up != NK_EXPRSTMT && up != NK_RETURN && up != NK_ASSIGN && up != NK_CONST { return }
+    let call = xs_plain_call(p, n)
+    if call == NONE { return }
+    let input = NONE
+    let at: u32 = 0
+    for i in 1u32..p.xn(call) {
+        if xs_plain_call(p, p.xc(p.xc(call, i), 0)) == NONE { continue }
+        if input != NONE { return }
+        input = p.xc(p.xc(call, i), 0)
+        at = i
+    }
+    if input == NONE { return }
+    for i in 1u32..at { if !l.steady(p, p.xc(p.xc(call, i), 0)) { return } }
+    let s = p.xs(n)
+    let e = p.xe(n)
+    let repl = "${p.src(input)} |> ${l.cut(s, p.xs(input))}_${l.cut(p.xe(input), e)}"
+    if !l.probe(s, e, repl) { return }
+    l.warn(mut p, "lint.prefer-value-pipeline", "nested calls form a value pipeline", s, e, "place the retained input at an explicit argument hole")
+    if l.bare(p, n) { l.edit(mut p, s, e, "use an explicit value pipeline", repl) }
+}
+
+// The fields `n` selects from the local `root`, or nothing.
+fn xs_field_path(p: Program, n: u32, root: view str, mut path: Vec<str>) -> bool {
+    if p.ident(n, root) { return true }
+    if p.xk(n) != NK_DOT || p.flag(n, 8) || !xs_field_path(p, p.xc(n, 0), root, mut path) { return false }
+    path.push(p.xname(n))
+    true
+}
+fn xs_spreads_first(p: Program, n: u32) -> bool { p.xk(n) == NK_RECORD && !p.flag(n, 2) && p.ast_b[p.xc(n, 0).to_u64()] == 1 }
+
+struct XsUpdate { path: str, value: u32 }
+
+fn xs_updates(p: Program, n: u32, root: view str, prefix: Vec<str>, mut out: Vec<XsUpdate>) -> bool {
+    if p.xn(n) == 0 || !xs_spreads_first(p, n) { return false }
+    let from: Vec<str> = []
+    if !xs_field_path(p, p.xc(p.xc(n, 0), 0), root, mut from) || std.text.join(from, ".") != std.text.join(prefix, ".") { return false }
+    for i in 1u32..p.xn(n) {
+        let f = p.xc(n, i)
+        if p.ast_b[f.to_u64()] == 1 || p.xn(f) != 1 || p.xa(f) == 0 { return false }
+        let v = p.xc(f, 0)
+        let path = prefix.clone()
+        path.push(p.xname(f))
+        if p.xk(v) == NK_RECORD && p.xn(v) > 0 && xs_spreads_first(p, v) { if !xs_updates(p, v, root, path, mut out) { return false } }
+        else { out.push(XsUpdate { path: std.text.join(path, "."), value: v }) }
+    }
+    true
+}
+
+fn xs_lint_nested_update(mut l: XsLint, mut p: Program, n: u32) {
+    if p.xn(n) == 0 || !xs_spreads_first(p, n) { return }
+    let base = p.xc(p.xc(n, 0), 0)
+    if l.fixed(p, base) == NONE || p.xtk(base) != TY_RECORD || !l.bare(p, n) { return }
+    let ups: Vec<XsUpdate> = []
+    if !xs_updates(p, n, p.xname(base), [], mut ups) { return }
+    let deep = false
+    let out = "{...${p.xname(base)}"
+    for i in 0u64..ups.len() {
+        let path = ups[i].path
+        if xs_has(path, ".") { deep = true }
+        for j in 0u64..i { if std.text.starts_with("$path.", "${ups[j].path}.") || std.text.starts_with("${ups[j].path}.", "$path.") { return } }
+        let ty = p.xt(base)
+        for name in std.text.split(path, ".") {
+            if xs_tk(p, ty) != TY_RECORD || !xs_is_identifier(name) { return }
+            let id = p.add_str(name)
+            let rec = p.ty_a[ty.to_u64()]
+            let f = find_record_field(p, rec, id)
+            if f == NONE { return }
+            ty = p.rec_field_type[(p.rec_field_start[rec.to_u64()] + f).to_u64()]
+        }
+        if p.xtk(ups[i].value) == TY_ANY || !xs_same_ty(p, ty, p.xt(ups[i].value)) { return }
+        out.push(", $path: ${p.src(ups[i].value)}")
+    }
+    if !deep { return }
+    out.push("}")
+    l.swap(mut p, "lint.prefer-nested-record-update", "nested record spreads can use disjoint update paths", n, "the repeated record reads are stable and statically known", "replace nested spreads with static field paths", out)
+}
+
+fn xs_absence(l: XsLint, p: Program, n: u32) -> bool {
+    if p.xtk(n) != TY_OPTION || xs_tk(p, p.ty_a[p.xt(n).to_u64()]) != TY_INT { return false }
+    let v = if p.xk(n) == NK_IDENT { l.bound(p, n) } else { n }
+    if p.xk(v) != NK_CALL { return false }
+    let on = p.xtk(p.recv(v))
+    (p.dot(p.xc(v, 0), "find") || p.dot(p.xc(v, 0), "byte_at")) && (on == TY_STR || on == TY_BYTES)
+}
+fn xs_minus_one(p: Program, n: u32) -> bool { p.xk(n) == NK_UNARY && p.xa(n).to_i64() == SYM_MINUS && p.xk(p.xc(n, 0)) == NK_INT && p.ast_i[p.xc(n, 0).to_u64()] == 1 }
+
+fn xs_lint_lookup_absence(mut l: XsLint, mut p: Program, n: u32) {
+    let a = p.xc(n, 0)
+    let b = p.xc(n, 1)
+    let sentinel = if xs_absence(l, p, a) && xs_minus_one(p, b) { b } else if xs_absence(l, p, b) && xs_minus_one(p, a) { a } else { return }
+    if !l.bare(p, n) { return }
+    l.warn(mut p, "lint.lookup-absence", "lookup absence is null rather than a numeric sentinel", p.xs(n), p.xe(n), "compare the proved lookup result with null")
+    l.edit(mut p, p.xs(sentinel), p.xe(sentinel), "use absence", "null")
+}
+
+// Whether a failure of `n` is handled right there rather than passed on.
+fn XsLint.recovered(l: XsLint, p: Program) -> bool {
+    for i in 0u64..l.up.len() {
+        let n = l.up[i]
+        let k = p.xk(n)
+        let below = if i + 1 < l.up.len() { l.up[i + 1] } else { NONE }
+        if k == NK_MATCH || k == NK_IS || p.op(n, SYM_QQ) || (k == NK_SCOPE && p.xa(n) == 4) { return true }
+        if k == NK_IFLET && below == p.xc(n, 0) { return true }
+        if k == NK_FN || k == NK_TEST { return false }
+    }
+    false
+}
+
+fn xs_lint_regex_literal(mut l: XsLint, mut p: Program, n: u32) {
+    let c = p.xc(n, 0)
+    if !l.api(p, c, "regex", "compile") || p.xn(c) != 2 || p.xtk(n) != TY_REGEX || l.recovered(p) { return }
+    let v = p.arg_named(c, 0, "pattern")
+    if p.xk(v) != NK_STR { return }
+    let pattern = p.xname(v)
+    let repl = if xs_has(pattern, "\"") || xs_has(pattern, "\n") || xs_has(pattern, "\r") { "rx\"\"\"$pattern\"\"\"" } else { "rx\"$pattern\"" }
+    let q = program_new()
+    let _ = load_source(mut q, "regex.xsh", "let prepared = $repl\n")
+    if q.has_errors() { return }
+    check_program(mut q)
+    let got = q.xc(q.xc(q.mod_root[0], 0), 0)
+    if q.has_errors() || q.xk(got) != NK_REGEX || q.text(q.xa(got)) != pattern { return }
+    l.warn(mut p, "lint.prefer-regex-literal", "prepare static regex patterns with a literal", p.xs(n), p.xe(n), "this validated pattern is directly propagated")
+    if xs_has(l.text[p.xs(n)..p.xs(v)], "#") || xs_has(l.text[p.xe(v)..p.xe(n)], "#") { l.note("no automatic fix: the call contains comments") }
+    else { l.edit(mut p, p.xs(n), p.xe(n), "use a prepared regex literal", repl) }
+}
+
+fn xs_lint_env_string(mut l: XsLint, mut p: Program, n: u32) {
+    let name = ""
+    if l.api(p, n, "env", "get") && p.xn(n) == 2 {
+        let v = p.arg_named(n, 0, "name")
+        if p.xk(v) != NK_STR { return }
+        name = p.xname(v)
+    } else if p.xk(n) == NK_DOT && p.dot(p.xc(n, 0), "Str") && p.ident(p.xc(p.xc(n, 0), 0), "env") && l.decl(p, "env") == NONE { name = p.xname(n) }
+    let t = p.src(n)
+    if !xs_is_identifier(name) || p.xtk(n) != TY_RESULT || !std.text.starts_with(t, "env.") || xs_has(t, "#") || (p.xs(n) > 0 && std.text.byte(l.text, p.xs(n) - 1) == '$') { return }
+    l.swap(mut p, "lint.prefer-env-string", "read an environment variable with a literal name as an e-string", n, "this reads one named variable", "write `e\"$name\"`", "e\"$name\"")
+}
+
+// The entries a chain of `.set(k, v)` adds to a fresh or literal map.
+fn xs_lint_map_chain(mut l: XsLint, mut p: Program, n: u32) {
+    if !p.method(n, "set", 2) || p.xtk(n) != TY_MAP { return }
+    let elem = p.ty_b[p.xt(n).to_u64()]
+    if !xs_ty_precise(p, elem) { return }
+    let keys: Vec<u32> = []
+    let vals: Vec<u32> = []
+    let base = n
+    while p.method(base, "set", 2) && p.xtk(p.recv(base)) == TY_MAP {
+        let k = p.arg(base, 0)
+        let v = p.arg(base, 1)
+        if k == NONE || v == NONE || !xs_same_ty(p, p.xt(v), elem) { return }
+        keys.push(k)
+        vals.push(v)
+        base = p.recv(base)
+    }
+    let parts: Vec<str> = []
+    if !xs_empty_map(p, base) {
+        if p.xk(base) != NK_RECORD || p.flag(base, 2) { return }
+        for i in 0u32..p.xn(base) {
+            let f = p.xc(base, i)
+            if p.ast_b[f.to_u64()] == 1 || !xs_same_ty(p, p.xt(p.xc(f, p.xn(f) - 1)), elem) { return }
+            parts.push(p.src(f))
+        }
+    }
+    for i in 0u64..keys.len() { let j = keys.len() - 1 - i; parts.push("[${p.src(keys[j])}]: ${p.src(vals[j])}") }
+    l.map_literal(mut p, p.xs(n), p.xe(n), "{${std.text.join(parts, ", ")}}")
+}
+
+struct XsSplice { parts: Vec<str>, links: u64, literal: bool }
+
+fn xs_splices(p: Program, n: u32, ty: u32, mut out: XsSplice) -> bool {
+    if !xs_same_ty(p, p.xt(n), ty) { return false }
+    if p.op(n, SYM_PLUS) {
+        out.links += 1
+        return xs_splices(p, p.xc(n, 0), ty, mut out) && xs_splices(p, p.xc(n, 1), ty, mut out)
+    }
+    if p.method(n, "extend", 1) && p.arg(n, 0) != NONE {
+        out.links += 1
+        return xs_splices(p, p.recv(n), ty, mut out) && xs_splices(p, p.arg(n, 0), ty, mut out)
+    }
+    if p.xk(n) != NK_LIST || p.flag(n, 2) { out.parts.push("@${p.src(n)}"); return true }
+    out.literal = true
+    for i in 0u32..p.xn(n) {
+        let item = p.xc(n, i)
+        let spread = p.xk(item) == NK_SPREAD
+        let v = if spread { p.xc(item, 0) } else { item }
+        if !xs_same_ty(p, p.xt(v), if spread { ty } else { p.ty_a[ty.to_u64()] }) { return false }
+        out.parts.push(if spread { "@${p.src(v)}" } else { p.src(v) })
+    }
+    true
+}
+
+fn xs_lint_list_splicing(mut l: XsLint, mut p: Program, n: u32) {
+    if p.xtk(n) != TY_LIST || !(p.op(n, SYM_PLUS) || p.method(n, "extend", 1)) || !xs_ty_precise(p, p.ty_a[p.xt(n).to_u64()]) { return }
+    let out = XsSplice { parts: [], links: 0, literal: false }
+    if !xs_splices(p, n, p.xt(n), mut out) || (out.links == 1 && (!out.literal || p.xk(n) == NK_CALL)) { return }
+    l.warn(mut p, "lint.prefer-list-splicing", "prefer one list literal with explicit splices for list construction", p.xs(n), p.xe(n), "build the elements in one literal")
+    if l.bare(p, n) { l.edit(mut p, p.xs(n), p.xe(n), "build one spliced list literal", "[${std.text.join(out.parts, ", ")}]") }
+    else { l.note("comments in the construction require a manual rewrite") }
+}
+
+// ---------------------------------------------------------------------------
+// Two-arm matches
+// ---------------------------------------------------------------------------
+
+fn XsLint.variant(l: XsLint, p: Program, name: view str) -> bool {
+    for i in 0u32..p.xn(l.root) {
+        let d = p.xc(l.root, i)
+        if p.xk(d) != NK_ENUMDECL { continue }
+        for j in 0u32..p.xn(d) { if p.xk(p.xc(d, j)) == NK_VARIANTDECL && p.xname(p.xc(d, j)) == name { return true } }
+    }
+    false
+}
+
+// Whether the pattern tests without binding anything.
+fn XsLint.tests_only(l: XsLint, p: Program, pat: u32) -> bool {
+    if p.xk(pat) == NK_TYPE { return true }
+    let k = p.xa(pat)
+    if p.xk(pat) == NK_PAT && k == PK_BIND { return l.variant(p, p.text(p.ast_b[pat.to_u64()])) }
+    if p.xk(pat) == NK_PAT && k == PK_ALIAS { return false }
+    if p.formatted(pat) { return p.xn(pat) == 0 }
+    for i in 0u32..p.xn(pat) { if !l.tests_only(p, p.xc(pat, i)) { return false } }
+    true
+}
+
+fn xs_wild(p: Program, pat: u32) -> bool { pat == NONE || (p.xk(pat) == NK_PAT && p.xa(pat) == PK_WILD) }
+
+// Whether the second arm covers exactly what the first leaves.
+fn xs_complement(p: Program, subject: u32, one: u32, two: u32, binds: bool) -> bool {
+    if xs_wild(p, two) { return true }
+    if one == NONE || p.xtk(subject) != TY_RESULT || !((p.xa(one) == PK_OK && p.xa(two) == PK_ERR) || (p.xa(one) == PK_ERR && p.xa(two) == PK_OK)) { return false }
+    let a = p.xc(one, 0)
+    (xs_wild(p, a) && a != NONE || (binds && xs_simple_pat(p, a) != "")) && p.xn(two) == 1 && xs_wild(p, p.xc(two, 0))
+}
+
+fn XsLint.selects(l: XsLint, p: Program, pat: u32) -> bool {
+    if pat == NONE { return false }
+    let k = p.xa(pat)
+    if k == PK_BIND || k == PK_WILD || k == PK_ALT { return false }
+    if k == PK_LIST && p.xn(pat) == 1 && p.xa(p.xc(pat, 0)) == PK_REST { return false }
+    if k == PK_VARIANT || k == PK_FAMILY {
+        let name = p.text(if k == PK_VARIANT { p.ast_b[pat.to_u64()] } else { p.ast_c[pat.to_u64()] })
+        for i in 0u32..p.xn(l.root) { let d = p.xc(l.root, i); if p.xk(d) == NK_ENUMDECL && p.xn(d) == 1 && p.xname(p.xc(d, 0)) == name { return false } }
+    }
+    !l.tests_only(p, pat)
+}
+
+fn xs_lint_two_arms(mut l: XsLint, mut p: Program, n: u32) {
+    let subject = p.xc(n, 0)
+    let one = p.xc(n, 1)
+    let two = p.xc(n, 2)
+    if p.ast_b[one.to_u64()] != NONE || p.ast_b[two.to_u64()] != NONE { return }
+    let pat = p.xa(one)
+    let yes = p.xc(one, 0)
+    let no = p.xc(two, 0)
+    let s = p.xs(n)
+    let e = p.xe(n)
+    let stmt = p.xk(l.parent(1)) == NK_EXPRSTMT
+    if p.xk(yes) == NK_BOOL && p.xk(no) == NK_BOOL {
+        if !l.has("lint.boolean-pattern-test") || !xs_complement(p, subject, pat, p.xa(two), false) || p.src(yes) == p.src(no) { return }
+        l.warn(mut p, "lint.boolean-pattern-test", "boolean match can use a pattern test", s, e, "test the selected pattern with `is`")
+        if pat == NONE || !l.tests_only(p, pat) || !l.bare(p, n) { return }
+        let text = if p.xa(pat) == PK_ALT { "(${p.src(pat)})" } else { p.src(pat) }
+        l.edit(mut p, s, e, "use a non-binding pattern test", "${if p.src(yes) == "true" { "" } else { "!" }}((${p.src(subject)}) is $text)")
+        return
+    }
+    if l.has("lint.pattern-conditional") && l.selects(p, pat) && xs_complement(p, subject, pat, p.xa(two), true) {
+        l.warn(mut p, "lint.pattern-conditional", "two-arm match can use a pattern conditional", s, e, "bind the selected pattern with `if let`")
+        if !l.bare(p, n) { return }
+        let empty = stmt && p.xk(no) == NK_BLOCK && p.xn(no) == 0
+        let repl = "if let ${p.src(pat)} = ${p.src(subject)} ${xs_braced(p, yes)}${if empty { "" } else { " else ${xs_braced(p, no)}" }}"
+        let prefix = if stmt { "" } else { "let pattern_value = " }
+        let q = program_new()
+        let _ = load_source(mut q, "pattern.xsh", "$prefix$repl\n")
+        if q.has_errors() { return }
+        let text = std.text.trim_end(xs_fmt_format_text(q, 0))
+        text = text[prefix.len()..text.len()].clone()
+        if stmt {
+            let rest = l.text[e..l.text.len()]
+            let code = std.text.trim_start(rest)
+            if code != "" && !std.text.starts_with(code, "}") && xs_line_count(rest[0..rest.len() - code.len()]) == 1 { text.push("\n") }
+        }
+        l.edit(mut p, s, e, "use a pattern conditional", text)
+        return
+    }
+    if l.has("lint.error-fallback-block") { xs_lint_error_fallback(mut l, mut p, n) }
+}
+
+fn xs_line_count(text: view str) -> u64 { let out: u64 = 0; for b in std.bytes.of_str(text) { if b == 10 { out += 1 } }; out }
+fn xs_braced(p: Program, n: u32) -> str { let t = p.src(n); if p.xk(n) == NK_BLOCK && std.text.starts_with(t, "{") { t } else { "{ $t }" } }
+
+// `match R { Ok(v) => v, Err(e) => H }` as `R ?? { |e| H }`.
+fn xs_lint_error_fallback(mut l: XsLint, mut p: Program, n: u32) {
+    let subject = p.xc(n, 0)
+    let ok = p.xc(n, 1)
+    let err = p.xc(n, 2)
+    if p.xa(ok) == NONE || p.xa(err) == NONE { return }
+    if p.xa(p.xa(ok)) == PK_ERR { let t = ok; ok = err; err = t }
+    if p.xa(p.xa(ok)) != PK_OK || p.xa(p.xa(err)) != PK_ERR || p.xn(p.xa(ok)) != 1 || p.xn(p.xa(err)) != 1 { return }
+    let name = xs_simple_pat(p, p.xc(p.xa(ok), 0))
+    if name == "" || !p.ident(p.block_value(p.xc(ok, 0)), name) { return }
+    let ep = p.xc(p.xa(err), 0)
+    let en = if xs_wild(p, ep) { "_" } else { xs_simple_pat(p, ep) }
+    if en == "" || l.variant(p, en) || p.xtk(subject) != TY_RESULT { return }
+    let good = p.ty_a[p.xt(subject).to_u64()]
+    if !xs_ty_precise(p, good) || !xs_same_ty(p, p.xt(n), good) || !l.bare(p, n) { return }
+    let h = p.xc(err, 0)
+    let indent = xs_indent(l.text, p.xs(n))
+    let handler = ""
+    if p.xk(h) == NK_BLOCK {
+        let lines = std.text.split(p.src(h), "\n")
+        let extra = xs_indent(l.text, p.xs(h)).len()
+        extra = if extra > indent.len() { extra - indent.len() } else { 0 }
+        handler = "{ |$en|${lines[0][1..lines[0].len()]}"
+        for i in 1u64..lines.len() {
+            let cut: u64 = 0
+            while cut < extra && cut < lines[i].len() && std.text.byte(lines[i], cut) == 32 { cut += 1 }
+            handler.push("\n${lines[i][cut..lines[i].len()]}")
+        }
+    } else { handler = "{ |$en|\n$indent  ${p.src(h)}\n$indent}" }
+    let sk = p.xk(subject)
+    let text = if sk == NK_IDENT || sk == NK_CALL || sk == NK_DOT || sk == NK_INDEX || sk == NK_QUESTION { p.src(subject) } else { "(${p.src(subject)})" }
+    l.swap(mut p, "lint.error-fallback-block", "identity success match can use an error fallback block", n, "retain the lazy error handler with `??`", "use an error fallback block", "$text ?? $handler")
+}
+
+// ---------------------------------------------------------------------------
+// Records, schemas and round trips
+// ---------------------------------------------------------------------------
+
+// The declaration a schema constructor call names, or NONE.
+fn XsLint.schema(l: XsLint, p: Program, call: u32) -> u32 {
+    let c = p.xc(call, 0)
+    if p.xk(call) != NK_CALL || p.xtk(call) != TY_RECORD { return NONE }
+    if p.xk(c) == NK_IDENT { let d = l.decl(p, p.xname(c)); return if p.xk(d) == NK_TYPEDECL { d } else { NONE } }
+    let u = if p.xk(c) == NK_DOT && p.xk(p.xc(c, 0)) == NK_IDENT { l.decl(p, p.xname(p.xc(c, 0))) } else { NONE }
+    if p.xk(u) != NK_USE { return NONE }
+    for m in 0u64..p.mod_root.len() {
+        if p.text(p.mod_name[m]) != p.xname(u) { continue }
+        let r = p.mod_root[m]
+        for i in 0u32..p.xn(r) { if p.xk(p.xc(r, i)) == NK_TYPEDECL && p.xname(p.xc(r, i)) == p.xname(c) { return p.xc(r, i) } }
+    }
+    NONE
+}
+
+// A record built here, so that reading one field cannot fail on another.
+fn XsLint.local_record(l: XsLint, p: Program, n: u32) -> bool {
+    if p.xtk(n) != TY_RECORD { return false }
+    if p.xk(n) == NK_IDENT { let v = l.bound(p, n); return v != NONE && p.xk(v) != NK_QUESTION && l.local_record(p, v) }
+    (p.xk(n) == NK_RECORD && !p.flag(n, 2)) || l.schema(p, n) != NONE
+}
+
+fn xs_lint_known_field(mut l: XsLint, mut p: Program, n: u32) {
+    let c = p.xc(n, 0)
+    if p.xk(c) != NK_CALL || p.xn(c) != 2 || !p.dot(p.xc(c, 0), "get") || !l.local_record(p, p.recv(c)) { return }
+    let key = p.arg_named(c, 0, "field")
+    let base = p.recv(c)
+    if p.xk(key) != NK_STR || !xs_is_identifier(p.xname(key)) || parser_reserved_word(p, p.xa(key)) { return }
+    let rec = p.ty_a[p.xt(base).to_u64()]
+    let get = p.add_str("get")
+    let f = find_record_field(p, rec, p.xa(key))
+    if f == NONE || find_record_field(p, rec, get) != NONE { return }
+    if !xs_same_ty(p, p.xt(n), p.rec_field_type[(p.rec_field_start[rec.to_u64()] + f).to_u64()]) || xs_may_comment(p.src(n)) { return }
+    let r = p.src(base)
+    l.swap(mut p, "lint.prefer-known-field-access", "a guaranteed field on an ordinary record can be selected directly", n, "the selected value retains its exact checked type", "select the known record field", "${if p.xk(base) == NK_RECORD || xs_pairs(p, l.text, base).len() > 0 { "($r)" } else { r }}.${p.xname(key)}")
+}
+
+fn xs_is_require(p: Program, n: u32) -> bool { p.xk(n) == NK_CALL && p.ast_aux[n.to_u64()] == CK_CALL_REQUIRE && p.dot(p.xc(n, 0), "require") }
+
+// The value a `require` checks when it already has exactly that type.
+fn xs_require_value(p: Program, n: u32) -> u32 {
+    if !xs_is_require(p, n) || p.xtk(n) != TY_RESULT { return NONE }
+    let v = p.recv(n)
+    if !xs_ty_precise(p, p.xt(v)) || xs_ty_has_any(p, p.xt(v), 0) || !xs_same_ty(p, p.xt(v), p.ty_a[p.xt(n).to_u64()]) { return NONE }
+    if p.xtk(v) == TY_RECORD && p.rec_field_len[p.ty_a[p.xt(v).to_u64()].to_u64()] == 0 { return NONE }
+    if p.xtk(v) == TY_ERROR || xs_has(p.src(n)[p.xe(v) - p.xs(n)..p.src(n).len()], "#") { return NONE }
+    v
+}
+
+fn xs_ty_has_any(p: Program, ty: u32, depth: u64) -> bool {
+    let k = xs_tk(p, ty)
+    if k == TY_ANY || k == TY_INFER { return true }
+    if depth > 8 { return false }
+    let i = ty.to_u64()
+    if k == TY_LIST || k == TY_OPTION { return xs_ty_has_any(p, p.ty_a[i], depth + 1) }
+    if k == TY_MAP || k == TY_RESULT { return xs_ty_has_any(p, p.ty_a[i], depth + 1) || xs_ty_has_any(p, p.ty_b[i], depth + 1) }
+    if k == TY_RECORD {
+        let r = p.ty_a[i].to_u64()
+        for f in p.rec_field_start[r]..p.rec_field_start[r] + p.rec_field_len[r] { if xs_ty_has_any(p, p.rec_field_type[f.to_u64()], depth + 1) { return true } }
+    }
+    false
+}
+
+fn xs_lint_redundant_require(mut l: XsLint, mut p: Program, whole: u32, call: u32) {
+    let v = xs_require_value(p, call)
+    if v == NONE { return }
+    l.warn(mut p, "lint.redundant-require", "redundant schema require", p.xs(v), p.xe(v), "this expression already has the required type")
+    l.edit(mut p, p.xs(whole), p.xe(whole), "use the already-typed value", p.src(v))
+}
+
+fn xs_lint_inferred_target(mut l: XsLint, mut p: Program, n: u32) {
+    if !xs_is_require(p, n) || p.xn(n) != 2 || !l.bare(p, n) { return }
+    let a = p.xc(p.xc(n, 1), 0)
+    let gone = l.cut(p.xs(a), p.xe(a))
+    if gone == "" || l.probe_type(p.xs(a), p.xe(a), "", p.xs(n), NK_CALL) != p.ty_name(p.xt(n)) { return }
+    l.warn(mut p, "lint.inferred-require-target", "schema target is supplied by the checked boundary", p.xs(a), p.xe(a), "the same concrete schema is independently known here")
+    l.edit(mut p, p.xs(a), p.xe(a), "infer the validation target", "")
+}
+
+// `x.display()`: x, or NONE.
+fn xs_displayed(p: Program, n: u32) -> u32 { if p.method(n, "display", 0) { p.recv(n) } else { NONE } }
+
+// `N.display().parse_int()?` and its float and f-string spellings.
+fn xs_lint_display_parse(mut l: XsLint, mut p: Program, n: u32) {
+    let c = p.xc(n, 0)
+    let want = if p.method(c, "parse_int", 0) { "Int" } else if p.method(c, "parse_float", 0) { "Float" } else { return }
+    let text = p.recv(c)
+    let v = xs_displayed(p, text)
+    if v == NONE && p.xk(text) == NK_FSTR { v = p.single(text) }
+    if v == NONE || l.number(p, v) != want { return }
+    l.warn(mut p, "lint.redundant-display-parse", "redundant display/parse round trip", p.xs(text), p.xe(text), "this value already has the parsed type")
+    l.edit(mut p, p.xs(n), p.xe(n), "use the original value", p.src(v))
+}
+
+fn xs_lint_json_roundtrip(mut l: XsLint, mut p: Program, n: u32) {
+    let c = p.xc(n, 0)
+    if p.xk(c) != NK_CALL || !p.dot(p.xc(c, 0), "decode") || !p.ident(p.recv(c), "json") || p.xn(c) != 2 { return }
+    let q = p.arg(c, 0)
+    let inner = if p.xk(q) == NK_QUESTION { p.xc(q, 0) } else { NONE }
+    if p.xk(inner) != NK_CALL || !p.dot(p.xc(inner, 0), "encode") || !p.ident(p.recv(inner), "json") || p.xn(inner) < 2 { return }
+    l.warn(mut p, "lint.json-roundtrip", "JSON encode/decode round trip is usually redundant", p.xs(inner), p.xe(inner), "review whether JSON normalization is intentional")
+}
+
+fn xs_lint_single_interpolation(mut l: XsLint, mut p: Program, n: u32) {
+    let v = p.single(n)
+    let path = p.xk(n) == NK_PATHFMT
+    if v == NONE || p.xtk(v) != (if path { TY_PATH } else { TY_STR }) || !l.has(if path { "lint.redundant-path-interpolation" } else { "lint.redundant-string-interpolation" }) { return }
+    l.warn(mut p, if path { "lint.redundant-path-interpolation" } else { "lint.redundant-string-interpolation" }, "redundant single-value ${if path { "path" } else { "string" }} interpolation", p.xs(v), p.xe(v), "the interpolation already has the target type")
+    l.edit(mut p, p.xs(n), p.xe(n), "use the interpolated expression directly", p.src(v))
+}
+
+// A fallback on a receiver that the checker has already proved present.
+fn xs_lint_dead_fallback(mut l: XsLint, mut p: Program, n: u32) {
+    let a = p.xc(n, 0)
+    let b = p.xc(n, 1)
+    let d = l.fixed(p, a)
+    let k = p.xtk(a)
+    if d == NONE || k == TY_OPTION || k == TY_RESULT || k == TY_ANY || k == TY_ERROR || !xs_scalar_literal(p.xk(b)) || p.xk(b) == NK_NULL || p.xk(b) == NK_REGEX { return }
+    if !xs_same_ty(p, p.xt(a), p.xt(b)) || !l.bare(p, n) { return }
+    l.warn(mut p, "lint.redundant-optional-fallback", "this Optional receiver is proved present", p.xs(n), p.xe(n), "the fallback cannot be reached")
+    let s = p.xs(n)
+    let e = p.xe(n)
+    let around = xs_pairs(p, l.text, n)
+    if around.len() > 0 { s = around[around.len() - 1].start; e = around[around.len() - 1].end }
+    if !xs_has(l.text[s..e], "#") { l.edit(mut p, s, e, "use the proved present value", "${l.cut(s, p.xs(n))}${p.src(a)}${l.cut(p.xe(n), e)}") }
+}
+
+// `if x == null { F } else { x.y }` as `x?.y ?? F`.
+fn xs_lint_optional_postfix(mut l: XsLint, mut p: Program, n: u32) {
+    if p.xk(l.parent(1)) == NK_EXPRSTMT && p.xk(l.parent(2)) == NK_PROGRAM { return }
+    let cond = p.xc(n, 0)
+    let eq = p.op(cond, SYM_EQQ)
+    if p.xn(n) != 3 || (!eq && !p.op(cond, SYM_NEQ)) { return }
+    let who = if p.xk(p.xc(cond, 1)) == NK_NULL { p.xc(cond, 0) } else if p.xk(p.xc(cond, 0)) == NK_NULL { p.xc(cond, 1) } else { return }
+    if p.xk(who) != NK_IDENT || l.assigned.contains(p.xname(who)) || p.xtk(who) != TY_OPTION { return }
+    let here = p.block_value(p.xc(n, if eq { 2 } else { 1 }))
+    let gone = p.block_value(p.xc(n, if eq { 1 } else { 2 }))
+    if here == NONE || gone == NONE { return }
+    let hk = p.xtk(here)
+    let nul = p.xk(gone) == NK_NULL
+    if p.xk(here) == NK_NULL || hk == TY_ANY || hk == TY_ERROR || (!nul && (hk == TY_OPTION || !xs_same_ty(p, p.xt(gone), p.xt(here)))) { return }
+    let k = p.xk(here)
+    let base = if k == NK_DOT && !p.flag(here, 8) || ((k == NK_INDEX || k == NK_SLICE) && p.xk(p.xc(here, 0)) != NK_QUESTION) { p.xc(here, 0) } else if k == NK_CALL && p.xk(p.xc(here, 0)) == NK_DOT && !p.flag(p.xc(here, 0), 8) { p.recv(here) } else { return }
+    if !p.ident(base, p.xname(who)) || !l.bare(p, n) { return }
+    let text = "${l.cut(p.xs(here), p.xe(base))}?${l.cut(p.xe(base), p.xe(here))}"
+    l.swap(mut p, "lint.prefer-optional-postfix", "explicit null branch can use a guarded postfix", n, "guard the receiver and retain the lazy fallback", "use guarded postfix and fallback", if nul { "($text)" } else { "($text ?? (${p.src(gone)}))" })
+}
+
+// `if` over the length of a list whose body takes its elements out.
+fn xs_lint_list_pattern(mut l: XsLint, mut p: Program, n: u32) {
+    let conds: Vec<u32> = []
+    xs_conjuncts(p, p.xc(n, 0), mut conds)
+    let bound = conds[0]
+    let eq = p.op(bound, SYM_EQQ)
+    if (!eq && !p.op(bound, SYM_GE)) || p.xk(p.xc(bound, 1)) != NK_INT || !p.method(p.xc(bound, 0), "len", 0) { return }
+    let count = p.ast_i[p.xc(bound, 1).to_u64()]
+    let who = p.recv(p.xc(bound, 0))
+    if count < 0 || count > 16 || p.xtk(who) != TY_LIST || l.fixed(p, who) == NONE || !l.bare(p, n) { return }
+    let subject = p.xname(who)
+    let items: Vec<str> = []
+    for _ in 0i64..count { items.push("_") }
+    for i in 1u64..conds.len() {
+        let at = if p.op(conds[i], SYM_EQQ) { xs_element(p, p.xc(conds[i], 0), subject, count) } else { -1 }
+        let v = p.xc(conds[i], 1)
+        if at < 0 || !xs_scalar_literal(p.xk(v)) || p.xk(v) == NK_REGEX || p.xk(v) == NK_PATH || items[at.to_u64()] != "_" { return }
+        items[at.to_u64()] = p.src(v)
+    }
+    let body = p.xc(n, 1)
+    let from = p.xs(body) + 1
+    let names: Set<str> = Set.new()
+    for i in 0u32..p.xn(body) {
+        let s = p.xc(body, i)
+        if p.xk(s) != NK_LET || p.flag(s, 1) || (p.ast_b[s.to_u64()] != NONE && p.ast_b[s.to_u64()] != 0) { break }
+        let at = xs_element(p, p.xc(s, 0), subject, count)
+        if at < 0 { break }
+        let name = xs_bound(p, s)
+        if name == "" || name == subject || items[at.to_u64()] != "_" || names.contains(name) || l.variant(p, name) { return }
+        items[at.to_u64()] = name.clone()
+        names.insert(name)
+        from = l.send(p, s)
+    }
+    if names.len() == 0 { return }
+    if !eq { items.push("..") }
+    l.swap(mut p, "lint.prefer-list-pattern", "prefer a list pattern for bounded element extraction", n, "length establishes every element bound before extraction", "bind the list elements after structural matching", "if let [${std.text.join(items, ", ")}] = $subject {\n${l.cut(from, p.xe(n))}")
+}
+fn xs_conjuncts(p: Program, n: u32, mut out: Vec<u32>) {
+    if p.op(n, SYM_ANDAND) { xs_conjuncts(p, p.xc(n, 0), mut out); xs_conjuncts(p, p.xc(n, 1), mut out) } else { out.push(n) }
+}
+// The literal index `subject[i]` reads below `count`, or -1.
+fn xs_element(p: Program, n: u32, subject: view str, count: i64) -> i64 {
+    if p.xk(n) != NK_INDEX || !p.ident(p.xc(n, 0), subject) || p.xk(p.xc(n, 1)) != NK_INT { return -1 }
+    let i = p.ast_i[p.xc(n, 1).to_u64()]
+    if i < count { i } else { -1 }
+}
+
+// `"{name}"` that was meant to interpolate.
+fn xs_lint_missing_prefix(mut l: XsLint, mut p: Program, n: u32) {
+    let src = p.src(n)
+    let path = p.xk(n) == NK_PATH
+    if !std.text.starts_with(src, if path { "p\"" } else { "\"" }) || !xs_has(src, "{") { return }
+    if xs_has(src, "f\\\"") || (xs_has(src, "f\"") && std.text.starts_with(src, "\"\"\"")) { return }
+    let repl = if path { "f$src" } else { "f$src" }
+    if path { repl = "fp${src[1..src.len()]}" }
+    let q = program_new()
+    let _ = load_source(mut q, "string.xsh", "$repl\n")
+    if q.has_errors() { return }
+    let v = q.stmt_expr(q.xc(q.mod_root[0], 0))
+    if v == NONE || !q.formatted(v) || q.xn(v) == 0 { return }
+    for k in q.ast_a[v.to_u64()]..q.ast_a[v.to_u64()] + q.ast_b[v.to_u64()] { if q.fpart_off[k.to_u64()] != 0 { return } }
+    let first = ""
+    let at: u64 = 0
+    let to: u64 = 0
+    for i in 0u32..q.xn(v) {
+        let root = q.xc(v, i)
+        let whole = root
+        while q.xk(root) == NK_DOT && !q.flag(root, 8) { root = q.xc(root, 0) }
+        if q.xk(root) != NK_IDENT { return }
+        let name = q.xname(root)
+        let d = l.decl(p, name)
+        if d == NONE && !l.assigned.contains(name) { return }
+        if p.xk(d) == NK_USE && root == whole { return }
+        if i == 0 {
+            first = name
+            at = p.xs(n) + q.xs(whole) - 1
+            to = p.xs(n) + q.xe(whole) - 1
+            if p.xk(d) == NK_USE { first = "$first\n" }
+        }
+    }
+    let module = std.text.ends_with(first, "\n")
+    first = std.text.trim(first)
+    l.warn(mut p, "lint.missing-f-prefix", "`{$first}` is literal text without the `f` prefix", at - 1, to + 1, "`$first` is ${if module { "an imported module" } else { "a binding in scope" }}")
+    let i = l.out.len() - 1
+    l.out[i].primary = true
+    l.edit(mut p, p.xs(n), p.xe(n), if path { "use `fp\"...\"` to interpolate (apply manually)" } else { "use `f\"...\"` to interpolate (apply manually)" }, repl)
+    let h = l.out[i].hints.len() - 1
+    l.out[i].hints[h].danger = true
+}
+
+// `if true { ... }` as the block alone.
+fn xs_lint_lexical_block(mut l: XsLint, mut p: Program, s: u32) {
+    let n = xs_lint_unwrap_if(p, s)
+    if p.xk(n) != NK_IF || p.xn(n) != 2 || p.xk(p.xc(n, 0)) != NK_BOOL || p.src(p.xc(n, 0)) != "true" { return }
+    let body = p.xc(n, 1)
+    if xs_has(l.text[p.xs(n)..p.xs(body)], "#") { return }
+    let q = program_new()
+    let _ = load_source(mut q, "block.xsh", p.src(body))
+    if q.has_errors() || q.xn(q.mod_root[0]) == 0 { return }
+    l.warn(mut p, "lint.lexical-block", "use a lexical block for an unconditional scope", p.xs(n), p.xe(n), "retain the block's binding and cleanup scope")
+    l.edit(mut p, p.xs(n), p.xs(body), "use a lexical block", "")
+}
+
+fn xs_lint_empty_map(mut l: XsLint, mut p: Program, s: u32) {
+    let ann = p.ast_b[s.to_u64()]
+    let v = p.xc(s, 0)
+    if ann == NONE || ann == 0 || p.xa(ann) != TYK_MAP || p.xk(v) != NK_CALL || !xs_empty_map(p, v) { return }
+    l.swap(mut p, "lint.prefer-empty-map-literal", "use `{}` for an empty map", v, "`{}` is the empty-map literal in map-typed contexts", "replace `map.empty()` with `{}`", "{}")
+}
+
+fn xs_lint_value(mut l: XsLint, mut p: Program, n: u32, k: u8) {
+    if k == NK_STR || k == NK_PATH { if l.has("lint.missing-f-prefix") { xs_lint_missing_prefix(mut l, mut p, n) } }
+    if l.mute { return }
+    if k == NK_BIN {
+        if l.has("lint.prefer-block-string") { xs_lint_block_string(mut l, mut p, n) }
+        if l.has("lint.prefer-list-splicing") { xs_lint_list_splicing(mut l, mut p, n) }
+        if l.has("lint.lookup-absence") && (p.op(n, SYM_EQQ) || p.op(n, SYM_NEQ)) { xs_lint_lookup_absence(mut l, mut p, n) }
+        if l.has("lint.redundant-optional-fallback") && p.op(n, SYM_QQ) { xs_lint_dead_fallback(mut l, mut p, n) }
+    }
+    if k == NK_CALL || k == NK_QUESTION { if l.has("lint.prefer-value-pipeline") { xs_lint_nested_pipeline(mut l, mut p, n) } }
+    if k == NK_CALL || k == NK_DOT { if l.has("lint.prefer-env-string") { xs_lint_env_string(mut l, mut p, n) } }
+    if k == NK_CALL {
+        if l.has("lint.prefer-map-literal") && !p.method(l.parent(2), "set", 2) { xs_lint_map_chain(mut l, mut p, n) }
+        if l.has("lint.prefer-list-splicing") { xs_lint_list_splicing(mut l, mut p, n) }
+        if l.has("lint.inferred-require-target") { xs_lint_inferred_target(mut l, mut p, n) }
+    }
+    if k == NK_RECORD && l.has("lint.prefer-nested-record-update") { xs_lint_nested_update(mut l, mut p, n) }
+    if k == NK_MATCH && p.xn(n) == 3 { xs_lint_two_arms(mut l, mut p, n) }
+    if k == NK_IF {
+        if l.has("lint.prefer-optional-postfix") { xs_lint_optional_postfix(mut l, mut p, n) }
+        if l.has("lint.prefer-list-pattern") { xs_lint_list_pattern(mut l, mut p, n) }
+    }
+    if k == NK_FSTR || k == NK_PATHFMT { xs_lint_single_interpolation(mut l, mut p, n) }
+    if k == NK_QUESTION {
+        if l.has("lint.prefer-regex-literal") { xs_lint_regex_literal(mut l, mut p, n) }
+        if l.has("lint.redundant-require") { xs_lint_redundant_require(mut l, mut p, n, p.xc(n, 0)) }
+        if l.has("lint.prefer-known-field-access") { xs_lint_known_field(mut l, mut p, n) }
+        if l.has("lint.redundant-display-parse") { xs_lint_display_parse(mut l, mut p, n) }
+        if l.has("lint.json-roundtrip") { xs_lint_json_roundtrip(mut l, mut p, n) }
+    }
+}

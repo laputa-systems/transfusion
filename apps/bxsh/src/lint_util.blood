@@ -6,8 +6,32 @@ namespace bxsh
 // ---------------------------------------------------------------------------
 
 fn Program.xk(p: Program, n: u32) -> u8 { if n == NONE { 0 } else { p.ast_kind[n.to_u64()] } }
-fn Program.xc(p: Program, n: u32, i: u32) -> u32 { if n == NONE { NONE } else { p.child(n, i) } }
-fn Program.xn(p: Program, n: u32) -> u32 { if n == NONE { 0 } else { p.child_count(n) } }
+// The children of a node; of an interpolated string, its expressions.
+fn Program.xc(p: Program, n: u32, i: u32) -> u32 {
+    if n == NONE { return NONE }
+    if !p.formatted(n) { return p.child(n, i) }
+    let left = i
+    for k in p.ast_a[n.to_u64()]..p.ast_a[n.to_u64()] + p.ast_b[n.to_u64()] {
+        if p.fpart_kind[k.to_u64()] != FPART_EXPR { continue }
+        if left == 0 { return p.fpart_val[k.to_u64()] }
+        left -= 1
+    }
+    NONE
+}
+fn Program.xn(p: Program, n: u32) -> u32 {
+    if n == NONE { return 0 }
+    if !p.formatted(n) { return p.child_count(n) }
+    let out: u32 = 0
+    for k in p.ast_a[n.to_u64()]..p.ast_a[n.to_u64()] + p.ast_b[n.to_u64()] { if p.fpart_kind[k.to_u64()] == FPART_EXPR { out += 1 } }
+    out
+}
+fn Program.formatted(p: Program, n: u32) -> bool { p.ast_kind[n.to_u64()] == NK_FSTR || p.ast_kind[n.to_u64()] == NK_PATHFMT }
+// The expression of a string that is one interpolation and nothing else.
+fn Program.single(p: Program, n: u32) -> u32 {
+    if n == NONE || !p.formatted(n) || p.ast_b[n.to_u64()] != 1 { return NONE }
+    let k = p.ast_a[n.to_u64()].to_u64()
+    if p.fpart_kind[k] == FPART_EXPR && p.fpart_off[k] == 0 { p.fpart_val[k] } else { NONE }
+}
 fn Program.xa(p: Program, n: u32) -> u32 { p.ast_a[n.to_u64()] }
 fn Program.flag(p: Program, n: u32, bit: u8) -> bool { (p.ast_flags[n.to_u64()] & bit) != 0 }
 fn Program.xname(p: Program, n: u32) -> str {
@@ -231,6 +255,8 @@ struct XsLint {
     width: u64,
     // The nodes above the one being visited, outermost first.
     up: Vec<u32>,
+    // Inside a literal that a command argument spells bare.
+    mute: bool,
     // Every name some assignment writes.
     assigned: Set<str>,
     out: Vec<XsLintDiag>,
@@ -278,6 +304,67 @@ fn XsLint.probe(l: XsLint, s: u64, e: u64, repl: view str) -> bool {
     if p.has_errors() { return false }
     check_program(mut p)
     !p.has_errors()
+}
+
+// The type of the call that starts at `s` once the edit is in place, or "".
+fn XsLint.probe_type(l: XsLint, s: u64, e: u64, repl: view str, at: u64, kind: u8) -> str {
+    let p = program_new()
+    let _ = load_source(mut p, "probe.xsh", "${l.text[0..s]}$repl${l.text[e..l.text.len()]}")
+    if p.has_errors() { return "" }
+    check_program(mut p)
+    if p.has_errors() { return "" }
+    for n in 0u64..p.ast_kind.len() {
+        if p.ast_kind[n] == kind && p.ast_ty[n] != 0 && p.ast_span[n] != 0 && p.xs(n.to_u32()) == at { return p.ty_name(p.ast_ty[n]) }
+    }
+    ""
+}
+
+// Report node `n` with one edit that replaces it.
+fn XsLint.swap(mut l: XsLint, mut p: Program, code: view str, msg: view str, n: u32, label: view str, help: view str, repl: view str) {
+    let s = p.xs(n)
+    let e = p.xe(n)
+    l.warn(mut p, code, msg, s, e, label)
+    l.edit(mut p, s, e, help, repl)
+}
+fn XsLint.bare(l: XsLint, p: Program, n: u32) -> bool { !xs_has(p.src(n), "#") }
+
+// The declaration of a name that is bound once and never assigned, or NONE.
+fn XsLint.fixed(l: XsLint, p: Program, n: u32) -> u32 {
+    if p.xk(n) != NK_IDENT { return NONE }
+    let d = l.decl(p, p.xname(n))
+    if (p.xk(d) == NK_LET && p.flag(d, 1)) || l.assigned.contains(p.xname(n)) { NONE } else { d }
+}
+// The value a fixed `let` or `const` binds to the name, or NONE.
+fn XsLint.bound(l: XsLint, p: Program, n: u32) -> u32 {
+    let d = l.fixed(p, n)
+    if (p.xk(d) == NK_LET || p.xk(d) == NK_CONST) && p.xa(d) != 0 { p.xc(d, p.xn(d) - 1) } else { NONE }
+}
+// Which of `Int`, `Float` and `Duration` a number is, where its source says so:
+// the checker holds all three as one type.
+fn XsLint.number(l: XsLint, p: Program, n: u32) -> str {
+    if p.xtk(n) != TY_INT { return "" }
+    let k = p.xk(n)
+    if k == NK_INT { return "Int" }
+    if k == NK_FLOAT { return "Float" }
+    if k == NK_DURATION { return "Duration" }
+    if k == NK_UNARY { return l.number(p, p.xc(n, 0)) }
+    if k == NK_BIN {
+        let a = l.number(p, p.xc(n, 0))
+        let b = l.number(p, p.xc(n, 1))
+        return if a == "Duration" || b == "Duration" { "Duration" } else if a == "" || b == "" { "" } else if a == "Float" || b == "Float" { "Float" } else { "Int" }
+    }
+    if k == NK_CALL { return if p.dot(p.xc(n, 0), "len") || p.dot(p.xc(n, 0), "count") { "Int" } else { "" } }
+    if k != NK_IDENT { return "" }
+    let d = l.decl(p, p.xname(n))
+    if p.xk(d) != NK_PARAM && p.xk(d) != NK_LET && p.xk(d) != NK_CONST { return "" }
+    let ann = p.ast_b[d.to_u64()]
+    if ann != NONE && ann != 0 { return p.src(ann) }
+    if p.xk(d) == NK_PARAM { "" } else { l.number(p, p.xc(d, 0)) }
+}
+fn XsLint.parent(l: XsLint, back: u64) -> u32 { if l.up.len() > back { l.up[l.up.len() - 1 - back] } else { NONE } }
+// `module.name(...)` where the name is the module, not a local.
+fn XsLint.api(l: XsLint, p: Program, n: u32, module: view str, name: view str) -> bool {
+    p.xk(n) == NK_CALL && p.dot(p.xc(n, 0), name) && p.ident(p.recv(n), module) && l.decl(p, module) == NONE
 }
 
 fn xs_pattern_binds(p: Program, pat: u32, name: view str) -> bool { pat != NONE && pat != 0 && xs_pat_has_name(p, pat, name) }
