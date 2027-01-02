@@ -4,7 +4,7 @@ Read [docs/roadmap.md](docs/roadmap.md) first: it fixes source pins, scope, the 
 checklist and the sequence. Then [docs/resuming.md](docs/resuming.md) is the runbook for picking
 the campaign up again.
 
-- **State.** The campaign runs on Linux x86-64 since 2027-01-01 (R4, tickets TRF-45..). R0-R3 were
+- **State.** The campaign runs on Linux x86-64 since 2027-01-01 (R4; open tickets are typed files in `work/tickets/`). R0-R3 were
   done on macOS arm64 (`aarch64-apple-darwin`). Each host has its own reference outcomes and
   baseline; never compare or merge counts across hosts. Linux arm64 and musl guest
   qualification still need an owner decision.
