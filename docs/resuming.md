@@ -7,8 +7,8 @@ owner's brief for the Linux pass is [resume-prompt.md](resume-prompt.md).
 
 ## 1. State you are inheriting
 
-- **The pause is over.** The owner resumed the campaign on 2027-01-01, on Linux x86-64. R0-R3
-  are done (on macOS arm64); R4 is open; its tickets are in `work/tickets/`.
+- **The pause is over.** The owner resumed the campaign on 2027-01-01, on Linux x86-64. R0-R2
+  are done (on macOS arm64). R3 (TRF-48) is open until two complete runs agree; R4 is open. Tickets are in `work/tickets/`.
 - **Scope: Linux x86-64**, with macOS arm64 recorded. The two hosts keep separate reference
   outcomes and baselines; never compare counts across them.
 - **Pinned Blood**: v0.0.30, `locks/blood.json` (source `c28f0905…`, seed v0.0.29 `f9d08c66…`);
@@ -86,7 +86,7 @@ matched, `regressed: []`).
 ## 4. Gates and order
 
 The nine readiness gates are listed in `docs/roadmap.md` ("Resume-readiness"): 1-3, 5-7 and 9
-are done; 4 (new XSH epoch) and 8 (owned-code deletion audit) remain.
+are done; 4 (new XSH epoch, TRF-48) and 8 (owned-code deletion audit) remain.
 
 The order (R0-R2 are done; open tickets are in `work/tickets/`):
 

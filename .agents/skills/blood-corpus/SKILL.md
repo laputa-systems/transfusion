@@ -5,7 +5,7 @@ description: Discover, license-audit, vendor, check and qualify Blood ecosystem 
 
 # Blood ecosystem corpus (C10)
 
-Read `AGENTS.md`, `docs/blood-corpus.md`, `docs/provenance.md` and `corpus/blood/sources.json`. Corpus results are separate from the XSH semantic frontier: Blood programs never increase the XSH denominator. Scope is macOS arm64 (`aarch64-apple-darwin`); Linux-only projects are catalogued/deferred donors, never qualified on this host. Never run a third-party project's scripts, installers, CI recipes or package managers.
+Read `AGENTS.md`, `docs/blood-corpus.md`, `docs/provenance.md` and `corpus/blood/sources.json`. Corpus results are separate from the XSH semantic frontier: Blood programs never increase the XSH denominator. Qualify a donor on the host you run on (Linux x86-64 in the current pass) and name that host; a result from one host says nothing about another. Never run a third-party project's scripts, installers, CI recipes or package managers.
 
 ## Three layers (keep them distinct)
 
@@ -44,4 +44,4 @@ Read `AGENTS.md`, `docs/blood-corpus.md`, `docs/provenance.md` and `corpus/blood
 ## Cadence and handoff
 
 - Daily metadata scan; weekly admission review of the queue (license status, component audit, bounded batch of exact pins). Acquisition/vendoring is explicit and per-project. Corpus expansion must not consume the critical path for the compiler refresh or D10.
-- Report separately: corpus project counts (discovered / curated / acquired / vendored / check-passed / test-passed / study-only / blocked) and the actual matched native XSH count; never blend them. Record platform limits truthfully (Darwin-run or host-deferred Linux cases are not passes).
+- Report separately: corpus project counts (discovered / curated / acquired / vendored / check-passed / test-passed / study-only / blocked) and the actual matched native XSH count; never blend them. Record platform limits truthfully (a case not run on this host is not a pass).

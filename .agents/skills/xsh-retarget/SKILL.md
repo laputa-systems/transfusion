@@ -5,7 +5,7 @@ description: Refresh the pinned XSH semantic oracle, regenerate the frozen diffe
 
 # XSH retarget (R11)
 
-Read `AGENTS.md`, `docs/roadmap.md`, `docs/compatibility.md`, `docs/testing.md` and `.agents/skills/blood-rebase/SKILL.md`. A semantic target update is a separate, coordinator-owned, reviewed change with its own receipts: never bundle it with a Blood compiler refresh, a feature commit or a ratchet renewal. Scope is macOS arm64 (`aarch64-apple-darwin`) only; production XSH stays unchanged.
+Read `AGENTS.md`, `docs/roadmap.md`, `docs/compatibility.md`, `docs/testing.md` and `.agents/skills/blood-rebase/SKILL.md`. A semantic target update is a separate, coordinator-owned, reviewed change with its own receipts: never bundle it with a Blood compiler refresh, a feature commit or a ratchet renewal. Record reference outcomes, two agreeing runs and a baseline per host (Linux x86-64 in the current pass, macOS arm64 separately); production XSH stays unchanged.
 
 ## 1. Freeze inputs and open a semantic epoch
 
@@ -40,4 +40,4 @@ Read `AGENTS.md`, `docs/roadmap.md`, `docs/compatibility.md`, `docs/testing.md` 
 ## 5. Promote the pin and hand off
 
 - Promotion is a reviewed exact-revision change: update `apps/bxsh/compat/pins.json` (`target`, `zxsh_semantic_target`, any foundation change), the epoch record, regenerated inventory/reference receipts, the new epoch baseline (`baseline.json`, `passing.txt`, `frontier.tsv.gz`, `summary.json` at the active `apps/bxsh/compat/frontier/` with old epoch artifacts preserved), `docs/compatibility.md`/`docs/testing.md`/`docs/roadmap.md` and measured constants in `scripts/refresh.py` (`DEFAULT_*`, ratchet runs, preserved baselines) only from measured results. Run `python3 scripts/refresh.py selftest`, then `verify`/`refresh-verify` via Buildlib (`sh bootstrap/buildlib-tasks build.xsh run refresh-verify`).
-- Report the epoch identity, target/ZXSH commits, denominator and protected counts by outcome (passed/skipped/failed-correct-match separately), first-cause distribution, by-root totals, attribution summary, preserved old-epoch outcome, skipped gates, blockers and rollback. Never change the Blood compiler pin in the same change; R10 and R11 stay separate reviewed operations. No BPOZ/ZXSH source copied before redistribution authorization; Linux/musl remains deferred and unqualified.
+- Report the epoch identity, target/ZXSH commits, denominator and protected counts by outcome (passed/skipped/failed-correct-match separately), first-cause distribution, by-root totals, attribution summary, preserved old-epoch outcome, skipped gates, blockers and rollback. Never change the Blood compiler pin in the same change; R10 and R11 stay separate reviewed operations. No BPOZ/ZXSH source copied before redistribution authorization; Linux arm64 and musl guests remain deferred and unqualified.

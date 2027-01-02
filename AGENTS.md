@@ -4,8 +4,9 @@ Read [docs/roadmap.md](docs/roadmap.md) first: it fixes source pins, scope, the 
 checklist and the sequence. Then [docs/resuming.md](docs/resuming.md) is the runbook for picking
 the campaign up again.
 
-- **State.** The campaign runs on Linux x86-64 since 2027-01-01 (R4; open tickets are typed files in `work/tickets/`). R0-R3 were
-  done on macOS arm64 (`aarch64-apple-darwin`). Each host has its own reference outcomes and
+- **State.** The campaign runs on Linux x86-64 since 2027-01-01 (R4; open tickets are typed files in `work/tickets/`). R0-R2 were
+  done on macOS arm64 (`aarch64-apple-darwin`); R3 (TRF-48) has its macOS census but stays open
+  until two complete runs agree on a host. Each host has its own reference outcomes and
   baseline; never compare or merge counts across hosts. Linux arm64 and musl guest
   qualification still need an owner decision.
 - **Pins.** Blood pinned in `locks/blood.json` (v0.0.30, seed v0.0.29; the Linux x86-64 seed is
@@ -34,4 +35,5 @@ the campaign up again.
   children (0.2 s sampling) — always pass it on sweeps so a runaway test cannot exhaust the host.
 - **Lanes on "continue the campaign".** Read the tickets and roadmap, pick the first unblocked
   ticket, run independent lanes in separate worktrees, commit coherent Conventional Commits and
-  fast-forward main. Keep production XSH unchanged.
+  fast-forward main. **Push every commit as soon as it is made**: each worktree has its own pushed
+  branch, "commit" always means commit and push, and a verified commit goes to main straight away. Keep production XSH unchanged.
