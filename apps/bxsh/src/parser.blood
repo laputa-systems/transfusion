@@ -1459,6 +1459,18 @@ fn Parser.guard_header_migration(mut ps: Parser, mut p: Program) {
     let header_end = ps.prev_end(p)
     let hsp = p.add_span(ps.file, header_start.to_u32(), header_end.to_u32())
     p.diag("parse.block-header-migration", "put error-handler parameters inside the block: `else { |failure| ... }`", hsp, "move this header after `{`")
+    let off: u32 = 0
+    while ps.peek_kind(p, off) == TK_NEWLINE { off += 1 }
+    if ps.peek_sym(p, off) == SYM_LBRACE {
+        let src = p.file_texts[ps.file.to_u64()]
+        let brace = ps.tok_start_at(p, off)
+        if !std.text.contains(src[header_start..brace], "#") {
+            let gap_end = brace
+            while gap_end > header_end && (std.text.byte(src, gap_end - 1) == 32 || std.text.byte(src, gap_end - 1) == 9) { gap_end -= 1 }
+            let moved = "{ ${src[header_start..gap_end]}"
+            p.diag_fix(header_start, brace + 1, "move the header inside the block", moved)
+        }
+    }
 }
 
 fn Parser.parse_guard(mut ps: Parser, mut p: Program) -> u32 {
@@ -1572,6 +1584,7 @@ fn Parser.parse_typedecl(mut ps: Parser, mut p: Program, exported: bool) -> u32 
         let _ = ps.expect_sym(mut p, SYM_RBRACKET, "']'")
     }
     let _ = ps.expect_sym(mut p, SYM_EQ, "'='")
+    if ps.legacy_union(mut p, start_off) { return NONE }
     ps.skip_newlines(p)
     let ty = ps.parse_type(mut p)
     if ty != NONE { p.push_child(node, ty) }
@@ -1583,6 +1596,44 @@ fn Parser.parse_typedecl(mut ps: Parser, mut p: Program, exported: bool) -> u32 
     }
     p.set_span(node, p.add_span(ps.file, start_off.to_u32(), ps.prev_end(p).to_u32()))
     node
+}
+
+// `type Name = A | B` is the removed spelling of an enum: report it with the
+// edits that respell it, and step over it.
+fn Parser.legacy_union(mut ps: Parser, mut p: Program, start: u64) -> bool {
+    let off: u32 = 0
+    while ps.peek_kind(p, off) == TK_NEWLINE { off += 1 }
+    if ps.peek_kind(p, off) != TK_IDENT { return false }
+    let after = off + 1
+    while ps.peek_kind(p, after) == TK_NEWLINE { after += 1 }
+    if ps.peek_sym(p, after) != SYM_PIPE && ps.peek_sym(p, off + 1) != SYM_LPAREN { return false }
+    let first = (ps.off + ps.pos - 1).to_u64()
+    let depth: u64 = 0
+    while !ps.at_end(p) {
+        let s = ps.sym(p)
+        if s == SYM_LPAREN { depth += 1 }
+        if s == SYM_RPAREN && depth > 0 { depth -= 1 }
+        if depth == 0 && (ps.kind(p) == TK_NEWLINE || s == SYM_SEMI) {
+            let d: u32 = 1
+            while ps.peek_kind(p, d) == TK_NEWLINE { d += 1 }
+            let joined = ps.peek_sym(p, d) == SYM_PIPE || p.tok_i[(ps.off + ps.pos - 1).to_u64()] == SYM_PIPE || p.tok_i[(ps.off + ps.pos - 1).to_u64()] == SYM_EQ
+            if s == SYM_SEMI || !joined { break }
+        }
+        ps.adv(p)
+    }
+    let end = ps.prev_end(p)
+    let word = start
+    let src = p.file_texts[ps.file.to_u64()].clone()
+    if src[word..src.len()].starts_with("export") { word = std.text.find_from(src, "type", word) ?? word }
+    let sp = p.add_span(ps.file, start.to_u32(), end.to_u32())
+    p.diag("parse.enum-migration", "tagged unions use `enum Name { A, B }`; replace this `type` declaration", sp, "use an explicit enum declaration")
+    p.diag_fix(word, word + 4, "use enum", "enum")
+    for i in first..(ps.off + ps.pos).to_u64() {
+        if p.tok_kind[i] != TK_SYM || (p.tok_i[i] != SYM_EQ && p.tok_i[i] != SYM_PIPE) { continue }
+        p.diag_fix(p.tok_start[i].to_u64(), p.tok_end[i].to_u64(), "use enum delimiters", if p.tok_i[i] == SYM_EQ { "{" } else { "," })
+    }
+    p.diag_fix(end, end, "close enum body", " }")
+    true
 }
 
 fn Parser.parse_param_clause(mut ps: Parser, mut p: Program, fn_node: u32) {
@@ -2564,6 +2615,7 @@ fn Parser.parse_pipe_stage(mut ps: Parser, mut p: Program) -> u32 {
         && ps.tok_end(p) == ps.tok_start_at(p, 1u32) {
         let fstart = ps.tok_start(p).to_u32()
         let fend = ps.tok_end_at(p, 1u32).to_u32()
+        let named = ""
         while ps.kind(p) == TK_SYM && ps.sym(p) == SYM_MINUS
             && ps.peek_kind(p, 1u32) == TK_SYM && ps.peek_sym(p, 1u32) == SYM_MINUS
             && ps.tok_end(p) == ps.tok_start_at(p, 1u32) {
@@ -2571,10 +2623,16 @@ fn Parser.parse_pipe_stage(mut ps: Parser, mut p: Program) -> u32 {
             ps.adv(p)
             if ps.kind(p) == TK_IDENT {
                 fend = ps.tok_end(p).to_u32()
+                if named.len() > 0 { named.push(", ") }
+                let word = p.text(ps.word_id(p)).to_owned()
+                named.push("${std.text.replace(word, "-", "_")}: ")
                 ps.adv(p)
-                if ps.kind(p) == TK_SYM && ps.sym(p) == SYM_EQ {
+                if ps.kind(p) != TK_SYM || ps.sym(p) != SYM_EQ { named.push("true") }
+                else {
                     ps.adv(p)
+                    let vs = ps.tok_start(p)
                     let fv = ps.parse_expr(mut p, 1u32)
+                    named.push(text_slice_of(p, ps.file, vs, ps.prev_end(p)))
                     if fv != NONE { fend = ps.prev_end(p).to_u32() }
                 }
             } else {
@@ -2583,6 +2641,9 @@ fn Parser.parse_pipe_stage(mut ps: Parser, mut p: Program) -> u32 {
         }
         let fsp = p.add_span(ps.file, fstart, fend)
         p.diag("parse.stream-option-migration", "structured stream options use ordinary named arguments", fsp, "replace stage flags with named arguments")
+        if !std.text.contains(text_slice_of(p, ps.file, fstart.to_u64(), fend.to_u64()), "#") && ps.sym(p) != SYM_LPAREN {
+            p.diag_fix(fstart.to_u64(), fend.to_u64(), "use named stage arguments", "($named)")
+        }
     }
     let has_call: bool = false
     if ps.kind(p) == TK_SYM && ps.sym(p) == SYM_LPAREN {
@@ -2795,6 +2856,17 @@ fn Parser.emit_chain_diag(mut ps: Parser, mut p: Program, cur: u32, new_op: i64,
     p.diag_with_help("parse.comparison-chain", "an ordering chain is written as comparisons joined by `and`", span, "this chain compares more than two operands", help)
 }
 
+// Report `&&` or `||`; `sp` covers the operator.
+fn Parser.symbolic_boolean(ps: Parser, mut p: Program, sp: u32, sym: view str, word: view str) {
+    p.diag("parse.unsupported-boolean-operator", "unsupported operator '$sym': XSH boolean operators are the word forms '$word'", sp, "use '$word' instead of '$sym'")
+    let src = p.file_texts[ps.file.to_u64()]
+    let start = p.span_start[sp.to_u64()].to_u64()
+    let end = p.span_end[sp.to_u64()].to_u64()
+    let text = if start > 0 && std.text.byte(src, start - 1) > 32 { " $word" } else { word.to_owned() }
+    if end < src.len() && std.text.byte(src, end) > 32 { text.push(" ") }
+    p.diag_fix(start, end, "replace with `$word`", text)
+}
+
 fn Parser.parse_expr_rest(mut ps: Parser, mut p: Program, lhs: u32, min_prec: u32) -> u32 {
     let cur = lhs
     loop {
@@ -2811,9 +2883,9 @@ fn Parser.parse_expr_rest(mut ps: Parser, mut p: Program, lhs: u32, min_prec: u3
             let is_or = ps.sym(p) == SYM_OROR
             let sp = ps.span_here(mut p)
             if is_or {
-                p.diag_with_help("parse.unsupported-boolean-operator", "unsupported operator '||': XSH boolean operators are the word forms 'or'", sp, "use 'or' instead of '||'", "replace with `or` -> or")
+                ps.symbolic_boolean(mut p, sp, "||", "or")
             } else {
-                p.diag_with_help("parse.unsupported-boolean-operator", "unsupported operator '&&': XSH boolean operators are the word forms 'and'", sp, "use 'and' instead of '&&'", "replace with `and` -> and")
+                ps.symbolic_boolean(mut p, sp, "&&", "and")
             }
             let code_b: i64 = if is_or { SYM_OROR } else { SYM_ANDAND }
             let next_min_b: u32 = if is_or { 2u32 } else { 3u32 }
@@ -2831,7 +2903,7 @@ fn Parser.parse_expr_rest(mut ps: Parser, mut p: Program, lhs: u32, min_prec: u3
         }
         if ps.kind(p) == TK_SYM && ps.sym(p) == SYM_PIPE && ps.peek_sym(p, 1u32) == SYM_PIPE && min_prec <= 1u32 {
             let sp = p.add_span(ps.file, ps.tok_start(p).to_u32(), ps.tok_end_at(p, 1u32).to_u32())
-            p.diag_with_help("parse.unsupported-boolean-operator", "unsupported operator '||': XSH boolean operators are the word forms 'or'", sp, "use 'or' instead of '||'", "replace with `or` -> or")
+            ps.symbolic_boolean(mut p, sp, "||", "or")
             ps.adv(p)
             ps.adv(p)
             ps.skip_newlines(p)
@@ -2847,7 +2919,7 @@ fn Parser.parse_expr_rest(mut ps: Parser, mut p: Program, lhs: u32, min_prec: u3
         }
         if ps.kind(p) == TK_SYM && ps.sym(p) == SYM_AMP && ps.peek_sym(p, 1u32) == SYM_AMP && min_prec <= 2u32 {
             let sp = p.add_span(ps.file, ps.tok_start(p).to_u32(), ps.tok_end_at(p, 1u32).to_u32())
-            p.diag_with_help("parse.unsupported-boolean-operator", "unsupported operator '&&': XSH boolean operators are the word forms 'and'", sp, "use 'and' instead of '&&'", "replace with `and` -> and")
+            ps.symbolic_boolean(mut p, sp, "&&", "and")
             ps.adv(p)
             ps.adv(p)
             ps.skip_newlines(p)
@@ -3014,17 +3086,19 @@ fn Parser.parse_unary(mut ps: Parser, mut p: Program) -> u32 {
         let kw_span = ps.span_here(mut p)
         ps.adv(p)
         let operand_start = if ps.in_range() { ps.tok_start(p) } else { ps.prev_end(p) }
-        let operand = ps.parse_unary(mut p)
+        // The operand reaches through a comparison, as the word reads.
+        let operand = ps.parse_expr(mut p, 3u32)
         if operand == NONE { return NONE }
         let operand_end = ps.prev_end(p)
-        let otext = text_slice_of(p, ps.file, operand_start, operand_end)
-        let msg = "`not` is not a prefix operator; negate with `!"
-        msg.push(otext)
-        msg.push("`")
-        let help = "write `!"
-        help.push(otext)
-        help.push("`")
-        p.diag_with_help("parse.not-prefix", msg, kw_span, "XSH negates with `!`; `not` only appears in `not in`", help)
+        let ok = p.ast_kind[operand.to_u64()]
+        let negated = if (ok == NK_BIN || ok == NK_IS || ok == NK_CAST) && (p.ast_flags[operand.to_u64()] & PAREN_FLAG) == 0u8 { "!(" } else { "!" }
+        let loose = negated.len() > 1
+        negated.push(text_slice_of(p, ps.file, operand_start, operand_end))
+        if loose { negated.push(")") }
+        p.diag("parse.not-prefix", "`not` is not a prefix operator; negate with `$negated`", kw_span, "XSH negates with `!`; `not` only appears in `not in`")
+        if p.span_end[kw_span.to_u64()].to_u64() <= operand_start && !std.text.contains(text_slice_of(p, ps.file, p.span_end[kw_span.to_u64()].to_u64(), operand_start), "#") {
+            p.diag_edit(p.span_start[kw_span.to_u64()].to_u64(), operand_end, "write `$negated`", negated)
+        } else { p.diag_line("write `$negated`") }
         let start_off = p.span_start[kw_span.to_u64()].to_u64()
         let n = p.node(NK_UNARY, 0u32, SYM_BANG.to_u32(), 0u32, 0u32, 0u32)
         p.push_child(n, operand)
@@ -3270,7 +3344,50 @@ fn Parser.parse_within_duration(mut ps: Parser, mut p: Program) -> u32 {
     cur
 }
 
+// `try` before an expression: the call already returns its `Result`.
+fn Parser.try_expression(ps: Parser, mut p: Program, start: u64, operand: u32) {
+    let os = ps.node_start(p, operand)
+    let oe = ps.prev_end(p)
+    let first = ps.off + ps.pos
+    let passes = false
+    while first > ps.off && p.tok_start[(first - 1).to_u64()].to_u64() >= os {
+        first -= 1
+        let at = first.to_u64()
+        if p.tok_kind[at] == TK_SYM && p.tok_i[at] == SYM_QUESTION {
+            let hop = p.tok_kind[at + 1] == TK_SYM && (p.tok_i[at + 1] == SYM_DOT || p.tok_i[at + 1] == SYM_LBRACKET)
+            if !hop { passes = true }
+        }
+    }
+    let written = std.text.trim(text_slice_of(p, ps.file, os, oe))
+    let single = !std.text.contains(written, "\n")
+    let shown = if single { written.clone() } else { "${written[0..std.text.find(written, "\n") ?? 0]} ..." }
+    let k = p.ast_kind[operand.to_u64()]
+    let scope = k == NK_SCOPE || k == NK_WITH
+    let label = if scope { "this scope block already yields a `Result`" } else { "expected `{` to start block" }
+    let osp = p.add_span(ps.file, os.to_u32(), oe.to_u32())
+    p.diag("parse.try-expression", "`try` takes a block or a run form, not the expression `$shown`", osp, label)
+    if scope {
+        p.diag_fix(start, os, "the scope block already yields a `Result` when used as a value: drop `try`", "")
+        return
+    }
+    let block = if k == NK_CALL { "try { $shown? }" } else { "try { $shown }" }
+    if passes {
+        let help = "`?` passes a failure on, so capture it inside a block: write `$block`"
+        if single && k == NK_QUESTION { p.diag_fix(start, oe, help, block) } else { p.diag_line(help) }
+        return
+    }
+    let help = "a call that can fail already returns its `Result`: drop `try` (`let r = $shown`) to keep the `Result`, or write `$block` to capture failures inside a larger block"
+    if single { p.diag_fix(start, oe, help, shown) } else { p.diag_line(help) }
+}
+
 fn Parser.parse_primary(mut ps: Parser, mut p: Program) -> u32 {
+    if ps.sym(p) == SYM_DOLLAR && ps.peek_kind(p, 1u32) == TK_IDENT && ps.tok_end(p) == ps.tok_start_at(p, 1u32) {
+        let name = p.text(ps.peek_word(p, 1u32)).to_owned()
+        let sp = p.add_span(ps.file, ps.tok_start(p).to_u32(), ps.tok_end_at(p, 1u32).to_u32())
+        p.diag("parse.dollar-name", "`$$name` is command-word syntax; in expression context, use `name` directly", sp, "use `$name` here, not `$$$name`")
+        p.diag_edit(ps.tok_start(p), ps.tok_end_at(p, 1u32), "write `$name`", name)
+        ps.adv(p)
+    }
     let start_off = ps.tok_start(p)
     let k = ps.kind(p)
     if k == TK_SYM && (ps.sym(p) == SYM_SLASH || (ps.sym(p) == SYM_DOT && ps.peek_kind(p, 1u32) == TK_SYM && ps.peek_sym(p, 1u32) == SYM_SLASH)) {
@@ -3491,7 +3608,9 @@ fn Parser.parse_primary(mut ps: Parser, mut p: Program) -> u32 {
             } else if ps.sym(p) == SYM_LBRACE {
                 ps.parse_block(mut p)
             } else {
-                ps.parse_unary(mut p)
+                let operand = ps.parse_expr(mut p, 0u32)
+                if operand != NONE { ps.try_expression(mut p, s0, operand) }
+                operand
             }
             let n = p.node(NK_TRY, 0u32, 0u32, 0u32, 0u32, 0u32)
             if inner != NONE { p.push_child(n, inner) }
@@ -3931,10 +4050,9 @@ fn Parser.parse_if(mut ps: Parser, mut p: Program) -> u32 {
         if scrut != NONE { p.push_child(node, scrut) }
         p.push_child(node, then_block)
         let save_else = ps.pos
-        ps.skip_newlines(p)
-        if ps.is_word(p, "else") && (ps.peek_sym(p, 1u32) == SYM_LBRACE || (ps.peek_kind(p, 1u32) == TK_IDENT && ps.peek_word(p, 1u32) != 0u32 && p.str_is(ps.peek_word(p, 1u32), "if"))) {
-            ps.adv(p)
-            if ps.is_word(p, "if") {
+        let more = ps.take_else(mut p)
+        if more != 0 {
+            if more == 2 {
                 let el = ps.parse_if(mut p)
                 p.push_child(node, el)
             } else {
@@ -3956,10 +4074,9 @@ fn Parser.parse_if(mut ps: Parser, mut p: Program) -> u32 {
     if cond != NONE { p.push_child(node, cond) }
     p.push_child(node, then_block)
     let save_else = ps.pos
-    ps.skip_newlines(p)
-    if ps.is_word(p, "else") && (ps.peek_sym(p, 1u32) == SYM_LBRACE || (ps.peek_kind(p, 1u32) == TK_IDENT && ps.peek_word(p, 1u32) != 0u32 && p.str_is(ps.peek_word(p, 1u32), "if"))) {
-        ps.adv(p)
-        if ps.is_word(p, "if") {
+    let more = ps.take_else(mut p)
+    if more != 0 {
+        if more == 2 {
             let el = ps.parse_if(mut p)
             p.push_child(node, el)
         } else {
@@ -3973,6 +4090,39 @@ fn Parser.parse_if(mut ps: Parser, mut p: Program) -> u32 {
     }
     p.set_span(node, p.add_span(ps.file, start_off.to_u32(), ps.prev_end(p).to_u32()))
     node
+}
+
+// Consume the `else` that follows an `if` block: 1 when a block follows, 2
+// when the cursor is at the `if` (or foreign `elif`) of the next branch. One
+// on a later line is reported and then read as if it were joined.
+fn Parser.take_else(mut ps: Parser, mut p: Program) -> u8 {
+    let off: u32 = 0
+    while ps.peek_kind(p, off) == TK_NEWLINE { off += 1 }
+    let word = ps.peek_word(p, off)
+    if word == 0u32 { return 0 }
+    let next = ps.peek_sym(p, off + 1)
+    let elif = p.str_is(word, "elif") && next != SYM_EQ && next != SYM_FATARROW && ps.peek_kind(p, off + 1) != TK_NEWLINE && ps.peek_kind(p, off + 1) != TK_EOF
+    if !p.str_is(word, "else") && !elif { return 0 }
+    if !elif && next != SYM_LBRACE && !p.str_is(ps.peek_word(p, off + 1), "if") { return 0 }
+    let start = ps.tok_start_at(p, off)
+    let end = ps.tok_end_at(p, off)
+    let close = ps.prev_end(p)
+    if off > 0u32 {
+        let sp = p.add_span(ps.file, start.to_u32(), end.to_u32())
+        p.diag_with_note("parse.detached-else", "`else` must be on the same line as the `}` that closes the `if` block", sp, "a newline before `else` ends the `if` statement", "the rule: a newline ends the `if` statement at its `}`, and no statement begins with `else`")
+        if std.text.trim(text_slice_of(p, ps.file, close, start)).len() == 0 {
+            p.diag_edit(close - 1, end, "join `else` to the closing `}`", if elif { "} else if" } else { "} else" })
+        }
+    }
+    if elif {
+        let sp = p.add_span(ps.file, start.to_u32(), end.to_u32())
+        p.diag("parse.foreign-syntax", "XSH spells `elif` as `else if`", sp, "write `else if`")
+        p.diag_fix(start, end, "replace with `else if`", "else if")
+    }
+    for _ in 0..off { ps.adv(p) }
+    if elif { return 2 }
+    ps.adv(p)
+    if ps.is_word(p, "if") { 2 } else { 1 }
 }
 
 fn Parser.parse_pattern(mut ps: Parser, mut p: Program) -> u32 {
@@ -4473,6 +4623,15 @@ fn Parser.parse_run_form(mut ps: Parser, mut p: Program) -> u32 {
         ps.adv(p)
         fname = ps.expect_member_ident(mut p, "expected run form after `run.`")
         form = 1u32
+        if p.str_is(fname, "builtin") {
+            let bsp = p.add_span(ps.file, (start_off + 3).to_u32(), ps.prev_end(p).to_u32())
+            p.diag("parse.compatibility-vocabulary", "`run.builtin` was removed; use the corresponding `run` form", bsp, "redundant run qualifier")
+            p.diag_fix(start_off + 3, ps.prev_end(p), "remove the qualifier", "")
+            if ps.sym(p) == SYM_DOT {
+                ps.adv(p)
+                fname = ps.expect_member_ident(mut p, "expected run builtin form after `run.builtin.`")
+            } else { form = 0u32 }
+        }
     }
     let code: u32 = RUN_PLAIN
     if form == 1u32 {
@@ -4854,7 +5013,12 @@ fn Parser.parse_match(mut ps: Parser, mut p: Program) -> u32 {
             pat = ps.parse_pattern(mut p)
         }
         let guard: u32 = NONE
-        if ps.is_word(p, "if") {
+        if ps.is_word(p, "when") && pat != NONE {
+            let wsp = ps.span_here(mut p)
+            p.diag("parse.match-guard", "a match guard is written `if`, not `when`", wsp, "use `if` here")
+            p.diag_edit(ps.tok_start(p), ps.tok_end(p), "write `if`", "if")
+        }
+        if ps.is_word(p, "if") || (ps.is_word(p, "when") && pat != NONE) {
             ps.adv(p)
             guard = ps.parse_expr(mut p, 0u32)
         }
@@ -4897,6 +5061,27 @@ fn Parser.parse_match(mut ps: Parser, mut p: Program) -> u32 {
     let _ = ps.expect_sym(mut p, SYM_RBRACE, "'}'")
     p.set_span(node, p.add_span(ps.file, start_off.to_u32(), ps.prev_end(p).to_u32()))
     node
+}
+
+pub fn xs_is_identifier(s: view str) -> bool {
+    if s.len() == 0 || (std.text.byte(s, 0) >= '0' && std.text.byte(s, 0) <= '9') { return false }
+    for b in std.bytes.of_str(s) {
+        if !((b >= '0' && b <= '9') || (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_') { return false }
+    }
+    true
+}
+
+fn Parser.quoted_label(ps: Parser, mut p: Program, key: u32, start: u64) {
+    let name = p.text(key).to_owned()
+    let field = text_slice_of(p, ps.file, start, ps.prev_end(p))
+    let colon = std.text.find(field, ":") ?? 0
+    let shown = if std.text.contains(field, "\n") { "$name:" } else { "$name: ${std.text.trim_start(field[colon + 1..field.len()])}" }
+    let end = start + colon
+    while end > start && std.text.byte(p.file_texts[ps.file.to_u64()], end - 1) <= 32 { end -= 1 }
+    let sp = p.add_span(ps.file, start.to_u32(), end.to_u32())
+    p.diag_with_note("parse.quoted-field-label", "a field label that is an identifier is written without quotes", sp, "write the label bare", "write `$shown`")
+    p.diag_line("note: the rule: a label that is an identifier is written bare and still names the key \"$name\"; quotes are only for labels that are not identifiers, such as `\"a-b\": 1`")
+    p.diag_edit(start, end, "write the label bare", name)
 }
 
 fn Parser.parse_list_literal(mut ps: Parser, mut p: Program) -> u32 {
@@ -5036,6 +5221,7 @@ fn Parser.parse_record_literal(mut ps: Parser, mut p: Program) -> u32 {
             let _ = ps.expect_sym(mut p, SYM_COLON, "':'")
             ps.skip_newlines(p)
             let val = ps.parse_expr(mut p, 0u32)
+            if !ps.is_word(p, "for") && xs_is_identifier(p.text(key)) { ps.quoted_label(mut p, key, fstart) }
             let f = p.node(NK_FIELDINIT, 0u32, key, 0u32, 0u32, 0u32)
             if val != NONE { p.push_child(f, val) }
             p.set_span(f, p.add_span(ps.file, fstart.to_u32(), ps.prev_end(p).to_u32()))
