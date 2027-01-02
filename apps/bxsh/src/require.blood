@@ -33,6 +33,32 @@ fn schema_number_fits(s: Store, val: u32, number: u32) -> bool {
     kind == VK_INT && !s.is_duration(val) && (number != NUMBER_UINT || s.int(val) >= 0i64)
 }
 
+/// Whether `val` is a value of the validated type `ty`.
+fn Store.fits_validated(s: Store, p: Program, ty: u32, val: u32) -> bool {
+    let of = p.ty_kind[ty.to_u64()]
+    let base = if of == TY_INT { schema_number_fits(s, val, p.ty_a[ty.to_u64()]) } else { val != 0u32 && s.kind(val) == (if of == TY_PATH { VK_PATH } else { VK_LIST }) }
+    base && s.validated_flaw(p, ty, val) == ""
+}
+
+/// Why `args` do not fit the declared parameters of `callee`, which a dynamic call reached, or "".
+fn Store.argument_refused(s: Store, p: Program, callee: u32, args: Vec<u32>) -> str {
+    let fixed = p.fn_param_len[callee.to_u64()].to_u64() - p.fn_variadic[callee.to_u64()].to_u64()
+    for at in 0u64..(if args.len() < fixed { args.len() } else { fixed }) {
+        let ty = p.fn_param_type[p.fn_param_start[callee.to_u64()].to_u64() + at]
+        let val = args[at]
+        let kind = p.ty_kind[ty.to_u64()]
+        if kind != TY_INT && kind != TY_STR && kind != TY_BOOL && kind != TY_PATH && kind != TY_BYTES && kind != TY_LIST { continue }
+        let held = if val != 0u32 && s.kind(val) == VK_OPTION { s.result_payload(val) } else { val }
+        let fits = held != 0u32 && (if p.ty_validated(ty) { s.fits_validated(p, ty, held) } else if kind == TY_INT { schema_number_fits(s, held, p.ty_a[ty.to_u64()]) } else { eval_value_type_match(p, ty, s.kind(held)) })
+        if fits { continue }
+        // A bounded type is named as it was declared.
+        let name = p.ty_name(ty)
+        for alias in 0u64..p.alias_ty.len() { if p.alias_ty[alias] == ty { name = p.text(p.alias_name[alias]).to_owned() } }
+        return "expected ${name}, found ${schema_found_name(s, val)}"
+    }
+    ""
+}
+
 /// The number or truth value that `text` is written as, for a field of type `ty`; 0 when it is none.
 fn Store.lexical_value(mut s: Store, ty_kind: u8, number: u32, text: view str) -> u32 {
     if ty_kind == TY_BOOL { return if text == "true" || text == "false" { s.new_bool(text == "true") } else { 0u32 } }
@@ -73,14 +99,26 @@ fn Store.lexical_union(mut s: Store, p: Program, ty: u32, val: u32, at: XaSchema
     if found.ok { found } else { at.fail("no lexical union interpretation satisfies the schema") }
 }
 
-fn schema_stays_beneath(path: str) -> bool {
-    if path == "" || std.text.starts_with(path, "/") { return false }
+/// Why `path` is not a RelPath, or "".
+pub fn rel_path_flaw(path: str) -> str {
+    if path == "" { return "is empty" }
+    if std.text.starts_with(path, "/") { return "is absolute" }
     let depth: i64 = 0i64
     for part in std.text.split(path, "/") {
         depth = if part == ".." { depth - 1i64 } else if part == "" || part == "." { depth } else { depth + 1i64 }
-        if depth < 0i64 { return false }
+        if depth < 0i64 { return "climbs above where it starts" }
     }
-    true
+    ""
+}
+
+/// What is wrong with `val`, a value of the base type of `ty`, as a value of that validated type, or "".
+fn Store.validated_flaw(s: Store, p: Program, ty: u32, val: u32) -> str {
+    if !p.ty_validated(ty) { return "" }
+    match p.ty_kind[ty.to_u64()] {
+        TY_INT => if p.in_range(ty, s.int(val)) { "" } else { "${s.int(val)}" },
+        TY_PATH => if rel_path_flaw(s.text(val).to_owned()) == "" { "" } else { "a path that is empty, absolute, or climbs above where it starts" },
+        _ => if s.list_len(val) > 0u32 { "" } else { "an empty list" },
+    }
 }
 
 fn Store.req_list(mut s: Store, p: Program, elem: u32, val: u32, at: XaSchema) -> ReqOut {
@@ -162,7 +200,7 @@ fn Store.req_record(mut s: Store, p: Program, rec: u32, val: u32, at: XaSchema) 
         let slot = map_find_text(s, val, name)
         let optional = p.rec_field_optional[f.to_u64()] != 0u8 || p.ty_kind[fty.to_u64()] == TY_OPTION
         let r = if slot >= 0 { s.req_value(p, fty, s.map_val(val, slot.to_u32()), at.under("${prefix}${name}")) }
-            else if optional && at.policy != SCHEMA_STRIPPED { req_ok(s.new_option_none()) }
+            else if optional && !at.lexical && at.policy != SCHEMA_STRIPPED { req_ok(s.new_option_none()) }
             else { at.fail("missing required field ${name}") }
         if !r.ok { let _ = s.destroy(out); return r }
         let key = s.new_str(name)
@@ -246,9 +284,10 @@ fn Store.req_value(mut s: Store, p: Program, ty: u32, val_in: u32, at: XaSchema)
         else if k == TY_PATH { kind == VK_PATH } else if k == TY_BYTES { kind == VK_BYTES } else if k == TY_REGEX { kind == VK_REGEX }
         else if k == TY_ERROR { kind == VK_VARIANT } else if k == TY_RESULT { kind == VK_RESULT } else if k == TY_UNIT { kind == VK_UNIT }
         else if k == TY_STATUS || k == TY_RUNRESP { kind == VK_MAP && map_find_text(s, val, "ok") >= 0 } else { false }
-    if fits && at.name == "RelPath" && !schema_stays_beneath(s.text(val).to_owned()) { return at.fail("expected RelPath, found a path that is empty, absolute, or climbs above where it starts") }
+    let flaw = if fits { s.validated_flaw(p, ty, val) } else { "" }
+    if flaw != "" { return at.fail("expected ${p.ty_name(ty)}, found ${flaw}") }
     if fits { return req_ok(s.alias(val)) }
-    at.found(s, if k == TY_PATH && at.name != "" { at.name.clone() } else { p.ty_name(ty) }, val)
+    at.found(s, p.ty_name(ty), val)
 }
 
 pub fn Store.x12a_require(mut s: Store, p: Program, target: u32, val: u32, err_family: u32, name: str, policy: u32) -> u32 {
