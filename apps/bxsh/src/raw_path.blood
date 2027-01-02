@@ -171,33 +171,77 @@ fn raw_list(dir: str) -> std.os.DirListing needs { std.sys.Fs, std.os.Libc } fai
     out
 }
 
-/// Removes an entry and everything below it, never through a link; answers the first errno, or 0.
+/// Removes an entry and everything below it, never through a link; stops at the first errno, 0 for none.
 fn raw_remove_tree(path: str) -> i32 needs { XaFsSys, std.os.Libc } {
-    raw_remove_at(if std.os.linux() { -100i32 } else { -2i32 }, raw_bytes(path))
+    let at = if std.os.linux() { -100i32 } else { -2i32 }
+    let name = raw_bytes(path)
+    let st = xa_stat_at(at, name)
+    if !st.ok { return st.code.to_i32() }
+    let directory = xa_stat_kind_name(std.sys.stat_mode(st.st)) == "dir"
+    if directory {
+        let fd = xa_open_dir_at(at, name, false)
+        if fd >= 0i64 { fd = raw_empty(fd.to_i32()) }
+        if fd < 0i64 { return (-fd).to_i32() }
+        let _ = xa_libc_close_raw(fd.to_i32())
+    }
+    raw_unlink_at(at, name, directory)
 }
 
-fn raw_remove_at(dir: i32, name: Vec<u8>) -> i32 needs { XaFsSys, std.os.Libc } {
-    let st = xa_stat_at(dir, name)
-    if !st.ok { return st.code.to_i32() }
+fn raw_unlink_at(dir: i32, name: Vec<u8>, directory: bool) -> i32 needs { XaFsSys } {
     let path = name.clone()
     path.push(0u8)
-    let flags: i32 = 0i32
-    let first: i32 = 0i32
-    if xa_stat_kind_name(std.sys.stat_mode(st.st)) == "dir" {
-        flags = 512i32
-        let fd = xa_open_dir_at(dir, name, false)
-        if fd < 0i64 { first = (-fd).to_i32() }
-        else {
-            let listed = xa_dir_names(fd.to_i32())
-            for child in listed.names {
-                let code = raw_remove_at(fd.to_i32(), child)
-                if first == 0i32 { first = code }
-            }
-            let _ = xa_libc_close_raw(fd.to_i32())
+    // AT_REMOVEDIR
+    let flags: i32 = if !directory { 0i32 } else if std.os.linux() { 512i32 } else { 128i32 }
+    try { let _ = XaFsSys.unlinkat(dir, path.view_of(), flags)?; 0i32 } catch { std.os.Errno { code: c } => c }
+}
+
+/// A directory being emptied: the names left in it, the last being the one at hand.
+struct RawLevel { names: Vec<Vec<u8>>, device: i64, inode: i64 }
+
+fn raw_level(fd: i32) -> RawLevel needs { XaFsSys, std.os.Libc } {
+    let st = xa_stat_at(fd, raw_bytes("."))
+    RawLevel { names: xa_dir_names(fd).names, device: std.sys.stat_dev(st.st).to_i64(), inode: std.sys.stat_ino(st.st).to_i64() }
+}
+
+/// Removes what the directory `fd` holds and answers a descriptor for it, or closes it and answers a
+/// negative errno. Only the directory at hand stays open: the way back up is its `..`.
+fn raw_empty(fd: i32) -> i64 needs { XaFsSys, std.os.Libc } {
+    let here = fd.to_i64()
+    let levels: Vec<RawLevel> = Vec.new()
+    levels.push(raw_level(fd))
+    loop {
+        let top = levels.len() - 1u64
+        let left = levels[top].names.len()
+        let directory = left == 0u64
+        if directory {
+            // This one is empty: back to its parent, which removes it.
+            if top == 0u64 { return here }
+            let up = xa_open_dir_at(here.to_i32(), raw_bytes(".."), false)
+            let _ = xa_libc_close_raw(here.to_i32())
+            if up < 0i64 { return up }
+            here = up
+            levels.truncate(top)
+            top = top - 1u64
+            left = levels[top].names.len()
+            let st = xa_stat_at(here.to_i32(), raw_bytes("."))
+            if std.sys.stat_dev(st.st).to_i64() != levels[top].device || std.sys.stat_ino(st.st).to_i64() != levels[top].inode { let _ = xa_libc_close_raw(here.to_i32()); return -std.os.ENOENT.to_i64() }
         }
+        let child = levels[top].names[left - 1u64].clone()
+        if !directory {
+            let st = xa_stat_at(here.to_i32(), child)
+            if st.ok && xa_stat_kind_name(std.sys.stat_mode(st.st)) == "dir" {
+                let below = xa_open_dir_at(here.to_i32(), child, false)
+                let _ = xa_libc_close_raw(here.to_i32())
+                if below < 0i64 { return below }
+                here = below
+                levels.push(raw_level(below.to_i32()))
+                continue
+            }
+        }
+        let code = raw_unlink_at(here.to_i32(), child, directory)
+        if code != 0i32 { let _ = xa_libc_close_raw(here.to_i32()); return -code.to_i64() }
+        levels[top].names.truncate(left - 1u64)
     }
-    let code: i32 = try { let _ = XaFsSys.unlinkat(dir, path.view_of(), flags)?; 0i32 } catch { std.os.Errno { code: c } => c }
-    if first != 0i32 { first } else { code }
 }
 
 fn raw_escaped(data: std.bytes.Bytes) -> std.bytes.Bytes {

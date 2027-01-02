@@ -4,7 +4,13 @@ namespace bxsh
 
 const JSON_END: str = "unexpected end of file"
 
-struct JParse { text: view str, pos: u64, depth: u32, ok: bool, msg: str }
+// `rule` is JSON_TEXT for text, JSON_BYTES where a byte may not be UTF-8 and is refused in a string,
+// and JSON_SKIPPED where only the grammar counts.
+struct JParse { text: view str, pos: u64, depth: u32, ok: bool, msg: str, rule: u8 }
+
+const JSON_TEXT: u8 = 0;
+const JSON_BYTES: u8 = 1;
+const JSON_SKIPPED: u8 = 2;
 
 fn JParse.fail(mut jp: JParse, msg: str) {
     if jp.ok { jp.ok = false; jp.msg = msg.clone() }
@@ -87,6 +93,7 @@ fn JParse.string(mut jp: JParse) -> str {
         if b == 34u8 { break }
         jp.escape(mut out)
     }
+    if jp.ok && jp.rule == JSON_BYTES && raw_has(out) { jp.fail("invalid utf-8 in string") }
     out
 }
 
@@ -96,8 +103,8 @@ fn Store.json_number(mut s: Store, mut jp: JParse) -> u32 {
     if negative { jp.pos = jp.pos + 1u64 }
     let first = jp.pos
     let whole = jp.digits()
-    if whole == 0u64 { jp.fail("invalid integer"); return 0u32 }
-    if whole > 1u64 && std.text.byte(jp.text, first) == 48u8 { jp.fail("only a single leading 0 is allowed"); return 0u32 }
+    if whole == 0u64 { jp.fail(if jp.rule == JSON_SKIPPED { "invalid number" } else { "invalid integer" }); return 0u32 }
+    if whole > 1u64 && std.text.byte(jp.text, first) == 48u8 { if jp.rule == JSON_SKIPPED { jp.pos = first + 1u64; return 0u32 }; jp.fail("only a single leading 0 is allowed"); return 0u32 }
     let float = false
     if jp.peek() == 46u8 {
         float = true
@@ -110,6 +117,7 @@ fn Store.json_number(mut s: Store, mut jp: JParse) -> u32 {
         if jp.peek() == 43u8 || jp.peek() == 45u8 { jp.pos = jp.pos + 1u64 }
         if jp.digits() == 0u64 { jp.fail("expected digit after exponent"); return 0u32 }
     }
+    if jp.rule == JSON_SKIPPED { return 0u32 }
     if float {
         let v: f64 = try { std.num.parse_f64(jp.text[from..jp.pos])? } catch { std.Malformed { .. } => { jp.fail("number out of range"); return 0u32 } }
         if !std.f64.is_finite(v) { jp.fail("number out of range"); return 0u32 }
@@ -151,7 +159,7 @@ fn Store.json_entry(mut s: Store, mut jp: JParse, map: u32, mut seen: std.Map<st
         return false
     }
     let name = jp.string()
-    if jp.ok && seen.contains_str(name) { jp.duplicate(name) }
+    if jp.ok && jp.rule != JSON_SKIPPED && seen.contains_str(name) { jp.duplicate(name) }
     jp.skip_ws()
     if jp.peek() != 58u8 { jp.expected("expected colon") }
     jp.pos = jp.pos + 1u64
@@ -201,11 +209,65 @@ fn Store.parse_json_value(mut s: Store, mut jp: JParse) -> u32 {
 }
 
 pub fn Store.x12a_json_value(mut s: Store, text: view str) -> u32 {
-    let jp = JParse { text: text, pos: 0u64, depth: 0u32, ok: true, msg: "" }
+    let jp = JParse { text: text, pos: 0u64, depth: 0u32, ok: true, msg: "", rule: JSON_TEXT }
     let h = s.parse_json_value(mut jp)
     jp.skip_ws()
     if jp.pos < text.len() { jp.fail("garbage after input") }
     let out = if jp.ok { s.new_result_ok(h) } else { s.x12a_int_result_err(4294967295u32, jp.msg) }
     if h != 0u32 { let _ = s.destroy(h) }
     out
+}
+
+struct XaJsonProject { ok: bool, value: u32, msg: str }
+
+/// json.project: the top-level fields of the object in `text` that `fields` names.
+fn Store.x12a_json_project(mut s: Store, text: view str, fields: Vec<str>) -> XaJsonProject {
+    let jp = JParse { text: text, pos: 0u64, depth: 1u32, ok: true, msg: "", rule: JSON_BYTES }
+    let map = s.new_map()
+    jp.skip_ws()
+    let first = jp.peek()
+    if first == 123u8 {
+        let seen: std.Map<str, bool> = std.Map.new()
+        let more = true
+        jp.pos = jp.pos + 1u64
+        jp.skip_ws()
+        if jp.peek() == 125u8 { jp.pos = jp.pos + 1u64; more = false }
+        while more {
+            jp.skip_ws()
+            let from = jp.pos
+            let name = if jp.peek() == 34u8 { jp.string() } else { "" }
+            let wanted = fields.contains(name)
+            if jp.ok && !wanted && seen.contains_str(name) { jp.fail("duplicate unselected object key") }
+            if !jp.ok { break }
+            jp.pos = from
+            if !wanted { jp.rule = JSON_SKIPPED }
+            let ignored = s.new_map()
+            more = s.json_entry(mut jp, if wanted { map } else { ignored }, mut seen)
+            let _ = s.destroy(ignored)
+            jp.rule = JSON_BYTES
+        }
+        jp.skip_ws()
+        if jp.pos < text.len() { jp.fail("garbage after input") }
+    } else {
+        let whole = s.parse_json_value(mut jp)
+        if whole != 0u32 { let _ = s.destroy(whole) }
+        if jp.ok { jp.fail("json.project expects an object") }
+    }
+    XaJsonProject { ok: jp.ok, value: map, msg: jp.msg.clone() }
+}
+
+/// The CodecError a reader's message belongs to.
+fn json_error_kind(msg: str) -> str {
+    if msg == "integer exceeds i64" || msg == "number out of range" { return "CodecError.Overflow" }
+    if msg == "recursion limit exceeded" { return "CodecError.Limit" }
+    if msg == "json.project expects an object" { return "CodecError.UnsupportedValue" }
+    if std.text.starts_with(msg, "duplicate ") { "CodecError.DuplicateKey" } else { "CodecError.Syntax" }
+}
+
+fn xa_json_project(p: Program, mut m: Machine, names: Vec<u32>, vals: Vec<u32>) -> u32 {
+    let data = xa_handle_byte_vec(m, xa_arg(p, names, vals, 0u64, "data"))
+    let got = m.store.x12a_json_project(raw_text(data.view_of()), xa_str_list_of(m, xa_arg(p, names, vals, 1u64, "fields")))
+    if got.ok { return xa_ok_handle(mut m, got.value) }
+    let _ = m.store.destroy(got.value)
+    m.host_result_err(got.msg, json_error_kind(got.msg), -1i64)
 }

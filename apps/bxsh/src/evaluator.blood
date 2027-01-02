@@ -430,6 +430,9 @@ pub struct XaProcPlan {
     ignore_hup: bool,
     same_group: bool,
     quiet: bool,
+    place: XaPlace,
+    // The child's file mode creation mask, or -1.
+    umask: i64,
 }
 
 struct XaSpawnChild {
@@ -439,6 +442,8 @@ struct XaSpawnChild {
     kind: str,
     msg: str,
     pid: i64,
+    /// The errno of a child that could not be placed, or -1.
+    code: i64,
 }
 
 struct XaSpawnResult {
@@ -669,7 +674,11 @@ pub struct Machine {
     exit_unwind: bool,
     main_called: bool,
     overflow_names: str,
+    // Children of process.spawn, which no handle owns.
+    released: Vec<i32>,
     hook_fd: i32,
+    // Whether the watch is this program's own, for the time it waits for children.
+    hook_own: bool,
     posix_kept: Vec<PosixKept>,
     posix_next: u64,
     hook_saved_nums: Vec<i64>,
@@ -837,7 +846,9 @@ fn machine_new(limits: Limits) -> Machine {
         main_called: false,
         overflow_names: "".clone(),
         script_operand: "",
+        released: Vec.new(),
         hook_fd: -1i32,
+        hook_own: false,
         posix_kept: Vec.new(),
         posix_next: 0u64,
         hook_saved_nums: Vec.new(),
@@ -3216,7 +3227,12 @@ fn xa_time_format_epoch(secs: i64, nanos: i64, format: str, utc: bool) -> XaStrR
             } else { break }
         }
         if width_too || width_val > 65536i64 {
-            fail.value = "date format width too large"
+            let digits = j
+            while digits > i && std.text.byte(format, digits - 1u64) >= 48u8 && std.text.byte(format, digits - 1u64) <= 57u8 { digits = digits - 1u64 }
+            let text: view str = format[digits..j]
+            // A flag of 0 before the width is no digit of it.
+            while text.len() > 1u64 && std.text.byte(text, 0u64) == 48u8 { text = text[1u64..text.len()] }
+            fail.value = if text.len() > 19u64 { "date format width too large" } else { "format modifier width '${text}' is too large for specifier '%${if j < n { format[j..j + source_char_len(format, j, n)] } else { "?" }}'" }
             return fail
         }
         let colons: u64 = 0u64
@@ -7016,7 +7032,7 @@ fn xa_mode_access_bits(st: std.sys.CStat, read: bool, write: bool, execute: bool
     true
 }
 
-fn xa_fs_access(mut m: Machine, path: str, read: bool, write: bool, execute: bool, follow: bool) -> u32 needs { std.os.Libc } {
+fn xa_fs_access(mut m: Machine, path: str, read: bool, write: bool, execute: bool, follow: bool) -> u32 needs { std.os.Libc, XaFsSys } {
     let mode: i32 = 0i32
     if read { mode = mode | 4i32 }
     if write { mode = mode | 2i32 }
@@ -7039,6 +7055,7 @@ fn xa_fs_access(mut m: Machine, path: str, read: bool, write: bool, execute: boo
         return xa_ok_bool(mut m, xa_mode_access_bits(sr.st, read, write, execute))
     }
     let pdir = if parent.len() == 0u64 { ".".clone() } else { parent }
+    if std.os.linux() { return xa_ok_bool(mut m, xa_sys_path(21i64, path, mode.to_u64(), 0u64, 0u64) == 0i64) }
     let rb: [u8] = base
     let dres: std.os.DirFd = try { std.os.DirFd.open_dir(pdir)? } catch { std.os.Errno { code: c } => return m.host_result_err(xa_prefixed(path, xa_oserr_text(c.to_i64())), "fs-access", c.to_i64()) }
     let ok = dres.access_bytes(rb, mode)
@@ -8322,7 +8339,7 @@ fn Machine.xa_fs_open_root(mut m: Machine, path_in: str) -> u32 needs { std.sys.
     let sr = xa_read_stat(path_in, true)
     if !sr.ok { return m.host_result_err(xa_oserr_text(sr.code), "fs-open-root", sr.code) }
     let mode = std.sys.stat_mode(sr.st).to_i64()
-    if (mode & 61440i64) != 16384i64 { return m.host_result_err("not a directory", "fs-open-root", -1i64) }
+    if (mode & 61440i64) != 16384i64 { return xa_oserr(mut m, "fs-open-root", std.os.ENOTDIR.to_i64()) }
     let rmap = m.xa_fs_new_root(path_in, false)
     let rr = m.store.new_result_ok(rmap)
     let _ = m.store.destroy(rmap)
@@ -8673,6 +8690,10 @@ fn Machine.xa_fsroot_at(mut m: Machine, p: Program, member: view str, named: str
         let mh = xa_arg(p, names, vals, 2u64, "mode")
         let mode = xa_opt_int(m, mh)
         let data = xa_byte_data(m, dh)
+        if member == "write_atomic" {
+            let refused = xa_write_replace(mut m, path, xa_text_of(m, xa_arg(p, names, vals, 3u64, "replace")))
+            if refused != 0u32 { return refused }
+        }
         let okw = if member == "write_atomic" { m.xa_fs_write_atomic(path, data, if mode.has { mode.value } else { -1i64 }, false, true) } else { host_fs_write_plain_bytes(path, data.view_of()) }
         if okw == 0i64 { return xa_ok_unit(mut m) }
         return xa_oserr(mut m, kind, okw)
@@ -12405,7 +12426,9 @@ fn Machine.call_module_core(mut m: Machine, p: Program, modname: view str, membe
         }
     }
 
+    if modname == "csv" && (member == "decode" || member == "encode") { return xa_csv(p, mut m, member, names, vals) }
     if modname == "json" {
+        if member == "project" { return xa_json_project(p, mut m, names, vals) }
         if member == "encode" || member == "encode_lines" {
             let vh = xa_arg(p, names, vals, 0u64, "value")
             let out = ""
@@ -12609,10 +12632,7 @@ fn Machine.call_module_core(mut m: Machine, p: Program, modname: view str, membe
         }
         let loc = x12a_locale_numeric(name)
         if !loc.ok {
-            let msg = "cannot load locale \""
-            msg.push(name)
-            msg.push("\": No such file or directory (os error 2)")
-            return m.store.x12a_make_err_kind(HOST_ERR_FAMILY, msg, "locale-unavailable")
+            return m.store.x12a_make_err_kind(HOST_ERR_FAMILY, xa_locale_missing(name), "locale-unavailable")
         }
         let rec = m.store.new_map()
         let dec = m.store.new_bytes(loc.decimal)
@@ -12633,15 +12653,12 @@ fn Machine.call_module_core(mut m: Machine, p: Program, modname: view str, membe
         }
         let loc = x12a_locale_time(name)
         if !loc.ok {
-            let msg = "cannot load locale \""
-            msg.push(name)
-            msg.push("\": No such file or directory (os error 2)")
-            return m.store.x12a_make_err_kind(HOST_ERR_FAMILY, msg, "locale-unavailable")
+            return m.store.x12a_make_err_kind(HOST_ERR_FAMILY, xa_locale_missing(name), "locale-unavailable")
         }
         let hs: Vec<u32> = Vec.new()
         let i: u64 = 0u64
         while i < loc.months.len() {
-            hs.push(m.store.new_bytes(loc.months[i].clone()))
+            hs.push(m.store.new_bytes_vec(raw_bytes(loc.months[i])))
             i = i + 1u64
         }
         let lh = m.store.new_list(hs)
@@ -13516,6 +13533,7 @@ fn Machine.call_module_core(mut m: Machine, p: Program, modname: view str, membe
         }
         return m.store.x12a_make_err_kind(HOST_ERR_FAMILY, "real linux.* primitives are only available on Linux", "linux-unsupported")
     }
+    if modname == "elf" && member == "inspect" { return xa_elf_inspect(mut m, xa_text_of(m, xa_arg(p, names, vals, 0u64, "path"))) }
     if modname == "mime" {
         if member == "lookup_ext" {
             let eh = xa_arg(p, names, vals, 0u64, "ext")
@@ -15249,16 +15267,9 @@ fn Machine.call_method_core(mut m: Machine, p: Program, member: view str, recv: 
             return xa_named_oserr(mut m, path, "fs-touch", code)
         }
         if member == "remove_dir" {
-            let isdir = false
-            let code: i64 = 0
-            let emsg = "remove_dir failed".clone()
-            let oks: bool = try { let st = std.sys.Fs.stat(path)?; isdir = st.kind is std.sys.FileKind.Dir; true } catch { std.sys.IoError { kind, .. } => { code = xa_io_errno(kind); emsg = xa_io_err_text(kind); false } }
-            if !oks { return m.host_result_err(emsg, "fs-remove-dir", code) }
-            if !isdir { return m.host_result_err(xa_oserr_text(20i64), "fs-remove-dir", 20i64) }
-            let okd = false
-            try { std.sys.Fs.remove(path)?; okd = true } catch { std.sys.IoError { kind, .. } => { code = xa_io_errno(kind); emsg = xa_io_err_text(kind); okd = false } }
-            if okd { return xa_ok_unit(mut m) }
-            return m.host_result_err(emsg, "fs-remove-dir", code)
+            // AT_REMOVEDIR
+            let code: i64 = try { let _ = XaFsSys.unlinkat(if std.os.linux() { -100i32 } else { -2i32 }, xa_cpath_bytes(path).view_of(), if std.os.linux() { 512i32 } else { 128i32 })?; 0i64 } catch { std.os.Errno { code: c } => c.to_i64() }
+            return xa_unit_or_oserr(mut m, "fs-remove-dir", -code)
         }
         if member == "unlink" {
             let isdir = false
@@ -15883,7 +15894,7 @@ fn xa_exec_sigset(mask: u64) -> std.sys.SigSet {
     std.sys.SigSet { words: [mask, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64] }
 }
 
-fn Machine.xa_exec_nested(mut m: Machine, plan: XaProcPlan, exec_path: str, argv_words: Vec<str>, entries: Vec<str>, ec: XaExecCwd, block_mask: u64, kind: str) -> u32 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.os.Libc, XaExecSys } {
+fn Machine.xa_exec_nested(mut m: Machine, plan: XaProcPlan, exec_path: str, argv_words: Vec<str>, entries: Vec<str>, ec: XaExecCwd, block_mask: u64, kind: str) -> u32 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.os.Libc, XaExecSys, XaFsSys } {
     let in_fd: i32 = -1i32
     let out_fd: i32 = -1i32
     let err_fd: i32 = -1i32
@@ -16008,7 +16019,20 @@ fn Machine.xa_exec_nested(mut m: Machine, plan: XaProcPlan, exec_path: str, argv
         }
     }
     let pidv: std.sys.SpawnPid = std.sys.SpawnPid { value: 0i32 }
-    if !stage_failed {
+    if !stage_failed && plan.place.any() {
+        let job = xa_launch_job(exec_path, xa_raw_words(argv_words), entries, if ec.has { ec.abs } else { "" })
+        job.stdio = [in_fd, out_fd, err_fd]
+        job.blocked = block_mask
+        job.place = plan.place.clone()
+        let started = m.xa_launch(job)
+        pidv.value = started.pid.to_i32()
+        if started.pid < 0i64 {
+            stage_failed = true
+            stage_kind = if started.kind == "credentials" { "unix-credentials" } else if started.kind != "" { started.kind } else { kind.clone() }
+            stage_code = started.code
+            stage_msg = started.msg
+        }
+    } else if !stage_failed {
         let got: i32 = try {
             provide { std.sys.ProcSys } {
                 std.sys.ProcSys.spawn_attrs(mut pidv, exec_path.clone(), std.Option.Some { value: actions }, std.Option.Some { value: attrs }, argv_words.clone(), entries.clone())?
@@ -16055,7 +16079,7 @@ fn Machine.xa_exec_nested(mut m: Machine, plan: XaProcPlan, exec_path: str, argv
     xa_ok_unit(mut m)
 }
 
-fn Machine.xa_exec_real(mut m: Machine, plan: XaProcPlan, exec_path: str, argv_words: Vec<str>, entries: Vec<str>, ec: XaExecCwd, block_mask: u64, kind: str) -> u32 needs { XaExecSys, std.sys.Fs, std.sys.Env, std.sys.Process, std.os.Libc } {
+fn Machine.xa_exec_real(mut m: Machine, plan: XaProcPlan, exec_path: str, argv_words: Vec<str>, entries: Vec<str>, ec: XaExecCwd, block_mask: u64, kind: str) -> u32 needs { XaExecSys, std.sys.Fs, std.sys.Env, std.sys.Process, std.os.Libc, XaFsSys } {
     let in_fd: i32 = -1i32
     let out_fd: i32 = -1i32
     let err_fd: i32 = -1i32
@@ -16116,12 +16140,14 @@ fn Machine.xa_exec_real(mut m: Machine, plan: XaProcPlan, exec_path: str, argv_w
     let sold = xa_exec_sigset(0u64)
     let smrc: i32 = provide { std.sys.ProcSys } { std.sys.ProcSys.sigmask(std.sys.SIG_SETMASK, mut sset, mut sold) }
     if smrc != 0i32 { return m.host_result_err("failed to set the signal mask".clone(), kind, -1i64) }
+    let placed = m.xa_place_self(plan.place)
+    if placed.pid < 0i64 { return xa_unix_launch_err(mut m, placed, kind) }
     let err_code = xa_execve(exec_path, argv_words, entries)
     m.host_result_err(xa_oserr_text(err_code), kind, err_code)
 }
 
 /// Replaces the process with `plan`'s command and exactly `entries`; returns only on a failure.
-fn Machine.xa_exec_plan(mut m: Machine, plan: XaProcPlan, entries: Vec<str>, has_a0: bool, a0: str, block_mask: u64, kind: str) -> u32 needs { XaExecSys, std.sys.Fs, std.sys.Env, std.sys.Process, std.os.Libc } {
+fn Machine.xa_exec_plan(mut m: Machine, plan: XaProcPlan, entries: Vec<str>, has_a0: bool, a0: str, block_mask: u64, kind: str) -> u32 needs { XaExecSys, std.sys.Fs, std.sys.Env, std.sys.Process, std.os.Libc, XaFsSys } {
     let run = plan.clone()
     run.env = entries.clone()
     run.env_clear = true
@@ -16610,6 +16636,7 @@ fn xa_test_xsht_trace_host(mut m: Machine, p: Program, names: Vec<u32>, vals: Ve
 }
 
 fn Machine.call_module_host(mut m: Machine, p: Program, modname: view str, member: view str, names: Vec<u32>, vals: Vec<u32>) -> u32 needs { XaExecSys, std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, std.os.Libc, XaFsSys, XaNetSys } {
+    if m.released.len() > 0u64 { m.xa_reap_released() }
     if modname == "archive" {
         return m.arch_module_call(p, member.to_owned(), names, vals)
     }
@@ -17118,8 +17145,7 @@ fn Machine.call_module_host(mut m: Machine, p: Program, modname: view str, membe
             return xa_ok_int(mut m, std.sys.Process.pid().to_i64())
         }
         if member == "spawn" {
-            let ch = xa_arg(p, names, vals, 0u64, "command")
-            return m.xa_proc_spawn_value(ch)
+            return m.xa_process_spawn(xa_arg(p, names, vals, 0u64, "command"), xa_opt_int(m, xa_arg(p, names, vals, 1u64, "umask")))
         }
         if member == "kill" {
             let ph = xa_arg(p, names, vals, 0u64, "pid")
@@ -17248,7 +17274,7 @@ fn Machine.call_module_host(mut m: Machine, p: Program, modname: view str, membe
         }
         if member == "run" {
             let cmd_h = xa_arg(p, names, vals, 0u64, "command")
-            return m.xa_proc_run_value(cmd_h)
+            return m.xa_proc_run_value(cmd_h, xa_opt_int(m, xa_arg(p, names, vals, 1u64, "umask")))
         }
         if member == "which" {
             let ph = xa_arg(p, names, vals, 0u64, "prog")
@@ -18784,7 +18810,7 @@ fn Machine.xa_seg_cfg_from(mut m: Machine, cfg: XaRunCfg, mut temp_paths: Vec<st
 fn Machine.xa_pipe_spawn(mut m: Machine, target: str, argv: Vec<str>, envp: Vec<str>, cwd: str,
     stdin_kind: i64, stdin_path: str, stdin_fd: i64,
     stdout_kind: i64, stdout_path: str, stdout_append: bool, stdout_fd: i64,
-    stderr_kind: i64, stderr_path: str, stderr_append: bool, stderr_fd: i64) -> XaPipeSpawnOut needs { XaExecSys, std.os.Libc, std.sys.Fs } {
+    stderr_kind: i64, stderr_path: str, stderr_append: bool, stderr_fd: i64) -> XaPipeSpawnOut needs { XaExecSys, std.os.Libc, std.sys.Fs, XaFsSys } {
     let fail_kind = "spawn"
     let fail_msg = ""
     let ok = false
@@ -19015,7 +19041,7 @@ fn Machine.xa_pipe_spawn(mut m: Machine, target: str, argv: Vec<str>, envp: Vec<
         }
     }
     if stage == 0u32 {
-        let dset: std.sys.SigSet = std.sys.SigSet { words: [4096u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64] }
+        let dset: std.sys.SigSet = std.sys.SigSet { words: [if x12a_sigpipe_disposition_ignored() { 0u64 } else { 4096u64 }, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64] }
         let sd: i32 = provide { std.sys.ProcSys } {
             std.sys.ProcSys.attrs_sigdefault(mut attrs, mut dset)
         }
@@ -19144,7 +19170,7 @@ fn Machine.xa_kill_pipeline(mut m: Machine, segs: Vec<XaPipeSeg>) needs { std.os
 }
 
 fn Machine.xa_exec_pipeline(mut m: Machine, p: Program, seg_args: Vec<Vec<str>>, seg_cfgs: Vec<XaSegCfg>,
-    seg_accept: Vec<Vec<i64>>, seg_has_accept: Vec<u8>, temp_paths: Vec<str>, head_code: u32, flags: u32) -> XaPipeRun needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.os.Libc, XaExecSys } {
+    seg_accept: Vec<Vec<i64>>, seg_has_accept: Vec<u8>, temp_paths: Vec<str>, head_code: u32, flags: u32) -> XaPipeRun needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.os.Libc, XaExecSys, XaFsSys, XaNetSys, std.sys.Stdio } {
     let n = seg_args.len()
     let is_capture = (head_code >= 1u32 && head_code <= 4u32) || head_code == 7u32 || head_code == 8u32
     let capture_stderr = head_code == 1u32 || head_code == 2u32
@@ -19346,7 +19372,12 @@ fn Machine.xa_exec_pipeline(mut m: Machine, p: Program, seg_args: Vec<Vec<str>>,
         let fl = xa_libc_fcntl_raw(err_read, XA_F_GETFL, 0i32)
         if fl >= 0i64 { let _ = xa_libc_fcntl_raw(err_read, XA_F_SETFL, (fl.to_i32() | std.os.O_NONBLOCK)) }
     }
+    for seg in segs { if seg.spawned { let _ = m.xa_active_push(seg.pid, true) } }
+    let watching = m.xa_shutdown_watch()
+    let canceled = false
     while running && segs.len() > 0u64 {
+        m.xa_service_wait_signals()
+        if m.hook_force || (m.hook_shutdown && m.xa_abort_due()) { canceled = true; break }
         let now_running = false
         let q: u64 = 0u64
         while q < segs.len() {
@@ -19428,9 +19459,11 @@ fn Machine.xa_exec_pipeline(mut m: Machine, p: Program, seg_args: Vec<Vec<str>>,
             xa_proc_pause_ms(1i64)
         }
     }
+    m.xa_shutdown_unwatch(watching)
+    for seg in segs { if seg.spawned { m.xa_active_pop() } }
     if last_out_read >= 0i32 { xa_close_raw_if(last_out_read) }
     if err_read >= 0i32 { xa_close_raw_if(err_read) }
-    if timed_out || cap_hit || within_hit {
+    if timed_out || cap_hit || within_hit || canceled {
         m.xa_kill_pipeline(segs)
     }
     let ri: u64 = 0u64
@@ -19455,9 +19488,10 @@ fn Machine.xa_exec_pipeline(mut m: Machine, p: Program, seg_args: Vec<Vec<str>>,
         m.set_status(EVAL_WITHIN, "within deadline expired")
         return XaPipeRun { seg_count: n.to_u32(), ok: false, err_kind: "within".clone(), err_msg: "within deadline expired".clone(), status_h: status_h, spawned_any: spawned_any, status_ok: status_ok, rejected: rejected, rej_index: rej_index, rej_code: rej_code, rej_signal: rej_signal, rej_target: rej_target, rej_kind: rej_kind, rej_error_kind: rej_error_kind, rej_error_msg: rej_error_msg, accept_reject: accept_reject, rej_has_policy: rej_has_policy, stdout: out_bytes, stderr: err_bytes, usage_ok: usage_ok, user_ns: usage_user, sys_ns: usage_sys, max_rss: usage_rss }
     }
-    if timed_out {
-        let msg = if n == 1u64 { "process timed out" } else { "process pipeline timed out" }
-        return XaPipeRun { seg_count: n.to_u32(), ok: false, err_kind: "timeout", err_msg: msg, status_h: status_h, spawned_any: spawned_any, status_ok: status_ok, rejected: rejected, rej_index: rej_index, rej_code: rej_code, rej_signal: rej_signal, rej_target: rej_target, rej_kind: rej_kind, rej_error_kind: rej_error_kind, rej_error_msg: rej_error_msg, accept_reject: accept_reject, rej_has_policy: rej_has_policy, stdout: out_bytes, stderr: err_bytes, usage_ok: usage_ok, user_ns: usage_user, sys_ns: usage_sys, max_rss: usage_rss }
+    if timed_out || canceled {
+        if m.err_span == 4294967295u32 { m.err_span = m.cur_span }
+        let msg = if canceled { m.xa_canceled_text() } else if n == 1u64 { "process timed out" } else { "process pipeline timed out" }
+        return XaPipeRun { seg_count: n.to_u32(), ok: false, err_kind: if canceled { "canceled" } else { "timeout" }, err_msg: msg, status_h: status_h, spawned_any: spawned_any, status_ok: status_ok, rejected: rejected, rej_index: rej_index, rej_code: rej_code, rej_signal: rej_signal, rej_target: rej_target, rej_kind: rej_kind, rej_error_kind: rej_error_kind, rej_error_msg: rej_error_msg, accept_reject: accept_reject, rej_has_policy: rej_has_policy, stdout: out_bytes, stderr: err_bytes, usage_ok: usage_ok, user_ns: usage_user, sys_ns: usage_sys, max_rss: usage_rss }
     }
     if cap_hit {
         return XaPipeRun { seg_count: n.to_u32(), ok: false, err_kind: "capture-limit", err_msg: "captured pipeline output exceeded the capture limit", status_h: status_h, spawned_any: spawned_any, status_ok: status_ok, rejected: rejected, rej_index: rej_index, rej_code: rej_code, rej_signal: rej_signal, rej_target: rej_target, rej_kind: rej_kind, rej_error_kind: rej_error_kind, rej_error_msg: rej_error_msg, accept_reject: accept_reject, rej_has_policy: rej_has_policy, stdout: out_bytes, stderr: err_bytes, usage_ok: usage_ok, user_ns: usage_user, sys_ns: usage_sys, max_rss: usage_rss }
@@ -19941,6 +19975,7 @@ fn Machine.xa_wait_pid_sig(mut m: Machine, pid: i32, group: bool, deadline_ms: i
     let out = XaWaitSig { ok: false, timed_out: false, canceled: false, code: -1i64, signal: -1i64, by: XaWaitUsage { code: -1i64, signal: -1i64, usage: false, user_ns: 0i64, sys_ns: 0i64, max_rss: 0i64 } }
     if pid <= 0i32 { return out }
     let _ = m.xa_active_push(pid, group)
+    let watching = m.xa_shutdown_watch()
     while !xa_child_ended(pid) {
         m.xa_service_wait_signals()
         out.canceled = m.hook_force || (m.hook_shutdown && m.xa_abort_due())
@@ -19948,6 +19983,7 @@ fn Machine.xa_wait_pid_sig(mut m: Machine, pid: i32, group: bool, deadline_ms: i
         if out.canceled || out.timed_out { xa_proc_kill(pid, group, 9i32); break }
         xa_proc_pause_ms(1i64)
     }
+    m.xa_shutdown_unwatch(watching)
     out.by = xa_wait_usage(pid)
     out.ok = out.by.usage && !out.canceled && !out.timed_out
     out.code = out.by.code
@@ -20043,6 +20079,8 @@ fn xa_plan_from_map(m: Machine, plan_h: u32) -> XaProcPlan {
         ignore_hup: xa_bool_of(m, xa_map_get(m, plan_h, "ignore_hup")),
         same_group: xa_bool_of(m, xa_map_get(m, plan_h, "same_group")),
         quiet: false,
+        place: xa_place_from_map(m, plan_h),
+        umask: -1i64,
     }
 }
 
@@ -20481,7 +20519,8 @@ fn xa_signal_action_result(mut m: Machine, sig_raw: str) -> u32 needs { std.os.L
         return m.host_result_err(xa_oserr_text(q.code), "process-signal-action", q.code)
     }
     let act = "default"
-    if q.act.handler != std.os.SIG_IGN && q.act.handler != std.os.SIG_DFL {
+    // SIGPIPE has a handler of this program's own, which the script does not see.
+    if info.number != 13i64 && q.act.handler != std.os.SIG_IGN && q.act.handler != std.os.SIG_DFL {
         act = "handler"
     } else if q.act.handler == std.os.SIG_IGN {
         act = "ignore"
@@ -20660,6 +20699,7 @@ fn Machine.xa_hook_teardown(mut m: Machine) needs { std.os.Libc } {
     m.hook_primary = 0i64
     m.hook_escalation = 0i64
     m.hook_started = false
+    m.hook_own = false
     m.hook_shutdown = false
     m.hook_status = 0u8
     m.hook_status_set = false
@@ -20877,7 +20917,7 @@ fn Machine.xa_maybe_pre_cancel(mut m: Machine) needs { std.os.Libc } {
     }
 }
 
-fn Machine.xa_unhooked_shutdown(mut m: Machine, num: i64) needs { std.os.Libc } {
+fn Machine.xa_unhooked_shutdown(mut m: Machine, num: i64) needs { std.os.Libc, XaExecSys } {
     m.hook_started = true
     m.hook_shutdown = true
     m.hook_status = xa_signal_default_status(num)
@@ -20890,8 +20930,70 @@ fn Machine.xa_unhooked_shutdown(mut m: Machine, num: i64) needs { std.os.Libc } 
         if m.trace_on { m.trace_emit("signal.received", "", "", "", "") }
     }
     m.xa_forward_primary(num)
+    m.xa_end_children()
+}
+
+/// Collects SIGINT and SIGTERM while this program waits for its children, when neither a hook nor the
+/// caller decided on them, so that the children are told too and deferred calls run.
+fn Machine.xa_shutdown_watch(mut m: Machine) -> bool needs { std.os.Libc } {
+    if m.nested_eval || m.hook_fd >= 0i32 || m.hook_watch_mask != 0u8 || m.hook_started || m.signal_capture.fd >= 0i32 { return false }
+    for number in [2i64, 15i64] {
+        let held = x12a_sigaction_get(number)
+        if !held.ok || held.act.handler != std.os.SIG_DFL || m.hook_override_mask & xa_hook_number_bit(number) != 0u8 { continue }
+        // A kqueue sees only what the process does not act on itself.
+        if !std.os.linux() { let _ = x12a_sigaction_install_action(number, x12a_sigact(std.os.SIG_IGN)) }
+        m.hook_saved_nums.push(number)
+        m.hook_saved_acts.push(held.act)
+        m.hook_watch_mask = m.hook_watch_mask | xa_hook_number_bit(number)
+    }
+    let opened = if m.hook_saved_nums.len() == 0u64 { XaSigWatch { ok: false, fd: -1i32 } } else { x12a_signal_watch_open(m.hook_saved_nums) }
+    m.hook_own = opened.ok
+    m.hook_fd = opened.fd
+    if !opened.ok { m.hook_watch_mask = 0u8; m.hook_saved_nums.clear(); m.hook_saved_acts.clear() }
+    opened.ok
+}
+
+/// Ends the watch of `xa_shutdown_watch`, unless a signal came.
+fn Machine.xa_shutdown_unwatch(mut m: Machine, watching: bool) needs { std.os.Libc } {
+    if !watching || m.hook_started { return }
+    xa_signal_watch_restore(m.hook_saved_nums, m.hook_saved_acts)
+    x12a_signal_watch_close(m.hook_fd, m.hook_saved_nums)
+    m.hook_fd = -1i32
+    m.hook_own = false
+    m.hook_watch_mask = 0u8
+    m.hook_saved_nums.clear()
+    m.hook_saved_acts.clear()
+}
+
+/// Gives the children told of a signal a moment to end, then kills what is left.
+fn Machine.xa_end_children(mut m: Machine) needs { XaExecSys, std.os.Libc } {
+    let until = xa_mono_ms() + 150i64
+    let running = true
+    while running && xa_mono_ms() < until {
+        running = false
+        for at in 0u64..m.active_pids.len() { if m.active_hook_owned[at] == 0u8 && !xa_child_ended(m.active_pids[at]) { running = true } }
+        for at in 0u64..m.proc_pids.len() { if m.proc_live[at] != 0u8 && m.proc_hook_owned[at] == 0u8 && !xa_child_ended(m.proc_pids[at].to_i32()) { running = true } }
+        if running { xa_proc_pause_ms(1i64) }
+    }
     m.xa_kill_active_groups()
 }
+
+/// The error of a wait that ended without the child: a signal to this program canceled it, or it failed.
+fn Machine.xa_wait_failed(mut m: Machine) -> u32 {
+    if !m.hook_shutdown { return m.xa_proc_error("process wait failed", "io") }
+    m.xa_proc_error(m.xa_canceled_text(), "canceled")
+}
+
+/// Whether a `?` follows within the statement at `inst`.
+fn Machine.xa_raises_soon(m: Machine, p: Program, inst: u32) -> bool {
+    for at in inst.to_u64()..std.num.min(inst.to_u64() + 3u64, p.ir_op.len()) { if p.ir_op[at] == OP_QUESTION { return !m.raising } }
+    false
+}
+
+/// The canceled wait's own error takes the place of the abort that was due.
+fn Machine.xa_raises_cancel(mut m: Machine) { if m.hook_own { m.hook_abort_pending = false } }
+
+fn Machine.xa_canceled_text(m: Machine) -> str { "process work was canceled by signal ${m.hook_primary}" }
 
 fn Machine.xa_apply_shutdown_outcome(mut m: Machine) {
     if m.code == EVAL_TRAP && m.unwind != 0u32 && m.is_shutdown_error(m.unwind) {
@@ -21002,7 +21104,7 @@ fn Machine.xa_run_hook_once(mut m: Machine, hi: u64, p: Program) needs { XaExecS
         m.hook_abort_pending = true
         m.hook_abort_eh = hook_err_h
         m.xa_forward_primary(num)
-        m.xa_kill_active_groups()
+        m.xa_end_children()
         return
     }
     if hook_exited {
@@ -21014,7 +21116,7 @@ fn Machine.xa_run_hook_once(mut m: Machine, hi: u64, p: Program) needs { XaExecS
             m.hook_abort_eh = 0u32
         }
         m.xa_forward_primary(num)
-        if m.hook_abort_pending { m.xa_kill_active_groups() }
+        if m.hook_abort_pending { m.xa_end_children() }
         return
     }
     m.hook_shutdown = true
@@ -21024,7 +21126,7 @@ fn Machine.xa_run_hook_once(mut m: Machine, hi: u64, p: Program) needs { XaExecS
         m.hook_abort_pending = true
         m.hook_abort_eh = 0u32
         m.xa_forward_primary(num)
-        m.xa_kill_active_groups()
+        m.xa_end_children()
     }
 }
 
@@ -21063,6 +21165,12 @@ fn Machine.xa_service_signals(mut m: Machine, p: Program) -> bool needs { XaExec
     while i < m.hooks.len() {
         if m.hooks[i].sig == num { idx = i.to_i64() }
         i = i + 1u64
+    }
+    if m.hook_own {
+        m.hook_armed_mask = m.hook_armed_mask | xa_hook_number_bit(num)
+        m.xa_unhooked_shutdown(num)
+        m.hook_status = 3u8
+        return true
     }
     if idx < 0i64 { return did }
     let hi = idx.to_u64()
@@ -21125,7 +21233,7 @@ fn Machine.xa_restore_watched_ignore(mut m: Machine, nums: Vec<i64>) needs { std
     }
 }
 
-fn Machine.xa_proc_spawn_plan(mut m: Machine, plan: XaProcPlan) -> XaSpawnResult needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.os.Libc, XaExecSys } {
+fn Machine.xa_proc_spawn_plan(mut m: Machine, plan: XaProcPlan) -> XaSpawnResult needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.os.Libc, XaExecSys, XaFsSys } {
     let target = plan.target.clone()
     let argv = plan.argv.clone()
     let detached = plan.detach
@@ -21143,7 +21251,7 @@ fn Machine.xa_proc_spawn_plan(mut m: Machine, plan: XaProcPlan) -> XaSpawnResult
     XaSpawnResult { ok: true, kind: "", msg: "", hid: map_h }
 }
 
-fn Machine.xa_proc_spawn_value(mut m: Machine, plan_h: u32) -> u32 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.os.Libc, XaExecSys } {
+fn Machine.xa_proc_spawn_value(mut m: Machine, plan_h: u32) -> u32 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.os.Libc, XaExecSys, XaFsSys } {
     if plan_h == 0u32 || m.store.kind(plan_h) != VK_MAP {
         return m.xa_proc_error("spawn expected Command", "empty-command")
     }
@@ -21157,7 +21265,7 @@ fn Machine.xa_proc_spawn_value(mut m: Machine, plan_h: u32) -> u32 needs { std.s
     out
 }
 
-fn Machine.xa_proc_spawn_run_value(mut m: Machine, argv_h: u32, cfg: XaRunCfg) -> u32 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.os.Libc, XaExecSys } {
+fn Machine.xa_proc_spawn_run_value(mut m: Machine, argv_h: u32, cfg: XaRunCfg) -> u32 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.os.Libc, XaExecSys, XaFsSys } {
     let words = xa_args_from_reg(m, argv_h)
     if words.len() == 0u64 {
         return m.xa_proc_error("empty run command", "empty-command")
@@ -21184,6 +21292,8 @@ fn Machine.xa_proc_spawn_run_value(mut m: Machine, argv_h: u32, cfg: XaRunCfg) -
         ignore_hup: false,
         same_group: false,
         quiet: false,
+        place: xa_place_none(),
+        umask: -1i64,
     }
     let res = m.xa_proc_spawn_plan(plan)
     if !res.ok {
@@ -21209,13 +21319,10 @@ fn Machine.xa_proc_wait_one(mut m: Machine, handle_h: u32) -> u32 needs { XaExec
     let pid = m.proc_pids[idx].to_i32()
     let group = m.proc_group[idx] != 0u8
     let deadline_ms = m.proc_deadline_ms[idx]
-    let by = if deadline_ms <= 0i64 { xa_wait_usage(pid) } else { XaWaitUsage { code: -1i64, signal: -1i64, usage: false, user_ns: 0i64, sys_ns: 0i64, max_rss: 0i64 } }
-    if !by.usage {
-        let w = m.xa_wait_pid_sig(pid, group, deadline_ms)
-        if w.timed_out { return m.xa_proc_error("process timed out", "timeout") }
-        if !w.ok { return m.xa_proc_error("process wait failed", "io") }
-        by = w.by
-    }
+    let w = m.xa_wait_pid_sig(pid, group, deadline_ms)
+    if w.timed_out { return m.xa_proc_error("process timed out", "timeout") }
+    if !w.ok { return m.xa_wait_failed() }
+    let by = w.by
     if m.proc_accept[idx] != 0u8 && !xa_proc_accepts(true, m.proc_accept_codes[idx], by.code, by.signal) {
         return xa_proc_unaccepted_error(mut m, xa_text_of(m, xa_map_get(m, handle_h, "command")), by.code, by.signal)
     }
@@ -21344,7 +21451,7 @@ fn Machine.xa_proc_wait_value(mut m: Machine, target_h: u32) -> u32 needs { XaEx
     m.xa_proc_error("wait expected ProcessHandle or List[ProcessHandle]", "unknown")
 }
 
-fn Machine.xa_time_measure(mut m: Machine, plan_h: u32, quiet: bool) -> u32 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.os.Libc, XaExecSys } {
+fn Machine.xa_time_measure(mut m: Machine, plan_h: u32, quiet: bool) -> u32 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.os.Libc, XaExecSys, XaFsSys } {
     if plan_h == 0u32 || m.store.kind(plan_h) != VK_MAP { return m.xa_proc_error("time.measure expected Command", "type-error") }
     let plan = xa_plan_from_map(m, plan_h)
     plan.quiet = quiet
@@ -21392,7 +21499,7 @@ fn Machine.xa_time_measure(mut m: Machine, plan_h: u32, quiet: bool) -> u32 need
         } else if w.timed_out {
             return m.xa_proc_error("process timed out", "timeout")
         } else {
-            return m.xa_proc_error("process wait failed", "io")
+            return m.xa_wait_failed()
         }
     }
     let elapsed = std.perf.now_ns()
@@ -21581,7 +21688,7 @@ fn xa_proc_stream_accepts(m: Machine, psi: u64, code: i64, signal: i64) -> bool 
     false
 }
 
-fn Machine.xa_start_proc_stream(mut m: Machine, argv: Vec<str>, scfg: XaSegCfg, temp_paths: Vec<str>, head_code: u32, has_accept: bool, codes: Vec<i64>) -> u32 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.os.Libc, XaExecSys } {
+fn Machine.xa_start_proc_stream(mut m: Machine, argv: Vec<str>, scfg: XaSegCfg, temp_paths: Vec<str>, head_code: u32, has_accept: bool, codes: Vec<i64>) -> u32 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.os.Libc, XaExecSys, XaFsSys } {
     let mut_fail_kind = ""
     let mut_fail_msg = ""
     let mut_pid: i32 = -1i32
@@ -22029,11 +22136,13 @@ fn Machine.xa_proc_cleanup(mut m: Machine) needs { std.os.Libc } {
     }
 }
 
-fn Machine.xa_proc_run_value(mut m: Machine, plan_h: u32) -> u32 needs { XaExecSys, std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, std.os.Libc, XaFsSys, XaNetSys } {
+fn Machine.xa_proc_run_value(mut m: Machine, plan_h: u32, umask: XaOptInt) -> u32 needs { XaExecSys, std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, std.os.Libc, XaFsSys, XaNetSys } {
     if plan_h == 0u32 || m.store.kind(plan_h) != VK_MAP {
         return m.xa_proc_error("process.run expects a Command", "empty-command")
     }
+    if umask.has && (umask.value < 0i64 || umask.value > 511i64) { return m.xa_proc_error("umask must be in 0..=0o777", "spawn") }
     let plan = xa_plan_from_map(m, plan_h)
+    if umask.has { plan.umask = umask.value }
     let group = !plan.same_group
     let timeout_ms = plan.timeout_ms
     let target = plan.target.clone()
@@ -22054,7 +22163,7 @@ fn Machine.xa_proc_run_value(mut m: Machine, plan_h: u32) -> u32 needs { XaExecS
             xa_run_remove(cap_out_path)
             xa_run_remove(cap_err_path)
         }
-        return if c.launch { xa_exec_status(mut m, target, c.kind, c.msg) } else { m.xa_proc_error(c.msg, c.kind) }
+        return if c.launch { xa_exec_status(mut m, target, c.kind, c.msg) } else { m.host_result_err(c.msg, c.kind, c.code) }
     }
     let deadline_ms: i64 = if timeout_ms > 0i64 { xa_mono_ms() + timeout_ms } else { 0i64 }
     let w = m.xa_wait_pid_sig(c.pid.to_i32(), group, deadline_ms)
@@ -22076,7 +22185,7 @@ fn Machine.xa_proc_run_value(mut m: Machine, plan_h: u32) -> u32 needs { XaExecS
     if w.timed_out {
         return m.xa_proc_error("process timed out", "timeout")
     }
-    m.xa_proc_error("process wait failed", "io")
+    m.xa_wait_failed()
 }
 
 /// Whether an error raised in `fi` goes to a `try`: one of its own, or its caller's when `fi`
@@ -24151,7 +24260,7 @@ fn Machine.eval_fn_host(mut m: Machine, p: Program, prog: u32, fn_id: u32, argv:
             continue
         }
         if m.code != 0u8 || m.exited { break }
-        if m.xa_abort_due() {
+        if m.xa_abort_due() && !(m.hook_own && m.xa_raises_soon(p, inst)) {
             let t = m.xa_take_abort_throw()
             if t == NONE_U32 { break }
             inst = t
@@ -24177,9 +24286,10 @@ fn Machine.eval_fn_host(mut m: Machine, p: Program, prog: u32, fn_id: u32, argv:
             m.set_status(EVAL_CANCELLED, "step budget exceeded")
             break
         }
-        if (m.hook_armed_mask != 0u8 || m.hook_running) && (m.steps & 31u64) == 0u64 {
+        if m.hook_abort_pending || ((m.hook_armed_mask != 0u8 || m.hook_running) && (m.steps & 31u64) == 0u64) {
             let _ = m.xa_service_signals(p)
-            if m.xa_abort_due() {
+            // The `?` after a canceled wait still raises its error, which says what happened.
+            if m.xa_abort_due() && !(m.hook_own && m.xa_raises_soon(p, inst)) {
                 let t = m.xa_take_abort_throw()
                 if t == NONE_U32 { break }
                 inst = t
@@ -25233,6 +25343,7 @@ fn Machine.eval_fn_host(mut m: Machine, p: Program, prog: u32, fn_id: u32, argv:
             if m.exit_unwind { m.exit_unwind = false; m.exited = true }
             stopped = true
         } else if op == OP_QUESTION {
+            m.xa_raises_cancel()
             let arg = p.ir_arg_at(inst, 0u32)
             let vh = vals[(arg - start).to_u64()]
             let qkind = m.store.kind(vh)
@@ -25497,6 +25608,8 @@ fn Machine.eval_fn_host(mut m: Machine, p: Program, prog: u32, fn_id: u32, argv:
                     break
                 }
                 let ph = m.store.map_val(vh, slot.to_u32())
+                // A pattern binds what an optional field holds.
+                if ib == 1u32 && ph != 0u32 && m.store.kind(ph) == VK_OPTION && m.store.option_tag(ph) == 1u32 { ph = m.store.result_payload(ph) }
                 let h: u32 = if ph == 0u32 { 0u32 } else { m.store.alias(ph) }
                 let ity = p.ir_ty[ii]
                 if h != 0u32 && ity.to_u64() < p.ty_kind.len() && p.ty_kind[ity.to_u64()] == TY_OPTION && m.store.kind(h) != VK_OPTION {
@@ -25761,7 +25874,8 @@ fn Machine.eval_fn_host(mut m: Machine, p: Program, prog: u32, fn_id: u32, argv:
                 if res.status_h != 0u32 { let _ = m.store.destroy(res.status_h) }
                 continue
             }
-            if m.xa_abort_due() { continue }
+            if m.xa_abort_due() && !m.hook_own { continue }
+            m.xa_raises_cancel()
             let conv = m.xa_convert_pipe_run(p, fi, res, head_code, try_mode, prop_flag, seg_argv0)
             if conv.trapped { break }
             if conv.target != NONE_U32 { inst = conv.target; continue }
@@ -25798,6 +25912,7 @@ fn Machine.eval_fn_host(mut m: Machine, p: Program, prog: u32, fn_id: u32, argv:
                 continue
             }
             let conv_argv: Vec<str> = if res.rej_index >= 0i64 && res.rej_index.to_u64() < seg_args_keep.len() { seg_args_keep[res.rej_index.to_u64()].clone() } else if seg_args_keep.len() > 0u64 { seg_args_keep[0u64].clone() } else { Vec.new() }
+            m.xa_raises_cancel()
             let conv = m.xa_convert_pipe_run(p, fi, res, head_code, try_here, prop_here, conv_argv)
             if m.trace_on { m.trace_pipeline_seg_end() }
             if conv.trapped { break }
@@ -25807,7 +25922,7 @@ fn Machine.eval_fn_host(mut m: Machine, p: Program, prog: u32, fn_id: u32, argv:
             seq[ri] = m.steps
             if m.hook_armed_mask != 0u8 || m.hook_running {
                 let _ = m.xa_service_signals(p)
-                if m.xa_abort_due() {
+                if m.xa_abort_due() && !m.hook_own {
                     if conv.h != 0u32 { let _ = m.store.destroy(conv.h) }
                     vals[ri] = 0u32
                     continue
@@ -25833,7 +25948,7 @@ fn Machine.eval_fn_host(mut m: Machine, p: Program, prog: u32, fn_id: u32, argv:
             let vh = vals[(a0 - start).to_u64()]
             let h = m.xa_proc_wait_value(vh)
             if m.code != 0u8 { break }
-            if m.xa_abort_due() {
+            if m.xa_abort_due() && !m.hook_own {
                 if h != 0u32 { let _ = m.store.destroy(h) }
                 vals[ri] = 0u32
                 continue
@@ -25997,7 +26112,7 @@ fn Machine.eval_fn_host(mut m: Machine, p: Program, prog: u32, fn_id: u32, argv:
             if m.code != 0u8 { break }
             if m.hook_armed_mask != 0u8 || m.hook_running {
                 let _ = m.xa_service_signals(p)
-                if m.xa_abort_due() {
+                if m.xa_abort_due() && !m.hook_own {
                     if ch != 0u32 { let _ = m.store.destroy(ch) }
                     vals[ri] = 0u32
                     continue
@@ -27406,33 +27521,7 @@ fn Machine.run_module_scripts_host(mut m: Machine, p: Program, include_zero: boo
 }
 
 fn Machine.x12a_main_argv(mut m: Machine, p: Program, main_id: u32, args: Vec<str>) -> Vec<u32> {
-    let margv: Vec<u32> = Vec.new()
-    let arn = p.fn_param_len[main_id.to_u64()]
-    if arn < 1u32 { return margv }
-    let variadic = p.fn_variadic[main_id.to_u64()] != 0u8
-    let pty = p.fn_param_type[p.fn_param_start[main_id.to_u64()].to_u64()]
-    if variadic || ty_kind_is(p, pty, TY_LIST) {
-        let hs: Vec<u32> = Vec.new()
-        let i: u64 = 0u64
-        while i < args.len() {
-            hs.push(m.store.new_str(args[i]))
-            i = i + 1u64
-        }
-        let list_arg = m.store.new_list(hs)
-        let k: u64 = 0u64
-        while k < hs.len() {
-            let _ = m.store.destroy(hs[k])
-            k = k + 1u64
-        }
-        margv.push(list_arg)
-    } else {
-        let i: u64 = 0u64
-        while i < arn.to_u64() {
-            if i < args.len() { margv.push(m.store.new_str(args[i])) } else { margv.push(0u32) }
-            i = i + 1u64
-        }
-    }
-    margv
+    m.x12a_main_argv_bytes(p, main_id, xa_raw_words(args))
 }
 
 fn Machine.x12a_release_argv(mut m: Machine, margv: Vec<u32>) {
@@ -27443,55 +27532,28 @@ fn Machine.x12a_release_argv(mut m: Machine, margv: Vec<u32>) {
     }
 }
 
+/// The arguments of `main`: one each, and the rest for a list or a spread.
 fn Machine.x12a_main_argv_bytes(mut m: Machine, p: Program, main_id: u32, args: Vec<Vec<u8>>) -> Vec<u32> {
     let margv: Vec<u32> = Vec.new()
-    let arn = p.fn_param_len[main_id.to_u64()]
-    if arn < 1u32 { return margv }
-    let variadic = p.fn_variadic[main_id.to_u64()] != 0u8
-    let pty = p.fn_param_type[p.fn_param_start[main_id.to_u64()].to_u64()]
-    let list_ty = ty_kind_is(p, pty, TY_LIST)
-    let elem_ty = if list_ty { p.ty_a[pty.to_u64()] } else { pty }
-    let elem_bytes = ty_kind_is(p, elem_ty, TY_BYTES)
-    if variadic || list_ty {
-        let hs: Vec<u32> = Vec.new()
-        let i: u64 = 0u64
-        while i < args.len() {
-            let copy: Vec<u8> = Vec.new()
-            copy.push_bytes(args[i].view_of())
-            if elem_bytes {
-                hs.push(m.store.new_bytes_vec(move copy))
-            } else {
-                let t = std.sys.decode_utf8_lossy(copy)
-                hs.push(m.store.new_str(t))
-            }
-            i = i + 1u64
+    let count = p.fn_param_len[main_id.to_u64()].to_u64()
+    for at in 0u64..count {
+        let ty = p.fn_param_type[p.fn_param_start[main_id.to_u64()].to_u64() + at]
+        let listed = ty_kind_is(p, ty, TY_LIST)
+        let bytes = ty_kind_is(p, if listed { p.ty_a[ty.to_u64()] } else { ty }, TY_BYTES)
+        if listed || (at + 1u64 == count && p.fn_variadic[main_id.to_u64()] != 0u8) {
+            let rest: Vec<u32> = Vec.new()
+            for i in at..args.len() { rest.push(m.main_argument(args[i], bytes)) }
+            margv.push(m.store.new_list(rest))
+            for h in rest { let _ = m.store.destroy(h) }
+            break
         }
-        let list_arg = m.store.new_list(hs)
-        let k: u64 = 0u64
-        while k < hs.len() {
-            let _ = m.store.destroy(hs[k])
-            k = k + 1u64
-        }
-        margv.push(list_arg)
-    } else {
-        let i: u64 = 0u64
-        while i < arn.to_u64() {
-            if i < args.len() {
-                let copy: Vec<u8> = Vec.new()
-                copy.push_bytes(args[i].view_of())
-                if elem_bytes {
-                    margv.push(m.store.new_bytes_vec(move copy))
-                } else {
-                    let t = std.sys.decode_utf8_lossy(copy)
-                    margv.push(m.store.new_str(t))
-                }
-            } else {
-                margv.push(0u32)
-            }
-            i = i + 1u64
-        }
+        margv.push(if at < args.len() { m.main_argument(args[at], bytes) } else { 0u32 })
     }
     margv
+}
+
+fn Machine.main_argument(mut m: Machine, word: Vec<u8>, bytes: bool) -> u32 {
+    if bytes { m.store.new_bytes_slice(word.view_of()) } else { m.store.new_str(std.sys.decode_utf8_lossy(word)) }
 }
 
 fn eval_program_run_host_bytes(mut p: Program, limits: Limits, args: Vec<Vec<u8>>, wall_offset_ns: i64, wall_set: bool) -> Outcome needs { XaExecSys, std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, std.os.Libc, XaFsSys, XaNetSys } {
