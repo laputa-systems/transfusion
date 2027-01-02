@@ -403,3 +403,90 @@ fn xa_linux_sample(mut m: Machine, a: XaCallArgs) -> u32 needs { XaFsSys, std.os
     rec = xa_put_take(mut m, rec, "processes", process_list)
     xa_ok_take(mut m, rec)
 }
+
+// ---- listening ports ----
+
+struct XaListener { inode: i64, protocol: str, local: Vec<str>, remote: Vec<str>, state: str }
+
+/// Address, port and both together of an endpoint in /proc/net, or nothing when it is malformed.
+fn xa_endpoint(text: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    let colon = xa_find_byte(text, 58u8, 0u64)
+    if colon != 8i64 && colon != 32i64 { return out }
+    let raw: Vec<u8> = Vec.new()
+    for word in 0u64..colon.to_u64() / 8u64 {
+        for i in 0u64..4u64 { let from = word * 8u64 + 6u64 - i * 2u64; raw.push(xa_hex_word(text[from..from + 2u64]).to_u8()) }
+    }
+    let address = xa_ip_text(raw.view_of())
+    let port = xa_hex_word(text[colon.to_u64() + 1u64..text.len()])
+    let host = if colon == 32i64 { "[${address}]" } else { address.clone() }
+    out.push(address)
+    out.push("${port}")
+    out.push(if port == 0i64 { "${host}:*" } else { "${host}:${port}" })
+    out
+}
+
+/// `process.port(port)` and `process.ports(pid?)`: every descriptor of a listening TCP or bound UDP socket.
+fn xa_linux_ports(mut m: Machine, member: view str, h: u32) -> u32 needs { XaFsSys, std.os.Libc, std.sys.Fs, std.sys.Process } {
+    let kind = "process-port"
+    let wanted = xa_opt_int(m, h)
+    let by_port = member == "port"
+    if by_port && (wanted.value < 1i64 || wanted.value > 65535i64) { return m.host_result_err("port must be between 1 and 65535", "port-range", -1i64) }
+    if !by_port && wanted.has && (wanted.value < 1i64 || wanted.value > 2147483647i64) { return m.host_result_err("pid must be a positive process id", "pid-range", -1i64) }
+    let listeners: Vec<XaListener> = Vec.new()
+    for protocol in ["tcp", "tcp6", "udp", "udp6"] {
+        let first = true
+        let stream = std.text.starts_with(protocol, "tcp")
+        for line in std.text.lines(xa_peek("/proc/net/${protocol}")) {
+            if first { first = false; continue }
+            let words = x12a_fields_parts(line, "", false)
+            if words.len() == 0u64 { continue }
+            if words.len() < 10u64 { return m.host_result_err("malformed socket table entry", kind, -1i64) }
+            if stream && words[3u64] != "0A" { continue }
+            let local = xa_endpoint(words[1u64])
+            let remote = xa_endpoint(words[2u64])
+            if local.len() == 0u64 || remote.len() == 0u64 { return m.host_result_err("malformed socket address", kind, -1i64) }
+            let port = xa_parse_i64(local[1u64]).value
+            if port == 0i64 || (by_port && port != wanted.value) { continue }
+            listeners.push(XaListener { inode: xa_parse_i64(words[9u64]).value, protocol: protocol.clone(), local: local, remote: remote, state: if stream { "LISTEN" } else { "" } })
+        }
+    }
+    let pids: Vec<i64> = Vec.new()
+    if listeners.len() > 0u64 {
+        if !by_port && wanted.has { pids.push(wanted.value) } else { pids = try { xa_pids(kind)? } catch { XaSysErr { message, code, .. } => { return m.host_result_err(message, kind, code) } } }
+    }
+    let keys = xa_proc_list_keys(mut m)
+    let items: Vec<u32> = Vec.new()
+    for pid in pids {
+        let fds: Vec<i64> = Vec.new()
+        let listed = try { for name in xa_names("", "/proc/${pid}/fd")? { fds.push(xa_parse_i64(name).value) }; true } catch { XaSysErr { .. } => false }
+        if !listed { continue }
+        fds.sort()
+        let held: Vec<(i64, i64)> = Vec.new()
+        for fd in fds {
+            let target = xa_link_text("/proc/${pid}/fd/${fd}")
+            if std.text.starts_with(target, "socket:[") { held.push((fd, xa_link_inode(target))) }
+        }
+        for row in listeners {
+            for (fd, inode) in held {
+                if inode != row.inode { continue }
+                let process = m.xa_linux_proc_record("/proc", pid, keys, 0i64, 0i64)
+                if process == 0u32 { continue }
+                let rec = m.store.new_map()
+                for name in ["pid", "parent_pid", "command", "argv", "argv0", "user", "uid"] { rec = xa_map_put_keep(mut m, rec, name, xa_map_get(m, process, name)) }
+                let _ = m.store.destroy(process)
+                rec = xa_put_str(mut m, rec, "protocol", row.protocol)
+                for (name, end) in [("local", row.local.clone()), ("remote", row.remote.clone())] {
+                    rec = xa_put_str(mut m, rec, "${name}_address", end[0u64])
+                    rec = xa_put_int(mut m, rec, "${name}_port", xa_parse_i64(end[1u64]).value)
+                    rec = xa_put_str(mut m, rec, name, end[2u64])
+                }
+                rec = xa_put_str(mut m, rec, "state", row.state)
+                rec = xa_put_int(mut m, rec, "fd", fd)
+                items.push(xa_put_int(mut m, rec, "inode", inode))
+            }
+        }
+    }
+    for key in keys { let _ = m.store.destroy(key) }
+    xa_ok_stream(mut m, items)
+}

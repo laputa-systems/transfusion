@@ -122,13 +122,18 @@ fn xa_child_apply(setup: XaChildSetup) needs { XaFsSys, std.os.Libc } fails { Xa
     if setup.drop_groups { let _ = xa_child_check(12i64, xa_sys(116i64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64))? }
     if setup.gid >= 0i64 { let _ = xa_child_check(13i64, xa_sys(106i64, setup.gid.to_u64(), 0u64, 0u64, 0u64, 0u64, 0u64))? }
     if setup.uid >= 0i64 { let _ = xa_child_check(14i64, xa_sys(105i64, setup.uid.to_u64(), 0u64, 0u64, 0u64, 0u64, 0u64))? }
-    if setup.ruleset >= 0i64 {
-        let _ = xa_child_check(0i64, xa_sys(157i64, 38u64, 1u64, 0u64, 0u64, 0u64, 0u64))?
-        let _ = xa_child_check(0i64, xa_sys(446i64, setup.ruleset.to_u64(), 0u64, 0u64, 0u64, 0u64, 0u64))?
-        if setup.unix_sockets_only { let _ = xa_child_check(0i64, xa_enter_socket_filter())? }
-        // All but the standard descriptors close at exec: CLOSE_RANGE_CLOEXEC.
-        let _ = xa_sys(436i64, 3u64, 4294967295u64, 4u64, 0u64, 0u64, 0u64)
-    }
+    if setup.ruleset >= 0i64 { let _ = xa_child_check(0i64, xa_enter_confinement(setup.ruleset, setup.unix_sockets_only))? }
+}
+
+/// Confines this process to `ruleset` until it ends; answers a negative errno when it can't.
+fn xa_enter_confinement(ruleset: i64, unix_sockets_only: bool) -> i64 needs { XaFsSys } {
+    let answer = xa_sys(157i64, 38u64, 1u64, 0u64, 0u64, 0u64, 0u64)
+    if answer >= 0i64 { answer = xa_sys(446i64, ruleset.to_u64(), 0u64, 0u64, 0u64, 0u64, 0u64) }
+    if answer >= 0i64 && unix_sockets_only { answer = xa_enter_socket_filter() }
+    if answer < 0i64 { return answer }
+    // All but the standard descriptors close at exec: CLOSE_RANGE_CLOEXEC.
+    let _ = xa_sys(436i64, 3u64, 4294967295u64, 4u64, 0u64, 0u64, 0u64)
+    0i64
 }
 
 /// Runs the command of `plan_h` in a child that `setup` prepares, as process.run answers.
@@ -360,41 +365,47 @@ fn xa_allow_beneath(ruleset: i64, path: str, access: u64) needs { XaFsSys, std.o
     if added < 0i64 { fail xa_confine_err("cannot confine to ${path}: ${xa_oserr_text(-added)}", -added) }
 }
 
-fn Machine.xa_run_confined(mut m: Machine, a: XaCallArgs) -> u32 needs { XaExecSys, std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, std.os.Libc, XaFsSys, XaNetSys } fails { XaSysErr } {
-    let ruleset = -1i64
-    let answer = try {
-        let abi = xa_sys(444i64, 0u64, 0u64, 1u64, 0u64, 0u64, 0u64)
-        if abi == -38i64 { fail xa_confine_err("confinement requires Landlock, which this kernel does not provide", 38i64) }
-        if abi == -95i64 { fail xa_confine_err("confinement requires Landlock, which is disabled on this kernel", 95i64) }
-        if abi < 0i64 { fail xa_confine_err("cannot probe Landlock: ${xa_oserr_text(-abi)}", -abi) }
-        if abi < 6i64 { fail xa_confine_err("confinement requires Landlock ABI 6, the kernel provides ABI ${abi}", 95i64) }
-        let tcp = a.flag(m, 3u64)
-        if !tcp {
-            let action: Vec<u8> = Vec.new()
-            defer xa_keep(action)
-            xa_le_push(mut action, 327680u64, 4u64)
-            let known = xa_sys(317i64, 2u64, 0u64, xa_at(mut action), 0u64, 0u64, 0u64)
-            if known < 0i64 { fail xa_confine_err("confinement without TCP requires seccomp filters: ${xa_oserr_text(-known)}", 95i64) }
-        }
-        // struct landlock_ruleset_attr: all file rights, TCP bind and connect, and both scopes.
-        let attr: Vec<u8> = Vec.new()
-        defer xa_keep(attr)
-        for word in [65535u64, if tcp { 0u64 } else { 3u64 }, 3u64] { xa_le_push(mut attr, word, 8u64) }
-        ruleset = xa_sys(444i64, xa_at(mut attr), 24u64, 0u64, 0u64, 0u64, 0u64)
-        if ruleset < 0i64 { fail xa_confine_err("cannot create a Landlock ruleset: ${xa_oserr_text(-ruleset)}", -ruleset) }
-        for (place, access) in [(1u64, 13u64), (2u64, 65535u64)] {
-            let list = a.at[place]
+/// A Landlock ruleset for the paths in the lists `read` and `write`, for `xa_enter_confinement`.
+fn xa_confinement(m: Machine, read: u32, write: u32, tcp: bool) -> i64 needs { XaFsSys, std.os.Libc } fails { XaSysErr } {
+    let abi = xa_sys(444i64, 0u64, 0u64, 1u64, 0u64, 0u64, 0u64)
+    if abi == -38i64 { fail xa_confine_err("confinement requires Landlock, which this kernel does not provide", 38i64) }
+    if abi == -95i64 { fail xa_confine_err("confinement requires Landlock, which is disabled on this kernel", 95i64) }
+    if abi < 0i64 { fail xa_confine_err("cannot probe Landlock: ${xa_oserr_text(-abi)}", -abi) }
+    if abi < 6i64 { fail xa_confine_err("confinement requires Landlock ABI 6, the kernel provides ABI ${abi}", 95i64) }
+    if !tcp {
+        let action: Vec<u8> = Vec.new()
+        defer xa_keep(action)
+        xa_le_push(mut action, 327680u64, 4u64)
+        let known = xa_sys(317i64, 2u64, 0u64, xa_at(mut action), 0u64, 0u64, 0u64)
+        if known < 0i64 { fail xa_confine_err("confinement without TCP requires seccomp filters: ${xa_oserr_text(-known)}", 95i64) }
+    }
+    // struct landlock_ruleset_attr: all file rights, TCP bind and connect, and both scopes.
+    let attr: Vec<u8> = Vec.new()
+    defer xa_keep(attr)
+    for word in [65535u64, if tcp { 0u64 } else { 3u64 }, 3u64] { xa_le_push(mut attr, word, 8u64) }
+    let ruleset = xa_sys(444i64, xa_at(mut attr), 24u64, 0u64, 0u64, 0u64, 0u64)
+    if ruleset < 0i64 { fail xa_confine_err("cannot create a Landlock ruleset: ${xa_oserr_text(-ruleset)}", -ruleset) }
+    let allowed = try {
+        for (list, access) in [(read, 13u64), (write, 65535u64)] {
             if list == 0u32 { continue }
             for i in 0u32..m.store.list_len(list) {
                 let item = m.store.list_at(list, i)
                 xa_allow_beneath(ruleset, if m.store.kind(item) == VK_PATH { m.abs_path(xa_text_of(m, item)) } else { xa_fsroot_path(m, item) }, access)?
             }
         }
+        xa_confine_err("", 0i64)
+    } catch { XaSysErr { kind, message, code } => XaSysErr { kind: kind, message: message, code: code } }
+    if allowed.code != 0i64 { xa_close(ruleset); fail allowed }
+    ruleset
+}
+
+fn Machine.xa_run_confined(mut m: Machine, a: XaCallArgs) -> u32 needs { XaExecSys, std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, std.os.Libc, XaFsSys, XaNetSys } fails { XaSysErr } {
+    try {
+        let tcp = a.flag(m, 3u64)
         let setup = xa_child_setup()
-        setup.ruleset = ruleset
+        setup.ruleset = xa_confinement(m, a.at[1u64], a.at[2u64], tcp)?
         setup.unix_sockets_only = !tcp
+        defer xa_close(setup.ruleset)
         m.xa_run_child(a.at[0u64], setup)?
     } catch { XaSysErr { message, code, .. } => xa_child_error(mut m, message, code) }
-    if ruleset >= 0i64 { xa_close(ruleset) }
-    answer
 }
