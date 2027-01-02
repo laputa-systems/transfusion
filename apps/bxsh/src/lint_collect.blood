@@ -1,0 +1,135 @@
+namespace bxsh
+
+// ---------------------------------------------------------------------------
+// `lint.prefer-collect`: a local list declared empty and then only appended
+// to, up to its first read, is what a `collect` block builds.
+// ---------------------------------------------------------------------------
+
+struct XsBuilt { name: str, edits: Vec<XsLintEdit>, nested: bool }
+
+// The `yield` for `NAME = NAME.push(V)`, `NAME += [V]` or `NAME += MORE`.
+fn XsBuilt.yields(b: XsBuilt, p: Program, l: XsLint, s: u32) -> str {
+    let v = p.xc(s, 1)
+    let op = p.xa(s).to_i64()
+    if p.xk(s) != NK_ASSIGN || !p.ident(p.xc(s, 0), b.name) { return "" }
+    let value = v
+    let prefix = "yield "
+    if op == SYM_EQ {
+        if !p.method(v, "push", 1) || !p.ident(p.recv(v), b.name) { return "" }
+        value = p.arg(v, 0)
+    } else if op != SYM_PLUSEQ { return "" }
+    else if p.xk(v) == NK_LIST && p.xn(v) == 1 && !p.comp(v) && p.xk(p.xc(v, 0)) != NK_SPREAD { value = p.xc(v, 0) }
+    else { prefix = "yield @" }
+    if value == NONE || p.src(value) == "" || xs_mentions(p.src(value), b.name) { return "" }
+    let text = p.src(value)
+    let line = xs_line_start(l.text, p.xs(value))
+    let pad = xs_indent(l.text, p.xs(value))
+    let own = xs_indent(l.text, p.xs(s))
+    if !xs_has(text, "\n") || line + pad.len() != p.xs(value) { return "$prefix$text" }
+    // A value that begins its own line moves left with its other lines.
+    if pad.len() < own.len() { return "" }
+    let moved = ""
+    let first = true
+    for part in std.text.split(text, "\n") {
+        let spaces = part.len() - std.text.trim_start(part).len()
+        if first { moved.push(part); first = false; continue }
+        if part.len() > 0 && spaces < pad.len() - own.len() { return "" }
+        moved.push("\n${if part.len() == 0 { "" } else { part[pad.len() - own.len()..part.len()].clone() }}")
+    }
+    "$prefix$moved"
+}
+
+fn xs_appends_elsewhere(p: Program, s: u32) -> bool {
+    let v = p.xc(s, 1)
+    let op = p.xa(s).to_i64()
+    (op == SYM_PLUSEQ && p.xk(v) == NK_LIST) || (op == SYM_EQ && p.xk(v) == NK_CALL && p.xk(p.xc(v, 0)) == NK_DOT && p.xname(p.xc(v, 0)) == "push")
+}
+
+// Whether a statement may stand in the block, naming the list only where a
+// `yield` can replace it.
+fn XsBuilt.takes(mut b: XsBuilt, p: Program, l: XsLint, s0: u32, top: bool) -> bool {
+    let s = if p.xk(s0) == NK_EXPRSTMT && p.xk(p.xc(s0, 0)) != NK_CALL { p.xc(s0, 0) } else { s0 }
+    let k = p.xk(s)
+    if k == NK_ASSIGN {
+        let repl = b.yields(p, l, s)
+        if repl == "" { return !xs_mentions(p.src(s), b.name) && !xs_appends_elsewhere(p, s) }
+        b.edits.push(XsLintEdit { start: p.xs(s), end: p.xe(s), repl: repl })
+        if !top { b.nested = true }
+        return true
+    }
+    if k == NK_WHEN { return !xs_mentions(p.src(p.xc(s, 1)), b.name) && b.takes(p, l, p.xc(s, 0), top) }
+    if k == NK_FOR || k == NK_WHILE || k == NK_IF || k == NK_IFLET || k == NK_MATCH || k == NK_BLOCK || k == NK_ARM {
+        if k == NK_BLOCK && p.xk(p.xc(s, 0)) == NK_PARAM { return false }
+        for i in 0u32..p.xn(s) {
+            let c = p.xc(s, i)
+            let ck = p.xk(c)
+            // The condition or the subject comes first; an arm's body may
+            // be one statement without braces.
+            let inner = k == NK_BLOCK || k == NK_ARM || ck == NK_BLOCK || ck == NK_ARM || (i == 2 && (k == NK_IF || k == NK_IFLET))
+            if inner { if !b.takes(p, l, c, false) { return false } } else if xs_mentions(p.src(c), b.name) { return false }
+        }
+        if k == NK_ARM && p.ast_b[s.to_u64()] != NONE && xs_mentions(p.src(p.ast_b[s.to_u64()]), b.name) { return false }
+        return true
+    }
+    if xs_mentions(p.src(s), b.name) { return false }
+    !top || !(k == NK_LET || k == NK_CONST || k == NK_DEFER || k == NK_GUARD || k == NK_EXIT || k == NK_YIELD || k == NK_FN || k == NK_USE || k == NK_IDENT || k == NK_TYPEDECL || k == NK_ENUMDECL || k == NK_ERRORFAM)
+}
+
+fn xs_lint_collect(mut l: XsLint, mut p: Program, seq: u32, at: u32) {
+    let decl = p.xc(seq, at)
+    let name = xs_bound(p, decl)
+    let init = p.xc(decl, 0)
+    let n = p.xn(seq)
+    if name == "" || !xs_is_var_stmt(p, decl) || p.xk(init) != NK_LIST || p.xn(init) != 0 { return }
+    let first = at + 1
+    while first < n && !xs_mentions(p.src(p.xc(seq, first)), name) { first += 1 }
+    if first >= n { return }
+    let b = XsBuilt { name: name.clone(), edits: [], nested: false }
+    let last = NONE
+    let kept: u64 = 0
+    for i in first..n {
+        let nested = b.nested
+        if !b.takes(p, l, p.xc(seq, i), true) { b.nested = nested; break }
+        if b.edits.len() > kept { last = i; kept = b.edits.len() }
+    }
+    if last == NONE { return }
+    b.edits.truncate(kept)
+    for i in last + 1..n {
+        let sets: Vec<u32> = []
+        xs_collect(p, p.xc(seq, i), NK_ASSIGN, mut sets)
+        for a in sets { let to = p.xc(a, 0); while p.xk(to) == NK_INDEX || p.xk(to) == NK_DOT { to = p.xc(to, 0) }; if p.ident(to, name) { return } }
+    }
+    let s = p.xs(decl)
+    let from = p.xs(p.xc(seq, first))
+    let e = p.xe(p.xc(seq, last))
+    let pad = xs_indent(l.text, s)
+    let deep = xs_indent(l.text, from)
+    let body = l.text[from..e]
+    if !b.nested || xs_line_start(l.text, s) + pad.len() != s || xs_line_start(l.text, from) + deep.len() != from || xs_has(body, "\"\"\"") || xs_mentions(body, "yield") || xs_has(l.text[s..e], "#") { return }
+    // A comprehension rewrites the same statements.
+    for d in l.out { if (d.code == "lint.prefer-list-comp" || d.code == "lint.prefer-map-comp") && xs_edits_touch(p, d, s, e) { return } }
+    let block = ""
+    let cursor = from
+    for x in b.edits { block.push(l.text[cursor..x.start]); block.push(x.repl); cursor = x.end }
+    block.push(l.text[cursor..e])
+    let ann = p.ast_b[decl.to_u64()]
+    let text = if first > at + 1 { l.cut(p.xs(p.xc(seq, at + 1)), from) } else { "" }
+    text.push("let $name${if ann == NONE || ann == 0 { "" } else { ": ${p.src(ann)}" }} = collect {\n")
+    let head = true
+    for line in std.text.split(block, "\n") {
+        if line != "" { text.push("$pad  ${if head { line.clone() } else if std.text.starts_with(line, deep) { line[deep.len()..line.len()].clone() } else { std.text.trim_start(line) }}") }
+        text.push("\n")
+        head = false
+    }
+    text.push("$pad}")
+    let q = program_new()
+    let _ = load_source(mut q, "probe.xsh", "$text\n")
+    if q.has_errors() { return }
+    l.warn(mut p, "lint.prefer-collect", "`$name` is declared empty and then only appended to; build it with `collect { ... }`", s, l.send(p, decl), "each append to this list becomes a `yield`")
+    l.edit(mut p, s, e, "build the list with `collect`", text)
+}
+
+fn xs_edits_touch(p: Program, d: XsLintDiag, s: u64, e: u64) -> bool {
+    for h in d.hints { if h.edit && p.span_start[h.span.to_u64()].to_u64() < e && s < p.span_end[h.span.to_u64()].to_u64() { return true } }
+    false
+}
