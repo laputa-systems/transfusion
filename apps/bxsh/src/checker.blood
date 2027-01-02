@@ -93,6 +93,8 @@ struct Checker {
     cur_fn_decl: u32,
     cur_top_decl: u32,
     scratch: bool,
+    // How many calls of functions with unannotated parameters this one is inferred inside.
+    instance_depth: u32,
     cur_is_script: bool,
     proc_tail: bool,
     unit_tail: bool,
@@ -165,6 +167,7 @@ fn checker_new() -> Checker {
         cur_fn_decl: 0u32,
         cur_top_decl: 0u32,
         scratch: false,
+        instance_depth: 0u32,
         cur_is_script: false,
         proc_tail: false,
         unit_tail: false,
@@ -1071,7 +1074,7 @@ fn Checker.check_stage(mut c: Checker, mut p: Program, stage: u32, sname: u32, l
         }
         let is_list = ty_kind_is(p, lhs_ty, TY_LIST)
         let coll = is_collection_ty(p, lhs_ty)
-        if !is_list && !coll && !ty_kind_is(p, lhs_ty, TY_ERROR) {
+        if !is_list && !coll && !ty_kind_is(p, lhs_ty, TY_ERROR) && !ty_kind_is(p, lhs_ty, TY_INFER) {
             c.stage_diag(mut p, stage, "check.type-mismatch", "enumerate requires a list or stream input")
         }
         let elem: u32 = if is_list { p.ty_a[lhs_ty.to_u64()] } else if coll { collection_elem_ty(p, lhs_ty) } else { p.ty_any() }
@@ -4324,7 +4327,10 @@ fn Checker.check_call_fn(mut c: Checker, mut p: Program, call: u32, f: u32) -> u
         }
         ui = ui + 1u32
     }
-    if untyped_n == 1u32 && ty_contains_infer(p, ret_val, 0u32) {
+    let instance = if untyped_n > 0u32 && p.fn_ret_missing[f.to_u64()] != 0u8 { c.instance_return(mut p, f, arg_tys) } else { NONE }
+    if instance != NONE {
+        ret_val = instance
+    } else if untyped_n == 1u32 && ty_contains_infer(p, ret_val, 0u32) {
         let repl = arg_tys[untyped_i.to_u64()]
         if repl != NONE { ret_val = subst_infer_type(mut p, ret_val, repl, 0u32) }
     }
@@ -4343,6 +4349,65 @@ fn Checker.check_call_fn(mut c: Checker, mut p: Program, call: u32, f: u32) -> u
         }
     }
     ret_val
+}
+
+/// What `f` returns when its unannotated parameters have the types of these arguments, or NONE when that is not known.
+fn Checker.instance_return(mut c: Checker, mut p: Program, f: u32, arg_tys: Vec<u32>) -> u32 {
+    if c.instance_depth >= 4u32 || c.param_scan { return NONE }
+    let base = p.fn_param_start[f.to_u64()].to_u64()
+    let key = "$f"
+    let declared: Vec<u32> = Vec.new()
+    for i in 0u64..arg_tys.len() {
+        declared.push(p.fn_param_type[base + i])
+        if !ty_kind_is(p, declared[i], TY_INFER) { continue }
+        if arg_tys[i] == NONE || ty_kind_is(p, arg_tys[i], TY_ERROR) || ty_contains_infer(p, arg_tys[i], 0u32) { return NONE }
+        key.push(" ${arg_tys[i]}")
+    }
+    for i in 0u64..p.instance_key.len() { if p.instance_key[i] == key { return p.instance_ret[i] } }
+    // A recursive call finds no type and goes by the function's own.
+    let at = p.instance_key.len()
+    p.instance_key.push(key)
+    p.instance_ret.push(NONE)
+    // Inference writes to the nodes of the body, which lie between the bodies of its neighbors.
+    let body = p.fn_body[f.to_u64()]
+    let first: u64 = 0u64
+    let end = p.ast_ty.len()
+    for other in p.fn_body {
+        if other != NONE && other < body && other.to_u64() > first { first = other.to_u64() }
+        if other != NONE && other > body && other.to_u64() < end { end = other.to_u64() }
+    }
+    let saved: Vec<u32> = Vec.new()
+    let flags: Vec<u8> = Vec.new()
+    for i in first..end {
+        saved.push(p.ast_ty[i])
+        saved.push(p.ast_aux[i])
+        saved.push(p.ast_aux2[i])
+        saved.push(p.ast_c[i])
+        saved.push(p.ast_d[i])
+        flags.push(p.ast_flags[i])
+    }
+    let locals = p.loc_ty.len()
+    let mark = p.diag_len()
+    for i in 0u64..declared.len() { if ty_kind_is(p, declared[i], TY_INFER) { p.fn_param_type[base + i] = arg_tys[i] } }
+    let inner = checker_new()
+    inner.scratch = true
+    inner.instance_depth = c.instance_depth + 1u32
+    let found = inner.infer_one_fn(mut p, f)
+    for i in 0u64..declared.len() { p.fn_param_type[base + i] = declared[i] }
+    p.diag_truncate(mark)
+    p.loc_ty.truncate(locals)
+    for i in first..end {
+        let from = (i - first) * 5u64
+        p.ast_ty[i] = saved[from]
+        p.ast_aux[i] = saved[from + 1u64]
+        p.ast_aux2[i] = saved[from + 2u64]
+        p.ast_c[i] = saved[from + 3u64]
+        p.ast_d[i] = saved[from + 4u64]
+        p.ast_flags[i] = flags[i - first]
+    }
+    if found == NONE || ty_kind_is(p, found, TY_ERROR) || ty_contains_infer(p, found, 0u32) { return NONE }
+    p.instance_ret[at] = found
+    found
 }
 
 fn pattern_facet_type(mut p: Program, fname: u32) -> u32 {
@@ -6942,6 +7007,10 @@ fn loop_body_has_break(p: Program, node: u32, depth: u32) -> bool {
 fn stmt_diverges(p: Program, st: u32) -> bool {
     if st == NONE { return false }
     let k = p.ast_kind[st.to_u64()]
+    if k == NK_ASSERT {
+        let condition = p.child(st, 0u32)
+        return p.ast_kind[condition.to_u64()] == NK_BOOL && p.ast_i[condition.to_u64()] == 0i64
+    }
     if k == NK_WHILE {
         let flag = p.ast_a[st.to_u64()]
         if flag == 1u32 { return !loop_body_has_break(p, p.child(st, 0u32), 0u32) }
@@ -15186,7 +15255,7 @@ pub fn check_program(mut p: Program) {
         let refined = false
         let vs: u64 = 0
         while vs < ptype_save.len() {
-            if c.param_cand_state[vs] == 1u8 && ty_kind_is(p, ptype_save[vs], TY_INFER) { refined = true }
+            if c.param_cand_state[vs] != 0u8 && ty_kind_is(p, ptype_save[vs], TY_INFER) { refined = true }
             vs = vs + 1u64
         }
         if refined {
