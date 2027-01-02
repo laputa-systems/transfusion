@@ -59,7 +59,7 @@ Read these from a clean clone:
   `docs/fleet-donor-map.md` (do not hand-edit — regenerate with `scripts/corpus/census.py` and
   `scripts/corpus/fleet_map.py`).
 - **Skills**: `.agents/skills/{blood-rebase,blood-corpus,xsh-retarget}/SKILL.md`.
-- **Tickets**: `TODO.md` TRF-45..54 (R0–R4 + lanes); `docs/roadmap.md` readiness checklist.
+- **Tickets**: `work/tickets/` TRF-48..54 (R3, R4 and the lanes); `docs/roadmap.md` readiness checklist.
 - **Receipts**: `receipts/` — R0, R1/R2/R3 epoch records and landing evidence, frontier
   baseline/receipts (macOS arm64 historical reference), TRF-41 refresh receipts.
 - **Historical baseline (macOS arm64, do NOT compare against Linux numbers)**:
@@ -169,7 +169,7 @@ sampling is 0.2 s).
 
 ## 7. Ordered next work (R4) and acceptance
 
-From `TODO.md` TRF-45..54 and `docs/roadmap.md`: R0–R3 are done; **R4** is yours.
+From `work/tickets/` TRF-48..54 and `docs/roadmap.md`: R0–R3 are done; **R4** is yours.
 
 1. **Readiness check on Linux x86-64** (TRF-45-style): port guard/target + confinement,
    rebuild, verify the bounded `read_prefix` test, record the Linux host identity.

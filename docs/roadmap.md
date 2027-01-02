@@ -26,7 +26,7 @@ Ticked only where the work is actually done and committed:
 6. [x] Comprehensive Blood ecosystem census — three layers in `corpus/blood/{sources,discovery,capabilities}.json`; generated `docs/blood-corpus.md`.
 7. [x] Bidirectional Blood-to-fleet donor map — `corpus/blood/fleet-mapping.json` (`mappings`, `capability_backlinks`); generated `docs/fleet-donor-map.md`.
 8. [ ] Identify upstream implementations permitting owned code deletion — candidate dispositions exist in the donor map; the owned-code subsumption/deletion audit is R4 (TRF-53).
-9. [x] Ordered work tickets and independent execution lanes — TRF-45.. in `TODO.md`, sequence below.
+9. [x] Ordered work tickets and independent execution lanes — open ones in `work/tickets/`, sequence below.
 
 ### Sequence
 
@@ -93,7 +93,7 @@ Proposed tree:
 - libs/: Transfusion-owned reusable adapters and missing substrate, not copied forks of existing std/pkg; upstream code stays in its native package layout. No app dependency from a library.
 - apps/bxsh/: independent frontend, typed semantics, IR, verifier, runtime, CLI/tools; compat/{pins.json,inventory,reference,progress}, parity/{cases,controls,selection.tsv,links.tsv}.
 - scripts/: XSH buildlib task entry, imports, oracle, parity, frontier, drift, qualification. Reuse BPOZ machinery rather than starting a second framework; replace language-specific launcher/build paths, not evidence semantics. Existing BPOZ Python harness can be an explicitly pinned temporary dev-only bridge; port to XSH with output equivalence before full fleet-compliance gate.
-- docs/: roadmap, commands, architecture, testing, provenance, toolchain, compatibility, qualification, performance. TODO.md managed by fleet todo; one integrator owns it.
+- docs/: roadmap, commands, architecture, testing, provenance, toolchain, compatibility, qualification, performance. Open tickets are typed files in `work/tickets/`; one integrator owns them.
 - provenance.json, source/tool locks, buildlib.toml, native task catalog, fleet-standard CI/actions.lock and release manifests; exact names/schema follow pinned Buildlib and Stuff contract.
 
 Copy the approved files verbatim from Stuff's fleet/policy/buildlib-bootstrap/{buildlib-tasks,buildlib-tasks.lock}, not the similar fleet/ files. Their SHA-256 values are respectively 414f5b44ba6c546fa7b5490f00bda1b2198b6ea308f6e2005bf01531ba4fd3ad and 8ac4c5801165e46c56bce9bf444c9766c7e57cafd14c6550edfbcd1b5cc0d345. Use the approved XSH archive (252057 bytes, sha256 8d13add50dd03f00334c9830f4a6b30641ebfb82aa6c59693b7cbad0878764d0). Enroll as a first-party product with tasks=true and actual XSH entrypoints, not automatically as a build-tagged upstream repackager. Record catalog/Repomod changes needed in Stuff and use existing fleet admission; don't edit unrelated repositories without authorization. Use the shipped locks, safe_extract, tool_cache/tool_install/tool_lock, task_runner, check_graph/readiness, elf_file, release_assets, release_gate and ci_filter. Do not depend on unreleased Buildlib HEAD APIs; if a required helper is absent, use a small local adapter and propose upstream reuse only after a second consumer demonstrates need. Expose one local and CI task path (thin Makefile convenience only if required by policy): bootstrap/acquire, check, lint, test-unit, graph, export-check, parity, progress, frontier, qualify, bench, refresh-plan, refresh-verify, dist. Ordinary builds/tests are network disabled after acquisition. A local ./blood launcher selects only the verified compiler, package root, sysroot/linker and per-worktree store; refuses absent/mismatched inputs. Buildlib remains on Rust XSH; candidate bxsh is tested only as an opt-in consumer, never its own bootstrap dependency.
@@ -141,7 +141,7 @@ Limit initial work to two exploratory lanes plus coordinator until B0 and the fi
 
 ## Dependency-driven sequence
 
-All gates begin proposed. Seed tickets go into TODO.md under the integrator, with explicit dependencies. A minimal oracle and shared interfaces unblock first execution, not a full 17k-case sweep. Parallel library work starts from real consumer needs; T03b records the remaining inventory concurrently, but never changes target semantics.
+All gates begin proposed. Seed tickets go into `work/tickets/` under the integrator, with explicit dependencies. A minimal oracle and shared interfaces unblock first execution, not a full 17k-case sweep. Parallel library work starts from real consumer needs; T03b records the remaining inventory concurrently, but never changes target semantics.
 
 | ID | Deliverable | After |
 | --- | --- | --- |
