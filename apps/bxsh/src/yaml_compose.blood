@@ -1,0 +1,299 @@
+namespace bxsh
+
+// yaml.compose and yaml.source: the nodes of a stream with their places. The parser says what each node is; the
+// text is read again in the same order for where it stands.
+
+const YAML_ROOT: u32 = 4294967295u32;
+
+struct YamlNode {
+    kind: str, style: str = "", text: str = "", start: u64 = 0u64, end: u64 = 0u64,
+    under: Vec<u32>, anchor: str = "", tag: str = "", target: u32 = YAML_ROOT,
+    // How many events an alias of this node repeats; 0 while the node is open.
+    events: i64 = 0i64,
+}
+
+struct YamlPlaces {
+    text: view str, doc: yaml.Doc, source: bool,
+    at: u64,
+    // Right behind the last indicator, where a node that is not written stands.
+    after: u64,
+    nodes: Vec<YamlNode>,
+    // The place in `nodes` of each node of the parser.
+    known: Vec<u32>,
+    named: u32,
+    events: i64, replayed: i64,
+    failed: CodecText,
+}
+
+fn YamlPlaces.peek(y: YamlPlaces, ahead: u64) -> u8 { if y.at + ahead < y.text.len() { std.text.byte(y.text, y.at + ahead) } else { 0u8 } }
+
+fn yaml_gap(b: u8) -> bool { b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 || b == 0u8 }
+
+/// Passes blanks, line ends and comments.
+fn YamlPlaces.gap(mut y: YamlPlaces) {
+    while y.at < y.text.len() {
+        let b = y.peek(0u64)
+        if b == 35u8 && (y.at == 0u64 || yaml_gap(std.text.byte(y.text, y.at - 1u64))) { y.at = std.text.find_byte_in(y.text, y.at, y.text.len(), 10u8) }
+        else if yaml_gap(b) && b != 0u8 { y.at += 1u64 } else { break }
+    }
+}
+
+/// Passes an indicator that stands at the next token.
+fn YamlPlaces.pass(mut y: YamlPlaces, mark: u8, apart: bool) -> bool {
+    y.gap()
+    if y.peek(0u64) != mark || (apart && !yaml_gap(y.peek(1u64))) { return false }
+    y.at += 1u64
+    y.after = y.at
+    true
+}
+
+fn YamlPlaces.begins(y: YamlPlaces, word: view str) -> bool {
+    (y.at == 0u64 || std.text.byte(y.text, y.at - 1u64) == 10u8) && std.text.matches_at(y.text, y.at, word) && (word == "%" || yaml_gap(y.peek(3u64)))
+}
+
+/// Passes what comes before a document: directives and its marker.
+fn YamlPlaces.open(mut y: YamlPlaces) {
+    if y.at == 0u64 && std.text.starts_with(y.text, "\u{feff}") { y.at = 3u64 }
+    y.after = y.at
+    loop {
+        y.gap()
+        if y.begins("%") { y.at = std.text.find_byte_in(y.text, y.at, y.text.len(), 10u8); continue }
+        if y.begins("...") { y.at += 3u64; continue }
+        if y.begins("---") { y.at += 3u64; y.after = y.at }
+        return
+    }
+}
+
+/// Passes an anchor, a tag or an alias name.
+fn YamlPlaces.word(mut y: YamlPlaces) {
+    let exact = y.peek(0u64) == 33u8 && y.peek(1u64) == 60u8
+    while !yaml_gap(y.peek(0u64)) {
+        let b = y.peek(0u64)
+        if !exact && (b == 44u8 || b == 91u8 || b == 93u8 || b == 123u8 || b == 125u8) { break }
+        y.at += 1u64
+        if exact && b == 62u8 { break }
+    }
+}
+
+/// Passes a plain scalar that reads as `text`, in which a break stands for a blank.
+fn YamlPlaces.plain(mut y: YamlPlaces, text: view str) {
+    let at: u64 = 0u64
+    while at < text.len() {
+        let b = std.text.byte(text, at)
+        if b == y.peek(0u64) && b != 10u8 && !(b == 32u8 && yaml_gap(y.peek(1u64))) { y.at += 1u64; at += 1u64; continue }
+        while yaml_gap(y.peek(0u64)) && y.at < y.text.len() { y.at += 1u64 }
+        while at < text.len() && (std.text.byte(text, at) == 32u8 || std.text.byte(text, at) == 10u8) { at += 1u64 }
+    }
+}
+
+fn YamlPlaces.quoted(mut y: YamlPlaces, mark: u8) {
+    y.at += 1u64
+    while y.at < y.text.len() {
+        let b = y.peek(0u64)
+        if b == 92u8 && mark == 34u8 { y.at += 2u64; continue }
+        y.at += 1u64
+        if b != mark { continue }
+        if mark == 39u8 && y.peek(0u64) == mark { y.at += 1u64; continue }
+        return
+    }
+}
+
+/// Passes a block scalar under a collection at `column`; it ends behind its last line break.
+fn YamlPlaces.block(mut y: YamlPlaces, column: i64) {
+    let indent: i64 = -1i64
+    while y.at < y.text.len() && y.peek(0u64) != 10u8 {
+        if y.peek(0u64) == 35u8 { y.at = std.text.find_byte_in(y.text, y.at, y.text.len(), 10u8); break }
+        if y.peek(0u64) >= 49u8 && y.peek(0u64) <= 57u8 { indent = (if column < 0i64 { 0i64 } else { column }) + y.peek(0u64).to_i64() - 48i64 }
+        y.at += 1u64
+    }
+    y.at += 1u64
+    while y.at < y.text.len() {
+        let end = std.text.find_byte_in(y.text, y.at, y.text.len(), 10u8)
+        let first = y.at
+        while first < end && std.text.byte(y.text, first) == 32u8 { first += 1u64 }
+        let depth = (first - y.at).to_i64()
+        let blank = first >= end || std.text.byte(y.text, first) == 13u8
+        if !blank {
+            if indent < 0i64 { if depth <= column { break }; indent = depth }
+            if depth < indent || (depth == 0i64 && (y.begins("---") || y.begins("..."))) { break }
+        }
+        y.at = end + 1u64
+    }
+    if y.at > y.text.len() { y.at = y.text.len() }
+}
+
+fn YamlPlaces.stop(mut y: YamlPlaces, kind: str, msg: str, at: u64) { if y.failed.kind == "" { y.failed = CodecText { kind: kind.clone(), msg: msg.clone(), offset: at.to_i64() } } }
+
+/// The place of byte `at` in its line, from 0.
+fn YamlPlaces.column(y: YamlPlaces, at: u64) -> i64 {
+    let from = at
+    while from > 0u64 && std.text.byte(y.text, from - 1u64) != 10u8 { from -= 1u64 }
+    (at - from).to_i64()
+}
+
+/// Places the node `id` and all under it, and answers its index.
+fn YamlPlaces.node(mut y: YamlPlaces, id: yaml.NodeId, column: i64) -> u32 {
+    let index = y.nodes.len().to_u32()
+    let kind = y.doc.kind(id)
+    if kind == yaml.NodeKind.Alias { y.alias(id); return y.named }
+    let node = YamlNode { under: Vec.new(), kind: if kind == yaml.NodeKind.Map { "mapping" } else if kind == yaml.NodeKind.Seq { "sequence" } else { "scalar" } }
+    let anchor = raw_text(y.doc.anchor(id) ?? [])
+    let tag = raw_text(y.doc.tag(id) ?? [])
+    y.gap()
+    let written = y.at
+    for property in [anchor.clone(), tag.clone()] { if property != "" { y.gap(); y.word(); y.after = y.at } }
+    if y.source { node.anchor = anchor.clone(); node.tag = tag.clone() }
+    y.known[id.idx.to_u64()] = index
+    y.nodes.push(node.clone())
+    let before = y.events
+    y.events += 1i64
+    if node.kind == "scalar" { y.scalar(id, mut node, column) } else {
+        y.gap()
+        node.start = if anchor != "" || tag != "" { written } else { y.at }
+        y.collection(id, mut node, kind == yaml.NodeKind.Map, column)
+        y.events += 1i64
+    }
+    node.events = y.events - before
+    y.nodes[index.to_u64()] = node
+    index
+}
+
+fn YamlPlaces.scalar(mut y: YamlPlaces, id: yaml.NodeId, mut node: YamlNode, column: i64) {
+    node.text = y.doc.as_str(id) ?? ""
+    let style = y.doc.scalar_style(id)
+    node.style = match style { yaml.ScalarStyle.Plain => "plain", yaml.ScalarStyle.Single => "single", yaml.ScalarStyle.Double => "double", yaml.ScalarStyle.Literal => "literal", yaml.ScalarStyle.Folded => "folded" }
+    if node.text == "" && node.style == "plain" { node.start = y.after; node.end = y.after; return }
+    y.gap()
+    node.start = y.at
+    match style {
+        yaml.ScalarStyle.Plain => y.plain(node.text),
+        yaml.ScalarStyle.Single => y.quoted(39u8),
+        yaml.ScalarStyle.Double => y.quoted(34u8),
+        _ => y.block(column),
+    }
+    node.end = y.at
+}
+
+fn YamlPlaces.collection(mut y: YamlPlaces, id: yaml.NodeId, mut node: YamlNode, mapping: bool, column: i64) {
+    let flow = y.doc.is_flow(id)
+    node.style = if flow { "flow" } else { "block" }
+    // `[a: 1]` holds a mapping without braces.
+    let closed = flow && y.pass(if mapping { 123u8 } else { 91u8 }, false)
+    let inner = if flow { column } else { y.column(y.at) }
+    let next = y.doc.first_child(id)
+    while y.failed.kind == "" {
+        let .Some(child) = next else { break }
+        next = y.doc.next_child(id, child)
+        if flow { while y.pass(44u8, false) {} }
+        if !mapping {
+            if !flow { let _ = y.pass(45u8, true) }
+            node.under.push(y.node(child, inner))
+            continue
+        }
+        let .Some(value) = next else { break }
+        next = y.doc.next_child(id, value)
+        let _ = y.pass(63u8, true)
+        node.under.push(y.node(child, inner))
+        if !y.pass(58u8, false) && flow { y.after = y.at }
+        node.under.push(y.node(value, inner))
+    }
+    y.gap()
+    if closed { while y.pass(44u8, false) {}; y.gap(); y.at += 1u64 }
+    node.end = y.at
+}
+
+fn yaml_about(problem: str, name: str) -> str { "${problem} '${name}'" }
+
+/// Places an alias; the index it stands for goes to `named`.
+fn YamlPlaces.alias(mut y: YamlPlaces, id: yaml.NodeId) {
+    y.gap()
+    let start = y.at
+    y.word()
+    let node = YamlNode { under: Vec.new(), kind: "alias", text: y.text[start + 1u64..y.at].clone(), start: start, end: y.at }
+    if y.doc.resolve(id) is .Some(held) { node.target = y.known[held.idx.to_u64()] }
+    if node.target == YAML_ROOT { y.stop("Syntax", yaml_about("found undefined alias", node.text), start); return }
+    node.events = y.nodes[node.target.to_u64()].events
+    if node.events == 0i64 { y.stop("Syntax", yaml_about("recursive alias", node.text), start) }
+    y.replayed += node.events
+    y.events += node.events
+    if y.replayed > YAML_REPLAYS { y.stop("Limit", "YAML alias replay limit exceeded", start) }
+    y.named = node.target
+    if !y.source { return }
+    y.named = y.nodes.len().to_u32()
+    y.nodes.push(node)
+}
+
+struct YamlMark { at: u64, line: i64, column: i64 }
+
+fn yaml_mark(text: view str, mut mark: YamlMark, at: u64) {
+    if at < mark.at { mark = YamlMark { at: 0u64, line: 1i64, column: 1i64 } }
+    while mark.at < at {
+        let b = std.text.byte(text, mark.at)
+        if b == 10u8 { mark.line += 1i64; mark.column = 1i64 } else if b < 128u8 || b >= 192u8 { mark.column += 1i64 }
+        mark.at += 1u64
+    }
+}
+
+fn yaml_node_value(mut m: Machine, text: view str, node: YamlNode, source: bool, mut from: YamlMark, mut to: YamlMark) -> u32 {
+    yaml_mark(text, mut from, node.start)
+    yaml_mark(text, mut to, node.end)
+    let out = m.store.new_map()
+    for (name, value) in [("column", from.column), ("end_column", to.column), ("end_line", to.line), ("line", from.line)] { out = xa_put_int(mut m, out, name, value) }
+    for (name, value) in [("kind", node.kind.clone()), ("style", node.style.clone()), ("text", node.text.clone())] { out = xa_put_str(mut m, out, name, value) }
+    let items = m.store.new_list(Vec.new())
+    let entries = m.store.new_list(Vec.new())
+    let at: u64 = 0u64
+    while at < node.under.len() {
+        let pair = node.kind == "mapping"
+        let held = if pair { let row = xa_put_int(mut m, m.store.new_map(), "key", node.under[at].to_i64()); xa_put_int(mut m, row, "value", node.under[at + 1u64].to_i64()) } else { m.store.new_int(node.under[at].to_i64()) }
+        let _ = m.store.x12a_list_append_local(if pair { entries } else { items }, held)
+        let _ = m.store.destroy(held)
+        at += if pair { 2u64 } else { 1u64 }
+    }
+    out = xa_map_put_keep(mut m, out, "items", items)
+    out = xa_map_put_keep(mut m, out, "entries", entries)
+    let _ = m.store.destroy(items)
+    let _ = m.store.destroy(entries)
+    if !source { return out }
+    for (name, value) in [("anchor", node.anchor.clone()), ("tag", node.tag.clone())] {
+        let held = m.store.new_str(value)
+        let some = if value == "" { m.store.new_option_none() } else { m.store.new_option_some(held) }
+        out = xa_map_put_keep(mut m, out, name, some)
+        let _ = m.store.destroy(some)
+        let _ = m.store.destroy(held)
+    }
+    let number = m.store.new_int(node.target.to_i64())
+    let target = if node.target == YAML_ROOT { m.store.new_option_none() } else { m.store.new_option_some(number) }
+    out = xa_map_put_keep(mut m, out, "target", target)
+    let _ = m.store.destroy(target)
+    let _ = m.store.destroy(number)
+    out
+}
+
+fn yaml_compose(mut m: Machine, text: view str, source: bool) -> CodecText {
+    if yaml_other_version(text) { return CodecText { kind: "Syntax", msg: "expected YAML version 1.2" } }
+    let bytes: [u8] = text
+    let doc: yaml.Doc = try { yaml.Doc.parse(bytes, yaml.Options { documents: .Stream })? } catch { failure => { return yaml_failure(failure, text) } }
+    let count = doc.doc_count()
+    let known: Vec<u32> = std.Vec.filled(doc.node_count() + 1u64, YAML_ROOT)
+    let y = YamlPlaces { text: text, doc: doc, source: source, at: 0u64, after: 0u64, nodes: Vec.new(), known: known, named: 0u32, events: 0i64, replayed: 0i64, failed: CodecText {} }
+    let out = m.store.new_list(Vec.new())
+    for number in 0u64..count {
+        y.open()
+        y.nodes.clear()
+        let .Some(root) = y.doc.doc_root(number) else { continue }
+        let _ = y.node(root, -1i64)
+        if y.failed.kind != "" { let _ = m.store.destroy(out); return y.failed.clone() }
+        let rows = m.store.new_list(Vec.new())
+        let from = YamlMark { at: 0u64, line: 1i64, column: 1i64 }
+        let to = YamlMark { at: 0u64, line: 1i64, column: 1i64 }
+        for node in y.nodes {
+            let row = yaml_node_value(mut m, text, node, source, mut from, mut to)
+            let _ = m.store.x12a_list_append_local(rows, row)
+            let _ = m.store.destroy(row)
+        }
+        let _ = m.store.x12a_list_append_local(out, rows)
+        let _ = m.store.destroy(rows)
+    }
+    CodecText { value: out }
+}
