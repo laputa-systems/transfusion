@@ -1,0 +1,211 @@
+namespace bxsh
+
+// The JSON reader behind json.decode, json.read and the record-stream decoders.
+
+const JSON_END: str = "unexpected end of file"
+
+struct JParse { text: view str, pos: u64, depth: u32, ok: bool, msg: str }
+
+fn JParse.fail(mut jp: JParse, msg: str) {
+    if jp.ok { jp.ok = false; jp.msg = msg.clone() }
+}
+
+/// Fails with `msg`, or for a text that ended.
+fn JParse.expected(mut jp: JParse, msg: str) { if jp.pos >= jp.text.len() { jp.fail(JSON_END) } else { jp.fail(msg) } }
+
+fn JParse.duplicate(mut jp: JParse, name: str) {
+    let msg = "duplicate key `${name}`"
+    jp.fail(msg)
+}
+
+/// The byte at the cursor, or 0 at the end.
+fn JParse.peek(jp: JParse) -> u8 { if jp.pos < jp.text.len() { std.text.byte(jp.text, jp.pos) } else { 0u8 } }
+
+fn JParse.skip_ws(mut jp: JParse) {
+    while jp.peek() == 32u8 || (jp.peek() >= 9u8 && jp.peek() <= 13u8 && jp.peek() != 11u8 && jp.peek() != 12u8) { jp.pos = jp.pos + 1u64 }
+}
+
+fn JParse.digits(mut jp: JParse) -> u64 {
+    let from = jp.pos
+    while jp.peek() >= 48u8 && jp.peek() <= 57u8 { jp.pos = jp.pos + 1u64 }
+    jp.pos - from
+}
+
+fn JParse.literal(mut jp: JParse, word: view str) {
+    for i in 0u64..word.len() {
+        if jp.pos + i >= jp.text.len() { jp.fail(JSON_END); return }
+        if std.text.byte(jp.text, jp.pos + i) != std.text.byte(word, i) { jp.fail("unexpected character"); return }
+    }
+    jp.pos = jp.pos + word.len()
+}
+
+fn JParse.hex4(mut jp: JParse) -> u32 {
+    let v: u32 = 0u32
+    for _ in 0u32..4u32 {
+        if jp.pos >= jp.text.len() { jp.fail(JSON_END); return 0u32 }
+        let b = jp.peek()
+        let low = b | 32u8
+        let d = if b >= 48u8 && b <= 57u8 { b - 48u8 } else if low >= 97u8 && low <= 102u8 { low - 87u8 } else { jp.fail("invalid hex escape"); return 0u32 }
+        v = v * 16u32 + d.to_u32()
+        jp.pos = jp.pos + 1u64
+    }
+    v
+}
+
+fn JParse.escape(mut jp: JParse, mut out: str) {
+    if jp.pos >= jp.text.len() { jp.fail(JSON_END); return }
+    let e = jp.peek()
+    jp.pos = jp.pos + 1u64
+    if e == 34u8 || e == 92u8 || e == 47u8 { std.text.push_byte(mut out, e) }
+    else if e == 98u8 { std.text.push_byte(mut out, 8u8) }
+    else if e == 102u8 { std.text.push_byte(mut out, 12u8) }
+    else if e == 110u8 { out.push("\n") }
+    else if e == 114u8 { out.push("\r") }
+    else if e == 116u8 { out.push("\t") }
+    else if e == 117u8 {
+        let high = jp.hex4()
+        if high >= 55296u32 && high < 56320u32 && jp.peek() == 92u8 && jp.pos + 1u64 < jp.text.len() && std.text.byte(jp.text, jp.pos + 1u64) == 117u8 {
+            jp.pos = jp.pos + 2u64
+            let low = jp.hex4()
+            if low >= 56320u32 && low < 57344u32 { out.push_scalar(65536u32 + (high - 55296u32) * 1024u32 + (low - 56320u32)); return }
+        }
+        if high >= 55296u32 && high < 57344u32 { jp.fail("lone surrogate in unicode escape in string") } else { out.push_scalar(high) }
+    } else { jp.fail("invalid escape in string") }
+}
+
+fn JParse.string(mut jp: JParse) -> str {
+    let out = ""
+    jp.pos = jp.pos + 1u64
+    while jp.ok {
+        let from = jp.pos
+        while jp.pos < jp.text.len() && jp.peek() >= 32u8 && jp.peek() != 34u8 && jp.peek() != 92u8 { jp.pos = jp.pos + 1u64 }
+        out.push(jp.text[from..jp.pos])
+        if jp.pos >= jp.text.len() { jp.fail("unexpected end of string"); break }
+        let b = jp.peek()
+        if b < 32u8 { jp.fail("unexpected character in string"); break }
+        jp.pos = jp.pos + 1u64
+        if b == 34u8 { break }
+        jp.escape(mut out)
+    }
+    out
+}
+
+fn Store.json_number(mut s: Store, mut jp: JParse) -> u32 {
+    let from = jp.pos
+    let negative = jp.peek() == 45u8
+    if negative { jp.pos = jp.pos + 1u64 }
+    let first = jp.pos
+    let whole = jp.digits()
+    if whole == 0u64 { jp.fail("invalid integer"); return 0u32 }
+    if whole > 1u64 && std.text.byte(jp.text, first) == 48u8 { jp.fail("only a single leading 0 is allowed"); return 0u32 }
+    let float = false
+    if jp.peek() == 46u8 {
+        float = true
+        jp.pos = jp.pos + 1u64
+        if jp.digits() == 0u64 { jp.fail("expected a digit"); return 0u32 }
+    }
+    if (jp.peek() | 32u8) == 101u8 {
+        float = true
+        jp.pos = jp.pos + 1u64
+        if jp.peek() == 43u8 || jp.peek() == 45u8 { jp.pos = jp.pos + 1u64 }
+        if jp.digits() == 0u64 { jp.fail("expected digit after exponent"); return 0u32 }
+    }
+    if float {
+        let v: f64 = try { std.num.parse_f64(jp.text[from..jp.pos])? } catch { std.Malformed { .. } => { jp.fail("number out of range"); return 0u32 } }
+        if !std.f64.is_finite(v) { jp.fail("number out of range"); return 0u32 }
+        return s.new_float(v)
+    }
+    // Negative numbers reach one further, so the sum runs below zero.
+    let v: i64 = 0i64
+    for at in first..jp.pos {
+        let d = (std.text.byte(jp.text, at) - 48u8).to_i64()
+        if v < -922337203685477580i64 || (v == -922337203685477580i64 && d > (if negative { 8i64 } else { 7i64 })) { jp.fail("integer exceeds i64"); return 0u32 }
+        v = v * 10i64 - d
+    }
+    s.new_int(if negative { v } else { 0i64 - v })
+}
+
+fn Store.json_list(mut s: Store, mut jp: JParse) -> u32 {
+    let list = s.new_list(Vec.new())
+    jp.pos = jp.pos + 1u64
+    jp.skip_ws()
+    if jp.peek() == 93u8 { jp.pos = jp.pos + 1u64; return list }
+    while jp.ok {
+        let item = s.parse_json_value(mut jp)
+        if jp.ok { let _ = s.x12a_list_append_local(list, item) }
+        if item != 0u32 { let _ = s.destroy(item) }
+        jp.skip_ws()
+        let c = jp.peek()
+        if c == 125u8 { jp.fail("unexpected end of map") } else if c != 44u8 && c != 93u8 { jp.expected("expected a comma") }
+        jp.pos = jp.pos + 1u64
+        if c == 93u8 { break }
+    }
+    list
+}
+
+/// Reads one `"key": value` and the mark after it into `map`; false ends the object.
+fn Store.json_entry(mut s: Store, mut jp: JParse, map: u32, mut seen: std.Map<str, bool>) -> bool {
+    jp.skip_ws()
+    if jp.peek() != 34u8 {
+        jp.expected("expected map key")
+        return false
+    }
+    let name = jp.string()
+    if jp.ok && seen.contains_str(name) { jp.duplicate(name) }
+    jp.skip_ws()
+    if jp.peek() != 58u8 { jp.expected("expected colon") }
+    jp.pos = jp.pos + 1u64
+    let val = s.parse_json_value(mut jp)
+    if !jp.ok { if val != 0u32 { let _ = s.destroy(val) }; return false }
+    let key = s.new_str(name)
+    s.map_put_held(map, -1i64, key, val)
+    let _ = s.destroy(key)
+    if val != 0u32 { let _ = s.destroy(val) }
+    let _ = seen.insert(name, true)
+    jp.skip_ws()
+    let c = jp.peek()
+    if c == 93u8 { jp.fail("unexpected end of seq") } else if c != 44u8 && c != 125u8 { jp.expected("expected a comma") }
+    jp.pos = jp.pos + 1u64
+    jp.ok && c == 44u8
+}
+
+fn Store.json_map(mut s: Store, mut jp: JParse) -> u32 {
+    let map = s.new_map()
+    jp.pos = jp.pos + 1u64
+    jp.skip_ws()
+    if jp.peek() == 125u8 { jp.pos = jp.pos + 1u64; return map }
+    let seen: std.Map<str, bool> = std.Map.new()
+    while s.json_entry(mut jp, map, mut seen) {}
+    map
+}
+
+fn Store.parse_json_value(mut s: Store, mut jp: JParse) -> u32 {
+    jp.skip_ws()
+    if jp.ok && jp.pos >= jp.text.len() { jp.fail(JSON_END) }
+    if !jp.ok { return 0u32 }
+    let b = jp.peek()
+    if b == 110u8 { jp.literal("null"); return if jp.ok { s.new_option_none() } else { 0u32 } }
+    if b == 116u8 { jp.literal("true"); return s.new_bool(true) }
+    if b == 102u8 { jp.literal("false"); return s.new_bool(false) }
+    if b == 34u8 { return s.new_str(jp.string()) }
+    if b == 91u8 || b == 123u8 {
+        jp.depth = jp.depth + 1u32
+        if jp.depth > 128u32 { jp.fail("recursion limit exceeded"); return 0u32 }
+        let held = if b == 91u8 { s.json_list(mut jp) } else { s.json_map(mut jp) }
+        jp.depth = jp.depth - 1u32
+        return held
+    }
+    if b == 45u8 || (b >= 48u8 && b <= 57u8) { return s.json_number(mut jp) }
+    jp.fail(if b == 44u8 { "unexpected comma" } else if b == 58u8 { "unexpected colon" } else if b == 93u8 || b == 125u8 { "expected a value" } else { "unexpected character" })
+    0u32
+}
+
+pub fn Store.x12a_json_value(mut s: Store, text: view str) -> u32 {
+    let jp = JParse { text: text, pos: 0u64, depth: 0u32, ok: true, msg: "" }
+    let h = s.parse_json_value(mut jp)
+    jp.skip_ws()
+    if jp.pos < text.len() { jp.fail("garbage after input") }
+    let out = if jp.ok { s.new_result_ok(h) } else { s.x12a_int_result_err(4294967295u32, jp.msg) }
+    if h != 0u32 { let _ = s.destroy(h) }
+    out
+}

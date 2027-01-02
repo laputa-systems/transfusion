@@ -1,0 +1,199 @@
+namespace bxsh
+
+// What a walk leaves out: gitignore rules, ignore files and hidden names, and `fs.discover`.
+
+struct XaIgnoreRule { base: str, parts: Vec<str>, keep: bool, only_dirs: bool }
+
+/// The rules in force, one list per kind of file, the strongest kind first: the callers' own names,
+/// `.ignore`, `.gitignore`, `.git/info/exclude`. Within a list the last rule that matches decides.
+struct XaIgnores { rules: Vec<Vec<XaIgnoreRule>>, names: Vec<str>, files: bool, git: bool, hidden: bool, need_repository: bool, in_repository: bool }
+
+fn xa_ignore_rule(base: str, text: view str) -> std.Option<XaIgnoreRule> {
+    let line = text.to_owned()
+    while line.len() > 0u64 && (std.text.ends_with(line, " ") || std.text.ends_with(line, "\r")) && !std.text.ends_with(line, "\\ ") { line = line[0u64..line.len() - 1u64].clone() }
+    if line == "" || std.text.starts_with(line, "#") { return std.Option.None }
+    let keep = std.text.starts_with(line, "!")
+    if keep || std.text.starts_with(line, "\\#") || std.text.starts_with(line, "\\!") { line = line[1u64..line.len()].clone() }
+    let only_dirs = std.text.ends_with(line, "/")
+    if only_dirs { line = line[0u64..line.len() - 1u64].clone() }
+    let anchored = std.text.contains(line, "/")
+    if std.text.starts_with(line, "/") { line = line[1u64..line.len()].clone() }
+    if line == "" { return std.Option.None }
+    let parts = std.text.split(line, "/")
+    if !anchored { parts = ["**", line] }
+    std.Option.Some { value: XaIgnoreRule { base: base.clone(), parts: parts, keep: keep, only_dirs: only_dirs } }
+}
+
+fn xa_parts_match(names: Vec<str>, at: u64, parts: Vec<str>, from: u64) -> bool {
+    if from == parts.len() { return at == names.len() }
+    if parts[from] == "**" {
+        // At the end it stands for everything below, never for the directory itself.
+        if from + 1u64 == parts.len() { return at < names.len() }
+        for next in at..names.len() { if xa_parts_match(names, next, parts, from + 1u64) { return true } }
+        return false
+    }
+    at < names.len() && x12a_glob_seg_match(names[at], parts[from]) && xa_parts_match(names, at + 1u64, parts, from + 1u64)
+}
+
+fn XaIgnores.read(mut g: XaIgnores, kind: u64, base: str, file: str) needs { std.sys.Fs } {
+    let data: Vec<u8> = try { std.sys.Fs.read(file)? } catch { std.sys.IoError { .. } => return }
+    for line in std.text.split(raw_text(data.view_of()), "\n") {
+        match xa_ignore_rule(base, line) { .Some(rule) => g.rules[kind].push(rule), .None => {} }
+    }
+}
+
+/// Adds the rules that `dir` itself holds.
+fn XaIgnores.enter(mut g: XaIgnores, dir: str) needs { std.sys.Fs } {
+    if g.files {
+        for name in g.names { g.read(0u64, dir, x12a_glob_join(dir, name)) }
+        g.read(1u64, dir, x12a_glob_join(dir, ".ignore"))
+    }
+    if !g.git { return }
+    if try { std.sys.Fs.exists(x12a_glob_join(dir, ".git"))? } catch { std.sys.IoError { .. } => false } {
+        // A repository does not see the rules of the one around it.
+        g.in_repository = true
+        g.rules[2] = Vec.new()
+        g.rules[3] = Vec.new()
+        g.read(3u64, dir, x12a_glob_join(dir, ".git/info/exclude"))
+    }
+    g.read(2u64, dir, x12a_glob_join(dir, ".gitignore"))
+}
+
+fn xa_ignores(root: str, names: Vec<str>, files: bool, git: bool, hidden: bool, need_repository: bool) -> XaIgnores needs { std.sys.Fs } {
+    let g = XaIgnores { rules: std.Vec.filled(4u64, Vec.new()), names: if names.len() == 0u64 { [".fdignore"] } else { names.clone() }, files: files, git: git, hidden: hidden, need_repository: need_repository, in_repository: false }
+    if !files && !git { return g }
+    let above: Vec<str> = Vec.new()
+    let at = try { std.sys.Fs.resolve(root)? } catch { std.sys.IoError { .. } => root.clone() }
+    while at != "/" && at != "" && at != "." {
+        at = x12a_path_parent_str(at)
+        above.push(at.clone())
+    }
+    for i in 0u64..above.len() { g.enter(above[above.len() - 1u64 - i]) }
+    g
+}
+
+fn xa_below(base: str, path: str) -> std.Option<str> {
+    if base == "/" { return std.Option.Some { value: path[1u64..path.len()].clone() } }
+    if !std.text.starts_with(path, "${base}/") { return std.Option.None }
+    std.Option.Some { value: path[base.len() + 1u64..path.len()].clone() }
+}
+
+fn XaIgnores.skips(g: XaIgnores, path: str, is_dir: bool) -> bool {
+    for kind in 0u64..g.rules.len() {
+        if kind >= 2u64 && g.need_repository && !g.in_repository { break }
+        let count = g.rules[kind].len()
+        for back in 0u64..count {
+            let rule = g.rules[kind][count - 1u64 - back]
+            if rule.only_dirs && !is_dir { continue }
+            match xa_below(rule.base, path) {
+                .Some(inner) => if xa_parts_match(std.text.split(inner, "/"), 0u64, rule.parts, 0u64) { return !rule.keep },
+                .None => {},
+            }
+        }
+    }
+    !g.hidden && std.text.starts_with(xa_path_name(path), ".")
+}
+
+// --- fs.discover ---
+
+struct XaNamePatterns { all: Vec<str>, wrong: str }
+
+/// Patterns that each match one entry name; `wrong` is the first that cannot.
+fn xa_name_patterns(patterns: Vec<str>) -> XaNamePatterns {
+    for pattern in patterns {
+        if pattern == "" || std.text.contains(pattern, "/") || xa_has_nul(pattern) { return XaNamePatterns { all: Vec.new(), wrong: "pattern ${xa_rust_quoted(pattern)} must match one entry name" } }
+    }
+    XaNamePatterns { all: patterns.clone(), wrong: "" }
+}
+
+fn xa_rust_quoted(text: str) -> str {
+    let out = "\""
+    for b in std.bytes.of_str(text) {
+        if b == 0u8 { out.push("\\0") } else if b == 34u8 || b == 92u8 { out.push("\\"); std.text.push_byte(mut out, b) } else if b < 128u8 { std.text.push_byte(mut out, b) }
+    }
+    out.push("\"")
+    out
+}
+
+fn XaNamePatterns.hit(n: XaNamePatterns, name: str) -> bool {
+    for pattern in n.all { if x12a_glob_seg_match(name, pattern) { return true } }
+    false
+}
+
+struct XaFound { path: str, kind: str, error: str }
+
+struct XaSearch {
+    names: XaNamePatterns,
+    skip: XaNamePatterns,
+    skip_top: XaNamePatterns,
+    keep: XaNamePatterns,
+    exclude: XaNamePatterns,
+    regex: std.Option<RProg>,
+    device: i64,
+    filtered: bool,
+    found: Vec<XaFound>,
+}
+
+fn XaSearch.list(mut q: XaSearch, dir: str, inner: str, rules: XaIgnores) -> i64 needs { std.sys.Fs, std.os.Libc } {
+    let entries: Vec<std.sys.DirEntry> = try { std.sys.Fs.list(dir)? } catch { std.sys.IoError { kind, .. } => return xa_io_errno(kind) }
+    let here = rules.clone()
+    if q.filtered { here.enter(dir) }
+    for entry in entries {
+        let path = x12a_glob_join(dir, entry.name)
+        let rel = if inner == "" { entry.name.clone() } else { "${inner}/${entry.name}" }
+        let kind = xa_walk_kind_str(entry.kind)
+        let is_dir = kind == "dir"
+        if q.filtered && here.skips(path, is_dir) { continue }
+        if is_dir && q.exclude.hit(entry.name) { continue }
+        let wanted = q.names.hit(entry.name) || match q.regex { .Some(prog) => x12a_regex_run_cps(prog, raw_lossy(entry.name)).matched, .None => false }
+        if wanted { q.found.push(XaFound { path: rel, kind: kind, error: "" }); continue }
+        if !is_dir || (!q.keep.hit(entry.name) && (q.skip.hit(entry.name) || (inner == "" && q.skip_top.hit(entry.name)))) { continue }
+        if q.device >= 0i64 {
+            let st = xa_read_stat(path, false)
+            if st.ok && std.sys.stat_dev(st.st).to_i64() != q.device { continue }
+        }
+        let code = q.list(path, rel, here)
+        if code != 0i64 && code != std.os.ENOENT.to_i64() { q.found.push(XaFound { path: rel, kind: "dir", error: if q.filtered { "${path}: ${xa_oserr_text(code)}" } else { xa_oserr_text(code) } }) }
+    }
+    0i64
+}
+
+fn xa_fs_discover(p: Program, mut m: Machine, names: Vec<u32>, vals: Vec<u32>) -> u32 needs { std.sys.Fs, std.os.Libc } {
+    let root = m.abs_path(xa_text_of(m, xa_arg(p, names, vals, 0u64, "path")))
+    let skip: Vec<str> = Vec.new()
+    let skip_top: Vec<str> = Vec.new()
+    for pattern in xa_str_list_of(m, xa_arg(p, names, vals, 2u64, "skip")) { if std.text.starts_with(pattern, "/") { skip_top.push(pattern[1u64..pattern.len()].clone()) } else { skip.push(pattern.clone()) } }
+    let files = xa_bool_default(m, xa_arg(p, names, vals, 5u64, "ignore_files"), false)
+    let git = xa_bool_default(m, xa_arg(p, names, vals, 6u64, "gitignore"), false)
+    let hidden = xa_bool_default(m, xa_arg(p, names, vals, 7u64, "hidden"), true)
+    let pattern = xa_text_of(m, xa_arg(p, names, vals, 9u64, "pattern"))
+    let q = XaSearch {
+        names: xa_name_patterns(xa_str_list_of(m, xa_arg(p, names, vals, 1u64, "names"))),
+        skip: xa_name_patterns(skip), skip_top: xa_name_patterns(skip_top),
+        keep: xa_name_patterns(xa_str_list_of(m, xa_arg(p, names, vals, 3u64, "keep"))),
+        exclude: xa_name_patterns(xa_str_list_of(m, xa_arg(p, names, vals, 8u64, "exclude_dirs"))),
+        regex: std.Option.None, device: -1i64, filtered: files || git || !hidden, found: Vec.new(),
+    }
+    for patterns in [q.names.wrong.clone(), q.keep.wrong.clone(), q.skip.wrong.clone(), q.skip_top.wrong.clone(), q.exclude.wrong.clone()] { if patterns != "" { return m.host_result_err(patterns, "fs-discover", -1i64) } }
+    if pattern != "" {
+        let prog = x12a_regex_parse_pattern(pattern)
+        if !prog.ok { return m.host_result_err("invalid regex", "regex-compile", -1i64) }
+        q.regex = std.Option.Some { value: prog }
+    }
+    let top = xa_read_stat(root, true)
+    if !top.ok { return xa_oserr(mut m, "fs-discover", top.code) }
+    if xa_stat_kind(std.sys.stat_mode(top.st).to_i64()) != "dir" { return if q.filtered { m.host_result_err("not a directory", "fs-discover", -1i64) } else { xa_oserr(mut m, "fs-discover", std.os.ENOTDIR.to_i64()) } }
+    if xa_bool_default(m, xa_arg(p, names, vals, 4u64, "one_file_system"), true) { q.device = std.sys.stat_dev(top.st).to_i64() }
+    let code = q.list(root, "", xa_ignores(root, Vec.new(), files, git, hidden, true))
+    if code != 0i64 { return xa_oserr(mut m, "fs-discover", code) }
+    q.found.sort_by(|a: XaFound, b: XaFound| -> Ordering { std.text.cmp(a.path, b.path) })
+    let rows: Vec<u32> = Vec.new()
+    for row in q.found {
+        let empty = m.store.new_map()
+        let message = if row.error == "" { m.store.new_option_none() } else { xa_some_owned(mut m, m.store.new_str(row.error)) }
+        let rec = xa_put_owned(mut m, empty, "error", message)
+        rec = xa_put_str(mut m, rec, "kind", row.kind)
+        rows.push(xa_put_owned(mut m, rec, "path", m.store.new_path(x12a_glob_join(root, row.path))))
+    }
+    xa_ok_handle(mut m, xa_owned_list(mut m, rows))
+}
