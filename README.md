@@ -9,11 +9,11 @@ implementations for the rest of the fleet). It follows
 ratchet and qualification strategy: sources, seeds and tools are pinned; imports and upstream
 refreshes are explicit, reviewed operations; Buildlib is the build and release substrate.
 
-## True state (2027-01-01)
+## True state (2027-01-02)
 
 - **Status: running, on Linux x86-64.** R0-R2 (bounded `read_prefix`, Blood v0.0.30, the new XSH
-  epoch's census) were done on macOS arm64. R3, adopting that epoch, waits for two agreeing
-  complete runs (TRF-48). R4 (parity weighted by
+  epoch's census) were done on macOS arm64. R3 (TRF-48) has its
+  Linux x86-64 baseline; adopting the epoch is still open. R4 (parity weighted by
   real consumers, donor adoption, deletion) goes on. Start from the
   [runbook](docs/resuming.md).
 - **Pinned Blood**: v0.0.30 (`anomalyco/blood@c28f0905…`, upstream bootstrap seed v0.0.29;
@@ -23,8 +23,10 @@ refreshes are explicit, reviewed operations; Buildlib is the build and release s
   native ratchet at **13,332 / 17,829 (74.78%)** protected outcomes: 12,079 genuine passing
   tests, 1,240 correctly matched skips, 13 exact failure matches (two agreeing complete sweeps
   runs 53–54; `receipts/frontier/README.md`), macOS arm64. The next epoch, `xsh-252324ac`, has
-  19,351 test bodies and a provisional protected set of 13,306
-  ([record](apps/bxsh/compat/epochs/xsh-252324ac/README.md)).
+  19,351 test bodies. Linux x86-64 protects the 16,559
+  that matched in all five complete runs, no two of which agreed exactly
+  ([record](apps/bxsh/compat/epochs/xsh-252324ac/linux-x86_64/README.md)); macOS arm64 has a
+  separate provisional set ([record](apps/bxsh/compat/epochs/xsh-252324ac/README.md)).
 - **Code state**: main carries the wave-5 `bxsh`/`bxsht` work (landed through `16a8e0de`, docs at
   `b2225935`) plus the preparation commits (R0 bounded `read_prefix`, epochs, corpus data,
   skills, docs, tickets). All gate evidence is recorded under `receipts/`.
