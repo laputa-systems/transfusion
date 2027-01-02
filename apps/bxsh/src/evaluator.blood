@@ -4194,6 +4194,25 @@ fn xa_json_push_str(mut out: str, text: str, ensure_ascii: bool) {
     out.push("\"")
 }
 
+/// A finite Float as JSON writes it: plain from 1e-5 up to 1e16, else with a signed exponent.
+fn json_float_text(x: f64) -> str {
+    let plain = xa_f64_display(x)
+    let size = if x < 0.0 { 0.0 - x } else { x }
+    if size == 0.0 || (size >= 0.00001 && size < 10000000000000000.0) { return if plain.contains(".") { plain } else { "${plain}.0" } }
+    let digits = ""
+    let point: i64 = -1i64
+    for c in plain.chars() { if c == '.' { point = digits.len().to_i64() } else if c != '-' { digits.push_char(c) } }
+    if point < 0i64 { point = digits.len().to_i64() }
+    let lead: u64 = 0u64
+    while std.text.byte(digits, lead) == 48u8 { lead = lead + 1u64 }
+    let end = digits.len()
+    while std.text.byte(digits, end - 1u64) == 48u8 { end = end - 1u64 }
+    let kept = digits[lead..end]
+    let exponent = point - lead.to_i64() - 1i64
+    let rest = if kept.len() > 1u64 { ".${kept[1u64..]}" } else { "" }
+    "${if x < 0.0 { "-" } else { "" }}${kept[0u64..1u64]}${rest}e${if exponent > 0i64 { "+" } else { "" }}${exponent}"
+}
+
 fn xa_json_encode_into(m: Machine, h: u32, mut out: str, pretty: bool, depth: u32, ensure_ascii: bool, spaced: bool) -> bool {
     let k = m.store.kind(h)
     if k == VK_INT {
@@ -4203,7 +4222,7 @@ fn xa_json_encode_into(m: Machine, h: u32, mut out: str, pretty: bool, depth: u3
     if k == VK_FLOAT {
         let fv = m.store.float(h)
         if !std.f64.is_finite(fv) { return false }
-        out.push(xa_f64_display(fv))
+        out.push(json_float_text(fv))
         return true
     }
     if k == VK_BOOL {
@@ -8401,6 +8420,10 @@ fn Machine.fsroot_call(mut m: Machine, p: Program, member: view str, recv: u32, 
         let _ = m.store.destroy(fst)
         return rr
     }
+    if member == "filesystem_stats" {
+        if !xa_root_confined(root, path) { return m.host_result_err("path escapes root", "fs-root-filesystem-stats", -1i64) }
+        return xa_root_filesystem_stats(mut m, path)
+    }
     if member == "read_text" {
         if !xa_root_confined(root, path) { return m.host_result_err("path escapes root", "fs-root-read", -1i64) }
         let txt = ""
@@ -11419,15 +11442,17 @@ fn xa_entry_record(mut m: Machine, name: str, kind_s: str, size: i64, mode_in: i
     xa_put_bool(mut m, mut_rec, "world_writable", (low & 2i64) != 0i64)
 }
 
-fn xa_walk_rec(mut m: Machine, base: str, want_hidden: bool, emit_mode: i64, exts_h: u32, mut out: Vec<u32>) -> XaWalkRun needs { std.sys.Fs, std.os.Libc } {
+fn xa_walk_rec(mut m: Machine, base: str, above: XaIgnores, emit_mode: i64, exts_h: u32, mut out: Vec<u32>) -> XaWalkRun needs { std.sys.Fs, std.os.Libc } {
     let entries: std.Vec<std.sys.DirEntry> = try { std.sys.Fs.list(base)? } catch { std.sys.IoError { kind, .. } => { return XaWalkRun { ok: false, code: xa_io_errno(kind) } } }
+    let rules = above.clone()
+    rules.enter(base)
     let n = entries.len()
     let i: u64 = 0u64
     while i < n {
         let e = entries[i]
         let ename = e.name.clone()
         i = i + 1u64
-        if !want_hidden && e.hidden { continue }
+        if rules.skips(x12a_glob_join(base, ename), e.kind is std.sys.FileKind.Dir) { continue }
         let kind_s = xa_walk_kind_str(e.kind)
         let child = base.clone()
         if child.len() == 0u64 || std.text.byte(child, child.len() - 1u64) != 47u8 { child.push("/") }
@@ -11436,7 +11461,7 @@ fn xa_walk_rec(mut m: Machine, base: str, want_hidden: bool, emit_mode: i64, ext
         let ok_ext = !(emit_mode == 1i64) || xa_walk_ext_ok(m, ename, exts_h)
         if emit && ok_ext { out.push(xa_entry_record(mut m, ename, kind_s, 0i64, 0i64, child)) }
         if e.kind is std.sys.FileKind.Dir {
-            let rr = xa_walk_rec(mut m, child, want_hidden, emit_mode, exts_h, mut out)
+            let rr = xa_walk_rec(mut m, child, rules, emit_mode, exts_h, mut out)
             if !rr.ok { return rr }
         }
     }
@@ -11632,6 +11657,8 @@ fn Machine.call_module_core(mut m: Machine, p: Program, modname: view str, membe
                 std.Option.None => return xa_err(mut m, "applet.current_euid unavailable"),
             }
         }
+        let answer = xa_applet(p, mut m, member, names, vals)
+        if answer != 0u32 { return answer }
     }
     if modname == "hash" {
         if member == "md5" || member == "sha1" || member == "sha256" || member == "sha512" {
@@ -13143,7 +13170,9 @@ fn Machine.call_module_core(mut m: Machine, p: Program, modname: view str, membe
             let root_ext_ok = !(emit_mode == 1i64) || xa_walk_ext_ok(m, root_name, exts_h)
             if emit_root && root_ext_ok { item_handles.push(xa_entry_record(mut m, root_name, root_kind, 0i64, 0i64, root_abs)) }
             if root_kind == "dir" {
-                let rr = xa_walk_rec(mut m, root_abs, want_hidden, emit_mode, exts_h, mut item_handles)
+                let git = xa_bool_default(m, xa_arg(p, names, vals, 1u64, "gitignore"), true)
+                let rules = xa_ignores(root_abs, xa_str_list_of(m, xa_arg(p, names, vals, 4u64, "ignore_names")), git, git, want_hidden, false)
+                let rr = xa_walk_rec(mut m, root_abs, rules, emit_mode, exts_h, mut item_handles)
                 if !rr.ok {
                     let li0: u64 = 0u64
                     while li0 < item_handles.len() {
@@ -14406,9 +14435,7 @@ fn Machine.call_method_core(mut m: Machine, p: Program, member: view str, recv: 
     if rk == VK_BYTES && member == "slice" {
         let start = xa_int_of(m, xa_arg(p, names, vals, 0u64, "offset"))
         let lh = xa_arg(p, names, vals, 1u64, "length")
-        let data = m.store.byte_owned(recv)
-        let dv: [u8] = data.view_of()
-        let n = dv.len.to_i64()
+        let n = m.store.byte_len(recv).to_i64()
         let mut_s = start
         if mut_s < 0 { mut_s = n + mut_s }
         if mut_s < 0 { mut_s = 0 }
@@ -14418,7 +14445,7 @@ fn Machine.call_method_core(mut m: Machine, p: Program, member: view str, recv: 
             let l = xa_int_of(m, lh)
             mut_e = if l < 0 { mut_s } else if l > n - mut_s { n } else { mut_s + l }
         }
-        return m.store.new_bytes_slice(dv[mut_s.to_u64()..mut_e.to_u64()])
+        return m.store.x12a_bytes_slice(recv, true, mut_s, true, mut_e)
     }
     if rk == VK_MAP && member == "push" {
         let kh = xa_arg(p, names, vals, 0u64, "key")
@@ -14809,9 +14836,8 @@ fn Machine.call_method_core(mut m: Machine, p: Program, member: view str, recv: 
             let _ = m.store.destroy(ih)
             return oh
         }
-        let text = m.store.text(recv).to_owned()
-        if idx < 0i64 || idx >= text.len().to_i64() { return m.store.new_option_none() }
-        let b = std.text.byte(text, idx.to_u64())
+        if idx < 0i64 || idx >= m.store.text(recv).len().to_i64() { return m.store.new_option_none() }
+        let b = std.text.byte(m.store.text(recv), idx.to_u64())
         let ih = m.store.new_int(b.to_i64())
         let oh = m.store.new_option_some(ih)
         let _ = m.store.destroy(ih)
@@ -18472,6 +18498,19 @@ fn Machine.at_set(mut m: Machine, cont: u32, key: u32, val: u32) -> u32 {
     }
     m.set_status(EVAL_TRAP, "assignment on incompatible value")
     0u32
+}
+
+// `at_set` in place, for a container that only its variable and the reading register hold.
+fn Machine.at_set_held(mut m: Machine, cont: u32, key: u32, val: u32) -> bool {
+    if m.store.kind(cont) == VK_MAP {
+        m.store.map_put_held(cont, m.map_find(cont, key), key, val)
+        return true
+    }
+    if m.store.kind(key) != VK_INT { return false }
+    let at = m.store.int(key)
+    if at < 0i64 || at >= m.store.list_len(cont).to_i64() { return false }
+    m.store.list_put_held(cont, at.to_u32(), val)
+    true
 }
 
 struct OverlayVal {
@@ -24623,7 +24662,21 @@ fn Machine.eval_fn_host(mut m: Machine, p: Program, prog: u32, fn_id: u32, argv:
     let ret: u32 = 0u32
     let stopped = false
     let suspended = false
+    let spent: u32 = NONE_U32
     while inst < end && !stopped {
+        if spent != NONE_U32 {
+            let used = spent
+            spent = NONE_U32
+            let argc = p.ir_len[used.to_u64()]
+            for k in 0u32..argc + 2u32 {
+                let r = if k < argc { p.ir_arg_at(used, k) } else if k == argc { p.ir_a[used.to_u64()] } else { p.ir_b[used.to_u64()] }
+                if r >= start && r < used && p.ir_last[r.to_u64()] == used {
+                    let held = vals[(r - start).to_u64()]
+                    vals[(r - start).to_u64()] = 0u32
+                    if held != 0u32 { let _ = m.store.destroy(held) }
+                }
+            }
+        }
         if m.within_expired_here() {
             m.code = 0u8
             inst = m.within_take_due_target()
@@ -24679,6 +24732,7 @@ fn Machine.eval_fn_host(mut m: Machine, p: Program, prog: u32, fn_id: u32, argv:
         let ib = p.ir_b[ii]
         let iv = p.ir_i[ii]
         let icv = p.ir_c[ii]
+        if ii < p.ir_frees.len() && p.ir_frees[ii] { spent = inst }
         // A loop may re-execute an instruction that already produced a value;
         // release the previous register value before producing the next one.
         let prior = vals[ri]
@@ -24985,15 +25039,20 @@ fn Machine.eval_fn_host(mut m: Machine, p: Program, prog: u32, fn_id: u32, argv:
         } else if op == OP_LIST_APPEND_LOCAL {
             let slot = ia.to_u64()
             let vh = vals[(ib - start).to_u64()]
-            let old = locals[slot]
+            if iv == 1i64 && m.par_guard_top_let() { break }
+            let old = if iv == 1i64 { m.root_lets[slot] } else { locals[slot] }
             if old == 0u32 || m.store.kind(old) != VK_LIST {
                 m.set_status(EVAL_TRAP, "list append expects a List")
                 break
             }
-            let nh = m.store.x12a_list_append_local(old, vh)
+            if p.ir_c[inst.to_u64()] == 1u32 && m.store.kind(vh) != VK_LIST {
+                m.set_status(EVAL_TRAP, "list concat on non-List value")
+                break
+            }
+            let nh = if p.ir_c[inst.to_u64()] == 1u32 { m.store.x12a_list_extend_local(old, vh) } else { m.store.x12a_list_append_local(old, vh) }
             if nh != old {
                 let _ = m.store.destroy(old)
-                locals[slot] = nh
+                if iv == 1i64 { m.root_lets[slot] = nh } else { locals[slot] = nh }
             }
             inst = inst + 1u32
         } else if op == OP_GET_TOP_LET {
@@ -25930,8 +25989,7 @@ fn Machine.eval_fn_host(mut m: Machine, p: Program, prog: u32, fn_id: u32, argv:
                     break
                 }
                 if vk == VK_BYTES {
-                    let data = m.store.byte_owned(vh)
-                    let hb = m.store.x12a_bytes_slice(data.view_of(), has_start, start_v, has_end, end_v)
+                    let hb = m.store.x12a_bytes_slice(vh, has_start, start_v, has_end, end_v)
                     vals[ri] = hb
                 } else {
                     let text = m.store.text(vh).to_owned()
@@ -26139,7 +26197,7 @@ fn Machine.eval_fn_host(mut m: Machine, p: Program, prog: u32, fn_id: u32, argv:
             let a0 = p.ir_arg_at(inst, 0u32)
             let vh = vals[(a0 - start).to_u64()]
             let target = ia
-            let h = m.store.x12a_require(p, target, vh, HOST_ERR_FAMILY)
+            let h = m.store.x12a_require(p, target, vh, HOST_ERR_FAMILY, if ib == NONE_U32 { "" } else { p.text(ib).to_owned() }, icv)
             vals[ri] = h
             seq[ri] = m.steps
             inst = inst + 1u32
@@ -26533,7 +26591,7 @@ fn Machine.eval_fn_host(mut m: Machine, p: Program, prog: u32, fn_id: u32, argv:
             let vh = mut_vh
             let none_opt = vh0 != 0u32 && m.store.kind(vh0) == VK_OPTION && m.store.option_tag(vh0) == 0u32 && tk != TY_OPTION && tk != TY_ANY && tk != TY_ERROR
             let vk = if vh == 0u32 { VK_UNIT } else { m.store.kind(vh) }
-            let isok = if none_opt { false } else { eval_value_type_match(p, ia, vk) }
+            let isok = if none_opt { false } else if tk == TY_INT && ib != 0u32 { schema_number_fits(m.store, vh, p.text(ib).to_owned()) } else { eval_value_type_match(p, ia, vk) }
             let ish = m.store.new_bool(isok)
             vals[ri] = ish
             seq[ri] = m.steps
@@ -26901,7 +26959,9 @@ fn Machine.eval_fn_host(mut m: Machine, p: Program, prog: u32, fn_id: u32, argv:
             let cont = vals[(a0 - start).to_u64()]
             let key = vals[(a1 - start).to_u64()]
             let val = vals[(a2 - start).to_u64()]
-            let h = m.at_set(cont, key, val)
+            let owned = m.store.list_or_map_held_twice(cont)
+            for k in 3u32..p.ir_arg_count(inst) { owned = owned && m.store.list_or_map_held_twice(vals[(p.ir_arg_at(inst, k) - start).to_u64()]) }
+            let h = if owned && m.at_set_held(cont, key, val) { m.store.alias(cont) } else { m.at_set(cont, key, val) }
             if m.code != 0u8 { break }
             vals[ri] = h
             seq[ri] = m.steps

@@ -1,0 +1,205 @@
+namespace bxsh
+
+// `value.require(Type)` and its exact and stripped forms: a value checked against a type at a boundary.
+
+struct ReqOut { ok: bool, h: u32, msg: str }
+
+const SCHEMA_EXACT: u32 = 1u32
+const SCHEMA_STRIPPED: u32 = 2u32
+
+// Where a value sits, the type name as written when it is a bare word, and what happens to unknown fields.
+struct XaSchema { path: str, name: str, policy: u32 }
+
+fn XaSchema.fail(at: XaSchema, msg: str) -> ReqOut { ReqOut { ok: false, h: 0u32, msg: "schema check failed at ${at.path}: ${msg}" } }
+
+fn XaSchema.found(at: XaSchema, s: Store, want: str, val: u32) -> ReqOut { at.fail("expected ${want}, found ${schema_found_name(s, val)}") }
+
+fn XaSchema.under(at: XaSchema, path: str) -> XaSchema { XaSchema { path: path.clone(), name: "", policy: at.policy } }
+
+fn schema_found_name(s: Store, val: u32) -> str {
+    if val == 0u32 { return "Unit" }
+    if s.kind(val) == VK_OPTION { return if s.option_tag(val) == 0u32 { "Null" } else { schema_found_name(s, s.result_payload(val)) } }
+    if s.kind(val) == VK_VARIANT { return "Error" }
+    if s.is_duration(val) { "Duration" } else { xa_contract_value_type_name(s, val) }
+}
+
+fn req_ok(h: u32) -> ReqOut { ReqOut { ok: true, h: h, msg: "" } }
+
+/// Int, UInt, Float and Duration share one type here, so a bare name decides between them and a
+/// nested one takes any number.
+fn schema_number_fits(s: Store, val: u32, name: str) -> bool {
+    let kind = s.kind(val)
+    if name == "Float" { return kind == VK_FLOAT }
+    if name == "Duration" { return kind == VK_INT && s.is_duration(val) }
+    if name == "UInt" { return kind == VK_INT && !s.is_duration(val) && s.int(val) >= 0i64 }
+    if name == "Int" { return kind == VK_INT && !s.is_duration(val) }
+    kind == VK_INT || kind == VK_FLOAT
+}
+
+fn Store.req_list(mut s: Store, p: Program, elem: u32, val: u32, at: XaSchema) -> ReqOut {
+    let out = s.new_list(Vec.new())
+    for i in 0u32..s.list_len(val) {
+        let r = s.req_value(p, elem, s.list_at(val, i), at.under("${at.path}[${i}]"))
+        if !r.ok { let _ = s.destroy(out); return r }
+        let _ = s.x12a_list_append_local(out, r.h)
+        if r.h != 0u32 { let _ = s.destroy(r.h) }
+    }
+    req_ok(out)
+}
+
+/// The entries of `val` in key order.
+fn Store.schema_order(s: Store, val: u32) -> Vec<u32> {
+    let order: Vec<u32> = Vec.new()
+    for i in 0u32..s.map_len(val) { order.push(i) }
+    order.sort_by(|a: u32, b: u32| -> std.Ordering {
+        let ka = s.map_key(val, a)
+        let kb = s.map_key(val, b)
+        if s.kind(ka) == VK_INT && s.kind(kb) == VK_INT { (if s.int(ka) < s.int(kb) { std.Ordering.Less } else if s.int(ka) > s.int(kb) { std.Ordering.Greater } else { std.Ordering.Equal }) } else { std.text.cmp(s.text(ka), s.text(kb)) }
+    })
+    order
+}
+
+fn Store.req_map(mut s: Store, p: Program, ty: u32, val: u32, at: XaSchema) -> ReqOut {
+    let out = s.new_map()
+    for i in s.schema_order(val) {
+        let key = s.map_key(val, i)
+        let inner = at.under(if s.kind(key) == VK_INT { "${at.path}[${s.int(key)}]" } else { "${at.path}[${xa_rust_quoted(s.text(key).to_owned())}]" })
+        let r = s.req_value(p, p.ty_a[ty.to_u64()], key, inner)
+        if r.ok {
+            let _ = s.destroy(r.h)
+            r = s.req_value(p, p.ty_b[ty.to_u64()], s.map_val(val, i), inner)
+        } else { r = at.fail("expected ${p.ty_name(p.ty_a[ty.to_u64()])} key at ${inner.path}") }
+        if !r.ok { let _ = s.destroy(out); return r }
+        s.map_put_held(out, -1i64, key, r.h)
+        if r.h != 0u32 { let _ = s.destroy(r.h) }
+    }
+    req_ok(out)
+}
+
+fn Store.req_record(mut s: Store, p: Program, rec: u32, val: u32, at: XaSchema) -> ReqOut {
+    let builtin = p.rec_module[rec.to_u64()] == NONE
+    let status = builtin && p.str_is(p.rec_name[rec.to_u64()], "Status")
+    if status && s.kind(val) == VK_MAP && map_find_text(s, val, "max_rss_bytes") >= 0 { return req_ok(s.alias(val)) }
+    if status || s.kind(val) != VK_MAP { return at.found(s, if status { "Status" } else { "Record" }, val) }
+    if builtin && p.str_is(p.rec_name[rec.to_u64()], "Record") { return req_ok(s.alias(val)) }
+    if builtin && p.str_is(p.rec_name[rec.to_u64()], "FsRoot") {
+        let root = map_find_text(s, val, "__x12a_fsroot_path")
+        let id = map_find_text(s, val, "__x12a_fsroot_id")
+        let held = root >= 0 && id >= 0 && s.kind(s.map_val(val, root.to_u32())) == VK_STR && s.kind(s.map_val(val, id.to_u32())) == VK_INT && s.int(s.map_val(val, id.to_u32())) >= 1i64
+        return if held { req_ok(s.alias(val)) } else { at.found(s, "FsRoot", val) }
+    }
+    let fields: Vec<u32> = Vec.new()
+    for i in 0u32..p.rec_field_len[rec.to_u64()] { fields.push(p.rec_field_start[rec.to_u64()] + i) }
+    fields.sort_by(|a: u32, b: u32| -> std.Ordering { std.text.cmp(p.text(p.rec_field_name[a.to_u64()]), p.text(p.rec_field_name[b.to_u64()])) })
+    let prefix = if at.path == "$$" { "" } else { "${at.path}." }
+    let out = s.new_map()
+    let taken: Vec<bool> = std.Vec.filled(s.map_len(val).to_u64(), false)
+    for f in fields {
+        let slot = map_find_text(s, val, p.text(p.rec_field_name[f.to_u64()]).to_owned())
+        if slot >= 0 { taken[slot.to_u64()] = true }
+    }
+    if at.policy != SCHEMA_STRIPPED {
+        for i in s.schema_order(val) {
+            if taken[i.to_u64()] { continue }
+            if at.policy == SCHEMA_EXACT {
+                let name = s.text(s.map_key(val, i)).to_owned()
+                let _ = s.destroy(out)
+                return at.under("${prefix}${name}").fail("unexpected field ${name}")
+            }
+            s.map_put_held(out, -1i64, s.map_key(val, i), s.map_val(val, i))
+        }
+    }
+    for f in fields {
+        let name = p.text(p.rec_field_name[f.to_u64()]).to_owned()
+        let fty = p.rec_field_type[f.to_u64()]
+        let slot = map_find_text(s, val, name)
+        let optional = p.rec_field_optional[f.to_u64()] != 0u8 || p.ty_kind[fty.to_u64()] == TY_OPTION
+        let r = if slot >= 0 { s.req_value(p, fty, s.map_val(val, slot.to_u32()), at.under("${prefix}${name}")) }
+            else if optional && at.policy != SCHEMA_STRIPPED { req_ok(s.new_option_none()) }
+            else { at.fail("missing required field ${name}") }
+        if !r.ok { let _ = s.destroy(out); return r }
+        let key = s.new_str(name)
+        s.map_put_held(out, -1i64, key, r.h)
+        let _ = s.destroy(key)
+        if r.h != 0u32 { let _ = s.destroy(r.h) }
+    }
+    req_ok(out)
+}
+
+fn Store.req_family(mut s: Store, p: Program, fam: u32, val: u32, at: XaSchema) -> ReqOut {
+    let name = p.text(p.err_name[fam.to_u64()]).to_owned()
+    if s.kind(val) == VK_VARIANT && s.variant_family(val) == fam { return req_ok(s.alias(val)) }
+    if s.kind(val) != VK_STR || !variant_wire_enum(p, fam) { return at.found(s, name, val) }
+    let text = s.text(val).to_owned()
+    for i in 0u64..p.var_owner.len() {
+        if p.var_owner[i] == fam && p.var_wire[i] != NONE && p.text(p.var_wire[i]) == text { return req_ok(s.new_variant_ctx(fam, i.to_u32(), Vec.new(), text)) }
+    }
+    at.fail("unknown wire string ${xa_rust_quoted(text)} for ${name}")
+}
+
+fn Store.req_value(mut s: Store, p: Program, ty: u32, val_in: u32, at: XaSchema) -> ReqOut {
+    let k = p.ty_kind[ty.to_u64()]
+    let val = if val_in != 0u32 && s.kind(val_in) == VK_OPTION && s.option_tag(val_in) == 1u32 { s.result_payload(val_in) } else { val_in }
+    let kind = if val == 0u32 { VK_UNIT } else { s.kind(val) }
+    if k == TY_ANY || k == TY_INFER { return req_ok(s.alias(val)) }
+    if k == TY_OPTION {
+        if kind == VK_OPTION { return req_ok(s.new_option_none()) }
+        let r = s.req_value(p, p.ty_a[ty.to_u64()], val, at)
+        if !r.ok { return r }
+        let some = s.new_option_some(r.h)
+        if r.h != 0u32 { let _ = s.destroy(r.h) }
+        return req_ok(some)
+    }
+    if k == TY_LIST { return if kind == VK_LIST { s.req_list(p, p.ty_a[ty.to_u64()], val, at) } else { at.found(s, "List", val) } }
+    if k == TY_MAP { return if kind == VK_MAP { s.req_map(p, ty, val, at) } else { at.found(s, "Map", val) } }
+    if k == TY_FAMILY { return s.req_family(p, p.ty_a[ty.to_u64()], val, at) }
+    if k == TY_UNION {
+        for i in 0u32..p.ty_b[ty.to_u64()] {
+            let r = s.req_value(p, p.union_members[(p.ty_a[ty.to_u64()] + i).to_u64()], val, at)
+            if r.ok { return r }
+        }
+        return at.found(s, p.ty_name(ty), val)
+    }
+    if k == TY_CALLABLE {
+        if kind != VK_CLOSURE { return at.found(s, p.ty_name(ty), val) }
+        let tag = s.closure_prog(val)
+        let owner: Program = if tag == 0u32 { p.clone() } else { s.dyn_prog(tag) }
+        let reason = xa_fn_contract_mismatch_x(p, p.ty_a[ty.to_u64()], owner, s.closure_fn(val))
+        return if reason.len() > 0u64 { ReqOut { ok: false, h: 0u32, msg: reason } } else { req_ok(s.alias(val)) }
+    }
+    if k == TY_RECORD {
+        let rec = p.ty_a[ty.to_u64()]
+        if p.rec_module[rec.to_u64()] != NONE || !p.str_is(p.rec_name[rec.to_u64()], "Set") { return s.req_record(p, rec, val, at) }
+        if kind != VK_LIST { return at.found(s, "Set", val) }
+        let seen: std.Map<str, bool> = std.Map.new()
+        for i in 0u32..s.list_len(val) {
+            let item = s.list_at(val, i)
+            let inner = at.under("${at.path}[${i}]")
+            let r = s.req_value(p, p.ty_b[ty.to_u64()], item, inner)
+            if !r.ok { return r }
+            if r.h != 0u32 { let _ = s.destroy(r.h) }
+            let key = "${s.kind(item)}:${s.int(item)}:${s.text(item)}"
+            if seen.contains_str(key) { return inner.fail("a set holds each element once, and this one repeats an earlier element") }
+            let _ = seen.insert(key, true)
+        }
+        return req_ok(s.alias(val))
+    }
+    let fits = if k == TY_INT { schema_number_fits(s, val, at.name) } else if k == TY_STR { kind == VK_STR } else if k == TY_BOOL { kind == VK_BOOL }
+        else if k == TY_PATH { kind == VK_PATH } else if k == TY_BYTES { kind == VK_BYTES } else if k == TY_REGEX { kind == VK_REGEX }
+        else if k == TY_ERROR { kind == VK_VARIANT } else if k == TY_RESULT { kind == VK_RESULT } else if k == TY_UNIT { kind == VK_UNIT }
+        else if k == TY_STATUS || k == TY_RUNRESP { kind == VK_MAP && map_find_text(s, val, "ok") >= 0 } else { false }
+    if fits { return req_ok(s.alias(val)) }
+    at.found(s, if k == TY_INT && at.name != "" { at.name.clone() } else { p.ty_name(ty) }, val)
+}
+
+pub fn Store.x12a_require(mut s: Store, p: Program, target: u32, val: u32, err_family: u32, name: str, policy: u32) -> u32 {
+    if target.to_u64() < p.ty_kind.len() && p.ty_kind[target.to_u64()] == TY_RECORD {
+        let rec = p.ty_a[target.to_u64()]
+        if rec.to_u64() < p.rec_is_module_contract.len() && p.rec_is_module_contract[rec.to_u64()] != 0u8 { return s.x12a_require_module_contract(p, target, val, err_family) }
+    }
+    let r = s.req_value(p, target, val, XaSchema { path: "$$", name: name.clone(), policy: policy })
+    let held = if r.ok { r.h } else { s.x12a_make_err_value(err_family, r.msg, "schema") }
+    let out = if r.ok { s.new_result_ok(held) } else { s.new_result_err(err_family, 0u32, held) }
+    if held != 0u32 { let _ = s.destroy(held) }
+    out
+}
