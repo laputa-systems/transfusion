@@ -1,0 +1,273 @@
+namespace bxsh
+
+// Names and addresses through the system resolver, and the head of a request a server receives.
+
+/// The `NetError` variant a transport failure's kind belongs to.
+fn xa_net_variant(kind: str) -> str {
+    match kind {
+        "dns-not-found" | "dns-lookup" | "net-dns" => "Dns",
+        "dns-timeout" | "net-dns-timeout" | "net-connect-timeout" => "ConnectTimeout",
+        "net-timeout" | "net-headers-timeout" | "net-tls-timeout" | "net-body-idle-timeout" => "Timeout",
+        "net-connect" | "net-proxy" => "Connect",
+        "net-tls" => "Tls",
+        "net-hardware" => "Hardware",
+        "net-certificate" => "Certificate",
+        "net-ca-certificate" => "TrustStore",
+        "net-credentials" => "Credentials",
+        "net-empty-reply" => "EmptyReply",
+        "net-status" => "Status",
+        "net-redirect" => "Redirect",
+        "net-scheme" | "net-method" => "Unsupported",
+        "net-write" | "net-dest" | "net-rename" => "Write",
+        "net-io" | "net-closed" => "Io",
+        "net-malformed-head" => "MalformedHead",
+        "net-head-too-large" => "HeadTooLarge",
+        "net-malformed-url" => "MalformedUrl",
+        _ => "Other",
+    }
+}
+
+fn xa_net_addr_text(addr: std.sys.SocketAddr) -> str {
+    match addr {
+        .V4 { ip, port } => "${std.sys.Ipv4Addr.text(ip)}:${port}",
+        .V6 { ip, port, .. } => "[${std.sys.Ipv6Addr.text(ip)}]:${port}",
+    }
+}
+
+struct XaHosts { kind: str, msg: str, addrs: Vec<str> }
+
+fn xa_hosts_failed(kind: str, msg: str) -> XaHosts { XaHosts { kind: kind.clone(), msg: msg.clone(), addrs: Vec.new() } }
+
+/// The address `text` spells, as its octets: 4, 16, or none when it is a name.
+fn xa_ip_octets(text: str) -> Vec<u8> {
+    let out: Vec<u8> = Vec.new()
+    let raw: [u8] = text
+    try {
+        match std.sys.IpAddr.parse_bytes(raw)? {
+            .V4(v4) => for b in std.sys.Ipv4Addr.octets(v4) { out.push(b) },
+            .V6(v6) => for b in std.sys.Ipv6Addr.octets(v6) { out.push(b) },
+        }
+    } catch { std.Malformed { .. } => {} }
+    out
+}
+
+fn xa_ip_text(octets: Vec<u8>) -> str {
+    if octets.len() == 4u64 { return "${octets[0]}.${octets[1]}.${octets[2]}.${octets[3]}" }
+    let all: [u8; 16] = [0u8; 16]
+    for i in 0u64..16u64 { all[i] = octets[i] }
+    std.sys.Ipv6Addr.text(std.sys.Ipv6Addr.from_octets(all))
+}
+
+fn xa_gai_text(code: i32) -> str needs { XaNetSys, XaFsSys } { host_cstr(XaNetSys.gai_strerror(code)) }
+
+/// The addresses of `name`, each once, in the resolver's order. `family` is 0 for any, 4 or 6.
+fn xa_resolve_host(name: str, family: u8) -> XaHosts needs { XaNetSys, XaFsSys } {
+    if name == "" { return xa_hosts_failed("dns-name", "name cannot be empty") }
+    if name.contains("\0") { return xa_hosts_failed("dns-name", "name cannot contain NUL") }
+    let all: Vec<str> = Vec.new()
+    let numeric = xa_ip_octets(name)
+    if numeric.len() > 0u64 { all.push(xa_ip_text(numeric)) }
+    else {
+        // struct addrinfo: flags and family, socket type and protocol, address length, two pointers, next.
+        let hints: [u64; 6] = [0u64, 1u64, 0u64, 0u64, 0u64, 0u64]
+        let found: [u64; 1] = [0u64]
+        let code = XaNetSys.getaddrinfo(xa_cpath_bytes(name).view_of(), 0u64, hints, mut found)
+        if code != 0i32 { return xa_hosts_failed("dns-lookup", "failed to lookup address information: ${xa_gai_text(code)}") }
+        let at = found[0]
+        while at != 0u64 {
+            let address = host_word(at + (if std.os.linux() { 24u64 } else { 32u64 }), 8u64)
+            let six = host_word(at + 16u64, 4u64) == 28u64
+            let text = xa_ip_text(if six { host_copy(address + 8u64, 16u64) } else { host_copy(address + 4u64, 4u64) })
+            if !all.contains(text) { all.push(text) }
+            at = host_word(at + 40u64, 8u64)
+        }
+        XaNetSys.freeaddrinfo(found[0])
+    }
+    let kept: Vec<str> = Vec.new()
+    for text in all { if family == 0u8 || (family == 6u8) == text.contains(":") { kept.push(text.clone()) } }
+    if kept.len() == 0u64 { return xa_hosts_failed("dns-not-found", "no addresses found") }
+    XaHosts { kind: "", msg: "", addrs: kept }
+}
+
+fn xa_dns_reverse(mut m: Machine, text: str) -> u32 needs { XaNetSys, XaFsSys } {
+    let ip = xa_ip_octets(text)
+    if ip.len() == 0u64 { return m.host_result_err("invalid IP address", "dns-address", -1i64) }
+    let six = ip.len() == 16u64
+    let size: u64 = if six { 28u64 } else { 16u64 }
+    let family: u8 = if !six { 2u8 } else if std.os.linux() { 10u8 } else { 30u8 }
+    let address: Vec<u8> = std.Vec.filled(size, 0u8)
+    if std.os.linux() { address[0] = family } else { address[0] = size.to_u8(); address[1] = family }
+    for i in 0u64..ip.len() { address[(if six { 8u64 } else { 4u64 }) + i] = ip[i] }
+    let host: Vec<u8> = std.Vec.filled(1025u64, 0u8)
+    // NI_NAMEREQD
+    let flags = if std.os.linux() { 8i32 } else { 4i32 }
+    let code = XaNetSys.getnameinfo(address.view_of(), size.to_u32(), mut host.slice_mut(0u64, 1025u64), 1025u32, 0u64, 0u32, flags)
+    if code != 0i32 { return m.host_result_err(xa_gai_text(code), "dns-reverse", -1i64) }
+    let end: u64 = 0u64
+    while host[end] != 0u8 { end = end + 1u64 }
+    host.truncate(end)
+    let names: Vec<str> = Vec.new()
+    names.push(xa_utf8_lossy(host.view_of()))
+    let list = xa_str_vec_to_list(mut m, names)
+    xa_ok_handle(mut m, list)
+}
+
+fn xa_dns_nameservers(mut m: Machine) -> u32 needs { std.os.Libc } {
+    let fd = xa_libc_open_raw("/etc/resolv.conf", std.os.O_RDONLY, 0u32)
+    if fd < 0i64 { return xa_oserr(mut m, "dns-nameservers", -fd) }
+    let _ = xa_libc_close_raw(fd.to_i32())
+    let names: Vec<str> = Vec.new()
+    for line in xa_read_proc_text("/etc/resolv.conf").split("\n") {
+        let words: Vec<str> = Vec.new()
+        for word in line.split("#") {
+            for part in word.replace("\t", " ").split(" ") { if part != "" { words.push(part.clone()) } }
+            break
+        }
+        if words.len() > 1u64 && words[0] == "nameserver" { names.push(words[1].clone()) }
+    }
+    let list = xa_str_vec_to_list(mut m, names)
+    xa_ok_handle(mut m, list)
+}
+
+fn xa_dns_call(p: Program, mut m: Machine, member: view str, names: Vec<u32>, vals: Vec<u32>) -> u32 needs { XaNetSys, XaFsSys, std.os.Libc } {
+    if member == "nameservers" { return xa_dns_nameservers(mut m) }
+    let name = xa_text_of(m, xa_arg(p, names, vals, 0u64, if member == "reverse" { "addr" } else { "name" }))
+    if member == "reverse" { return xa_dns_reverse(mut m, name) }
+    if member != "resolve_host" { return 0u32 }
+    let given = xa_arg(p, names, vals, 1u64, "family")
+    let word = if given == 0u32 { "any" } else { xa_text_of(m, given) }
+    let family: u8 = match word {
+        "any" | "Any" | "ANY" => 0u8,
+        "4" | "v4" | "V4" | "ipv4" | "IPv4" | "IPV4" => 4u8,
+        "6" | "v6" | "V6" | "ipv6" | "IPv6" | "IPV6" => 6u8,
+        _ => return m.host_result_err("family must be `any`, `ipv4`, or `ipv6`", "dns-family", -1i64),
+    }
+    let found = xa_resolve_host(name, family)
+    if found.kind != "" { return m.host_result_err(found.msg, found.kind, -1i64) }
+    let hs: Vec<u32> = Vec.new()
+    for addr in found.addrs {
+        let rec = m.store.new_map()
+        rec = xa_put_str(mut m, rec, "addr", addr.clone())
+        rec = xa_put_str(mut m, rec, "family", if addr.contains(":") { "ipv6" } else { "ipv4" })
+        rec = xa_put_str(mut m, rec, "name", name)
+        hs.push(rec)
+    }
+    let list = m.store.new_list(hs)
+    for h in hs { let _ = m.store.destroy(h) }
+    xa_ok_handle(mut m, list)
+}
+
+// Where a request head parser stands. `state` is "" while it reads, and otherwise why it stopped: "more"
+// when the head is incomplete, or the text of a fault.
+struct XaHeadRead { data: Vec<u8>, at: u64, state: str }
+
+fn XaHeadRead.next(mut r: XaHeadRead) -> u8 {
+    if r.at >= r.data.len() { r.state = "more"; return 0u8 }
+    r.at = r.at + 1u64
+    r.data[r.at - 1u64]
+}
+
+fn XaHeadRead.fault(mut r: XaHeadRead, text: str) { if r.state == "" { r.state = text.clone() } }
+
+/// Ends the line whose last read byte is `b`.
+fn XaHeadRead.line_end(mut r: XaHeadRead, b: u8, fault: str) {
+    if r.state != "" { return }
+    let last = if b == 13u8 { r.next() } else { b }
+    if last != 10u8 { r.fault(fault) }
+}
+
+fn xa_http_token_byte(b: u8) -> bool {
+    (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 90u8) || (b >= 94u8 && b <= 122u8) || b == 33u8 || (b >= 35u8 && b <= 39u8) || b == 42u8 || b == 43u8 || b == 45u8 || b == 46u8 || b == 124u8 || b == 126u8
+}
+
+/// A run of token bytes up to `stop`, which is read too.
+fn XaHeadRead.token(mut r: XaHeadRead, stop: u8, fault: str) -> str {
+    let from = r.at
+    loop {
+        let b = r.next()
+        if r.state != "" { return "" }
+        if b == stop && r.at > from + 1u64 { return xa_utf8_lossy(r.data[from..r.at - 1u64]) }
+        if !xa_http_token_byte(b) { r.fault(fault); return "" }
+    }
+}
+
+fn XaHeadRead.version(mut r: XaHeadRead) -> str {
+    let want: [u8] = "HTTP/1."
+    for w in want { if r.next() != w { r.fault("invalid HTTP version"); return "" } }
+    let minor = r.next()
+    if minor != 48u8 && minor != 49u8 { r.fault("invalid HTTP version") }
+    if minor == 48u8 { "HTTP/1.0" } else { "HTTP/1.1" }
+}
+
+/// The value after a header's colon without the space around it, through the end of its line.
+fn XaHeadRead.header_value(mut r: XaHeadRead) -> Vec<u8> {
+    let out: Vec<u8> = Vec.new()
+    let b = r.next()
+    while b == 32u8 || b == 9u8 { b = r.next() }
+    while r.state == "" && (b == 9u8 || (b >= 32u8 && b != 127u8)) { out.push(b); b = r.next() }
+    r.line_end(b, "invalid header value")
+    while out.len() > 0u64 && (out[out.len() - 1u64] == 32u8 || out[out.len() - 1u64] == 9u8) { out.truncate(out.len() - 1u64) }
+    out
+}
+
+fn xa_net_request_head(mut m: Machine, data: Vec<u8>) -> u32 {
+    let limit: u64 = 65536u64
+    let whole = data.len()
+    let r = XaHeadRead { data: if whole > limit { data[0u64..limit].to_vec() } else { data.clone() }, at: 0u64, state: "" }
+    while r.at < r.data.len() && (r.data[r.at] == 13u8 || r.data[r.at] == 10u8) {
+        let b = r.next()
+        r.line_end(b, "invalid new line")
+        if r.state != "" { break }
+    }
+    let method = if r.state == "" { r.token(32u8, "invalid token") } else { "" }
+    let target: Vec<u8> = Vec.new()
+    while r.state == "" {
+        let b = r.next()
+        if b == 32u8 && target.len() > 0u64 { break }
+        if b <= 32u8 || b == 127u8 { r.fault("invalid token") } else { target.push(b) }
+    }
+    if r.state == "" { try { let _ = std.bytes.to_str(target.view_of())? } catch { std.Malformed { .. } => r.fault("invalid token") } }
+    let version = if r.state == "" { r.version() } else { "" }
+    if r.state == "" { let b = r.next(); r.line_end(b, "invalid new line") }
+    let headers: Vec<u32> = Vec.new()
+    let odd = ""
+    while r.state == "" {
+        if r.at < r.data.len() && (r.data[r.at] == 13u8 || r.data[r.at] == 10u8) {
+            let b = r.next()
+            r.line_end(b, "invalid new line")
+            break
+        }
+        let name = r.token(58u8, "invalid header name")
+        if r.state != "" { break }
+        let value = r.header_value()
+        if r.state != "" { break }
+        if headers.len() == 128u64 { r.state = "many"; break }
+        for b in value { if b >= 128u8 && odd == "" { odd = name.clone() } }
+        let rec = m.store.new_map()
+        rec = xa_put_str(mut m, rec, "name", name)
+        rec = xa_put_str(mut m, rec, "value", xa_utf8_lossy(value.view_of()))
+        headers.push(rec)
+    }
+    let list = m.store.new_list(headers)
+    for h in headers { let _ = m.store.destroy(h) }
+    if r.state == "" {
+        for b in target { if b >= 127u8 { r.fault("the request target has a byte outside visible ASCII") } }
+        if odd != "" { r.fault("the value of header `${odd}` is not ASCII") }
+    }
+    if r.state != "" {
+        let _ = m.store.destroy(list)
+        if r.state == "many" { return m.host_result_err("the request head has more than 128 headers", "net-head-too-large", -1i64) }
+        if r.state != "more" { return m.host_result_err(r.state, "net-malformed-head", -1i64) }
+        if whole >= limit { return m.host_result_err("the request head exceeds ${limit} bytes", "net-head-too-large", -1i64) }
+        let none = m.store.new_option_none()
+        return xa_ok_handle(mut m, none)
+    }
+    let rec = m.store.new_map()
+    rec = xa_put_int(mut m, rec, "consumed", r.at.to_i64())
+    rec = xa_put_handle(mut m, rec, "headers", list)
+    let _ = m.store.destroy(list)
+    rec = xa_put_str(mut m, rec, "method", method)
+    rec = xa_put_str(mut m, rec, "target", xa_utf8_lossy(target.view_of()))
+    rec = xa_put_str(mut m, rec, "version", version)
+    xa_ok_handle(mut m, rec)
+}

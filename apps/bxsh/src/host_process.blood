@@ -179,6 +179,39 @@ fn xa_rlimit_call(pid: i64, resource: i32, mut pair: [u64; 2], write: bool) -> i
     try { let _ = if write { XaFsSys.setrlimit(resource, pair)? } else { XaFsSys.getrlimit(resource, mut pair)? }; 0i64 } catch { std.os.Errno { code: c } => c.to_i64() }
 }
 
+// A raised soft stack limit is the limit this process had plus this, so that whoever reads it can take
+// the original back: `process.rlimit` here, and each program started.
+const XA_STACK_RAISED: u64 = 1125899906842624u64
+
+fn xa_stack_original(soft: u64) -> u64 { if soft >= XA_STACK_RAISED && soft < XA_STACK_RAISED * 2u64 { soft - XA_STACK_RAISED } else { soft } }
+
+/// Makes room for more open calls than `SCRIPT_DEPTH`, up to the reference's 100000, as far as the
+/// addresses below the stack are free. Each takes about 5 KiB of it.
+fn Machine.xa_deeper(mut m: Machine) -> bool needs { XaFsSys, std.os.Libc } {
+    if m.max_depth != SCRIPT_DEPTH || !std.os.linux() { return false }
+    let pair: [u64; 2] = [0u64, 0u64]
+    if xa_rlimit_call(0i64, 3i32, mut pair, false) != 0i64 { return false }
+    let room = pair[0]
+    if room < XA_STACK_RAISED && pair[1] == xa_rlimit_infinity() {
+        pair[0] = room + XA_STACK_RAISED
+        if xa_rlimit_call(0i64, 3i32, mut pair, true) == 0i64 { room = pair[0] }
+    }
+    let below: u64 = 0u64
+    for line in xa_read_proc_text("/proc/self/maps").split("\n") {
+        let dash = x12a_str_find(line, "-", 0i64)
+        let space = x12a_str_find(line, " ", 0i64)
+        if dash < 0i64 || space < dash { continue }
+        let end: u64 = 0u64
+        for at in dash.to_u64() + 1u64..space.to_u64() { end = end * 16u64 + xa_num_hexval(std.text.byte(line, at)).to_u64() }
+        if line.ends_with("[stack]") { if end - below < room { room = end - below }; break }
+        below = end
+    }
+    let calls = room / 6144u64
+    if calls <= SCRIPT_DEPTH.to_u64() { return false }
+    m.max_depth = if calls > 100000u64 { 100000u32 } else { calls.to_u32() }
+    true
+}
+
 fn xa_rlimit_record(mut m: Machine, name: str, pair: [u64; 2]) -> u32 {
     let rec = m.store.new_map()
     rec = xa_put_str(mut m, rec, "resource", name)
@@ -206,6 +239,7 @@ fn xa_process_rlimit(p: Program, mut m: Machine, member: view str, names: Vec<u3
     for (name, number) in picked {
         let pair: [u64; 2] = [0u64, 0u64]
         let code = xa_rlimit_call(pid, number, mut pair, false)
+        pair[0] = xa_stack_original(pair[0])
         if code != 0i64 { return xa_oserr(mut m, if set { "process-set-rlimit" } else { "process-rlimit" }, code) }
         if set { return xa_process_set_rlimit(p, mut m, names, vals, pid, number, pair) }
         hs.push(xa_rlimit_record(mut m, name.clone(), pair))
@@ -502,6 +536,7 @@ fn xa_unix_credential_call(p: Program, mut m: Machine, member: view str, names: 
 
 /// The host functions that live outside the evaluator. 0 when none of them is `modname.member`.
 fn xa_host_call(p: Program, mut m: Machine, modname: view str, member: view str, names: Vec<u32>, vals: Vec<u32>) -> u32 needs { XaExecSys, std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, std.os.Libc, XaFsSys, XaNetSys } {
+    if modname == "process" && member == "spawn_duplex" { return m.xa_spawn_duplex(xa_arg(p, names, vals, 0u64, "command"), xa_int_of(m, xa_arg(p, names, vals, 1u64, "lifetime"))) }
     if modname == "process" && member == "capture" { return m.xa_process_capture(p, names, vals) }
     if modname == "unix" && member == "spawn_logged_process_group" { return m.xa_unix_spawn_logged(p, names, vals) }
     if modname == "unix" && (member == "spawn_process_group" || member == "spawn_process_group_log" || member == "spawn_with_tty") { return m.xa_unix_spawn(p, member, names, vals) }
@@ -511,6 +546,8 @@ fn xa_host_call(p: Program, mut m: Machine, modname: view str, member: view str,
     if modname == "fs" { return xa_fs_call(p, mut m, member, names, vals) }
     if modname == "user" && member == "groups" { return xa_user_groups(mut m, xa_text_of(m, xa_arg(p, names, vals, 0u64, "name")), xa_opt_int(m, xa_arg(p, names, vals, 1u64, "primary_gid"))) }
     if modname == "random" && (member == "bytes" || member == "secure_bytes") { return xa_random_bytes(mut m, xa_int_of(m, xa_arg(p, names, vals, 0u64, "count")), if member == "bytes" { "random-bytes" } else { "random-secure-bytes" }) }
+    if modname == "dns" { return xa_dns_call(p, mut m, member, names, vals) }
+    if modname == "net" && member == "parse_request_head" { return xa_net_request_head(mut m, xa_byte_data(m, xa_arg(p, names, vals, 0u64, "bytes"))) }
     if modname == "time" && member == "clock_resolution" { return xa_clock_resolution(mut m) }
     0u32
 }
@@ -537,6 +574,7 @@ fn Machine.xa_wait_ended(mut m: Machine, list: u32, member: str, until_ms: i64) 
         if id < 0i64 { return m.xa_proc_error("process.${member} list items must be ProcessHandle", "unknown") }
         ids.push(id)
     }
+    for id in ids { if m.xa_duplex_slot(id) >= 0i64 { return m.xa_proc_error("duplex process handles require ordinary wait", "wait") } }
     let ended: Vec<XaEnded> = Vec.new()
     while ended.len() == 0u64 {
         for i in 0u32..count {

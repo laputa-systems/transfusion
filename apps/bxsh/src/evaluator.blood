@@ -279,6 +279,10 @@ pub shareable extern service XaNetSys {
     fn sendto(fd: i32, buf: [u8], flags: i32, addr: std.os.SockAddrIn, alen: u32) -> i64 fails { std.os.Errno } = "sendto";
     fn recvfrom(fd: i32, mut buf: [u8], flags: i32, mut addr: std.os.SockAddrIn, mut alen: std.os.SockLen) -> i64 fails { std.os.Errno } = "recvfrom";
     fn if_nametoindex(@ptr name: [u8]) -> u32 = "if_nametoindex";
+    fn getaddrinfo(@ptr host: [u8], service: u64, @ptr hints: [u64], @ptr mut found: [u64]) -> i32 = "getaddrinfo";
+    fn freeaddrinfo(found: u64) = "freeaddrinfo";
+    fn getnameinfo(@ptr address: [u8], size: u32, @ptr mut host: [u8], room: u32, service: u64, service_room: u32, flags: i32) -> i32 = "getnameinfo";
+    fn gai_strerror(code: i32) -> u64 = "gai_strerror";
 }
 
 pub struct XaMockHit {
@@ -355,6 +359,14 @@ pub struct Limits {
 
 pub fn default_limits() -> Limits {
     Limits { max_steps: DEFAULT_MAX_STEPS, max_depth: DEFAULT_MAX_DEPTH, max_live: DEFAULT_MAX_LIVE }
+}
+
+/// What a script runs under: only the depth of its calls is bounded, as in the reference.
+/// The depth a script starts with; `Machine.xa_deeper` raises it for one that needs more.
+const SCRIPT_DEPTH: u32 = 1000u32
+
+pub fn script_limits() -> Limits {
+    Limits { max_steps: 9223372036854775807u64, max_depth: SCRIPT_DEPTH, max_live: 9223372036854775807u64 }
 }
 
 pub fn limits_new(max_steps: u64, max_depth: u32, max_live: u64) -> Limits {
@@ -650,6 +662,8 @@ pub struct Machine {
     main_called: bool,
     overflow_names: str,
     hook_fd: i32,
+    posix_kept: Vec<PosixKept>,
+    posix_next: u64,
     hook_saved_nums: Vec<i64>,
     hook_saved_acts: Vec<XaSigact>,
     hook_watch_mask: u8,
@@ -681,6 +695,7 @@ pub struct Machine {
     active_grouped: Vec<u8>,
     active_hook_owned: Vec<u8>,
     proc_hook_owned: Vec<u8>,
+    duplex: Vec<XaDuplex>,
     hooks: Vec<XaSignalHook>,
     trace_on: bool,
     trace_raw: bool,
@@ -817,6 +832,8 @@ fn machine_new(limits: Limits) -> Machine {
         overflow_names: "".clone(),
         script_operand: "",
         hook_fd: -1i32,
+        posix_kept: Vec.new(),
+        posix_next: 0u64,
         hook_saved_nums: Vec.new(),
         hook_saved_acts: Vec.new(),
         hook_watch_mask: 0u8,
@@ -846,6 +863,7 @@ fn machine_new(limits: Limits) -> Machine {
         active_grouped: Vec.new(),
         active_hook_owned: Vec.new(),
         proc_hook_owned: Vec.new(),
+        duplex: Vec.new(),
         hooks: Vec.new(),
         trace_on: false,
         trace_raw: false,
@@ -8896,10 +8914,7 @@ fn xa_net_ok_check() -> XaNetCheck {
 }
 
 fn Machine.xa_net_raise(mut m: Machine, kind: str, msg: str) {
-    let full = kind.clone()
-    full.push(": ")
-    full.push(msg)
-    let eh = m.store.x12a_make_err_value(HOST_ERR_FAMILY, full, kind)
+    let eh = m.store.x12a_make_err_value(HOST_ERR_FAMILY, msg, kind)
     if m.unwind != 0u32 { let _ = m.store.destroy(m.unwind) }
     m.unwind = eh
     m.set_status(EVAL_TRAP, "uncaught error")
@@ -9227,6 +9242,7 @@ fn xa_net_parse_record(m: Machine, rec: u32, mode: u8) -> XaNetReq {
         if !ms.ok { out.raise_kind = ms.kind; out.raise_msg = ms.msg; return out }
         out.method = ms.value
     } else if mode == 1u8 {
+        out.method = "GET"
         let dp = xa_net_get_path(m, rec, "dest")
         if !dp.ok { out.raise_kind = dp.kind; out.raise_msg = dp.msg; return out }
         out.dest = dp.value
@@ -9562,29 +9578,29 @@ fn xa_net_sock_addr_of(raw: i32, peer: bool) -> XaNetAddrInfo needs { std.os.Lib
     out
 }
 
-fn xa_net_resolve_addr(host: str, port: i64) -> XaNetAddr {
+fn xa_net_resolve_addr(host: str, port: i64) -> XaNetAddr needs { XaNetSys, XaFsSys } {
     let out = XaNetAddr { ok: false, kind: "dns-lookup".clone(), msg: "", addr: std.sys.SocketAddr.localhost(0u16) }
     if port < 0i64 || port > 65535i64 {
         out.kind = "invalid-argument".clone()
         out.msg = "port is not between 0 and 65535".clone()
         return out
     }
-    let h = if host == "localhost" { "127.0.0.1".clone() } else { host.clone() }
-    let hb: [u8] = h
+    let found = xa_resolve_host(host, 0u8)
+    if found.kind != "" {
+        out.kind = found.kind.clone()
+        out.msg = found.msg.clone()
+        return out
+    }
+    let hb: [u8] = found.addrs[0]
     let p16 = port.to_u16()
-    let parsed: bool = try {
+    try {
         let ip = std.sys.IpAddr.parse_bytes(hb)?
         out.addr = match ip {
             .V4(v4) => std.sys.SocketAddr.v4(v4, p16),
             .V6(v6) => std.sys.SocketAddr.v6(v6, p16),
         }
-        true
     } catch {
-        std.Malformed { .. } => false,
-    }
-    if !parsed {
-        out.msg = "host name has no address".clone()
-        return out
+        std.Malformed { .. } => {},
     }
     out.ok = true
     out.kind = ""
@@ -9632,7 +9648,7 @@ fn Machine.xa_net_new_conn(mut m: Machine, fd: i32, lhost: str, lport: i64, phos
     rr
 }
 
-fn Machine.xa_net_listen(mut m: Machine, host: str, port: i64) -> u32 needs { std.os.Libc } {
+fn Machine.xa_net_listen(mut m: Machine, host: str, port: i64) -> u32 needs { std.os.Libc, XaNetSys, XaFsSys } {
     let res = xa_net_resolve_addr(host, port)
     if !res.ok {
         if res.kind == "invalid-argument" { m.xa_net_raise(res.kind, res.msg); return 0u32 }
@@ -9654,34 +9670,35 @@ fn Machine.xa_net_listen(mut m: Machine, host: str, port: i64) -> u32 needs { st
     m.xa_net_new_listener(raw, info.host, info.port)
 }
 
-fn Machine.xa_net_connect(mut m: Machine, host: str, port: i64, has_timeout: bool, timeout_ms: i64) -> u32 needs { std.os.Libc } {
+fn Machine.xa_net_connect(mut m: Machine, host: str, port: i64, has_timeout: bool, timeout_ms: i64) -> u32 needs { std.os.Libc, XaNetSys, XaFsSys } {
     let res = xa_net_resolve_addr(host, port)
     if !res.ok {
         if res.kind == "invalid-argument" { m.xa_net_raise(res.kind, res.msg); return 0u32 }
         return m.host_result_err(xa_net_prefix_err("net.connect", res.msg), res.kind, -1i64)
     }
+    let op = "net.connect: ${host}:${port}"
     let family = if std.sys.SocketAddr.is_v4(res.addr) { std.os.AF_INET } else { std.os.AF_INET6 }
     let raw64 = xa_net_socket_raw(family, std.os.SOCK_STREAM, std.os.IPPROTO_TCP)
-    if raw64 < 0i64 { return m.host_result_err(xa_net_err_text("net.connect", 0i64 - raw64), "net-connect", -1i64) }
+    if raw64 < 0i64 { return m.host_result_err(xa_net_err_text(op, 0i64 - raw64), "net-connect", -1i64) }
     let raw = raw64.to_i32()
     let prep = xa_sock_prep(raw)
-    if prep != 0i64 { let _ = xa_libc_close_raw(raw); return m.host_result_err(xa_net_err_text("net.connect", prep), "net-connect", prep) }
+    if prep != 0i64 { let _ = xa_libc_close_raw(raw); return m.host_result_err(xa_net_err_text(op, prep), "net-connect", prep) }
     let (sin, alen) = std.os.sockaddr_encode(res.addr)
     let cstep = xa_net_connect_raw(raw, sin, alen)
     if cstep < 0i64 && cstep != -1000i64 {
         let _ = xa_libc_close_raw(raw)
-        return m.host_result_err(xa_net_prefix_err("net.connect", xa_oserr_text(0i64 - cstep)), "net-connect", 0i64 - cstep)
+        return m.host_result_err(xa_net_prefix_err(op, xa_oserr_text(0i64 - cstep)), "net-connect", 0i64 - cstep)
     }
     if cstep == -1000i64 {
         let deadline = xa_net_deadline_ms(m, timeout_ms, has_timeout)
         let wr = m.xa_net_wait_fd(raw, std.os.POLLOUT, deadline)
         if wr == 0i64 {
             let _ = xa_libc_close_raw(raw)
-            return m.host_result_err("net.connect: timed out", "net-connect-timeout", -1i64)
+            return m.host_result_err("net.connect: ${xa_net_addr_text(res.addr)}: timed out", "net-connect-timeout", -1i64)
         }
         if wr < 0i64 {
             let _ = xa_libc_close_raw(raw)
-            return m.host_result_err(xa_net_prefix_err("net.connect", xa_oserr_text(0i64 - wr)), "net-connect", 0i64 - wr)
+            return m.host_result_err(xa_net_prefix_err(op, xa_oserr_text(0i64 - wr)), "net-connect", 0i64 - wr)
         }
         let val = std.os.SockValue { bytes: [0u8; 128] }
         let vlen = std.os.SockLen { len: 4u32 }
@@ -9691,19 +9708,19 @@ fn Machine.xa_net_connect(mut m: Machine, host: str, port: i64, has_timeout: boo
         } catch { std.os.Errno { .. } => false }
         if !gok {
             let _ = xa_libc_close_raw(raw)
-            return m.host_result_err("net.connect: socket error unavailable", "net-connect", -1i64)
+            return m.host_result_err("${op}: socket error unavailable", "net-connect", -1i64)
         }
         let serr = std.os.SockValue.load_u32_le(val, 0u64).to_i32()
         if serr != 0i32 {
             let _ = xa_libc_close_raw(raw)
-            return m.host_result_err(xa_net_prefix_err("net.connect", xa_oserr_text(serr.to_i64())), "net-connect", serr.to_i64())
+            return m.host_result_err(xa_net_prefix_err(op, xa_oserr_text(serr.to_i64())), "net-connect", serr.to_i64())
         }
     }
     let la = xa_net_sock_addr_of(raw, false)
     let pa = xa_net_sock_addr_of(raw, true)
     if !la.ok || !pa.ok {
         let _ = xa_libc_close_raw(raw)
-        return m.host_result_err("net.connect: address lookup failed", "net-connect", -1i64)
+        return m.host_result_err("${op}: address lookup failed", "net-connect", -1i64)
     }
     m.xa_net_new_conn(raw, la.host, la.port, pa.host, pa.port)
 }
@@ -9715,7 +9732,7 @@ fn xa_net_prefix_err(op: str, message: str) -> str {
     out
 }
 
-fn Machine.xa_net_udp_bind(mut m: Machine, host: str, port: i64, has_iface: bool, iface: str, broadcast: bool) -> u32 needs { std.os.Libc, XaNetSys } {
+fn Machine.xa_net_udp_bind(mut m: Machine, host: str, port: i64, has_iface: bool, iface: str, broadcast: bool) -> u32 needs { std.os.Libc, XaNetSys, XaFsSys } {
     let res = xa_net_resolve_addr(host, port)
     if !res.ok {
         if res.kind == "invalid-argument" { m.xa_net_raise(res.kind, res.msg); return 0u32 }
@@ -9764,7 +9781,7 @@ fn Machine.xa_net_udp_bind(mut m: Machine, host: str, port: i64, has_iface: bool
     m.xa_net_new_udp(raw, info.host, info.port)
 }
 
-fn Machine.xa_sock_method(mut m: Machine, p: Program, member: view str, recv: u32, names: Vec<u32>, vals: Vec<u32>) -> u32 needs { std.os.Libc, XaNetSys } {
+fn Machine.xa_sock_method(mut m: Machine, p: Program, member: view str, recv: u32, names: Vec<u32>, vals: Vec<u32>) -> u32 needs { std.os.Libc, XaNetSys, XaFsSys } {
     let sid = xa_map_int_or(m, recv, "__x12a_socket_id", 0i64)
     let sidx: u64 = if sid <= 0i64 { 0u64 } else { (sid - 1i64).to_u64() }
     let have = sid > 0i64 && sidx < m.sock_fd.len()
@@ -13229,7 +13246,7 @@ fn Machine.call_module_core(mut m: Machine, p: Program, modname: view str, membe
                 if okr { source = resolved }
             }
             let code: i64 = 0
-            if !follow {
+            if !follow && !std.os.linux() {
                 let ls = xa_read_stat(source, false)
                 if ls.ok && (std.sys.stat_mode(ls.st).to_i64() & 61440i64) == 40960i64 {
                     let target = ""
@@ -13377,23 +13394,9 @@ fn Machine.call_module_core(mut m: Machine, p: Program, modname: view str, membe
             m.set_status(EVAL_TRAP, "regex byte matcher expects Bytes input")
             return 0u32
         }
-        let pattern = xa_text_of(m, ph)
-        let data = m.store.byte_owned(ih)
-        let raw: [u8] = data.view_of()
-        if member == "find_bytes" {
-            let eh = xa_arg(p, names, vals, 2u64, "extended")
-            let ch = xa_arg(p, names, vals, 3u64, "ignore_case")
-            let ext = xa_bool_of(m, eh)
-            let ic = xa_bool_of(m, ch)
-            return m.store.x12a_regex_find_bytes(pattern, raw, ext, ic)
-        }
-        let oh = xa_arg(p, names, vals, 2u64, "offset")
-        let off: i64 = if oh != 0u32 && m.store.kind(oh) == VK_INT { m.store.int(oh) } else { 0i64 }
-        let eh = xa_arg(p, names, vals, 3u64, "extended")
-        let ch = xa_arg(p, names, vals, 4u64, "ignore_case")
-        let ext = xa_bool_of(m, eh)
-        let ic = xa_bool_of(m, ch)
-        return m.store.x12a_regex_captures_bytes(pattern, raw, off, ext, ic)
+        let at = if member == "find_bytes" { 2u64 } else { 3u64 }
+        let offset = if at == 2u64 { 0i64 } else { xa_int_default(m, xa_arg(p, names, vals, 2u64, "offset"), 0i64) }
+        return xa_regex_bytes(mut m, member, xa_text_of(m, ph), ih, offset, xa_bool_of(m, xa_arg(p, names, vals, at, "extended")), xa_bool_of(m, xa_arg(p, names, vals, at + 1u64, "ignore_case")))
     }
     if modname == "test" {
         if member == "ok" {
@@ -14207,6 +14210,9 @@ fn Machine.call_method_core(mut m: Machine, p: Program, member: view str, recv: 
     if rk0 == VK_MAP && xa_tree_slot(m, recv) >= 0i64 { return m.xa_tree_call(p, member, recv, names, vals) }
     if rk0 == VK_MAP && member == "cancel" && xa_handle_id(m, recv) >= 0i64 {
         return m.xa_proc_cancel(recv, vals)
+    }
+    if rk0 == VK_MAP && xa_duplex_member(member) && xa_handle_id(m, recv) >= 0i64 {
+        return m.xa_duplex_call(p, member, recv, names, vals)
     }
     if rk0 == VK_STR && member == "base64_decode" {
         return xa_base_text(mut m, m.store.text(recv).to_owned(), 6u64)
@@ -18146,21 +18152,7 @@ fn Machine.variant_matches(m: Machine, p: Program, vh: u32, vid: u32) -> bool {
     let vsn = xa_kind_leaf_norm(vname)
     if ksn == vsn { return true }
     if ksn == "notexecutable" && vsn == "permissiondenied" { return true }
-    if fname == "NetError" {
-        if ksn == "netio" && vsn == "io" { return true }
-        if ksn == "netclosed" && vsn == "io" { return true }
-        if ksn == "nettimeout" && (vsn == "timeout" || vsn == "connecttimeout") { return true }
-        if ksn == "netconnect" && vsn == "connect" { return true }
-        if ksn == "netconnecttimeout" && vsn == "connecttimeout" { return true }
-        if ksn == "netdns" && vsn == "dns" { return true }
-        if ksn == "netdnstimeout" && vsn == "connecttimeout" { return true }
-        if ksn == "nettls" && vsn == "tls" { return true }
-        if ksn == "netcertificate" && vsn == "certificate" { return true }
-        if ksn == "netcredentials" && vsn == "credentials" { return true }
-        if ksn == "netwrite" && vsn == "write" { return true }
-        if ksn == "netstatus" && vsn == "status" { return true }
-        if ksn == "netredirect" && vsn == "redirect" { return true }
-    }
+    if fname == "NetError" { return xa_net_variant(ks) == vname }
     if ksn == "execformat" && vsn == "execfailure" { return true }
     if (ksn == "nultarget" || ksn == "emptycommand") && vsn == "invalidtarget" { return true }
     if (ksn == "io" || ksn == "redirection") && vsn == "io" { return true }
@@ -19283,7 +19275,7 @@ fn Machine.xa_pipe_spawn(mut m: Machine, target: str, argv: Vec<str>, envp: Vec<
     let pid: std.sys.SpawnPid = std.sys.SpawnPid { value: 0i32 }
     if stage == 0u32 {
         let rc: i32 = try {
-            if raw_has(target) || xa_any_raw(argv) || xa_any_raw(envp) {
+            if raw_has(target) || xa_any_raw(argv) || xa_any_raw(envp) || m.max_depth > SCRIPT_DEPTH {
                 let started = m.xa_launch_raw(target, argv, envp, cwd, [in_src, out_src, err_src])
                 pid.value = started.pid.to_i32()
                 started.code.to_i32()
@@ -21486,6 +21478,7 @@ fn Machine.xa_proc_wait_one(mut m: Machine, handle_h: u32) -> u32 needs { XaExec
         return m.xa_proc_error(msg, "unknown")
     }
     let idx = id.to_u64()
+    m.xa_duplex_settle(id)
     m.proc_live[idx] = 0u8
     let pid = m.proc_pids[idx].to_i32()
     let group = m.proc_group[idx] != 0u8
@@ -21605,6 +21598,7 @@ fn Machine.xa_proc_wait_list(mut m: Machine, list_h: u32) -> u32 needs { XaExecS
             continue
         }
         let idx = id.to_u64()
+        m.xa_duplex_settle(id)
         m.proc_live[idx] = 0u8
         let pid = m.proc_pids[idx].to_i32()
         let group = m.proc_group[idx] != 0u8
@@ -24392,7 +24386,7 @@ fn Machine.eval_std_method(mut m: Machine, p: Program, sel: u32, inst: u32, star
 }
 
 fn Machine.eval_fn_host(mut m: Machine, p: Program, prog: u32, fn_id: u32, argv: Vec<u32>) -> u32 needs { XaExecSys, std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, std.os.Libc, XaFsSys, XaNetSys } {
-    if m.depth >= m.max_depth {
+    if m.depth >= m.max_depth && !m.xa_deeper() {
         m.record_depth_overflow(p)
         m.set_status(EVAL_TRAP, "call depth exceeded")
         return 0u32
