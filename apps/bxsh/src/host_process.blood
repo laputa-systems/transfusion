@@ -514,3 +514,77 @@ fn xa_host_call(p: Program, mut m: Machine, modname: view str, member: view str,
     if modname == "time" && member == "clock_resolution" { return xa_clock_resolution(mut m) }
     0u32
 }
+
+fn Machine.xa_service_wait_signals(mut m: Machine) needs { XaNetSys, std.sys.Env, std.sys.Process, std.os.Libc, std.sys.Stdio, XaExecSys, XaFsSys, std.sys.Fs } {
+    if m.hook_armed_mask == 0u8 && !m.hook_running && m.hook_fd < 0i32 { return }
+    let p = m.main_prog.clone()
+    let _ = m.xa_service_signals(p)
+}
+
+/// A child of a waited list that has ended, reaped; `late` when its own deadline stopped it.
+struct XaEnded { index: u32, code: i64, signal: i64, late: bool }
+
+/// Waits for `wait_any` (the first child that ends), `wait_ready` (every child that has ended by then) or
+/// `wait_timeout` (as `wait_any`, or null at `until_ms`).
+fn Machine.xa_wait_ended(mut m: Machine, list: u32, member: str, until_ms: i64) -> u32 needs { std.os.Libc, XaNetSys, std.sys.Env, std.sys.Process, std.sys.Stdio, XaExecSys, XaFsSys, std.sys.Fs } {
+    if list == 0u32 || m.store.kind(list) != VK_LIST { return m.xa_proc_error("process.${member} expects List[ProcessHandle]", "type-error") }
+    let count = m.store.list_len(list)
+    if count == 0u32 { return m.xa_proc_error("process.${member} requires at least one handle", "unknown") }
+    let ids: Vec<i64> = Vec.new()
+    for i in 0u32..count {
+        let item = m.store.list_at(list, i)
+        let id = if item != 0u32 && m.store.kind(item) == VK_MAP { xa_handle_id(m, item) } else { -1i64 }
+        if id < 0i64 { return m.xa_proc_error("process.${member} list items must be ProcessHandle", "unknown") }
+        ids.push(id)
+    }
+    let ended: Vec<XaEnded> = Vec.new()
+    while ended.len() == 0u64 {
+        for i in 0u32..count {
+            let at = ids[i.to_u64()].to_u64()
+            if at >= m.proc_live.len() || m.proc_live[at] == 0u8 {
+                if ended.len() == 0u64 { return m.xa_proc_error("process handle is no longer live", "unknown") }
+                continue
+            }
+            let pid = m.proc_pids[at].to_i32()
+            let late = m.proc_deadline_ms[at] > 0i64 && xa_mono_ms() >= m.proc_deadline_ms[at]
+            if late { xa_proc_kill(pid, m.proc_group[at] != 0u8, 9i32) }
+            let w = xa_proc_waitpid(pid, !late)
+            if w.kind == 0u8 { return m.xa_proc_error("process wait failed", "io") }
+            if w.kind != 2u8 { continue }
+            m.proc_live[at] = 0u8
+            ended.push(XaEnded { index: i, code: w.code, signal: w.signal, late: late })
+            if member != "wait_ready" { break }
+        }
+        if ended.len() > 0u64 { break }
+        if member == "wait_timeout" && xa_mono_ms() >= until_ms { return xa_ok_handle(mut m, m.store.new_option_none()) }
+        xa_proc_pause_ms(1i64)
+        m.xa_service_wait_signals()
+        if m.hook_force || (m.hook_shutdown && m.xa_abort_due()) { return m.xa_proc_error("process wait canceled by signal", "canceled") }
+    }
+    let out = m.store.new_list(Vec.new())
+    let failed = 0u32
+    for one in ended {
+        let at = ids[one.index.to_u64()].to_u64()
+        let target = xa_text_of(m, xa_map_get(m, m.store.list_at(list, one.index), "command"))
+        if one.late || (m.proc_accept[at] != 0u8 && !xa_proc_accepts(true, m.proc_accept_codes[at], one.code, one.signal)) {
+            if failed == 0u32 { failed = if one.late { m.xa_proc_error("process timed out", "timeout") } else { xa_proc_unaccepted_error(mut m, target, one.code, one.signal) } }
+            continue
+        }
+        let empty = m.store.new_map()
+        let rec = xa_put_int(mut m, empty, "index", one.index.to_i64())
+        rec = xa_put_int(mut m, rec, "pid", m.proc_pids[at])
+        let status = m.store.x12a_status_map(one.code == 0i64, one.code, one.signal)
+        rec = xa_put_handle(mut m, rec, "status", status)
+        let _ = m.store.destroy(status)
+        let _ = m.store.x12a_list_append_local(out, rec)
+        let _ = m.store.destroy(rec)
+    }
+    if failed != 0u32 { let _ = m.store.destroy(out); return failed }
+    if member == "wait_ready" { return xa_ok_handle(mut m, out) }
+    let only = m.store.alias(m.store.list_at(out, 0u32))
+    let _ = m.store.destroy(out)
+    if member == "wait_any" { return xa_ok_handle(mut m, only) }
+    let some = m.store.new_option_some(only)
+    let _ = m.store.destroy(only)
+    xa_ok_handle(mut m, some)
+}
