@@ -434,6 +434,8 @@ pub struct XaProcPlan {
 
 struct XaSpawnChild {
     ok: bool,
+    /// Whether the program itself could not be started, rather than what was asked of it.
+    launch: bool,
     kind: str,
     msg: str,
     pid: i64,
@@ -5336,7 +5338,7 @@ fn Machine.xa_fs_mknod(mut m: Machine, p: Program, names: Vec<u32>, vals: Vec<u3
         let dev = xa_fs_makedev(major, minor)
         code = try { let _ = XaFsSys.mknod(pb.view_of(), mode.to_u32() | 24576u32, dev)?; 0i64 } catch { std.os.Errno { code: c } => c.to_i64() }
     } else {
-        code = std.os.ENOTSUP.to_i64()
+        code = try { let _ = XaFsSys.mknod(pb.view_of(), mode.to_u32() | 49152u32, 0)?; 0i64 } catch { std.os.Errno { code: c } => c.to_i64() }
     }
     if code == 0i64 { return xa_ok_unit(mut m) }
     xa_path_oserr(mut m, path, "fs-mknod", code)
@@ -6273,21 +6275,6 @@ fn xa_libc_write_raw(fd: i32, bytes: [u8]) -> i64 needs { std.os.Libc } {
         done = true
     }
     out
-}
-
-fn xa_write_all_fd(fd: i32, bytes: [u8]) -> i64 needs { std.os.Libc } {
-    let code: i64 = 0i64
-    let ok: bool = try {
-        std.os.write_raw_all(fd, bytes)?
-        true
-    } catch {
-        std.os.Errno { code: c } => {
-            code = c.to_i64()
-            false
-        },
-    }
-    if ok { return 0i64 }
-    code
 }
 
 fn xa_libc_poll_raw(mut batch: std.os.PollBatch, timeout: i32) -> i64 needs { std.os.Libc } {
@@ -8389,6 +8376,14 @@ fn Machine.fsroot_call(mut m: Machine, p: Program, member: view str, recv: u32, 
     }
     if xa_fsroot_closed(m, recv) { return m.host_result_err("root handle is not active", "fs-root", -1i64) }
     if member == "syncfs" { return xa_fs_sync_path(mut m, root, "filesystem") }
+    // A root too deep to name whole is reached through a descriptor.
+    let held = if std.os.linux() && root.len() > 1024u64 { xa_open_deep_dir(root) } else { -1i64 }
+    let out = m.xa_fsroot_at(p, member, root, if held >= 0i64 { "/proc/self/fd/${held}/." } else { root }, names, vals)
+    if held >= 0i64 { let _ = xa_libc_close_raw(held.to_i32()) }
+    out
+}
+
+fn Machine.xa_fsroot_at(mut m: Machine, p: Program, member: view str, named: str, root: str, names: Vec<u32>, vals: Vec<u32>) -> u32 needs { std.sys.Fs, std.sys.Stdio, std.os.Libc, XaFsSys, XaNetSys } {
     let ph = xa_arg(p, names, vals, 0u64, "path")
     let raw_rel = xa_text_of(m, ph)
     if member == "symlink" { raw_rel = xa_text_of(m, xa_arg(p, names, vals, 1u64, "path")) }
@@ -8668,7 +8663,7 @@ fn Machine.fsroot_call(mut m: Machine, p: Program, member: view str, recv: u32, 
         let sr = xa_read_stat(path, true)
         if !sr.ok { return m.host_result_err(xa_oserr_text(sr.code), "fs-root-open", sr.code) }
         if (std.sys.stat_mode(sr.st).to_i64() & 61440i64) != 16384i64 { return xa_oserr(mut m, kind, std.os.ENOTDIR.to_i64()) }
-        let rmap = m.xa_fs_new_root(path, false)
+        let rmap = m.xa_fs_new_root("${if named == "/" { "" } else { named }}${path[(if root == "/" { 0u64 } else { root.len() })..]}", false)
         let rr = m.store.new_result_ok(rmap)
         let _ = m.store.destroy(rmap)
         return rr
@@ -10425,8 +10420,9 @@ fn Machine.xa_net_job_complete(mut m: Machine, idx: u64, pr: XaHttpResp, rxraw: 
         m.xa_net_job_fail(idx, "net-body-limit".clone(), "response body exceeds ${m.netjob_max_body[idx]} bytes")
         return
     }
-    if pr.invalid {
-        m.xa_net_job_fail(idx, "net-io".clone(), "net.start: invalid HTTP response".clone())
+    let cut = xa_net_cut_short(pr)
+    if cut.kind != "" {
+        m.xa_net_job_fail(idx, cut.kind, cut.msg)
         return
     }
     let url = m.netjob_url[idx].clone()
@@ -10511,7 +10507,7 @@ fn Machine.xa_drive_net_job_one(mut m: Machine, idx: u64) needs { std.os.Libc } 
             m.xa_net_job_fail(idx, "net-io".clone(), "net.start: invalid HTTP response".clone())
             return
         }
-        if pr.complete {
+        if pr.complete || mut_eof {
             m.xa_net_job_complete(idx, pr, rxraw)
         }
     }
@@ -10593,14 +10589,14 @@ fn Machine.xa_net_http_sync(mut m: Machine, req: XaNetReq, with_body: bool) -> u
     let cstep = xa_net_connect_raw(raw, sin, alen)
     if cstep < 0i64 && cstep != -1000i64 {
         let _ = xa_libc_close_raw(raw)
-        return m.host_result_err(xa_net_prefix_err("net.request", xa_oserr_text(0i64 - cstep)), "net-connect", 0i64 - cstep)
+        return m.host_result_err(xa_oserr_text(0i64 - cstep), "net-connect", 0i64 - cstep)
     }
     let has_t = req.timeout_ms >= 0i64
     let tms = if has_t { req.timeout_ms } else { 0i64 }
     let deadline = xa_net_deadline_ms(m, tms, has_t)
     if cstep == -1000i64 {
         let wr = m.xa_net_wait_fd(raw, std.os.POLLOUT, deadline)
-        if wr == 0i64 { let _ = xa_libc_close_raw(raw); return m.host_result_err("net.request: timed out", "net-timeout", -1i64) }
+        if wr == 0i64 { let _ = xa_libc_close_raw(raw); return m.host_result_err("request timed out", "net-timeout", -1i64) }
         if wr < 0i64 { let _ = xa_libc_close_raw(raw); return m.host_result_err(xa_net_err_text("net.request", 0i64 - wr), "net-io", 0i64 - wr) }
         let val = std.os.SockValue { bytes: [0u8; 128] }
         let vlen = std.os.SockLen { len: 4u32 }
@@ -10608,7 +10604,7 @@ fn Machine.xa_net_http_sync(mut m: Machine, req: XaNetReq, with_body: bool) -> u
         let serr: i32 = if gok { std.os.SockValue.load_u32_le(val, 0u64).to_i32() } else { -1i32 }
         if serr != 0i32 {
             let _ = xa_libc_close_raw(raw)
-            return m.host_result_err(xa_net_prefix_err("net.request", xa_oserr_text(serr.to_i64())), "net-connect", serr.to_i64())
+            return m.host_result_err(xa_oserr_text(serr.to_i64()), "net-connect", serr.to_i64())
         }
     }
     let tx = xa_net_build_request_tx(req, body)
@@ -10621,7 +10617,7 @@ fn Machine.xa_net_http_sync(mut m: Machine, req: XaNetReq, with_body: bool) -> u
         let step = xa_net_write_raw(raw, part)
         if step == -1000i64 {
             let wr = m.xa_net_wait_fd(raw, std.os.POLLOUT, deadline)
-            if wr == 0i64 { let _ = xa_libc_close_raw(raw); return m.host_result_err("net.request: timed out", "net-timeout", -1i64) }
+            if wr == 0i64 { let _ = xa_libc_close_raw(raw); return m.host_result_err("request timed out", "net-timeout", -1i64) }
             if wr < 0i64 { let _ = xa_libc_close_raw(raw); return m.host_result_err(xa_net_err_text("net.request", 0i64 - wr), "net-io", 0i64 - wr) }
         } else if step < 0i64 {
             let _ = xa_libc_close_raw(raw)
@@ -10637,12 +10633,19 @@ fn Machine.xa_net_http_sync(mut m: Machine, req: XaNetReq, with_body: bool) -> u
     let buf = std.bytes.Bytes.zeroed(65536u64)
     let rx: Vec<u8> = Vec.new()
     let rdone = false
+    let in_body = false
+    // When the headers must be in, then when the body must have gone on.
+    let step_deadline: i64 = if req.headers_timeout_ms >= 0i64 { xa_net_mono_ms() + req.headers_timeout_ms } else { -1i64 }
     let mut_eof = false
     while !rdone {
         let rr = xa_net_read_raw(raw, mut std.bytes.Bytes.slice_mut(mut buf, 0u64, 65536u64))
         if rr == -1000i64 {
-            let wr = m.xa_net_wait_fd(raw, std.os.POLLIN, deadline)
-            if wr == 0i64 { let _ = xa_libc_close_raw(raw); return m.host_result_err("net.request: timed out", "net-timeout", -1i64) }
+            let wr = m.xa_net_wait_fd(raw, std.os.POLLIN, if step_deadline >= 0i64 && (deadline < 0i64 || step_deadline < deadline) { step_deadline } else { deadline })
+            if wr == 0i64 {
+                let _ = xa_libc_close_raw(raw)
+                if deadline >= 0i64 && xa_net_mono_ms() >= deadline { return m.host_result_err("request timed out", "net-timeout", -1i64) }
+                return if in_body { m.host_result_err("response body was idle for too long", "net-body-idle-timeout", -1i64) } else { m.host_result_err("request dispatch or response headers timed out", "net-headers-timeout", -1i64) }
+            }
             if wr < 0i64 { let _ = xa_libc_close_raw(raw); return m.host_result_err(xa_net_err_text("net.request", 0i64 - wr), "net-io", 0i64 - wr) }
         } else if rr == 0i64 {
             mut_eof = true
@@ -10660,6 +10663,7 @@ fn Machine.xa_net_http_sync(mut m: Machine, req: XaNetReq, with_body: bool) -> u
                 return m.store.x12a_make_err_kind(HOST_ERR_FAMILY, "response body exceeds ${req.max_body_bytes} bytes", "net-body-limit")
             }
             if pr.complete { rdone = true }
+            if pr.body_at > 0u64 { in_body = true; step_deadline = if req.body_idle_timeout_ms >= 0i64 { xa_net_mono_ms() + req.body_idle_timeout_ms } else { -1i64 } }
         }
     }
     let _ = xa_libc_close_raw(raw)
@@ -10668,7 +10672,8 @@ fn Machine.xa_net_http_sync(mut m: Machine, req: XaNetReq, with_body: bool) -> u
     if pr2.over_limit && !req.truncate_body {
         return m.store.x12a_make_err_kind(HOST_ERR_FAMILY, "response body exceeds ${req.max_body_bytes} bytes", "net-body-limit")
     }
-    if pr2.invalid { return m.host_result_err("net.request: invalid HTTP response", "net-io", -1i64) }
+    let cut = xa_net_cut_short(pr2)
+    if cut.kind != "" { return m.host_result_err(cut.msg, cut.kind, -1i64) }
     let next = xa_net_redirect(req, pr2)
     if next.kind != "" { return m.host_result_err(next.msg, next.kind, -1i64) }
     if next.url != "" {
@@ -15049,24 +15054,21 @@ fn Machine.call_method_core(mut m: Machine, p: Program, member: view str, recv: 
         let sig: i64 = if sslot >= 0 { xa_int_of(m, m.store.map_val(recv, sslot.to_u32())) } else { -1i64 }
         if member == "exit_code" {
             if code >= 0i64 { return xa_ok_int(mut m, code) }
-            return m.store.x12a_make_err_kind(HOST_ERR_FAMILY, "status was not an exit", "status-kind")
+            return m.xa_status_refusal(recv, "status was not an exit")
         }
         if member == "signal_number" {
             if sig >= 0i64 { return xa_ok_int(mut m, sig) }
-            return m.store.x12a_make_err_kind(HOST_ERR_FAMILY, "status was not a signal", "status-kind")
+            return m.xa_status_refusal(recv, "status was not a signal")
         }
         if member == "exited_with" {
-            let want = xa_int_of(m, xa_arg(p, names, vals, 0u64, "code"))
-            if code >= 0i64 { return m.store.new_bool(code == want) }
-            if sig >= 0i64 { return m.store.new_bool(sig == want) }
-            return m.store.new_bool(false)
+            return m.store.new_bool(code >= 0i64 && code == xa_int_of(m, xa_arg(p, names, vals, 0u64, "code")))
         }
         if member == "exited" { return m.store.new_bool(code >= 0i64) }
         if member == "signaled" { return m.store.new_bool(sig >= 0i64) }
         if member == "shell_code" {
             if code >= 0i64 { return xa_ok_int(mut m, code) }
             if sig >= 0i64 { return xa_ok_int(mut m, 128i64 + sig) }
-            return m.store.x12a_make_err_kind(HOST_ERR_FAMILY, "status was neither an exit nor a signal", "status-kind")
+            return m.xa_status_refusal(recv, "status was neither an exit nor a signal")
         }
     }
     if rk == VK_PATH || rk == VK_STR {
@@ -15136,20 +15138,10 @@ fn Machine.call_method_core(mut m: Machine, p: Program, member: view str, recv: 
         }
         if member == "exists" {
             let follow = xa_bool_default(m, xa_arg(p, names, vals, 0u64, "follow_symlinks"), true)
-            if !follow {
-                let found = false
-                let errmsg = "exists failed".clone()
-                let code: i64 = -1
-                let okr: bool = try { found = std.sys.Fs.exists(path)?; true } catch { std.sys.IoError { kind, .. } => { errmsg = x12a_io_err_message(kind, path); code = xa_io_errno(kind); false } }
-                if !okr { return m.host_result_err(errmsg, "fs-exists", code) }
-                return xa_ok_bool(mut m, found)
-            }
-            let found = false
-            let errmsg = "exists failed".clone()
-            let code: i64 = -1
-            let okr: bool = try { let _st = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))?; found = true; true } catch { std.sys.IoError { kind, .. } => { if kind is std.sys.IoKind.NotFound || kind is std.sys.IoKind.NotDir { found = false; true } else { errmsg = x12a_io_err_message(kind, path); code = xa_io_errno(kind); false } } }
-            if !okr { return m.host_result_err(errmsg, "fs-exists", code) }
-            return xa_ok_bool(mut m, found)
+            let code: i64 = try { let _ = if follow { std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))? } else { std.sys.Fs.stat(path)? }; 0i64 } catch { std.sys.IoError { kind, .. } => xa_io_errno(kind) }
+            if code == 0i64 { return xa_ok_bool(mut m, true) }
+            if code == std.os.ENOENT.to_i64() || (follow && code == std.os.ELOOP.to_i64()) { return xa_ok_bool(mut m, false) }
+            return xa_named_oserr(mut m, path, "fs-exists", code)
         }
         if member == "readlink" {
             let txt = ""
@@ -15165,40 +15157,18 @@ fn Machine.call_method_core(mut m: Machine, p: Program, member: view str, recv: 
             if code == 0i64 || (missing_ok && code == std.os.ENOENT.to_i64()) { return xa_ok_unit(mut m) }
             return m.host_result_err(xa_prefixed(path, xa_oserr_text(code)), "fs-remove", code)
         }
-        if member == "executable" || member == "is_dir" || member == "is_file" || member == "is_symlink" {
-            let found = false
-            let okr: bool = try { found = std.sys.Fs.exists(path)?; true } catch { std.sys.IoError { .. } => false }
-            if !okr { return xa_err(mut m, "path metadata failed") }
-            if member == "executable" {
-                let sr = xa_read_stat(path, true)
-                if sr.ok {
-                    let smode = std.sys.stat_mode(sr.st).to_i64()
-                    let skind = xa_stat_kind(smode)
-                    let ex = skind == "file" && (smode & 73i64) != 0i64
-                    return xa_ok_bool(mut m, ex)
-                }
-                let lr = xa_read_stat(path, false)
-                if lr.ok && xa_stat_kind(std.sys.stat_mode(lr.st).to_i64()) == "symlink" {
-                    return xa_ok_bool(mut m, false)
-                }
-                return m.host_result_err(xa_oserr_text(sr.code), "fs-executable", sr.code)
+        if member == "is_dir" || member == "is_file" || member == "is_symlink" {
+            let st = try { std.sys.Fs.stat(path)? } catch { std.sys.IoError { kind, .. } => { return xa_named_oserr(mut m, path, "fs-metadata", xa_io_errno(kind)) } }
+            return xa_ok_bool(mut m, if member == "is_dir" { st.kind is std.sys.FileKind.Dir } else if member == "is_file" { st.kind is std.sys.FileKind.File } else { st.kind is std.sys.FileKind.Symlink })
+        }
+        if member == "executable" {
+            let st = xa_read_stat(path, true)
+            if st.ok {
+                let mode = std.sys.stat_mode(st.st).to_i64()
+                return xa_ok_bool(mut m, xa_stat_kind(mode) == "file" && (mode & 73i64) != 0i64)
             }
-            let isd = false
-            let isf = false
-            let isl = false
-            if found {
-                let oks: bool = try {
-                    let st = std.sys.Fs.stat(path)?
-                    isd = st.kind is std.sys.FileKind.Dir
-                    isf = st.kind is std.sys.FileKind.File
-                    isl = st.kind is std.sys.FileKind.Symlink
-                    true
-                } catch { std.sys.IoError { .. } => false }
-                let _ = oks
-            }
-            if member == "is_dir" { return xa_ok_bool(mut m, isd) }
-            if member == "is_file" { return xa_ok_bool(mut m, isf) }
-            return xa_ok_bool(mut m, isl)
+            if xa_read_stat(path, false).ok { return xa_ok_bool(mut m, false) }
+            return xa_oserr(mut m, "fs-executable", st.code)
         }
         if member == "read_bytes" {
             let data: Vec<u8> = Vec.new()
@@ -15780,7 +15750,7 @@ fn xa_exec_resolve(target: str, ec: XaExecCwd, entries: Vec<str>) -> XaExecResol
         if st == "permission-denied" {
             return XaExecResolve { ok: false, kind: "permission-denied", msg: "permission denied resolving executable".clone(), path: "" }
         }
-        return XaExecResolve { ok: false, kind: "spawn", msg: "executable resolution failed".clone(), path: "" }
+        return XaExecResolve { ok: false, kind: "spawn", msg: xa_oserr_text(xa_read_stat(candidate, true).code), path: "" }
     }
     let pv = xa_exec_env_get(entries, "PATH")
     if !pv.found {
@@ -17288,7 +17258,7 @@ fn Machine.call_module_host(mut m: Machine, p: Program, modname: view str, membe
             }
             let has_slash = std.text.find_byte_in(prog, 0u64, prog.len(), 47u8) < prog.len()
             if has_slash {
-                let cand = m.abs_path(prog)
+                let cand = xa_exec_abs_under(m.current_cwd(), prog).text
                 let st = xa_proc_exec_status(cand)
                 if st == "ok" { return xa_ok_path(mut m, cand) }
                 if st == "not-found" { return m.host_result_err(xa_proc_missing_exec_msg(prog), "not-found", -1i64) }
@@ -17309,7 +17279,7 @@ fn Machine.call_module_host(mut m: Machine, p: Program, modname: view str, membe
                 if std.text.byte(prefix, prefix.len() - 1u64) != 47u8 { prefix.push("/") }
                 let cand = prefix
                 cand.push(prog)
-                let cand_path = m.abs_path(cand)
+                let cand_path = xa_exec_abs_under(m.current_cwd(), cand).text
                 let st = xa_proc_exec_status(cand_path)
                 if st == "ok" { return xa_ok_path(mut m, cand_path) }
                 if st == "not-executable" || st == "permission-denied" { found_non_executable = true }
@@ -19964,51 +19934,24 @@ struct XaWaitSig {
     canceled: bool,
     code: i64,
     signal: i64,
+    by: XaWaitUsage,
 }
 
 fn Machine.xa_wait_pid_sig(mut m: Machine, pid: i32, group: bool, deadline_ms: i64) -> XaWaitSig needs { XaExecSys, std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, std.os.Libc, XaFsSys, XaNetSys } {
-    let out = XaWaitSig { ok: false, timed_out: false, canceled: false, code: -1i64, signal: -1i64 }
+    let out = XaWaitSig { ok: false, timed_out: false, canceled: false, code: -1i64, signal: -1i64, by: XaWaitUsage { code: -1i64, signal: -1i64, usage: false, user_ns: 0i64, sys_ns: 0i64, max_rss: 0i64 } }
     if pid <= 0i32 { return out }
     let _ = m.xa_active_push(pid, group)
-    let done = false
-    while !done {
-        let r = xa_proc_waitpid(pid, true)
-        if r.kind == 2u8 {
-            out.ok = true
-            out.code = r.code
-            out.signal = r.signal
-            done = true
-            continue
-        }
-        if r.kind == 0u8 {
-            done = true
-            continue
-        }
+    while !xa_child_ended(pid) {
         m.xa_service_wait_signals()
-        if m.hook_force || (m.hook_shutdown && m.xa_abort_due()) {
-            out.canceled = true
-            xa_proc_kill(pid, group, 9i32)
-            let rr = xa_proc_waitpid(pid, false)
-            if rr.kind == 2u8 {
-                out.code = rr.code
-                out.signal = rr.signal
-            }
-            done = true
-            continue
-        }
-        if deadline_ms > 0i64 && xa_mono_ms() >= deadline_ms {
-            out.timed_out = true
-            xa_proc_kill(pid, group, 9i32)
-            let rr = xa_proc_waitpid(pid, false)
-            if rr.kind == 2u8 {
-                out.code = rr.code
-                out.signal = rr.signal
-            }
-            done = true
-            continue
-        }
+        out.canceled = m.hook_force || (m.hook_shutdown && m.xa_abort_due())
+        out.timed_out = !out.canceled && deadline_ms > 0i64 && xa_mono_ms() >= deadline_ms
+        if out.canceled || out.timed_out { xa_proc_kill(pid, group, 9i32); break }
         xa_proc_pause_ms(1i64)
     }
+    out.by = xa_wait_usage(pid)
+    out.ok = out.by.usage && !out.canceled && !out.timed_out
+    out.code = out.by.code
+    out.signal = out.by.signal
     m.xa_active_pop()
     out
 }
@@ -21266,70 +21209,18 @@ fn Machine.xa_proc_wait_one(mut m: Machine, handle_h: u32) -> u32 needs { XaExec
     let pid = m.proc_pids[idx].to_i32()
     let group = m.proc_group[idx] != 0u8
     let deadline_ms = m.proc_deadline_ms[idx]
-    let got = false
-    let code: i64 = -1i64
-    let signal: i64 = -1i64
-    let usage_ok = false
-    let user_ns: i64 = 0i64
-    let sys_ns: i64 = 0i64
-    let max_rss: i64 = 0i64
-    if deadline_ms <= 0i64 {
-        let r4: bool = try {
-            let (ex, ru) = std.perf.wait4_rusage(pid)?
-            match ex {
-                std.sys.Exit.Code { code: c } => { code = c.to_i64() },
-                std.sys.Exit.Signal { number } => { signal = number.to_i64() },
-                std.sys.Exit.Unknown => { signal = -1i64 },
-            }
-            user_ns = xa_clamp_u64_i64(ru.user_ns)
-            sys_ns = xa_clamp_u64_i64(ru.sys_ns)
-            let rssv: u64 = match ru.peak_rss_bytes {
-                std.Option.Some { value } => value,
-                std.Option.None => 0u64,
-            }
-            max_rss = xa_clamp_u64_i64(rssv)
-            usage_ok = true
-            true
-        } catch { std.os.Errno { .. } => false }
-        if r4 { got = true }
-    }
-    if !got {
+    let by = if deadline_ms <= 0i64 { xa_wait_usage(pid) } else { XaWaitUsage { code: -1i64, signal: -1i64, usage: false, user_ns: 0i64, sys_ns: 0i64, max_rss: 0i64 } }
+    if !by.usage {
         let w = m.xa_wait_pid_sig(pid, group, deadline_ms)
-        if w.ok {
-            got = true
-            code = w.code
-            signal = w.signal
-        } else if w.timed_out {
-            return m.xa_proc_error("process timed out", "timeout")
-        } else {
-            return m.xa_proc_error("process wait failed", "io")
-        }
+        if w.timed_out { return m.xa_proc_error("process timed out", "timeout") }
+        if !w.ok { return m.xa_proc_error("process wait failed", "io") }
+        by = w.by
     }
-    let has_acc = m.proc_accept[idx] != 0u8
-    if has_acc && !xa_proc_accepts(has_acc, m.proc_accept_codes[idx], code, signal) {
-        let target = xa_text_of(m, xa_map_get(m, handle_h, "command"))
-        return xa_proc_unaccepted_error(mut m, target, code, signal)
+    if m.proc_accept[idx] != 0u8 && !xa_proc_accepts(true, m.proc_accept_codes[idx], by.code, by.signal) {
+        return xa_proc_unaccepted_error(mut m, xa_text_of(m, xa_map_get(m, handle_h, "command")), by.code, by.signal)
     }
-    let ok = code == 0i64
-    let kind = if code >= 0i64 { "exit" } else { "signal" }
-    let seg_ok: Vec<u8> = Vec.new()
-    seg_ok.push(if ok { 1u8 } else { 0u8 })
-    let seg_kind: Vec<str> = Vec.new()
-    seg_kind.push(kind.clone())
-    let seg_code: Vec<i64> = Vec.new()
-    seg_code.push(code)
-    let seg_signal: Vec<i64> = Vec.new()
-    seg_signal.push(signal)
-    let seg_target: Vec<str> = Vec.new()
-    seg_target.push("")
-    let seg_ekind: Vec<str> = Vec.new()
-    seg_ekind.push("")
-    let seg_emsg: Vec<str> = Vec.new()
-    seg_emsg.push("")
-    let st = m.store.x12a_status_map_segments(ok, kind, code, signal, seg_ok, seg_kind, seg_code, seg_signal, seg_target, seg_ekind, seg_emsg, usage_ok, user_ns, sys_ns, max_rss)
-    let rr = m.store.new_result_ok(st)
-    let _ = m.store.destroy(st)
-    rr
+    let status = xa_usage_status(mut m, by)
+    xa_ok_take(mut m, status)
 }
 
 fn Machine.xa_proc_wait_list(mut m: Machine, list_h: u32) -> u32 needs { XaExecSys, std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, std.os.Libc, XaFsSys, XaNetSys } {
@@ -21411,9 +21302,7 @@ fn Machine.xa_proc_wait_list(mut m: Machine, list_h: u32) -> u32 needs { XaExecS
                 i = i + 1u32
                 continue
             }
-            let ok = w.code == 0i64
-            let st = m.store.x12a_status_map(ok, w.code, w.signal)
-            statuses.push(st)
+            statuses.push(xa_usage_status(mut m, w.by))
         } else if !has_err {
             has_err = true
             if w.timed_out {
@@ -22165,7 +22054,7 @@ fn Machine.xa_proc_run_value(mut m: Machine, plan_h: u32) -> u32 needs { XaExecS
             xa_run_remove(cap_out_path)
             xa_run_remove(cap_err_path)
         }
-        return m.xa_proc_error(c.msg, c.kind)
+        return if c.launch { xa_exec_status(mut m, target, c.kind, c.msg) } else { m.xa_proc_error(c.msg, c.kind) }
     }
     let deadline_ms: i64 = if timeout_ms > 0i64 { xa_mono_ms() + timeout_ms } else { 0i64 }
     let w = m.xa_wait_pid_sig(c.pid.to_i32(), group, deadline_ms)
@@ -22181,16 +22070,19 @@ fn Machine.xa_proc_run_value(mut m: Machine, plan_h: u32) -> u32 needs { XaExecS
         if has_accept && !xa_proc_accepts(has_accept, accept_codes, w.code, w.signal) {
             return xa_proc_unaccepted_error(mut m, target, w.code, w.signal)
         }
-        let ok = w.code == 0i64
-        let st = m.store.x12a_status_map(ok, w.code, w.signal)
-        let rr = m.store.new_result_ok(st)
-        let _ = m.store.destroy(st)
-        return rr
+        let status = xa_usage_status(mut m, w.by)
+        return xa_ok_take(mut m, status)
     }
     if w.timed_out {
         return m.xa_proc_error("process timed out", "timeout")
     }
     m.xa_proc_error("process wait failed", "io")
+}
+
+/// Whether an error raised in `fi` goes to a `try`: one of its own, or its caller's when `fi`
+/// does not return a Result.
+fn Machine.xa_try_catches(m: Machine, p: Program, fi: u64) -> bool {
+    m.try_targets.len() > 0u64 && (m.try_depths[m.try_depths.len() - 1u64] == m.depth || !ty_kind_is(p, p.fn_ret[fi], TY_RESULT))
 }
 
 fn Machine.throw_error(mut m: Machine, eh: u32) -> u32 {
@@ -24087,12 +23979,8 @@ fn Machine.eval_std_method(mut m: Machine, p: Program, sel: u32, inst: u32, star
         }
     } else if sel == SM_EXITED_WITH {
         if k0 != VK_MAP || m.store.kind(r1) != VK_INT { bad = true } else {
-            let cslot = x12a_map_lookup(m.store, r0, "code")
-            let sslot = x12a_map_lookup(m.store, r0, "signal")
-            let code: i64 = if cslot >= 0 && m.store.kind(m.store.map_val(r0, cslot.to_u32())) == VK_INT { m.store.int(m.store.map_val(r0, cslot.to_u32())) } else { -1i64 }
-            let sig: i64 = if sslot >= 0 && m.store.kind(m.store.map_val(r0, sslot.to_u32())) == VK_INT { m.store.int(m.store.map_val(r0, sslot.to_u32())) } else { -1i64 }
-            let want = m.store.int(r1)
-            if code >= 0i64 { h = m.store.new_bool(code == want) } else if sig >= 0i64 { h = m.store.new_bool(sig == want) } else { h = m.store.new_bool(false) }
+            let code = xa_map_int_or(m, r0, "code", -1i64)
+            h = m.store.new_bool(code >= 0i64 && code == m.store.int(r1))
         }
     } else if sel == SM_STATUS_EXITED || sel == SM_STATUS_SIGNALED {
         if k0 != VK_MAP { bad = true } else {
@@ -24127,8 +24015,7 @@ fn Machine.eval_std_method(mut m: Machine, p: Program, sel: u32, inst: u32, star
                 let real_len = x12a_iter_len(m.store, r0)
                 if k0 == VK_LIST && idx >= real_len && m.stream_err_has(r0) {
                     let eh = m.stream_err_take(r0)
-                    let local_try = m.try_targets.len() > 0u64 && m.try_depths[m.try_depths.len() - 1u64] == m.depth
-                    if local_try {
+                    if m.xa_try_catches(p, fi) {
                         let t = m.throw_error(eh)
                         let _ = m.store.destroy(eh)
                         if t == NONE { return XaStdOut { h: 0u32, next: NONE_U32, stop: true, set_ret: false, ret_val: 0u32 } }
@@ -24384,7 +24271,7 @@ fn Machine.eval_fn_host(mut m: Machine, p: Program, prog: u32, fn_id: u32, argv:
                     if m.err_span == 4294967295u32 { m.err_span = m.cur_span }
                     let eh = m.store.x12a_make_err_value(HOST_ERR_FAMILY, "paths cannot contain NUL bytes", "nul-path")
                     m.capture_error_trace(eh)
-                    if m.try_targets.len() > 0u64 && m.try_depths[m.try_depths.len() - 1u64] == m.depth {
+                    if m.try_targets.len() > 0u64 {
                         let t = m.throw_error(eh)
                         let _ = m.store.destroy(eh)
                         if t == NONE { break }
@@ -26349,7 +26236,7 @@ fn Machine.eval_fn_host(mut m: Machine, p: Program, prog: u32, fn_id: u32, argv:
             if raised != 0u32 {
                 if m.err_span == 4294967295u32 { m.err_span = m.cur_span }
                 m.capture_error_trace(raised)
-                if m.try_targets.len() > 0u64 && m.try_depths[m.try_depths.len() - 1u64] == m.depth {
+                if m.xa_try_catches(p, fi) {
                     let t = m.throw_error(raised)
                     let _ = m.store.destroy(raised)
                     if t == NONE { break }
