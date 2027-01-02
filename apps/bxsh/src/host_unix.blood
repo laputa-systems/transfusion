@@ -1,0 +1,533 @@
+namespace bxsh
+
+// Descriptors, terminals, captured signals, login records and supervised children for the
+// unix module, and the small random, time and user calls that only ask the kernel.
+
+/// A descriptor argument, or -1 when it cannot be one.
+fn xa_fd_of(m: Machine, h: u32) -> i64 {
+    let fd = xa_int_of(m, h)
+    if fd < 0i64 || fd > 2147483647i64 { return -1i64 }
+    fd
+}
+
+fn xa_fd_invalid(mut m: Machine, kind: str) -> u32 { m.host_result_err("fd must be non-negative", kind, -1i64) }
+
+fn xa_errno_of(answer: i64) -> i64 { if answer < 0i64 { -answer } else { 0i64 } }
+
+fn xa_unix_write_all(mut m: Machine, fd: i64, data: Vec<u8>) -> u32 needs { std.os.Libc } {
+    if fd < 0i64 { return xa_fd_invalid(mut m, "unix-write-all-fd") }
+    if m.cap_active && (fd == 1i64 || fd == 2i64) {
+        let text = std.sys.decode_utf8_lossy(data)
+        if fd == 1i64 { m.cap_out.push(text) } else { m.cap_err.push(text) }
+        return xa_ok_unit(mut m)
+    }
+    let code = xa_write_all_fd(fd.to_i32(), data.view_of())
+    if code != 0i64 { return xa_oserr(mut m, "unix-write-all-fd", code) }
+    xa_ok_unit(mut m)
+}
+
+fn xa_unix_positioned(p: Program, mut m: Machine, read: bool, names: Vec<u32>, vals: Vec<u32>) -> u32 needs { XaFsSys } {
+    let kind = if read { "unix-read-at-fd" } else { "unix-write-at-fd" }
+    let fd = xa_fd_of(m, xa_arg(p, names, vals, 0u64, "fd"))
+    if fd < 0i64 { return xa_fd_invalid(mut m, kind) }
+    let offset = xa_int_of(m, xa_arg(p, names, vals, 1u64, "offset"))
+    if offset < 0i64 { return m.host_result_err("offset must be non-negative", kind, -1i64) }
+    let last = xa_arg(p, names, vals, 2u64, if read { "length" } else { "data" })
+    if read {
+        let length = xa_int_of(m, last)
+        if length <= 0i64 { return m.host_result_err("length must be positive", kind, -1i64) }
+        let buf: Vec<u8> = Vec.filled<u8>(length.to_u64(), 0u8)
+        let got: i64 = try { XaFsSys.pread(fd.to_i32(), mut buf.slice_mut(0u64, length.to_u64()), offset)? } catch { std.os.Errno { code: c } => -c.to_i64() }
+        if got < 0i64 { return xa_oserr(mut m, kind, -got) }
+        buf.truncate(got.to_u64())
+        return xa_ok_bytes_vec(mut m, move buf)
+    }
+    let data = xa_byte_data(m, last)
+    let put: i64 = try { XaFsSys.pwrite(fd.to_i32(), data.view_of(), offset)? } catch { std.os.Errno { code: c } => -c.to_i64() }
+    xa_int_or_oserr(mut m, kind, put)
+}
+
+fn xa_unix_fadvise(p: Program, mut m: Machine, names: Vec<u32>, vals: Vec<u32>) -> u32 needs { XaFsSys, std.os.Libc } {
+    let kind = "unix-fadvise"
+    if !std.os.linux() { return xa_oserr(mut m, kind, std.os.ENOSYS.to_i64()) }
+    let fd = xa_fd_of(m, xa_arg(p, names, vals, 0u64, "fd"))
+    if fd < 0i64 { return xa_fd_invalid(mut m, kind) }
+    let name = xa_text_of(m, xa_arg(p, names, vals, 3u64, "advice"))
+    let advice: i64 = -1i64
+    let at: i64 = 0i64
+    for known in ["normal", "random", "sequential", "willneed", "dontneed", "noreuse"] {
+        if known == name { advice = at }
+        at = at + 1i64
+    }
+    if advice < 0i64 { return xa_invalid_argument(mut m, "advice must be normal, sequential, random, noreuse, willneed or dontneed, found `${name}`") }
+    let offset = xa_int_of(m, xa_arg(p, names, vals, 1u64, "offset"))
+    let length = xa_int_of(m, xa_arg(p, names, vals, 2u64, "length"))
+    if offset < 0i64 || length < 0i64 { return m.host_result_err("offset and length must be non-negative", kind, -1i64) }
+    let st = xa_fs_fstat_fd(fd.to_i32())
+    if !st.ok { return xa_oserr(mut m, kind, st.code) }
+    let format = std.sys.stat_mode(st.st).to_i64() & 61440i64
+    if format != 32768i64 && format != 24576i64 { return xa_oserr(mut m, kind, std.os.ESPIPE.to_i64()) }
+    let code: i64 = if std.os.target() is .Linux { XaFsSys.posix_fadvise(fd.to_i32(), offset, length, advice.to_i32()).to_i64() } else { 0i64 }
+    xa_unit_or_oserr(mut m, kind, -code)
+}
+
+fn xa_ttyname(fd: i32) -> XaPtyName needs { XaFsSys } {
+    let buf: Vec<u8> = Vec.filled<u8>(1024u64, 0u8)
+    let code = XaFsSys.ttyname_r(fd, mut buf.slice_mut(0u64, 1024u64), 1024u64).to_i64()
+    if code != 0i64 { return XaPtyName { code: code, name: "" } }
+    let end: u64 = 0u64
+    while end < 1024u64 && buf[end] != 0u8 { end = end + 1u64 }
+    buf.truncate(end)
+    XaPtyName { code: if end == 0u64 { std.os.ENOTTY.to_i64() } else { 0i64 }, name: xa_utf8_lossy(buf.view_of()) }
+}
+
+fn xa_unix_tty_name(p: Program, mut m: Machine, member: view str, names: Vec<u32>, vals: Vec<u32>) -> u32 needs { XaFsSys, std.os.Libc } {
+    let fd: i64 = 0i64
+    let kind = if member == "tty" { "unix-tty" } else if member == "ttyname" { "unix-ttyname" } else { "unix-controlling-tty" }
+    if member == "ttyname" {
+        fd = xa_fd_of(m, xa_arg(p, names, vals, 0u64, "fd"))
+        if fd < 0i64 { return xa_invalid_argument(mut m, "fd must be a non-negative descriptor number") }
+    }
+    let own = member == "controlling_tty"
+    if own {
+        fd = xa_libc_open_raw("/dev/tty", std.os.O_RDWR | XA_O_NOCTTY | std.os.O_CLOEXEC, 0u32)
+        if fd < 0i64 { return xa_oserr(mut m, kind, -fd) }
+    }
+    let name = xa_ttyname(fd.to_i32())
+    if own { let _ = xa_libc_close_raw(fd.to_i32()) }
+    if name.code != 0i64 { return xa_oserr(mut m, kind, name.code) }
+    xa_ok_str(mut m, name.name)
+}
+
+fn xa_unix_tty_job(p: Program, mut m: Machine, member: view str, names: Vec<u32>, vals: Vec<u32>) -> u32 needs { XaFsSys } {
+    let set = member == "set_foreground_group"
+    let group = if set { xa_int_of(m, xa_arg(p, names, vals, 0u64, "pgid")) } else { 1i64 }
+    if group < 1i64 || group > 2147483647i64 { return xa_invalid_argument(mut m, "process group id must be positive") }
+    let fd = xa_fd_of(m, xa_arg(p, names, vals, if set { 1u64 } else { 0u64 }, "fd"))
+    if fd < 0i64 { return xa_invalid_argument(mut m, "fd must be a non-negative descriptor number") }
+    let answer: i64 = try {
+        (if set { XaFsSys.tcsetpgrp(fd.to_i32(), group.to_i32())? } else if member == "tty_session" { XaFsSys.tcgetsid(fd.to_i32())? } else { XaFsSys.tcgetpgrp(fd.to_i32())? }).to_i64()
+    } catch { std.os.Errno { code: c } => -c.to_i64() }
+    if set { return xa_unit_or_oserr(mut m, "unix-set-foreground-group", answer) }
+    xa_int_or_oserr(mut m, if member == "tty_session" { "unix-tty-session" } else { "unix-foreground-group" }, answer)
+}
+
+struct XaTtyCombination { flags: str, chars: Vec<(str, i64)> }
+
+fn xa_tty_combination(mode: str) -> XaTtyCombination {
+    let none: Vec<(str, i64)> = Vec.new()
+    if mode == "raw" {
+        none.push(("min", 1i64))
+        none.push(("time", 0i64))
+        return XaTtyCombination { flags: "-ignbrk -brkint -ignpar -parmrk -inpck -istrip -inlcr -igncr -icrnl -ixon -ixoff -icanon -iexten -echo -opost -isig -iuclc -xcase -ixany -imaxbel", chars: none }
+    }
+    if mode == "cooked" {
+        none.push(("eof", 4i64))
+        none.push(("eol", 0i64))
+        return XaTtyCombination { flags: "brkint ignpar istrip icrnl ixon opost isig icanon", chars: none }
+    }
+    if mode == "cbreak" { return XaTtyCombination { flags: "-icanon", chars: none } }
+    if mode != "sane" { return XaTtyCombination { flags: "", chars: none } }
+    for (name, value) in [("intr", 3i64), ("quit", 28i64), ("erase", 127i64), ("kill", 21i64), ("eof", 4i64), ("eol", 0i64), ("eol2", 0i64), ("swtch", 0i64), ("start", 17i64), ("stop", 19i64), ("susp", 26i64), ("dsusp", 25i64), ("status", 20i64), ("rprnt", 18i64), ("werase", 23i64), ("lnext", 22i64), ("discard", 15i64)] { none.push((name.clone(), value)) }
+    XaTtyCombination { flags: "cread -ignbrk brkint -inlcr -igncr icrnl icanon iexten echo echoe echok -echonl -noflsh -ixoff -iutf8 -iuclc -xcase -ixany imaxbel -olcuc -ocrnl opost -ofill onlcr -onocr -onlret nl0 cr0 tab0 bs0 vt0 ff0 isig -tostop -ofdel -echoprt echoctl echoke -extproc -flusho", chars: none }
+}
+
+/// One of stty's combinations applied to an attributes record, with the host's own flag table.
+fn xa_unix_tty_mode(mut m: Machine, attrs: u32, mode: str) -> u32 {
+    let wanted = xa_tty_combination(mode)
+    if wanted.flags.len() == 0u64 { return xa_invalid_argument(mut m, "mode must be one of raw, cooked, cbreak, sane, found `${mode}`") }
+    let chars = xa_map_get(m, attrs, "control_chars")
+    if chars == 0u32 || m.store.kind(chars) != VK_LIST { return xa_invalid_argument(mut m, "missing `control_chars` field") }
+    let codes: Vec<i64> = Vec.new()
+    for i in 0u32..m.store.list_len(chars) {
+        let code = m.store.list_at(chars, i)
+        if m.store.kind(code) != VK_INT { return xa_invalid_argument(mut m, "control_chars must be a List[Int]") }
+        codes.push(m.store.int(code))
+    }
+    let fields: [str; 4] = ["iflag", "oflag", "cflag", "lflag"]
+    let words: [i64; 4] = [0i64; 4]
+    for at in 0u64..4u64 {
+        let word = xa_map_get(m, attrs, fields[at])
+        if word == 0u32 { return xa_invalid_argument(mut m, "missing `${fields[at]}` field") }
+        if m.store.kind(word) != VK_INT || m.store.int(word) < 0i64 { return xa_invalid_argument(mut m, "${fields[at]} must be a non-negative Int") }
+        words[at] = m.store.int(word)
+    }
+    let table = xa_tty_table_value(mut m)
+    let flags = xa_map_get(m, table, "flags")
+    for spec in std.text.split(wanted.flags, " ") {
+        let off = std.text.byte(spec, 0u64) == 45u8
+        let bare: view str = spec[(if off { 1u64 } else { 0u64 })..spec.len()]
+        for i in 0u32..m.store.list_len(flags) {
+            let flag = m.store.list_at(flags, i)
+            if xa_text_of(m, xa_map_get(m, flag, "name")) != bare { continue }
+            let value = xa_int_of(m, xa_map_get(m, flag, "value"))
+            let mask = xa_int_of(m, xa_map_get(m, flag, "mask"))
+            let field = xa_text_of(m, xa_map_get(m, flag, "field"))
+            for at in 0u64..4u64 {
+                if fields[at] == field { words[at] = if off { words[at] & (-1i64 - value) } else { (words[at] & (-1i64 - mask)) | value } }
+            }
+        }
+    }
+    let indexes = xa_map_get(m, table, "chars")
+    for (name, value) in wanted.chars {
+        let code = if value == 0i64 && (name == "eol" || name == "eol2") && !std.os.linux() { 255i64 } else { value }
+        for i in 0u32..m.store.list_len(indexes) {
+            let entry = m.store.list_at(indexes, i)
+            let index = xa_int_of(m, xa_map_get(m, entry, "index")).to_u64()
+            if xa_text_of(m, xa_map_get(m, entry, "name")) == name && index < codes.len() { codes[index] = code }
+        }
+    }
+    let _ = m.store.destroy(table)
+    let rec = m.store.alias(attrs)
+    for at in 0u64..4u64 { rec = xa_replace_owned(mut m, rec, fields[at], m.store.new_int(words[at])) }
+    rec = xa_replace_owned(mut m, rec, "control_chars", xa_int_vec_to_list(mut m, codes))
+    let local = if std.os.linux() { 11i64 } else { 392i64 }
+    let input = if std.os.linux() { 1280i64 } else { 768i64 }
+    rec = xa_replace_owned(mut m, rec, "echo", m.store.new_bool(words[3] & 8i64 != 0i64))
+    rec = xa_replace_owned(mut m, rec, "raw", m.store.new_bool(words[3] & local == 0i64 && words[0] & input == 0i64))
+    rec = xa_replace_owned(mut m, rec, "crnl", m.store.new_bool(words[0] & 256i64 != 0i64))
+    xa_ok_handle(mut m, rec)
+}
+
+/// Signals a script asked to collect. They stay blocked and are read from a descriptor.
+struct XaSignalCapture {
+    fd: i32,
+    nums: Vec<i64>,
+    names: Vec<str>,
+    acts: Vec<XaSigact>,
+}
+
+fn xa_signal_capture_none() -> XaSignalCapture { XaSignalCapture { fd: -1i32, nums: Vec.new(), names: Vec.new(), acts: Vec.new() } }
+
+fn xa_unix_signal_setup(mut m: Machine, signals: Vec<str>) -> u32 needs { std.os.Libc } {
+    if m.hook_fd >= 0i32 || m.hook_watch_mask != 0u8 { return m.host_result_err("signal capture conflicts with entry-script signal hooks", "unix-signal", -1i64) }
+    let capture = xa_signal_capture_none()
+    for name in signals {
+        let info = x12a_signal_info(name)
+        if !info.ok { return m.host_result_err(info.message, "invalid-signal", -1i64) }
+        let child: i64 = if std.os.linux() { 17i64 } else { 20i64 }
+        let stop: i64 = if std.os.linux() { 19i64 } else { 17i64 }
+        if info.number < 1i64 || info.number > 63i64 || info.number == 9i64 || info.number == child || info.number == stop { return m.host_result_err("signal cannot be captured", "invalid-signal", -1i64) }
+        if !capture.nums.contains(info.number) { capture.nums.push(info.number); capture.names.push(info.name) }
+    }
+    if m.signal_capture.fd >= 0i32 { return m.host_result_err("signal capture is already active", "unix-signal", -1i64) }
+    for number in capture.nums {
+        let old = x12a_sigaction_get(number)
+        if old.ok { old.ok = x12a_sigaction_install_action(number, x12a_sigact(std.os.SIG_IGN)).ok }
+        if !old.ok { xa_signal_watch_restore(capture.nums, capture.acts); return xa_oserr(mut m, "unix-daemon", old.code) }
+        capture.acts.push(old.act)
+    }
+    let opened = x12a_signal_watch_open(capture.nums)
+    if !opened.ok { xa_signal_watch_restore(capture.nums, capture.acts); return m.host_result_err("signal watcher setup failed", "unix-daemon", -1i64) }
+    capture.fd = opened.fd
+    m.signal_capture = capture
+    xa_ok_unit(mut m)
+}
+
+fn xa_unix_take_signals(mut m: Machine) -> u32 needs { std.os.Libc } {
+    if m.signal_capture.fd < 0i32 { return m.host_result_err("signal capture is not installed", "unix-signal", -1i64) }
+    let seen: Vec<i64> = Vec.new()
+    loop {
+        let number = x12a_signal_watch_wait(m.signal_capture.fd, 0u64)
+        if number <= 0i64 { break }
+        seen.push(number)
+    }
+    let out: Vec<str> = Vec.new()
+    for i in 0u64..m.signal_capture.nums.len() { if seen.contains(m.signal_capture.nums[i]) { out.push(m.signal_capture.names[i].clone()) } }
+    let list = m.store.x12a_list_of_strs(out)
+    xa_ok_handle(mut m, list)
+}
+
+fn Machine.xa_signal_capture_end(mut m: Machine) needs { std.os.Libc } {
+    if m.signal_capture.fd < 0i32 { return }
+    x12a_signal_watch_close(m.signal_capture.fd, m.signal_capture.nums)
+    xa_signal_watch_restore(m.signal_capture.nums, m.signal_capture.acts)
+    m.signal_capture = xa_signal_capture_none()
+}
+
+const XA_POLL_LIMIT: u32 = 64u32
+
+fn xa_poll_error(mut m: Machine, message: str) -> u32 { m.host_result_err(message, "unix-poll-fds", -1i64) }
+
+fn xa_unix_poll_fds(p: Program, mut m: Machine, entries: u32, timeout: XaOptInt) -> u32 needs { XaExecSys, std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, std.os.Libc, XaFsSys, XaNetSys } {
+    if entries == 0u32 || m.store.kind(entries) != VK_LIST { return xa_poll_error(mut m, "entries must be a list of {fd, events} records") }
+    let count = m.store.list_len(entries)
+    if count > XA_POLL_LIMIT { return xa_poll_error(mut m, "at most 64 descriptors may be polled") }
+    // One struct pollfd a word: descriptor, requested events, returned events.
+    let want: Vec<u64> = Vec.new()
+    for i in 0u32..count {
+        let entry = m.store.list_at(entries, i)
+        let fd_h = xa_map_get(m, entry, "fd")
+        let events = xa_map_get(m, entry, "events")
+        if fd_h == 0u32 || m.store.kind(fd_h) != VK_INT { return xa_poll_error(mut m, "entry fd must be an Int") }
+        if events == 0u32 || m.store.kind(events) != VK_LIST { return xa_poll_error(mut m, "entry events must be a list of strings") }
+        let fd = xa_fd_of(m, fd_h)
+        if fd < 0i64 { return xa_poll_error(mut m, "fd must be between 0 and 2147483647") }
+        let mask: u64 = 0u64
+        for event in xa_str_list_of(m, events) {
+            if event == "readable" { mask = mask | 1u64 } else if event == "writable" { mask = mask | 4u64 }
+            else { return xa_poll_error(mut m, "unknown requested event ${event}; expected readable or writable") }
+        }
+        for seen in want { if (seen & 4294967295u64) == fd.to_u64() { return xa_poll_error(mut m, "descriptor ${fd} appears more than once") } }
+        want.push(fd.to_u64() | (mask << 32u64))
+    }
+    let deadline = std.perf.now_ns() + (if timeout.has { timeout.value.to_u64() * 1000000u64 } else { 0u64 })
+    let extra = m.signal_capture.fd
+    if extra >= 0i32 { want.push(extra.to_u64() | (1u64 << 32u64)) }
+    loop {
+        let slice: i32 = if m.hook_fd >= 0i32 { 10i32 } else { 1000i32 }
+        if timeout.has {
+            let now = std.perf.now_ns()
+            let left: u64 = if now >= deadline { 0u64 } else { (deadline - now + 999999u64) / 1000000u64 }
+            if left < slice.to_u64() { slice = left.to_i32() }
+        }
+        let ready: Vec<u64> = want.clone()
+        // A list of nothing still needs an address.
+        ready.push(4294967295u64)
+        let got: i64 = try { XaFsSys.poll_words(mut ready.slice_mut(0u64, want.len() + 1u64), want.len() + 1u64, slice)?.to_i64() } catch { std.os.Errno { code: c } => -c.to_i64() }
+        if got < 0i64 && got != -std.os.EINTR.to_i64() { return xa_oserr(mut m, "unix-poll-fds", -got) }
+        if got > 0i64 {
+            let found: Vec<u32> = Vec.new()
+            for i in 0u64..count.to_u64() {
+                let events = ready[i] >> 48u64
+                if events == 0u64 { continue }
+                let names: Vec<str> = Vec.new()
+                for (bit, name) in [(1u64, "readable"), (4u64, "writable"), (8u64, "error"), (16u64, "hangup"), (32u64, "invalid")] { if events & bit != 0u64 { names.push(name.clone()) } }
+                let rec = m.store.new_map()
+                rec = xa_put_int(mut m, rec, "fd", (ready[i] & 4294967295u64).to_i64())
+                let list = m.store.x12a_list_of_strs(names)
+                found.push(xa_put_owned(mut m, rec, "events", list))
+            }
+            // A captured signal ends the wait with nothing ready.
+            if found.len() > 0u64 || extra >= 0i32 { return xa_ok_owned_list(mut m, found) }
+        }
+        if m.hook_armed_mask != 0u8 || m.hook_running || m.hook_fd >= 0i32 {
+            let _ = m.xa_service_signals(p)
+            if m.xa_abort_due() { return m.xa_take_abort_throw() }
+        }
+        if timeout.has && std.perf.now_ns() >= deadline { return xa_ok_owned_list(mut m, Vec.new()) }
+    }
+}
+
+fn xa_owned_list(mut m: Machine, items: Vec<u32>) -> u32 {
+    let list = m.store.new_list(items)
+    for item in items { let _ = m.store.destroy(item) }
+    list
+}
+
+fn xa_ok_owned_list(mut m: Machine, items: Vec<u32>) -> u32 {
+    let list = xa_owned_list(mut m, items)
+    xa_ok_handle(mut m, list)
+}
+
+/// The signed little-endian integer of `width` bytes at `at`.
+fn xa_le_int(raw: [u8], at: u64, width: u64) -> i64 {
+    let value: i64 = 0i64
+    for i in 0u64..width { value = value | (raw[at + i].to_i64() << (i * 8u64).to_i64()) }
+    let top = 1i64 << (width * 8u64 - 1u64).to_i64()
+    if width < 8u64 && value >= top { return value - top - top }
+    value
+}
+
+fn xa_le_cstr(raw: [u8], from: u64, to: u64) -> str {
+    let end = from
+    while end < to && raw[end] != 0u8 { end = end + 1u64 }
+    xa_utf8_lossy(raw[from..end])
+}
+
+/// The remote address of a login record: IPv4 when only its first word is set.
+fn xa_utmp_address(raw: [u8]) -> str {
+    let words: [u32; 8] = [0u32; 8]
+    let used: u64 = 0u64
+    for i in 0u64..16u64 {
+        if raw[i] != 0u8 { used = i + 1u64 }
+        words[i / 2u64] = (words[i / 2u64] << 8u32) | raw[i].to_u32()
+    }
+    if used == 0u64 { return "" }
+    if used <= 4u64 { return "${raw[0]}.${raw[1]}.${raw[2]}.${raw[3]}" }
+    // The longest run of zero groups, the first of equals, is written `::`.
+    let best: u64 = 8u64
+    let length: u64 = 1u64
+    for start in 0u64..8u64 {
+        let end = start
+        while end < 8u64 && words[end] == 0u32 { end = end + 1u64 }
+        if end - start > length { best = start; length = end - start }
+    }
+    let out = ""
+    let i: u64 = 0u64
+    while i < 8u64 {
+        if i == best { out.push("::"); i = i + length; continue }
+        if i > 0u64 && i != best + length { out.push(":") }
+        out.push(std.text.fmt_hex_u64(words[i].to_u64(), 1u64))
+        i = i + 1u64
+    }
+    out
+}
+
+fn xa_unix_read_utmp(mut m: Machine, path_h: u32) -> u32 needs { std.sys.Fs } {
+    if !std.os.linux() { return m.host_result_err("utmp records are only readable on Linux", "unsupported", -1i64) }
+    let path = xa_text_of(m, path_h)
+    if path.len() == 0u64 { path = "/var/run/utmp" }
+    path = m.abs_path(path)
+    let data: Vec<u8> = try { std.sys.Fs.read_os(std.path.OsPath.from_str(path))? } catch { std.sys.IoError { kind, .. } => { return xa_path_oserr(mut m, path, "unix-read-utmp", xa_io_errno(kind)) } }
+    let all: [u8] = data.view_of()
+    let kinds: [str; 10] = ["empty", "run_level", "boot_time", "new_time", "old_time", "init_process", "login_process", "user_process", "dead_process", "accounting"]
+    let records: Vec<u32> = Vec.new()
+    for index in 0u64..all.len() / 384u64 {
+        let raw: [u8] = all[index * 384u64..(index + 1u64) * 384u64]
+        let kind = xa_le_int(raw, 0u64, 2u64)
+        let rec = m.store.new_map()
+        rec = xa_put_int(mut m, rec, "type", kind)
+        rec = xa_put_str(mut m, rec, "kind", if kind >= 0i64 && kind < 10i64 { kinds[kind.to_u64()].clone() } else { "unknown" })
+        rec = xa_put_int(mut m, rec, "pid", xa_le_int(raw, 4u64, 4u64))
+        for (name, from, to) in [("line", 8u64, 40u64), ("id", 40u64, 44u64), ("user", 44u64, 76u64), ("host", 76u64, 332u64)] { rec = xa_put_str(mut m, rec, name, xa_le_cstr(raw, from, to)) }
+        rec = xa_put_int(mut m, rec, "termination", xa_le_int(raw, 332u64, 2u64))
+        rec = xa_put_int(mut m, rec, "exit_status", xa_le_int(raw, 334u64, 2u64))
+        for (name, at) in [("session", 336u64), ("time_sec", 340u64), ("time_usec", 344u64)] { rec = xa_put_int(mut m, rec, name, xa_le_int(raw, at, 4u64)) }
+        rec = xa_put_str(mut m, rec, "addr", xa_utmp_address(raw[348u64..364u64]))
+        records.push(rec)
+    }
+    xa_ok_owned_list(mut m, records)
+}
+
+fn xa_unix_uptime(mut m: Machine) -> u32 needs { std.sys.Fs, std.os.Libc } {
+    if std.os.target() is .Linux {
+        let text: str = try { std.sys.Fs.read_text("/proc/uptime")? } catch {
+            std.sys.IoError { kind, .. } => { return m.host_result_err(xa_oserr_text(xa_io_errno(kind)), "unix-uptime", -1i64) },
+            std.Malformed { .. } => { return m.host_result_err("stream did not contain valid UTF-8", "unix-uptime", -1i64) },
+        }
+        let end = xa_find_byte(text, 46u8, 0u64)
+        let whole: view str = text[0u64..(if end < 0i64 { 0u64 } else { end.to_u64() })]
+        let seconds = xa_parse_i64(whole.to_owned())
+        return xa_ok_int(mut m, if seconds.ok { seconds.value } else { 0i64 })
+    }
+    let ns = xa_boottime_ns()
+    if !ns.ok { return m.host_result_err(ns.reason, "unix-uptime", -1i64) }
+    xa_ok_int(mut m, ns.ns / 1000000000i64)
+}
+
+fn xa_unix_load_average(mut m: Machine) -> u32 needs { XaFsSys } {
+    let load: [f64; 3] = [0.0f64; 3]
+    if XaFsSys.getloadavg(mut load, 3i32) != 3i32 { return xa_oserr(mut m, "unix-load-average", std.os.ENOSYS.to_i64()) }
+    let rec = m.store.new_map()
+    for (name, at) in [("one", 0u64), ("five", 1u64), ("fifteen", 2u64)] {
+        let value = m.store.new_float(load[at])
+        rec = xa_put_owned(mut m, rec, name, value)
+    }
+    xa_ok_handle(mut m, rec)
+}
+
+/// Signals a process group; true when the group or its leader took the signal.
+fn xa_signal_group(pid: i64, number: i64) -> i64 needs { XaFsSys } {
+    for target in [-pid, pid] {
+        let code: i64 = try { let _ = XaFsSys.kill(target.to_i32(), number.to_i32())?; 0i64 } catch { std.os.Errno { code: c } => c.to_i64() }
+        if code == 0i64 || code == std.os.ESRCH.to_i64() { return 0i64 }
+        if code != std.os.EPERM.to_i64() || target == pid { return code }
+    }
+    0i64
+}
+
+fn xa_unix_kill_process_group(mut m: Machine, pid: i64, signal: str) -> u32 needs { XaFsSys } {
+    let info = x12a_signal_info(signal)
+    if !info.ok { return m.host_result_err(info.message, "invalid-signal", -1i64) }
+    if pid < 1i64 || pid > 2147483647i64 { return m.host_result_err("pid must be a positive process id", "pid-range", -1i64) }
+    let code = xa_signal_group(pid, info.number)
+    xa_unit_or_oserr(mut m, "unix-kill-process-group", -code)
+}
+
+fn xa_user_groups(mut m: Machine, name: str, primary: XaOptInt) -> u32 needs { XaFsSys } {
+    if primary.has && !xa_identity_ok(primary.value) { return m.host_result_err("primary_gid must be between 0 and 4294967294", "user-groups", -1i64) }
+    let account = host_user_named(name)
+    if !account.found { return xa_user_result(mut m, account) }
+    let gid = if primary.has { primary.value } else { account.gid }
+    let list: Vec<u32> = Vec.filled<u32>(65536u64, 0u32)
+    let count: i32 = 65536i32
+    if XaFsSys.getgrouplist(xa_cpath_bytes(name).view_of(), gid.to_u32(), mut list.slice_mut(0u64, 65536u64), mut count) < 0i32 { return m.host_result_err("host group list exceeds the supported size", "user-groups", -1i64) }
+    let groups: Vec<i64> = Vec.new()
+    groups.push(gid)
+    for i in 0u64..count.to_u64() { groups.push(list[i].to_i64()) }
+    groups.sort()
+    groups.dedup()
+    let out = xa_int_vec_to_list(mut m, groups)
+    xa_ok_handle(mut m, out)
+}
+
+fn xa_random_bytes(mut m: Machine, count: i64, kind: str) -> u32 needs { XaFsSys } {
+    if count < 0i64 { return m.host_result_err("count cannot be negative", kind, -1i64) }
+    if count > 1099511627776i64 { return xa_oserr(mut m, kind, std.os.ENOMEM.to_i64()) }
+    let total = count.to_u64()
+    let out: Vec<u8> = Vec.filled<u8>(total, 0u8)
+    let at: u64 = 0u64
+    while at < total {
+        // getentropy fills at most 256 bytes a call.
+        let step: u64 = if total - at > 256u64 { 256u64 } else { total - at }
+        let code: i64 = try { let _ = XaFsSys.getentropy(mut out.slice_mut(at, at + step), step)?; 0i64 } catch { std.os.Errno { code: c } => c.to_i64() }
+        if code != 0i64 { return xa_oserr(mut m, kind, code) }
+        at = at + step
+    }
+    xa_ok_bytes_vec(mut m, move out)
+}
+
+fn xa_clock_resolution(mut m: Machine) -> u32 needs { XaFsSys } {
+    let spec: [i64; 2] = [0i64; 2]
+    let code: i64 = try { let _ = XaFsSys.clock_getres(0i32, mut spec)?; 0i64 } catch { std.os.Errno { code: c } => c.to_i64() }
+    if code != 0i64 { return xa_err(mut m, xa_oserr_text(code)) }
+    xa_ok_int(mut m, spec[0] * 1000000000i64 + spec[1])
+}
+
+/// 0 when this file has no such unix function.
+fn xa_unix_call(p: Program, mut m: Machine, member: view str, names: Vec<u32>, vals: Vec<u32>) -> u32 needs { XaExecSys, std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, std.os.Libc, XaFsSys, XaNetSys } {
+    let first = xa_arg(p, names, vals, 0u64, "fd")
+    if member == "write_all_fd" { return xa_unix_write_all(mut m, xa_fd_of(m, first), xa_byte_data(m, xa_arg(p, names, vals, 1u64, "data"))) }
+    if member == "read_at_fd" || member == "write_at_fd" { return xa_unix_positioned(p, mut m, member == "read_at_fd", names, vals) }
+    if member == "fsync_fd" || member == "sync_disk_cache_fd" {
+        let flush = member == "sync_disk_cache_fd"
+        let kind = if flush { "unix-sync-disk-cache-fd" } else { "unix-fsync-fd" }
+        let fd = xa_fd_of(m, first)
+        if fd < 0i64 { return xa_fd_invalid(mut m, kind) }
+        // BLKFLSBUF, and DKIOCSYNCHRONIZECACHE on macOS.
+        let request: u64 = if std.os.linux() { 4705u64 } else { 536896534u64 }
+        let answer: i64 = try { let _ = if flush { XaFsSys.ioctl_none(fd.to_i32(), request, 0i64)? } else { XaFsSys.fsync(fd.to_i32())? }; 0i64 } catch { std.os.Errno { code: c } => -c.to_i64() }
+        return xa_unit_or_oserr(mut m, kind, answer)
+    }
+    if member == "fadvise" { return xa_unix_fadvise(p, mut m, names, vals) }
+    if member == "tty" || member == "ttyname" || member == "controlling_tty" { return xa_unix_tty_name(p, mut m, member, names, vals) }
+    if member == "foreground_group" || member == "set_foreground_group" || member == "tty_session" { return xa_unix_tty_job(p, mut m, member, names, vals) }
+    if member == "tty_mode" { return xa_unix_tty_mode(mut m, xa_arg(p, names, vals, 0u64, "attrs"), xa_text_of(m, xa_arg(p, names, vals, 1u64, "mode"))) }
+    if member == "signal_setup" { return xa_unix_signal_setup(mut m, xa_str_list_of(m, xa_arg(p, names, vals, 0u64, "signals"))) }
+    if member == "take_signals" { return xa_unix_take_signals(mut m) }
+    if member == "poll_fds" { return xa_unix_poll_fds(p, mut m, xa_arg(p, names, vals, 0u64, "entries"), xa_opt_int(m, xa_arg(p, names, vals, 1u64, "timeout"))) }
+    if member == "read_utmp" { return xa_unix_read_utmp(mut m, xa_arg(p, names, vals, 0u64, "path")) }
+    if member == "uptime_seconds" { return xa_unix_uptime(mut m) }
+    if member == "load_average" { return xa_unix_load_average(mut m) }
+    if member == "kill_process_group" { return xa_unix_kill_process_group(mut m, xa_int_of(m, xa_arg(p, names, vals, 0u64, "pid")), xa_text_of(m, xa_arg(p, names, vals, 1u64, "signal"))) }
+    if member == "set_hostname" {
+        let name = xa_text_of(m, xa_arg(p, names, vals, 0u64, "hostname"))
+        let answer: i64 = try { let _ = XaFsSys.sethostname(xa_cpath_bytes(name).view_of(), name.len())?; 0i64 } catch { std.os.Errno { code: c } => -c.to_i64() }
+        return xa_unit_or_oserr(mut m, "unix-set-hostname", answer)
+    }
+    xa_unix_credential_call(p, mut m, member, names, vals)
+}
+
+// O_DIRECT needs transfers that start at an aligned address, so they go through a larger buffer.
+const XA_DIRECT_ALIGNMENT: u64 = 4096
+
+fn xa_fd_is_direct(fd: i32) -> bool needs { std.os.Libc } {
+    if !(std.os.target() is .Linux) { return false }
+    let flags = xa_libc_fcntl_raw(fd, 3i32, 0i32)
+    flags >= 0i64 && flags & 16384i64 != 0i64
+}
+
+/// Where the first aligned address in `buffer` is.
+fn xa_aligned_from(mut buffer: [u8]) -> u64 needs { XaExecSys } {
+    let none: [u8; 1] = [0u8]
+    (XA_DIRECT_ALIGNMENT - XaExecSys.address_of(mut buffer, none, 0u64) % XA_DIRECT_ALIGNMENT) % XA_DIRECT_ALIGNMENT
+}
+
+fn xa_write_direct(fd: i32, data: [u8]) -> i64 needs { XaExecSys, std.os.Libc } {
+    let size = data.len() + XA_DIRECT_ALIGNMENT
+    let buffer: Vec<u8> = std.Vec.filled(size, 0u8)
+    let from = xa_aligned_from(mut buffer.slice_mut(0u64, size))
+    for i in 0u64..data.len() { buffer[from + i] = data[i] }
+    xa_libc_write_raw(fd, buffer.view_of()[from..from + data.len()])
+}

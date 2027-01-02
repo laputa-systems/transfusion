@@ -1,0 +1,198 @@
+namespace bxsh
+
+// Names that are not UTF-8. A `str` cannot hold them, so text inside the evaluator carries each
+// such byte as the scalar U+10FF00 + byte, and the bytes come back where a name reaches the host.
+
+const RAW_SCALAR: u32 = 1113856;
+
+fn raw_is_text(data: [u8]) -> bool {
+    try { std.bytes.validate_utf8(data)?; true } catch { std.Malformed { .. } => false }
+}
+
+/// Whether `text` carries escaped bytes. Every escape starts with 0xF4.
+pub fn raw_has(text: view str) -> bool {
+    let data: [u8] = text
+    for b in data { if b == 244u8 { return raw_bytes(text).len() != data.len() } }
+    false
+}
+
+/// The length of the UTF-8 sequence that starts at `at`, or 0.
+fn raw_width(data: [u8], at: u64) -> u64 {
+    let b = data[at]
+    let width: u64 = if b < 128u8 { 1u64 } else if b >= 194u8 && b < 224u8 { 2u64 } else if b >= 224u8 && b < 240u8 { 3u64 } else if b >= 240u8 && b < 245u8 { 4u64 } else { 0u64 }
+    if width == 0u64 || at + width > data.len() || (width > 1u64 && !raw_is_text(data[at..at + width])) { 0u64 } else { width }
+}
+
+/// Bytes as text, escaping those that are not UTF-8.
+pub fn raw_text(data: [u8]) -> str {
+    let whole = ""
+    if raw_is_text(data) { whole = try { std.bytes.to_str(data)? } catch { std.Malformed { .. } => "" }; return whole }
+    let at: u64 = 0u64
+    while at < data.len() {
+        let width = raw_width(data, at)
+        if width == 0u64 { whole.push_scalar(RAW_SCALAR + data[at].to_u32()); at = at + 1u64; continue }
+        whole.push(try { std.bytes.to_str(data[at..at + width])? } catch { std.Malformed { .. } => "" })
+        at = at + width
+    }
+    whole
+}
+
+/// The bytes `raw_text` was given.
+pub fn raw_bytes(text: view str) -> Vec<u8> {
+    let data: [u8] = text
+    let out: Vec<u8> = Vec.new()
+    let at: u64 = 0u64
+    while at < data.len() {
+        // U+10FF80 to U+10FFFF are F4 8F BE 80 to F4 8F BF BF.
+        if data[at] == 244u8 && data[at + 1u64] == 143u8 && data[at + 2u64] >= 190u8 {
+            out.push((data[at + 2u64] - 190u8) * 64u8 + data[at + 3u64])
+            at = at + 4u64
+            continue
+        }
+        out.push(data[at])
+        at = at + 1u64
+    }
+    out
+}
+
+/// Text for display: escaped bytes read as U+FFFD, as a lossy decoding of the name gives.
+pub fn raw_lossy(text: str) -> str { if raw_has(text) { std.sys.decode_utf8_lossy(raw_bytes(text)) } else { text.clone() } }
+
+fn raw_os(path: str) -> std.path.OsPath { if raw_has(path) { std.path.OsPath.from_bytes(raw_bytes(path).view_of()) } else { std.path.OsPath.from_str(path) } }
+
+fn raw_osp(path: std.path.OsPath) -> std.path.OsPath {
+    let text = try { std.bytes.to_str(path.view_of())? } catch { std.Malformed { .. } => "" }
+    if raw_has(text) { std.path.OsPath.from_bytes(raw_bytes(text).view_of()) } else { path.clone() }
+}
+
+fn raw_parent(path: str) -> str { x12a_path_parent_str(path) }
+
+/// The name a descriptor refers to, by way of /proc.
+fn raw_link(path: str) -> Vec<u8> needs { XaFsSys } fails { std.os.Errno } {
+    let name = raw_bytes(path)
+    name.push(0u8)
+    let buf: Vec<u8> = std.Vec.filled(4096u64, 0u8)
+    let got = XaFsSys.readlink(name.view_of(), mut buf.slice_mut(0u64, 4096u64), 4096u64)?
+    buf.truncate(got.to_u64())
+    buf
+}
+
+/// The host filesystem for names that `raw_text` escaped. Other names pass straight through.
+pub layer RawFs: std.sys.Fs needs { std.sys.Fs, std.os.Libc, XaFsSys } {
+    fn read(path: str) -> std.Vec<u8> fails { std.sys.IoError } {
+        if !raw_has(path) { return std.sys.Fs.read(path)? }
+        let into = std.bytes.Bytes.new()
+        std.sys.Fs.read_into_os(raw_os(path), mut into)?
+        into.into_vec()
+    }
+    fn read_into(path: str, mut into: std.bytes.Bytes) fails { std.sys.IoError } { std.sys.Fs.read_into_os(raw_os(path), mut into)? }
+    fn read_text(path: str) -> str fails { std.sys.IoError, std.Malformed } {
+        if !raw_has(path) { return std.sys.Fs.read_text(path)? }
+        let into = std.bytes.Bytes.new()
+        std.sys.Fs.read_into_os(raw_os(path), mut into)?
+        into.into_str()?
+    }
+    fn write(path: str, bytes: std.Vec<u8>) fails { std.sys.IoError } { std.sys.Fs.write_os(raw_os(path), bytes)? }
+    fn list(dir: str) -> std.Vec<std.sys.DirEntry> fails { std.sys.IoError } {
+        if !std.os.linux() { return std.sys.Fs.list(dir)? }
+        let listed: std.os.DirListing = if raw_has(dir) { raw_list(dir)? } else { std.sys.Fs.list_lossless(dir)? }
+        let out = listed.entries.clone()
+        for name in listed.invalid {
+            let text = raw_text(name.view_of())
+            let st = std.sys.Fs.stat_os(raw_os(xa_path_join(dir, text)))?
+            out.push(std.sys.DirEntry { name: text, kind: st.kind, hidden: name[0] == 46u8 })
+        }
+        out
+    }
+    fn stat(path: str) -> std.sys.Stat fails { std.sys.IoError } { if raw_has(path) { std.sys.Fs.stat_os(raw_os(path))? } else { std.sys.Fs.stat(path)? } }
+    fn remove(path: str) fails { std.sys.IoError } { if raw_has(path) { std.sys.Fs.remove_os(raw_os(path))? } else { std.sys.Fs.remove(path)? } }
+    fn rename(from: str, to: str) fails { std.sys.IoError } { std.sys.Fs.rename_os(raw_os(from), raw_os(to))? }
+    fn create_dir_mode(path: str, mode: u32) fails { std.sys.IoError } { std.sys.Fs.create_dir_mode_os(raw_os(path), mode)? }
+    fn exists(path: str) -> bool fails { std.sys.IoError } { if raw_has(path) { std.sys.Fs.exists_os(raw_os(path))? } else { std.sys.Fs.exists(path)? } }
+    fn read_link(path: str) -> str fails { std.sys.IoError } {
+        if !std.os.linux() { return std.sys.Fs.read_link(path)? }
+        let target = try { raw_link(path)? } catch { std.os.Errno { code } => fail std.sys.io_of(code, path) }
+        raw_text(target.view_of())
+    }
+    fn resolve(path: str) -> str fails { std.sys.IoError } {
+        if !std.os.linux() { return std.sys.Fs.resolve(path)? }
+        // O_PATH opens any entry, and /proc names what it is.
+        let fd: i32 = try { std.os.into_raw(std.os.open_bytes(raw_bytes(path).view_of(), 2097152i32 | std.os.O_CLOEXEC, 0u32)?) } catch { std.os.Errno { code } => fail std.sys.io_of(code, path) }
+        let name: Vec<u8> = try { raw_link("/proc/self/fd/${fd}")? } catch { std.os.Errno { .. } => Vec.new() }
+        let _ = xa_libc_close_raw(fd)
+        if name.len() == 0u64 { return std.sys.Fs.resolve(path)? }
+        let text = raw_text(name.view_of())
+        // What an unlinked entry is called; another may really have that name.
+        if std.text.ends_with(text, " (deleted)") && !std.sys.Fs.exists_os(raw_os(text))? { fail std.sys.io_of(std.os.ENOENT, path) }
+        text
+    }
+    fn make_dir_all(path: str) fails { std.sys.IoError } {
+        if !raw_has(path) { return std.sys.Fs.make_dir_all(path)? }
+        let above = raw_parent(path)
+        if above != path && above != "." && above != "/" && !std.sys.Fs.exists_os(raw_os(above))? { std.sys.Fs.make_dir_all(above)? }
+        try { std.sys.Fs.create_dir_mode_os(raw_os(path), 511u32)? } catch {
+            std.sys.IoError { kind, path: shown } => if !(kind is std.sys.IoKind.Exists) || !(std.sys.Fs.stat_follow_os(raw_os(path))?.kind is std.sys.FileKind.Dir) { fail std.sys.IoError { kind: kind, path: shown } },
+        }
+    }
+    fn remove_tree(path: str) fails { std.sys.IoError } {
+        if !std.os.linux() { return std.sys.Fs.remove_tree(path)? }
+        let code = raw_remove_tree(path)
+        if code != 0i32 { fail std.sys.io_of(code, path) }
+    }
+    fn open(path: str, how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } { if raw_has(path) { std.sys.Fs.open_mode_os(raw_os(path), how, 438u32)? } else { std.sys.Fs.open(path, how)? } }
+    fn symlink(target: str, link: str) fails { std.sys.IoError } {
+        if !raw_has(target) && !raw_has(link) { return std.sys.Fs.symlink(target, link)? }
+        let code: i32 = try { let _ = XaFsSys.symlink(xa_cpath_bytes(target).view_of(), xa_cpath_bytes(link).view_of())?; 0i32 } catch { std.os.Errno { code: c } => c }
+        if code != 0i32 { fail std.sys.io_of(code, link) }
+    }
+    fn open_mode_os(path: std.path.OsPath, how: std.sys.OpenHow, mode: u32) -> std.os.Fd fails { std.sys.IoError } { std.sys.Fs.open_mode_os(raw_osp(path), how, mode)? }
+    fn read_into_os(path: std.path.OsPath, mut into: std.bytes.Bytes) fails { std.sys.IoError } { std.sys.Fs.read_into_os(raw_osp(path), mut into)? }
+    fn write_os(path: std.path.OsPath, bytes: std.Vec<u8>) fails { std.sys.IoError } { std.sys.Fs.write_os(raw_osp(path), bytes)? }
+    fn stat_os(path: std.path.OsPath) -> std.sys.Stat fails { std.sys.IoError } { std.sys.Fs.stat_os(raw_osp(path))? }
+    fn stat_follow_os(path: std.path.OsPath) -> std.sys.Stat fails { std.sys.IoError } { std.sys.Fs.stat_follow_os(raw_osp(path))? }
+    fn exists_os(path: std.path.OsPath) -> bool fails { std.sys.IoError } { std.sys.Fs.exists_os(raw_osp(path))? }
+    fn remove_os(path: std.path.OsPath) fails { std.sys.IoError } { std.sys.Fs.remove_os(raw_osp(path))? }
+    fn rename_os(from: std.path.OsPath, to: std.path.OsPath) fails { std.sys.IoError } { std.sys.Fs.rename_os(raw_osp(from), raw_osp(to))? }
+    fn link_os(from: std.path.OsPath, to: std.path.OsPath) fails { std.sys.IoError } { std.sys.Fs.link_os(raw_osp(from), raw_osp(to))? }
+    fn create_dir_mode_os(path: std.path.OsPath, mode: u32) fails { std.sys.IoError } { std.sys.Fs.create_dir_mode_os(raw_osp(path), mode)? }
+    ..
+}
+
+/// Lists a directory whose own name is not UTF-8, through its descriptor.
+fn raw_list(dir: str) -> std.os.DirListing needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError } {
+    let fd: i32 = try { std.os.into_raw(std.os.open_bytes(raw_bytes(dir).view_of(), std.os.O_RDONLY | std.os.o_directory() | std.os.O_CLOEXEC, 0u32)?) } catch { std.os.Errno { code } => fail std.sys.io_of(code, dir) }
+    let code: i32 = 0i32
+    let out = try { std.sys.Fs.list_lossless("/proc/self/fd/${fd}")? } catch { std.sys.IoError { kind, .. } => { code = xa_io_errno(kind).to_i32(); std.os.DirListing { entries: Vec.new(), invalid: Vec.new() } } }
+    let _ = xa_libc_close_raw(fd)
+    if code != 0i32 { fail std.sys.io_of(code, dir) }
+    out
+}
+
+/// Removes an entry and everything below it, never through a link; answers the first errno, or 0.
+fn raw_remove_tree(path: str) -> i32 needs { XaFsSys, std.os.Libc } {
+    raw_remove_at(if std.os.linux() { -100i32 } else { -2i32 }, raw_bytes(path))
+}
+
+fn raw_remove_at(dir: i32, name: Vec<u8>) -> i32 needs { XaFsSys, std.os.Libc } {
+    let st = xa_stat_at(dir, name)
+    if !st.ok { return st.code.to_i32() }
+    let path = name.clone()
+    path.push(0u8)
+    let flags: i32 = 0i32
+    let first: i32 = 0i32
+    if xa_stat_kind_name(std.sys.stat_mode(st.st)) == "dir" {
+        flags = 512i32
+        let fd = xa_open_dir_at(dir, name, false)
+        if fd < 0i64 { first = (-fd).to_i32() }
+        else {
+            let listed = xa_dir_names(fd.to_i32())
+            for child in listed.names {
+                let code = raw_remove_at(fd.to_i32(), child)
+                if first == 0i32 { first = code }
+            }
+            let _ = xa_libc_close_raw(fd.to_i32())
+        }
+    }
+    let code: i32 = try { let _ = XaFsSys.unlinkat(dir, path.view_of(), flags)?; 0i32 } catch { std.os.Errno { code: c } => c }
+    if first != 0i32 { first } else { code }
+}
