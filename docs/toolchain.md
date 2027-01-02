@@ -186,7 +186,8 @@ building and exits nonzero when it is missing or fails verification
 `.work/chain/apps-ws`, and always stages the upstream XZ package verbatim from
 `upstream/blood/pkg/xz` to `.work/chain/apps-ws/libs/xz` before copying
 `libs/xz-ext/lzma1.blood` over `libs/xz/xz/lzma1.blood`. A missing upstream `package.blood` or
-extension file fails the step, and the build log records the staged file digests and the staged
+extension file fails the step. The upstream `toml` and `yaml` packages are staged the same way,
+without their test files. The build log records the staged file digests and the staged
 `libs/xz` tree digest. The workspace is `Workspace { members: ["libs/*", "bxsh", "bxsht"] }`.
 Loose files and symlinks under `libs/` never enter the workspace, and a real directory without
 `package.blood` fails the step except `libs/xz-ext`, which holds only the LZMA1 extension applied

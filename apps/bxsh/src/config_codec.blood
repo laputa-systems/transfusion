@@ -558,22 +558,170 @@ fn json_decode(mut m: Machine, text: view str) -> CodecText {
     CodecText { kind: json_error_kind(json.msg)[11u64..].clone(), msg: json.msg.clone(), offset: json.pos.to_i64() }
 }
 
-fn codec_decode(mut m: Machine, format: view str, text: str) -> CodecText {
+/// The byte where `bytes` stops being UTF-8, or -1.
+fn utf8_flaw(bytes: [u8]) -> i64 {
+    try { let _ = std.bytes.validate_utf8(bytes)?; -1i64 } catch { std.Malformed { at, .. } => at.to_i64() }
+}
+
+fn ini_section(mut m: Machine, entries: Vec<formats.IniEntry>) -> u32 {
+    let out = m.store.new_map()
+    for e in entries {
+        let held = match e.value { .Str(text) => m.store.new_str(text), .Section(inner) => ini_section(mut m, inner) }
+        out = xa_map_put_keep(mut m, out, e.key.clone(), held)
+        let _ = m.store.destroy(held)
+    }
+    out
+}
+
+fn ini_decode(mut m: Machine, text: str) -> CodecText {
+    match formats.ini_decode(text) {
+        .Ok(doc) => CodecText { value: ini_section(mut m, doc.entries) },
+        .Err(failure) => {
+            let kind = match failure.kind { formats.IniErrorKind.Syntax => "Syntax", formats.IniErrorKind.DuplicateKey => "DuplicateKey", formats.IniErrorKind.UnsupportedValue => "UnsupportedValue" }
+            CodecText { kind: kind, msg: failure.message.clone(), offset: failure.offset.to_i64() }
+        },
+    }
+}
+
+/// The entries of `value` in `out`, or why INI cannot hold them.
+fn ini_entries(m: Machine, value: u32, nested: bool, mut out: Vec<formats.IniEntry>) -> str {
+    for at in 0u32..m.store.map_len(value) {
+        let key = m.store.text(m.store.map_key(value, at)).to_owned()
+        let held = codec_present(m, m.store.map_val(value, at))
+        let kind = if held == 0u32 { VK_UNIT } else { m.store.kind(held) }
+        if kind == VK_STR { out.push(formats.IniEntry { key: key, value: formats.IniValue.Str(m.store.text(held).to_owned()) }); continue }
+        if kind == VK_LIST { return "INI cannot represent sequences" }
+        if kind != VK_MAP { return "INI fields must be strings" }
+        if nested { return "INI supports globals and one level of sections" }
+        let inner: Vec<formats.IniEntry> = Vec.new()
+        let refused = ini_entries(m, held, true, mut inner)
+        if refused != "" { return refused }
+        out.push(formats.IniEntry { key: key, value: formats.IniValue.Section(inner) })
+    }
+    ""
+}
+
+fn ini_encode(m: Machine, value: u32, mut out: str) -> str {
+    let held = codec_present(m, value)
+    let kind = if held == 0u32 { VK_UNIT } else { m.store.kind(held) }
+    if kind != VK_MAP { return if kind == VK_LIST { "INI cannot represent sequences" } else { "INI fields must be strings" } }
+    let entries: Vec<formats.IniEntry> = Vec.new()
+    let refused = ini_entries(m, held, false, mut entries)
+    if refused != "" { return refused }
+    match formats.ini_encode(formats.IniDocument { entries: entries }) {
+        .Ok(text) => { out.push(text); "" },
+        .Err(failure) => failure.message.clone(),
+    }
+}
+
+/// The formats, and whether each holds a sequence of values and fields that are only text.
+struct CodecFormat { name: str, sequence: bool, lexical: bool }
+
+fn codec_formats() -> Vec<CodecFormat> {
+    [CodecFormat { name: "json", sequence: true, lexical: false }, CodecFormat { name: "yaml", sequence: true, lexical: false }, CodecFormat { name: "toml", sequence: false, lexical: false },
+        CodecFormat { name: "ini", sequence: false, lexical: true }, CodecFormat { name: "csv", sequence: true, lexical: true }, CodecFormat { name: "tsv", sequence: true, lexical: true }]
+}
+
+/// Why `format` does not do what is asked, in `kind` and `msg`.
+fn codec_refuses(format: str, sequence: bool, lexical: bool) -> CodecText {
+    for f in codec_formats() {
+        if f.name != format { continue }
+        if sequence && !f.sequence { return CodecText { kind: "UnsupportedFormat", msg: "format does not support this sequence operation" } }
+        if lexical && !f.lexical { return CodecText { kind: "UnsupportedFormat", msg: "typed lexical decoding requires CSV, TSV, or INI" } }
+        return CodecText {}
+    }
+    CodecText { kind: "UnsupportedFormat", msg: "unsupported codec format `${format}`" }
+}
+
+fn codec_decode(mut m: Machine, format: str, text: str) -> CodecText {
     if format == "json" { return json_decode(mut m, text) }
     if format == "yaml" { return yaml_decode(mut m, text) }
     if format == "toml" { return toml_decode(mut m.store, text) }
-    CodecText { kind: "UnsupportedFormat", msg: "unknown codec format: ${format}" }
+    if format == "ini" { return ini_decode(mut m, text) }
+    if format == "csv" || format == "tsv" {
+        let csv = csv_reader(text, format)
+        return csv_decode(mut m, mut csv)
+    }
+    codec_refuses(format, false, false)
+}
+
+/// The values of a sequence, each with the error it is instead; `text` need not be UTF-8 throughout.
+fn codec_sequence(mut m: Machine, format: str, text: view str) -> Vec<CodecText> {
+    if format == "yaml" { return yaml_sequence(mut m, text) }
+    let out: Vec<CodecText> = Vec.new()
+    if format != "json" {
+        let csv = csv_reader(text, format)
+        loop {
+            let row = csv_next(mut m, mut csv)
+            if row.kind == "" && row.value == 0u32 { return out }
+            out.push(row)
+        }
+    }
+    let at: u64 = 0u64
+    while at < text.len() {
+        let end = std.text.find_byte_in(text, at, text.len(), 10u8)
+        let line = text[at..end]
+        let bytes: [u8] = line
+        let flaw = utf8_flaw(bytes)
+        if flaw >= 0i64 { out.push(CodecText { kind: "Encoding", msg: "invalid UTF-8", offset: at.to_i64() + flaw }) }
+        else if std.text.trim(line) != "" {
+            let got = json_decode(mut m, line)
+            if got.offset >= 0i64 { got.offset += at.to_i64() }
+            out.push(got)
+        }
+        at = end + 1u64
+    }
+    out
+}
+
+/// The documents of a YAML stream up to the first bad one.
+fn yaml_sequence(mut m: Machine, text: view str) -> Vec<CodecText> {
+    let whole: [u8] = text
+    let flaw = utf8_flaw(whole)
+    let out: Vec<CodecText> = Vec.new()
+    let failed = if flaw >= 0i64 { CodecText { kind: "Encoding", msg: "invalid UTF-8", offset: flaw } } else { yaml_documents(mut m, text, mut out) }
+    if failed.kind == "" { return out }
+    // What comes before the document that fails is read by itself.
+    let cut: u64 = 0u64
+    let at: u64 = 0u64
+    while at < failed.offset.to_u64() && at < text.len() {
+        if std.text.starts_with(text[at..text.len()], "---") { cut = at }
+        at = std.text.find_byte_in(text, at, text.len(), 10u8) + 1u64
+    }
+    if cut > 0u64 { let _ = yaml_documents(mut m, text[0u64..cut], mut out) }
+    out.push(failed)
+    out
+}
+
+fn yaml_documents(mut m: Machine, text: view str, mut out: Vec<CodecText>) -> CodecText {
+    if yaml_other_version(text) { return CodecText { kind: "Syntax", msg: "only YAML 1.2 is supported", offset: 0i64 } }
+    let bytes: [u8] = text
+    let doc: yaml.Doc = try { yaml.Doc.parse(bytes, yaml.Options { allow_duplicate_keys: false, validate_aliases: true, documents: yaml.Documents.Stream })? } catch { failure => { return yaml_failure(failure, text) } }
+    for at in 0u64..doc.doc_count() {
+        let .Some(root) = doc.doc_root(at) else { out.push(CodecText { value: m.store.new_option_none() }); continue }
+        let y = YamlRead { doc: doc.clone(), open: Vec.new(), replaying: false, left: YAML_REPLAYS, kind: "", msg: "" }
+        let value = yaml_value(mut m, mut y, root)
+        out.push(CodecText { value: value, kind: y.kind.clone(), msg: y.msg.clone() })
+        if y.kind != "" { break }
+    }
+    CodecText {}
 }
 
 struct XaCodecWrite { text: str = "", failed: CodecText = CodecText {} }
 
-fn codec_encode(mut m: Machine, format: view str, value: u32, source: u32) -> XaCodecWrite {
+fn codec_encode(mut m: Machine, format: str, value: u32, source: u32) -> XaCodecWrite {
     let out = ""
     let refused = ""
     if format == "json" { if !xa_json_encode_into(m, value, mut out, false, 0u32, false, false) { refused = "JSON encoding does not support this value" } }
     else if format == "yaml" { refused = yaml_write(m, value, 0u64, false, mut out); out.push("\n") }
     else if format == "toml" { refused = if m.store.kind(codec_present(m, value)) == VK_MAP { toml_table(m, codec_present(m, value), "", false, mut out) } else { "TOML documents must be tables" } }
-    else { return XaCodecWrite { failed: CodecText { kind: "UnsupportedFormat", msg: "unknown codec format: ${format}" } } }
+    else if format == "ini" { refused = ini_encode(m, value, mut out) }
+    else if format == "csv" || format == "tsv" {
+        let csv = CsvWrite { comma: if format == "tsv" { 9u8 } else { 44u8 }, tabs: format == "tsv" }
+        csv.table(m, codec_present(m, value), true, Vec.new(), false)
+        out = csv.out.clone()
+        refused = csv.msg.clone()
+    } else { return XaCodecWrite { failed: codec_refuses(format, false, false) } }
     if refused != "" { return XaCodecWrite { failed: CodecText { kind: "UnsupportedValue", msg: refused } } }
     let given = if source == 0u32 { 0u32 } else { codec_present(m, source) }
     if given == 0u32 || m.store.kind(given) != VK_STR { return XaCodecWrite { text: out } }
@@ -588,7 +736,8 @@ fn codec_failure(p: Program, mut m: Machine, format: str, text: view str, path: 
     if variant == NONE_U32 { return m.host_result_err(failed.msg, "CodecError.${failed.kind}", -1i64) }
     let line: i64 = 1i64
     let column: i64 = 1i64
-    if failed.offset >= 0i64 {
+    let placed = failed.offset >= 0i64 && failed.kind != "Encoding"
+    if placed {
         for at in 0u64..failed.offset.to_u64() {
             if at >= text.len() { break }
             let b = std.text.byte(text, at)
@@ -601,7 +750,7 @@ fn codec_failure(p: Program, mut m: Machine, format: str, text: view str, path: 
         if name == "message" { fields.push(m.store.new_str(failed.msg)); continue }
         if name == "format" { fields.push(m.store.new_str(format)); continue }
         let held: u32 = if name == "input_path" && path != "" { m.store.new_path(path) } else if name == "value_path" && failed.place != "" { m.store.new_str(failed.place) }
-            else if failed.offset < 0i64 { 0u32 } else if name == "line" { m.store.new_int(line) } else if name == "column" { m.store.new_int(column) } else if name == "offset" { m.store.new_int(failed.offset) } else { 0u32 }
+            else if failed.offset < 0i64 { 0u32 } else if placed && name == "line" { m.store.new_int(line) } else if placed && name == "column" { m.store.new_int(column) } else if name == "offset" { m.store.new_int(failed.offset) } else { 0u32 }
         fields.push(if held == 0u32 { m.store.new_option_none() } else { m.store.new_option_some(held) })
         if held != 0u32 { let _ = m.store.destroy(held) }
     }
@@ -612,48 +761,133 @@ fn codec_failure(p: Program, mut m: Machine, format: str, text: view str, path: 
     out
 }
 
-fn codec_result(p: Program, mut m: Machine, format: str, text: str, path: str) -> u32 {
-    let got = codec_decode(mut m, format, text)
-    if got.kind != "" { return codec_failure(p, mut m, format, text, path, got) }
-    xa_ok_handle(mut m, got.value)
+/// What was read, as the program sees it.
+fn codec_outcome(p: Program, mut m: Machine, format: str, text: view str, path: str, got: CodecText) -> u32 {
+    if got.kind != "" { codec_failure(p, mut m, format, text, path, got) } else { xa_ok_handle(mut m, got.value) }
 }
 
-/// `yaml`, `toml` and `codec`, and the reading half of `json`.
+struct CodecFile { text: str = "", refused: u32 = 0u32 }
+
+fn codec_file(p: Program, mut m: Machine, format: str, path: str) -> CodecFile needs { std.sys.Fs } {
+    let data: Vec<u8> = try { std.sys.Fs.read(path)? } catch { std.sys.IoError { kind, .. } => { return CodecFile { refused: m.host_result_err(x12a_io_err_message(kind, path), "fs-read", xa_io_errno(kind)) } } }
+    let flaw = utf8_flaw(data.view_of())
+    if flaw >= 0i64 { return CodecFile { refused: codec_failure(p, mut m, format, "", path, CodecText { kind: "Encoding", msg: "invalid UTF-8", offset: flaw }) } }
+    CodecFile { text: raw_text(data.view_of()) }
+}
+
+fn codec_save(mut m: Machine, path: str, text: str, overwrite: bool) -> u32 needs { std.sys.Fs, std.os.Libc } {
+    if !overwrite && xa_read_stat(path, false).ok { return m.host_result_err("File exists (os error 17)", "fs-write", 17i64) }
+    if host_fs_write_plain(path, text) == 0i64 { xa_ok_unit(mut m) } else { m.host_result_err("write failed", "fs-write", -1i64) }
+}
+
+/// The values of a sequence as a stream of results.
+fn codec_stream(p: Program, mut m: Machine, format: str, text: view str, path: str) -> u32 {
+    let refused = codec_refuses(format, true, false)
+    if refused.kind != "" { return codec_failure(p, mut m, format, "", path, refused) }
+    let items = m.store.new_list(Vec.new())
+    let n: u64 = 0u64
+    for got_in in codec_sequence(mut m, format, text) {
+        let got = got_in.clone()
+        n += 1u64
+        if got.kind != "" { got.place = "[${n}]" }
+        let item = codec_outcome(p, mut m, format, text, path, got)
+        let _ = m.store.x12a_list_append_local(items, item)
+        let _ = m.store.destroy(item)
+    }
+    let stream = m.new_eager_stream(items)
+    let _ = m.store.destroy(items)
+    xa_ok_handle(mut m, stream)
+}
+
+fn codec_encode_all(mut m: Machine, format: str, values: u32) -> XaCodecWrite {
+    let refused = codec_refuses(format, true, false)
+    if refused.kind != "" { return XaCodecWrite { failed: refused } }
+    if format == "csv" || format == "tsv" { return codec_encode(mut m, format, values, 0u32) }
+    let out = ""
+    for at in 0u32..m.store.list_len(values) {
+        let one = codec_encode(mut m, format, m.store.list_at(values, at), 0u32)
+        if one.failed.kind != "" { return one }
+        if format == "yaml" && at > 0u32 { out.push("---\n") }
+        out.push(one.text)
+        if format == "json" { out.push("\n") } else { out.push("...\n") }
+    }
+    XaCodecWrite { text: out }
+}
+
+/// Reads fields that are only text as the types of the schema `target`.
+fn codec_typed(p: Program, mut m: Machine, format: str, text: str, path: str, target: u32) -> u32 {
+    let refused = codec_refuses(format, false, true)
+    let got = if refused.kind != "" { refused } else { codec_decode(mut m, format, text) }
+    if got.kind != "" { return codec_failure(p, mut m, format, text, path, got) }
+    let out = m.store.req_value(p, target, got.value, XaSchema { path: "$$", name: "", policy: 0u32, lexical: true })
+    let _ = m.store.destroy(got.value)
+    codec_outcome(p, mut m, format, text, path, if out.ok { CodecText { value: out.h } } else { CodecText { kind: "Schema", msg: out.msg, place: out.place } })
+}
+
+fn codec_format_list(mut m: Machine) -> u32 {
+    let out = m.store.new_list(Vec.new())
+    for f in codec_formats() {
+        let row = m.store.new_map()
+        row = xa_put_str(mut m, row, "identifier", f.name)
+        row = xa_put_bool(mut m, row, "single", true)
+        row = xa_put_bool(mut m, row, "sequence", f.sequence)
+        row = xa_put_bool(mut m, row, "lexical_typing", f.lexical)
+        let _ = m.store.x12a_list_append_local(out, row)
+        let _ = m.store.destroy(row)
+    }
+    out
+}
+
+/// `yaml`, `toml`, `ini` and `codec`, and the reading half of `json`.
 fn xa_codec(p: Program, mut m: Machine, module: view str, member: view str, names: Vec<u32>, vals: Vec<u32>) -> u32 needs { std.sys.Fs, std.os.Libc } {
+    if member == "formats" { return codec_format_list(mut m) }
     let named: u64 = if module == "codec" { 1u64 } else { 0u64 }
     let format = if named == 1u64 { xa_text_of(m, xa_arg(p, names, vals, 0u64, "format")) } else { module.to_owned() }
-    let first = xa_arg(p, names, vals, named, if member == "decode" || member == "declared_keys" { "text" } else if member == "decode_bytes" { "bytes" } else if member == "encode" || member == "encode_bytes" { "value" } else { "path" })
+    let bytes = std.text.ends_with(member, "code_bytes") || std.text.ends_with(member, "_all_bytes")
+    let writes = std.text.starts_with(member, "encode")
+    let first = xa_arg(p, names, vals, named, if writes { if member == "encode_all" || member == "encode_all_bytes" { "values" } else { "value" } } else if bytes { "bytes" } else if member == "read" || member == "read_all" || member == "read_as" || member == "write" { "path" } else { "text" })
     if member == "declared_keys" { return toml_declared_keys(p, mut m, xa_text_of(m, first), xa_str_list_of(m, xa_arg(p, names, vals, 1u64, "path"))) }
     if member == "compose" || member == "source" {
-        let text = xa_text_of(m, xa_arg(p, names, vals, 0u64, "text"))
+        let text = xa_text_of(m, first)
         let got = yaml_compose(mut m, text, member == "source")
-        return if got.kind != "" { codec_failure(p, mut m, format, text, "", got) } else { xa_ok_handle(mut m, got.value) }
+        return codec_outcome(p, mut m, format, text, "", got)
     }
-    if member == "decode" { return codec_result(p, mut m, format, xa_text_of(m, first), "") }
-    if member == "decode_bytes" {
+    if member == "decode" {
+        let text = xa_text_of(m, first)
+        let got = codec_decode(mut m, format, text)
+        return codec_outcome(p, mut m, format, text, "", got)
+    }
+    if member == "decode_as" { return codec_typed(p, mut m, format, xa_text_of(m, first), "", m.store.int(vals[2]).to_u32()) }
+    if member == "decode_all" { return codec_stream(p, mut m, format, xa_text_of(m, first), "") }
+    if member == "decode_bytes" || member == "decode_all_bytes" {
         let data = xa_handle_byte_vec(m, first)
-        let sound: bool = try { let _ = std.bytes.validate_utf8(data.view_of())?; true } catch { _ => false }
-        if !sound { return codec_failure(p, mut m, format, "", "", CodecText { kind: "Encoding", msg: "input is not UTF-8" }) }
-        return codec_result(p, mut m, format, raw_text(data.view_of()), "")
+        let text = raw_text(data.view_of())
+        if member == "decode_all_bytes" { return codec_stream(p, mut m, format, text, "") }
+        let refused = codec_refuses(format, false, false)
+        if refused.kind != "" { return codec_failure(p, mut m, format, "", "", refused) }
+        let flaw = utf8_flaw(data.view_of())
+        let got = if flaw >= 0i64 { CodecText { kind: "Encoding", msg: "invalid UTF-8", offset: flaw } } else { codec_decode(mut m, format, text) }
+        return codec_outcome(p, mut m, format, text, "", got)
     }
-    if member == "encode" || member == "encode_bytes" {
-        let wrote = codec_encode(mut m, format, first, xa_arg(p, names, vals, named + 1u64, "source"))
+    if writes {
+        let all = member == "encode_all" || member == "encode_all_bytes"
+        let wrote = if all { codec_encode_all(mut m, format, first) } else { codec_encode(mut m, format, first, xa_arg(p, names, vals, named + 1u64, "source")) }
         if wrote.failed.kind != "" { return codec_failure(p, mut m, format, "", "", wrote.failed) }
-        if member == "encode" { return xa_ok_str(mut m, wrote.text) }
-        let bytes: [u8] = wrote.text
-        let held = m.store.new_bytes_slice(bytes)
+        if !bytes { return xa_ok_str(mut m, wrote.text) }
+        let data: [u8] = wrote.text
+        let held = m.store.new_bytes_slice(data)
         return xa_ok_handle(mut m, held)
     }
     let path = m.abs_path(xa_text_of(m, first))
-    if member == "read" {
-        let text: str = try { std.sys.Fs.read_text(path)? } catch {
-            std.sys.IoError { kind, .. } => { return m.host_result_err(x12a_io_err_message(kind, path), "fs-read", xa_io_errno(kind)) },
-            std.Malformed { .. } => { return codec_failure(p, mut m, format, "", path, CodecText { kind: "Encoding", msg: "input is not UTF-8" }) },
-        }
-        return codec_result(p, mut m, format, text, path)
+    if member != "write" {
+        let held = codec_file(p, mut m, format, path)
+        if held.refused != 0u32 { return held.refused }
+        if member == "read_as" { return codec_typed(p, mut m, format, held.text, path, m.store.int(vals[2]).to_u32()) }
+        if member == "read_all" { return codec_stream(p, mut m, format, held.text, path) }
+        let got = codec_decode(mut m, format, held.text)
+        return codec_outcome(p, mut m, format, held.text, path, got)
     }
     let wrote = codec_encode(mut m, format, xa_arg(p, names, vals, named + 1u64, "value"), 0u32)
     if wrote.failed.kind != "" { return codec_failure(p, mut m, format, "", path, wrote.failed) }
-    if !xa_bool_default(m, xa_arg(p, names, vals, named + 2u64, "overwrite"), false) && xa_read_stat(path, false).ok { return m.host_result_err("File exists (os error 17)", "fs-write", 17i64) }
-    if host_fs_write_plain(path, wrote.text) == 0i64 { xa_ok_unit(mut m) } else { m.host_result_err("write failed", "fs-write", -1i64) }
+    codec_save(mut m, path, wrote.text, xa_bool_default(m, xa_arg(p, names, vals, named + 2u64, "overwrite"), module == "ini"))
 }

@@ -2,19 +2,20 @@ namespace bxsh
 
 // `value.require(Type)` and its exact and stripped forms: a value checked against a type at a boundary.
 
-struct ReqOut { ok: bool, h: u32, msg: str }
+struct ReqOut { ok: bool, h: u32 = 0u32, msg: str = "", place: str = "" }
 
 const SCHEMA_EXACT: u32 = 1u32
 const SCHEMA_STRIPPED: u32 = 2u32
 
-// Where a value sits, the type name as written when it is a bare word, and what happens to unknown fields.
-struct XaSchema { path: str, name: str, policy: u32 }
+// Where a value sits, the type name as written when it is a bare word, what happens to unknown fields,
+// and whether text may stand for a number or a truth value.
+struct XaSchema { path: str, name: str = "", policy: u32 = 0u32, lexical: bool = false }
 
-fn XaSchema.fail(at: XaSchema, msg: str) -> ReqOut { ReqOut { ok: false, h: 0u32, msg: "schema check failed at ${at.path}: ${msg}" } }
+fn XaSchema.fail(at: XaSchema, msg: str) -> ReqOut { ReqOut { ok: false, msg: "schema check failed at ${at.path}: ${msg}", place: at.path.clone() } }
 
 fn XaSchema.found(at: XaSchema, s: Store, want: str, val: u32) -> ReqOut { at.fail("expected ${want}, found ${schema_found_name(s, val)}") }
 
-fn XaSchema.under(at: XaSchema, path: str) -> XaSchema { XaSchema { path: path.clone(), name: "", policy: at.policy } }
+fn XaSchema.under(at: XaSchema, path: str) -> XaSchema { XaSchema { path: path.clone(), policy: at.policy, lexical: at.lexical } }
 
 fn schema_found_name(s: Store, val: u32) -> str {
     if val == 0u32 { return "Unit" }
@@ -23,17 +24,53 @@ fn schema_found_name(s: Store, val: u32) -> str {
     if s.is_duration(val) { "Duration" } else { xa_contract_value_type_name(s, val) }
 }
 
-fn req_ok(h: u32) -> ReqOut { ReqOut { ok: true, h: h, msg: "" } }
+fn req_ok(h: u32) -> ReqOut { ReqOut { ok: true, h: h } }
 
-/// Int, UInt, Float and Duration share one type here, so a bare name decides between them and a
-/// nested one takes any number.
-fn schema_number_fits(s: Store, val: u32, name: str) -> bool {
+fn schema_number_fits(s: Store, val: u32, number: u32) -> bool {
     let kind = s.kind(val)
-    if name == "Float" { return kind == VK_FLOAT }
-    if name == "Duration" { return kind == VK_INT && s.is_duration(val) }
-    if name == "UInt" { return kind == VK_INT && !s.is_duration(val) && s.int(val) >= 0i64 }
-    if name == "Int" { return kind == VK_INT && !s.is_duration(val) }
-    kind == VK_INT || kind == VK_FLOAT
+    if number == NUMBER_FLOAT { return kind == VK_FLOAT }
+    if number == NUMBER_DURATION { return kind == VK_INT && s.is_duration(val) }
+    kind == VK_INT && !s.is_duration(val) && (number != NUMBER_UINT || s.int(val) >= 0i64)
+}
+
+/// The number or truth value that `text` is written as, for a field of type `ty`; 0 when it is none.
+fn Store.lexical_value(mut s: Store, ty_kind: u8, number: u32, text: view str) -> u32 {
+    if ty_kind == TY_BOOL { return if text == "true" || text == "false" { s.new_bool(text == "true") } else { 0u32 } }
+    if ty_kind != TY_INT || number == NUMBER_DURATION { return 0u32 }
+    let signed = text.len() > 0u64 && (std.text.byte(text, 0u64) == 43u8 || std.text.byte(text, 0u64) == 45u8)
+    let digits = text[if signed { 1u64 } else { 0u64 }..text.len()]
+    let bytes: [u8] = digits
+    let found = false
+    for b in bytes {
+        if b >= 48u8 && b <= 57u8 { found = true; continue }
+        if number != NUMBER_FLOAT || !(b == 46u8 || b == 101u8 || b == 69u8 || b == 43u8 || b == 45u8) { return 0u32 }
+    }
+    if !found { return 0u32 }
+    let plain = if signed && std.text.byte(text, 0u64) == 43u8 { text[1u64..text.len()].clone() } else { text[0u64..text.len()].clone() }
+    if number == NUMBER_FLOAT {
+        let value: f64 = try { std.num.parse_f64(plain)? } catch { _ => { return 0u32 } }
+        return if value - value != 0.0 { 0u32 } else { s.new_float(value) }
+    }
+    let value: i64 = try { std.num.parse_i64(plain)? } catch { _ => { return 0u32 } }
+    s.new_int(value)
+}
+
+/// A member of a union that text stands for: text itself where the union takes it, otherwise the one number or truth value.
+fn Store.lexical_union(mut s: Store, p: Program, ty: u32, val: u32, at: XaSchema) -> ReqOut {
+    let strict = XaSchema { path: at.path.clone(), policy: at.policy }
+    let whole = s.req_value(p, ty, val, strict)
+    if whole.ok { return whole }
+    let text = s.text(val).to_owned()
+    let found = ReqOut { ok: false }
+    for kind in [0u32, 1u32, 2u32] {
+        let read = s.lexical_value(if kind == 2u32 { TY_BOOL } else { TY_INT }, if kind == 1u32 { NUMBER_FLOAT } else { NUMBER_INT }, text)
+        if read == 0u32 { continue }
+        let r = s.req_value(p, ty, read, strict)
+        let _ = s.destroy(read)
+        if r.ok && found.ok { return at.fail("ambiguous lexical union interpretations") }
+        if r.ok { found = r }
+    }
+    if found.ok { found } else { at.fail("no lexical union interpretation satisfies the schema") }
 }
 
 fn schema_stays_beneath(path: str) -> bool {
@@ -151,6 +188,16 @@ fn Store.req_value(mut s: Store, p: Program, ty: u32, val_in: u32, at: XaSchema)
     let k = p.ty_kind[ty.to_u64()]
     let val = if val_in != 0u32 && s.kind(val_in) == VK_OPTION && s.option_tag(val_in) == 1u32 { s.result_payload(val_in) } else { val_in }
     let kind = if val == 0u32 { VK_UNIT } else { s.kind(val) }
+    if at.lexical && kind == VK_STR {
+        if k == TY_UNION { return s.lexical_union(p, ty, val, at) }
+        if k == TY_OPTION && s.text(val) == "" { return req_ok(s.new_option_none()) }
+        let read = s.lexical_value(k, p.ty_a[ty.to_u64()], s.text(val).to_owned())
+        if read != 0u32 {
+            let r = s.req_value(p, ty, read, at)
+            let _ = s.destroy(read)
+            return r
+        }
+    }
     if at.name == "Null" { return if kind == VK_OPTION { req_ok(s.new_option_none()) } else { at.found(s, "Null", val) } }
     if k == TY_ANY || k == TY_INFER { return req_ok(s.alias(val)) }
     if k == TY_OPTION {
@@ -176,7 +223,7 @@ fn Store.req_value(mut s: Store, p: Program, ty: u32, val_in: u32, at: XaSchema)
         let tag = s.closure_prog(val)
         let owner: Program = if tag == 0u32 { p.clone() } else { s.dyn_prog(tag) }
         let reason = xa_fn_contract_mismatch_x(p, p.ty_a[ty.to_u64()], owner, s.closure_fn(val))
-        return if reason.len() > 0u64 { ReqOut { ok: false, h: 0u32, msg: reason } } else { req_ok(s.alias(val)) }
+        return if reason.len() > 0u64 { ReqOut { ok: false, msg: reason } } else { req_ok(s.alias(val)) }
     }
     if k == TY_RECORD {
         let rec = p.ty_a[ty.to_u64()]
@@ -195,13 +242,13 @@ fn Store.req_value(mut s: Store, p: Program, ty: u32, val_in: u32, at: XaSchema)
         }
         return req_ok(s.alias(val))
     }
-    let fits = if k == TY_INT { schema_number_fits(s, val, at.name) } else if k == TY_STR { kind == VK_STR } else if k == TY_BOOL { kind == VK_BOOL }
+    let fits = if k == TY_INT { schema_number_fits(s, val, p.ty_a[ty.to_u64()]) } else if k == TY_STR { kind == VK_STR } else if k == TY_BOOL { kind == VK_BOOL }
         else if k == TY_PATH { kind == VK_PATH } else if k == TY_BYTES { kind == VK_BYTES } else if k == TY_REGEX { kind == VK_REGEX }
         else if k == TY_ERROR { kind == VK_VARIANT } else if k == TY_RESULT { kind == VK_RESULT } else if k == TY_UNIT { kind == VK_UNIT }
         else if k == TY_STATUS || k == TY_RUNRESP { kind == VK_MAP && map_find_text(s, val, "ok") >= 0 } else { false }
     if fits && at.name == "RelPath" && !schema_stays_beneath(s.text(val).to_owned()) { return at.fail("expected RelPath, found a path that is empty, absolute, or climbs above where it starts") }
     if fits { return req_ok(s.alias(val)) }
-    at.found(s, if (k == TY_INT || k == TY_PATH) && at.name != "" { at.name.clone() } else { p.ty_name(ty) }, val)
+    at.found(s, if k == TY_PATH && at.name != "" { at.name.clone() } else { p.ty_name(ty) }, val)
 }
 
 pub fn Store.x12a_require(mut s: Store, p: Program, target: u32, val: u32, err_family: u32, name: str, policy: u32) -> u32 {

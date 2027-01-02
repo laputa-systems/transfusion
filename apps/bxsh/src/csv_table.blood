@@ -2,18 +2,29 @@ namespace bxsh
 
 // The `csv` module: tables of records or rows.
 
-struct CsvRead { text: view str, pos: u64, comma: u8, msg: str }
+struct CsvCell { text: str, null: bool = false }
+
+struct CsvRead { text: view str, pos: u64 = 0u64, comma: u8 = 44u8, tabs: bool = false, headers: bool = true, names: Vec<str> = Vec.new(), width: u64 = 0u64, msg: str = "", at: u64 = 0u64, last: bool = false }
+
+fn csv_reader(text: view str, format: view str) -> CsvRead {
+    let from = if std.text.starts_with(text, "\u{feff}") { 3u64 } else { 0u64 }
+    if format == "tsv" { return CsvRead { text: text, pos: from, comma: 9u8, tabs: true } }
+    CsvRead { text: text, pos: from }
+}
+
+fn CsvRead.stop(mut csv: CsvRead, at: u64, msg: str) -> bool { csv.at = at; csv.msg = msg.clone(); false }
 
 /// Reads one field and the mark after it; false ends the record.
-fn CsvRead.field(mut csv: CsvRead, mut out: Vec<str>) -> bool {
+fn CsvRead.field(mut csv: CsvRead, mut out: Vec<CsvCell>) -> bool {
     let end = csv.text.len()
-    let quoted = csv.pos < end && std.text.byte(csv.text, csv.pos) == 34u8
+    let from = csv.pos
+    let quoted = !csv.tabs && csv.pos < end && std.text.byte(csv.text, csv.pos) == 34u8
     let field = ""
     if quoted {
         csv.pos = csv.pos + 1u64
         loop {
             let close = std.text.find_byte_in(csv.text, csv.pos, end, 34u8)
-            if close >= end { csv.msg = "unterminated quoted field"; return false }
+            if close >= end { csv.pos = end; return csv.stop(from, "unterminated quoted field") }
             field.push(csv.text[csv.pos..close])
             csv.pos = close + 1u64
             if csv.pos >= end || std.text.byte(csv.text, csv.pos) != 34u8 { break }
@@ -21,16 +32,19 @@ fn CsvRead.field(mut csv: CsvRead, mut out: Vec<str>) -> bool {
             csv.pos = csv.pos + 1u64
         }
     }
-    let from = csv.pos
     while csv.pos < end {
         let b = std.text.byte(csv.text, csv.pos)
         if b == csv.comma || b == 10u8 || b == 13u8 { break }
-        if quoted { csv.msg = "unexpected character after a quoted field"; return false }
-        if b == 34u8 { csv.msg = "unexpected quote in an unquoted field"; return false }
+        if quoted { return csv.stop(csv.pos, "unexpected character after a quoted field") }
+        if b == 34u8 && !csv.tabs { return csv.stop(csv.pos, "unexpected quote in an unquoted field") }
         csv.pos = csv.pos + 1u64
     }
-    if !quoted { field = csv.text[from..csv.pos].clone() }
-    out.push(field)
+    let null = false
+    if !quoted {
+        field = csv.text[from..csv.pos].clone()
+        if csv.tabs { null = field == "\\N"; field = tsv_plain(field) }
+    }
+    out.push(CsvCell { text: field, null: null })
     if csv.pos >= end { return false }
     let b = std.text.byte(csv.text, csv.pos)
     csv.pos = csv.pos + 1u64
@@ -39,40 +53,83 @@ fn CsvRead.field(mut csv: CsvRead, mut out: Vec<str>) -> bool {
     false
 }
 
-fn csv_error(mut m: Machine, variant: str, msg: str) -> u32 { m.host_result_err(msg, "CodecError.${variant}", -1i64) }
+/// The text that a field of a TSV table stands for.
+fn tsv_plain(field: str) -> str {
+    if !field.contains("\\") { return field.clone() }
+    let out = ""
+    let at: u64 = 0u64
+    while at < field.len() {
+        let b = std.text.byte(field, at)
+        at += 1u64
+        if b == 92u8 && at < field.len() {
+            b = std.text.byte(field, at)
+            at += 1u64
+            if b == 116u8 { b = 9u8 } else if b == 110u8 { b = 10u8 } else if b == 114u8 { b = 13u8 }
+        }
+        std.text.push_byte(mut out, b)
+    }
+    out
+}
 
-fn csv_decode(mut m: Machine, text: view str, headers: bool, comma: u8) -> u32 {
-    let csv = CsvRead { text: text, pos: if std.text.starts_with(text, "\u{feff}") { 3u64 } else { 0u64 }, comma: comma, msg: "" }
-    let names: Vec<str> = Vec.new()
-    let width: u64 = 0u64
-    let rows = m.store.new_list(Vec.new())
-    while csv.msg == "" && csv.pos < text.len() {
-        let first = std.text.byte(text, csv.pos)
-        if first == 10u8 || first == 13u8 { csv.pos = csv.pos + 1u64; continue }
-        let fields: Vec<str> = Vec.new()
-        while csv.field(mut fields) {}
-        if csv.msg != "" { break }
-        if width == 0u64 {
-            width = fields.len()
-            if headers {
-                for name in fields {
-                    if names.contains(name) { let _ = m.store.destroy(rows); return csv_error(mut m, "DuplicateKey", "duplicate header `${name}`") }
-                    names.push(name.clone())
+/// The next record, or the CodecError it is; neither at the end. Reading can go on after a bad record, not after bad headers.
+fn csv_next(mut m: Machine, mut csv: CsvRead) -> CodecText {
+    while csv.pos < csv.text.len() && !csv.last {
+        let start = csv.pos
+        let first = std.text.byte(csv.text, start)
+        if first == 10u8 || first == 13u8 { csv.pos = start + 1u64; continue }
+        let cells: Vec<CsvCell> = Vec.new()
+        csv.msg = ""
+        while csv.field(mut cells) {}
+        if csv.msg != "" {
+            csv.pos = std.text.find_byte_in(csv.text, csv.pos, csv.text.len(), 10u8)
+            csv.last = csv.width == 0u64
+            return CodecText { kind: "Syntax", msg: csv.msg.clone(), offset: csv.at.to_i64() }
+        }
+        let record: [u8] = csv.text[start..csv.pos]
+        let flaw = utf8_flaw(record)
+        if flaw >= 0i64 { csv.last = csv.width == 0u64; return CodecText { kind: "Encoding", msg: "invalid UTF-8", offset: start.to_i64() + flaw } }
+        if csv.width == 0u64 {
+            csv.width = cells.len()
+            if csv.headers {
+                for at in 0u64..cells.len() {
+                    if csv.names.contains(cells[at].text) { csv.last = true; return CodecText { kind: "DuplicateKey", msg: "duplicate header `${cells[at].text}`", offset: csv_field_at(csv, start, at) } }
+                    csv.names.push(cells[at].text.clone())
                 }
                 continue
             }
         }
-        if fields.len() != width { csv.msg = "record has ${fields.len()} field${if fields.len() == 1u64 { "" } else { "s" }}, expected ${width}"; break }
-        let row = if headers { m.store.new_map() } else { m.store.x12a_list_of_strs(fields) }
-        if headers { for at in 0u64..width { row = xa_put_str(mut m, row, names[at], fields[at]) } }
-        let _ = m.store.x12a_list_append_local(rows, row)
-        let _ = m.store.destroy(row)
+        if cells.len() != csv.width { return CodecText { kind: "Syntax", msg: "record has ${cells.len()} field${if cells.len() == 1u64 { "" } else { "s" }}, expected ${csv.width}", offset: start.to_i64() } }
+        let row = if csv.headers { m.store.new_map() } else { m.store.new_list(Vec.new()) }
+        for at in 0u64..csv.width {
+            let held = if cells[at].null { m.store.new_option_none() } else { m.store.new_str(cells[at].text) }
+            if csv.headers { row = xa_map_put_keep(mut m, row, csv.names[at].clone(), held) } else { let _ = m.store.x12a_list_append_local(row, held) }
+            let _ = m.store.destroy(held)
+        }
+        return CodecText { value: row }
     }
-    if csv.msg != "" { let _ = m.store.destroy(rows); return csv_error(mut m, "Syntax", csv.msg) }
-    xa_ok_handle(mut m, rows)
+    CodecText {}
 }
 
-struct CsvWrite { out: str, comma: u8, escape: bool, msg: str }
+/// Where the field `n` of the record at `start` begins.
+fn csv_field_at(csv: CsvRead, start: u64, n: u64) -> i64 {
+    let again = CsvRead { text: csv.text, pos: start, comma: csv.comma, tabs: csv.tabs }
+    let cells: Vec<CsvCell> = Vec.new()
+    for _ in 0u64..n { let _ = again.field(mut cells) }
+    again.pos.to_i64()
+}
+
+fn csv_decode(mut m: Machine, mut csv: CsvRead) -> CodecText {
+    let rows = m.store.new_list(Vec.new())
+    loop {
+        let row = csv_next(mut m, mut csv)
+        if row.kind != "" { let _ = m.store.destroy(rows); return row }
+        if row.value == 0u32 { return CodecText { value: rows } }
+        let _ = m.store.x12a_list_append_local(rows, row.value)
+        let _ = m.store.destroy(row.value)
+    }
+}
+
+struct CsvWrite { out: str = "", comma: u8 = 44u8, tabs: bool = false, escape: bool = false, msg: str = "" }
 
 /// Writes `cells` as one record; a lone empty field is quoted, so that the line is not blank.
 fn CsvWrite.record(mut csv: CsvWrite, cells: Vec<str>) {
@@ -81,23 +138,30 @@ fn CsvWrite.record(mut csv: CsvWrite, cells: Vec<str>) {
         let cell = cells[at].clone()
         let first = if cell.len() > 0u64 { std.text.byte(cell, 0u64) } else { 0u8 }
         let formula = csv.escape && (first == 61u8 || first == 43u8 || first == 45u8 || first == 64u8 || first == 9u8 || first == 13u8)
-        let quoted = formula || (cell == "" && cells.len() == 1u64)
+        let quoted = !csv.tabs && (formula || (cell == "" && cells.len() == 1u64))
         for i in 0u64..cell.len() {
             let b = std.text.byte(cell, i)
-            if b == csv.comma || b == 34u8 || b == 10u8 || b == 13u8 { quoted = true; break }
+            if !csv.tabs && (b == csv.comma || b == 34u8 || b == 10u8 || b == 13u8) { quoted = true; break }
         }
         if quoted { csv.out.push("\"") }
         if formula { csv.out.push("'") }
-        csv.out.push(std.text.replace(cell, "\"", "\"\""))
+        csv.out.push(if csv.tabs { cell } else { std.text.replace(cell, "\"", "\"\"") })
         if quoted { csv.out.push("\"") }
     }
     csv.out.push("\n")
 }
 
+/// Text as a TSV field holds it.
+fn tsv_escaped(text: view str) -> str {
+    let out = ""
+    for c in text.chars() { if c == '\t' { out.push("\\t") } else if c == '\n' { out.push("\\n") } else if c == '\r' { out.push("\\r") } else if c == '\\' { out.push("\\\\") } else { out.push_char(c) } }
+    out
+}
+
 fn CsvWrite.cell(mut csv: CsvWrite, m: Machine, value: u32) -> str {
-    let held = if value != 0u32 && m.store.kind(value) == VK_OPTION { if m.store.option_tag(value) == 0u32 { return "" } else { m.store.result_payload(value) } } else { value }
+    let held = if value != 0u32 && m.store.kind(value) == VK_OPTION { if m.store.option_tag(value) == 0u32 { return if csv.tabs { "\\N" } else { "" } } else { m.store.result_payload(value) } } else { value }
     let kind = if held == 0u32 { VK_UNIT } else { m.store.kind(held) }
-    if kind == VK_STR { return m.store.text(held).to_owned() }
+    if kind == VK_STR { return if csv.tabs { tsv_escaped(m.store.text(held)) } else { m.store.text(held).to_owned() } }
     let out = ""
     if kind == VK_LIST || kind == VK_MAP { csv.msg = "CSV fields cannot hold maps or sequences" }
     else if m.store.is_duration(held) || kind == VK_PATH || !xa_json_encode_into(m, held, mut out, false, 0u32, false, false) { csv.msg = "${schema_found_name(m.store, held)} is not representable in csv" }
@@ -140,20 +204,33 @@ fn CsvWrite.table(mut csv: CsvWrite, m: Machine, rows: u32, headers: bool, colum
     }
 }
 
-fn xa_csv(p: Program, mut m: Machine, member: view str, names: Vec<u32>, vals: Vec<u32>) -> u32 {
-    let headers = xa_bool_default(m, xa_arg(p, names, vals, 1u64, "headers"), true)
-    let given = xa_arg(p, names, vals, 2u64, "delimiter")
+/// `csv`, with its options.
+fn xa_csv(p: Program, mut m: Machine, member: view str, names: Vec<u32>, vals: Vec<u32>) -> u32 needs { std.sys.Fs, std.os.Libc } {
+    let file = member == "read" || member == "write"
+    let path = if file { m.abs_path(xa_text_of(m, xa_arg(p, names, vals, 0u64, "path"))) } else { "" }
+    let from: u64 = if member == "write" { 2u64 } else { 1u64 }
+    let headers = xa_bool_default(m, xa_arg(p, names, vals, from, "headers"), true)
+    let given = xa_arg(p, names, vals, from + 1u64, "delimiter")
     let delimiter = if given == 0u32 { "," } else { xa_text_of(m, given) }
     let comma = if delimiter.len() == 1u64 { std.text.byte(delimiter, 0u64) } else { 0u8 }
-    if comma == 0u8 || comma == 10u8 || comma == 13u8 || comma == 34u8 { return csv_error(mut m, "Options", "CSV delimiter must be one ASCII byte other than NUL, CR, LF, or quote") }
-    if member == "decode" { return csv_decode(mut m, xa_text_of(m, xa_arg(p, names, vals, 0u64, "text")), headers, comma) }
-    let wanted = xa_arg(p, names, vals, 3u64, "columns")
+    if comma == 0u8 || comma == 10u8 || comma == 13u8 || comma == 34u8 { return codec_failure(p, mut m, "csv", "", path, CodecText { kind: "Options", msg: "CSV delimiter must be one ASCII byte other than NUL, CR, LF, or quote" }) }
+    if member == "decode" || member == "read" {
+        let held = if file { codec_file(p, mut m, "csv", path) } else { CodecFile { text: xa_text_of(m, xa_arg(p, names, vals, 0u64, "text")) } }
+        if held.refused != 0u32 { return held.refused }
+        let reader = csv_reader(held.text, "csv")
+        reader.comma = comma
+        reader.headers = headers
+        let got = csv_decode(mut m, mut reader)
+        return codec_outcome(p, mut m, "csv", held.text, path, got)
+    }
+    let wanted = xa_arg(p, names, vals, from + 2u64, "columns")
     if wanted != 0u32 && m.store.kind(wanted) == VK_OPTION { wanted = if m.store.option_tag(wanted) == 0u32 { 0u32 } else { m.store.result_payload(wanted) } }
     let chosen = wanted != 0u32 && m.store.kind(wanted) == VK_LIST
     let columns = if chosen { xa_str_list_of(m, wanted) } else { Vec.new() }
-    for at in 0u64..columns.len() { for before in 0u64..at { if columns[before] == columns[at] { return csv_error(mut m, "Options", "duplicate column `${columns[at]}`") } } }
-    let csv = CsvWrite { out: "", comma: comma, escape: xa_bool_default(m, xa_arg(p, names, vals, 4u64, "escape_formulas"), false), msg: "" }
-    csv.table(m, xa_arg(p, names, vals, 0u64, "value"), headers, columns, chosen)
-    if csv.msg != "" { return csv_error(mut m, "UnsupportedValue", csv.msg) }
-    xa_ok_str(mut m, csv.out)
+    for at in 0u64..columns.len() { for before in 0u64..at { if columns[before] == columns[at] { return codec_failure(p, mut m, "csv", "", path, CodecText { kind: "Options", msg: "duplicate column `${columns[at]}`" }) } } }
+    let csv = CsvWrite { comma: comma, escape: xa_bool_default(m, xa_arg(p, names, vals, from + 3u64, "escape_formulas"), false) }
+    csv.table(m, xa_arg(p, names, vals, from - 1u64, "value"), headers, columns, chosen)
+    if csv.msg != "" { return codec_failure(p, mut m, "csv", "", path, CodecText { kind: "UnsupportedValue", msg: csv.msg.clone() }) }
+    if !file { return xa_ok_str(mut m, csv.out) }
+    codec_save(mut m, path, csv.out, xa_bool_default(m, xa_arg(p, names, vals, 6u64, "overwrite"), false))
 }
