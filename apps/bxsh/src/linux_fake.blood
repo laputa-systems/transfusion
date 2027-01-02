@@ -1,0 +1,240 @@
+namespace bxsh
+
+// The linux test fake: fixed answers, a log line for each call, and nothing that reaches the host.
+
+pub struct XaLinuxFake {
+    active: bool,
+    keys: Vec<str>,
+    vals: Vec<str>,
+    // Observations of a network replay consumed so far.
+    replayed: u64,
+    sockets: Vec<XaFakeSocket>,
+    // Decoded fixture lines of the call in hand.
+    entries: Vec<u32>,
+}
+
+/// What a script did to one fake netlink socket, which the lines of the fixture select on.
+pub struct XaFakeSocket {
+    fd: i64,
+    protocol: i64,
+    groups: Vec<i64>,
+    delivered: u64,
+}
+
+fn xa_linux_fake_none() -> XaLinuxFake {
+    XaLinuxFake { active: false, keys: Vec.new(), vals: Vec.new(), replayed: 0u64, sockets: Vec.new(), entries: Vec.new() }
+}
+
+fn XaLinuxFake.setting(fake: XaLinuxFake, key: view str, def: str) -> str {
+    xa_fake_value(fake.keys, fake.vals, key, def)
+}
+
+fn XaLinuxFake.number(fake: XaLinuxFake, key: view str, def: str, kind: str, message: str) -> i64 fails { XaSysErr } {
+    let parsed = xa_parse_i64(fake.setting(key, def))
+    if !parsed.ok { fail xa_plain_err(kind, message) }
+    parsed.value
+}
+
+/// Appends one JSON line with `op` and its fields, whose values are JSON already, to the log.
+fn xa_linux_fake_log(m: Machine, op: view str, fields: Vec<(str, str)>) needs { std.os.Libc, std.sys.Fs } fails { XaSysErr } {
+    let code = xa_fake_log(m.linux_fake.setting("log", ""), op, fields)
+    if code != 0i64 { fail xa_sys_err("linux-fake-log", code) }
+}
+
+/// Appends the line to `log`, when there is one; answers an errno.
+fn xa_fake_log(log: str, op: view str, fields: Vec<(str, str)>) -> i64 needs { std.os.Libc, std.sys.Fs } {
+    if log == "" { return 0i64 }
+    let parent = x12a_path_parent_str(log)
+    if parent.len() > 0u64 {
+        let code = try { std.sys.Fs.make_dir_all(parent)?; 0i64 } catch { std.sys.IoError { kind, .. } => xa_io_errno(kind) }
+        if code != 0i64 { return code }
+    }
+    let rows: Vec<str> = Vec.new()
+    rows.push("\"op\":${xa_json_text(op)}")
+    for (name, value) in fields { rows.push("${xa_json_text(name)}:${value}") }
+    rows.sort()
+    let line = "{"
+    for row in rows {
+        if line.len() > 1u64 { line.push(",") }
+        line.push(row)
+    }
+    line.push("}\n")
+    let fd = xa_libc_open_raw(log, std.os.O_WRONLY | std.os.O_CREAT | std.os.O_APPEND, 438u32)
+    if fd < 0i64 { return -fd }
+    let wrote = xa_write_all_fd(fd.to_i32(), line)
+    let _ = xa_libc_close_raw(fd.to_i32())
+    if wrote < 0i64 { -wrote } else { 0i64 }
+}
+
+fn xa_json_text(text: view str) -> str {
+    let out = ""
+    xa_json_push_str(mut out, text.to_owned(), false)
+    out
+}
+
+/// An argument as the log has it: text, a list joined by commas, or bytes as numbers.
+fn xa_fake_field(m: Machine, h: u32, def: str) -> str {
+    if h == 0u32 { return xa_json_text(def) }
+    let kind = m.store.kind(h)
+    if kind == VK_BYTES || (kind == VK_PATH && m.store.path_is_raw(h)) {
+        let out = "["
+        for byte in xa_byte_data(m, h) {
+            if out.len() > 1u64 { out.push(",") }
+            out.push("${byte}")
+        }
+        out.push("]")
+        return out
+    }
+    if kind == VK_INT { return xa_json_text("${m.store.int(h)}") }
+    if kind == VK_BOOL { return xa_json_text(if m.store.flag_bool(h) { "true" } else { "false" }) }
+    if kind == VK_LIST { return xa_json_text(std.text.join(xa_str_list_of(m, h), ",")) }
+    xa_json_text(xa_text_of(m, h))
+}
+
+// Member, answer. Text that starts with `path:` is a Path, with `bytes:` Bytes of its base64; `stream`
+// after a member's name makes the list a stream.
+fn xa_linux_fake_answers() -> [(str, str); 15] {
+    [
+        ("meminfo", "{\"total\":1073741824,\"free\":268435456,\"available\":536870912,\"buffers\":67108864,\"cached\":134217728,\"shared\":0,\"sreclaimable\":0,\"swap_total\":536870912,\"swap_free\":402653184}"),
+        ("modules stream", "[{\"name\":\"xsh_demo\",\"size\":4096,\"ref_count\":1,\"used_by\":[\"xsh_dep\"]}]"),
+        ("dmesg stream", "[\"xsh dry-run kernel message\"]"),
+        ("disk_usage stream", "[{\"device\":\"rootfs\",\"mount\":\"/\",\"fstype\":\"tmpfs\",\"total\":1073741824,\"used\":268435456,\"available\":805306368}]"),
+        ("block_devices stream", "[{\"name\":\"vda\",\"path\":\"path:/dev/vda\",\"size\":134217728,\"sectors\":262144,\"sector_size\":512,\"removable\":false,\"rotational\":false,\"partitioned\":false,\"partitions\":[]},{\"name\":\"vdb\",\"path\":\"path:/dev/vdb\",\"size\":134217728,\"sectors\":262144,\"sector_size\":512,\"removable\":false,\"rotational\":false,\"partitioned\":true,\"partitions\":[\"path:/dev/vdb1\"]}]"),
+        ("rfkill_list stream", "[{\"id\":0,\"name\":\"phy0\",\"type\":\"wlan\",\"soft_blocked\":false,\"hard_blocked\":false}]"),
+        ("loop_list stream", "[{\"device\":\"path:/dev/loop0\",\"file\":\"path:/tmp/disk.img\",\"offset\":0,\"size\":0}]"),
+        ("uevent_stream stream", "[{\"action\":\"add\",\"subsystem\":\"block\",\"devname\":\"sda\",\"devpath\":\"/devices/virtual/block/sda\",\"env\":[{\"name\":\"ACTION\",\"value\":\"add\"},{\"name\":\"SUBSYSTEM\",\"value\":\"block\"},{\"name\":\"DEVNAME\",\"value\":\"sda\"},{\"name\":\"DEVPATH\",\"value\":\"/devices/virtual/block/sda\"}]}]"),
+        ("open_files stream", "[{\"pid\":123,\"command\":\"xsh\",\"fd\":1,\"fd_label\":\"1\",\"access\":\"w\",\"dev\":null,\"type\":\"file\",\"path\":\"path:/tmp/xsh.log\",\"inode\":0,\"protocol\":\"\",\"local\":\"\",\"remote\":\"\"}]"),
+        ("blkid", "{\"type\":\"ext4\",\"uuid\":\"00000000-0000-0000-0000-000000000001\",\"label\":\"rootfs\",\"part_table_type\":\"gpt\",\"part_entry_uuid\":\"00000000-0000-0000-0000-000000000002\"}"),
+        ("modinfo", "{\"name\":\"demo\",\"filename\":\"path:/lib/modules/dry-run/demo.ko\",\"description\":\"dry-run module\",\"license\":\"GPL\",\"version\":\"1\",\"fields\":[{\"name\":\"description\",\"value\":\"dry-run module\"},{\"name\":\"license\",\"value\":\"GPL\"},{\"name\":\"version\",\"value\":\"1\"},{\"name\":\"parm\",\"value\":\"debug:enable debug\"},{\"name\":\"parmtype\",\"value\":\"debug:bool\"}],\"params\":[{\"name\":\"debug\",\"type\":\"bool\",\"description\":\"enable debug\"}]}"),
+        ("module_plan", "[{\"name\":\"\",\"filename\":\"path:/lib/modules/dry-run/demo.ko\",\"params\":\"\",\"loaded\":false}]"),
+        ("partition_table", "{\"label\":\"gpt\",\"id\":\"00000000-0000-0000-0000-000000000003\",\"sector_size\":512,\"partitions\":[{\"index\":1,\"start\":2048,\"end\":4095,\"size\":2048,\"type\":\"linux\",\"uuid\":\"00000000-0000-0000-0000-000000000004\",\"name\":\"root\"}]}"),
+        ("fsck", "{\"status\":0,\"errors\":[]}"),
+        ("network_dump", "{\"state\":\"complete\",\"enumeration_succeeded\":true,\"links\":[{\"ifindex\":2,\"name\":\"eth0\",\"name_bytes\":\"bytes:ZXRoMAA=\",\"hardware_type\":1,\"flags\":1,\"mtu\":1500,\"address\":\"bytes:AgAAAAAB\",\"broadcast\":null,\"master_ifindex\":null,\"lower_ifindex\":null,\"operstate\":6,\"kind\":null,\"rx_bytes\":4096,\"tx_bytes\":2048,\"attributes\":[]}],\"addresses\":[{\"ifindex\":2,\"family\":\"inet\",\"prefix_length\":24,\"scope\":0,\"flags\":0,\"address\":\"192.0.2.10\",\"local\":\"192.0.2.10\",\"broadcast\":\"192.0.2.255\",\"label\":\"eth0\",\"preferred_lifetime_seconds\":4294967295,\"valid_lifetime_seconds\":4294967295,\"attributes\":[]}],\"routes\":[{\"family\":\"inet\",\"destination_prefix_length\":0,\"source_prefix_length\":0,\"destination\":\"0.0.0.0\",\"source\":null,\"gateway\":\"192.0.2.1\",\"preferred_source\":null,\"output_ifindex\":2,\"input_ifindex\":null,\"table\":254,\"tos\":0,\"priority\":100,\"route_type\":1,\"protocol\":3,\"scope\":0,\"flags\":0,\"nexthops\":[],\"attributes\":[]}],\"rules\":[{\"family\":\"inet\",\"destination_prefix_length\":0,\"source_prefix_length\":0,\"destination\":null,\"source\":null,\"input_name\":null,\"output_name\":null,\"priority\":32766,\"table\":254,\"fwmark\":null,\"fwmask\":null,\"action\":1,\"flags\":0,\"attributes\":[]}],\"issues\":[]}"),
+    ]
+}
+
+/// The value of a decoded fake answer, with its tagged text turned into paths and bytes.
+fn xa_fake_typed(mut m: Machine, h: u32) -> u32 {
+    let kind = m.store.kind(h)
+    if kind == VK_STR {
+        let text = xa_text_of(m, h)
+        if std.text.starts_with(text, "path:") { return m.store.new_path(text[5u64..text.len()]) }
+        if std.text.starts_with(text, "bytes:") { return m.store.new_bytes_vec(move xa_base_decode(text[6u64..text.len()].clone(), 6u64).bytes) }
+    }
+    if kind == VK_LIST {
+        let items: Vec<u32> = Vec.new()
+        for i in 0u32..m.store.list_len(h) { items.push(xa_fake_typed(mut m, m.store.list_at(h, i))) }
+        return xa_list_take(mut m, items)
+    }
+    if kind == VK_MAP {
+        let rec = m.store.new_map()
+        for i in 0u32..m.store.map_len(h) {
+            let value = xa_fake_typed(mut m, m.store.map_val(h, i))
+            rec = xa_put_take(mut m, rec, m.store.text(m.store.map_key(h, i)).to_owned(), value)
+        }
+        return rec
+    }
+    m.store.alias(h)
+}
+
+/// The fixed answer to `member`, with the fields of its (first) record that `patch` names replaced.
+fn xa_linux_fake_answer(mut m: Machine, member: view str, patch: Vec<(str, u32)>) -> u32 {
+    for (name, text) in xa_linux_fake_answers() {
+        let words = x12a_fields_parts(name, "", false)
+        if words[0u64] != member { continue }
+        let decoded = m.store.x12a_json_value(text)
+        let value = xa_fake_typed(mut m, m.store.result_payload(decoded))
+        let _ = m.store.destroy(decoded)
+        let listed = m.store.kind(value) == VK_LIST && patch.len() > 0u64
+        if listed {
+            let first = m.store.alias(m.store.list_at(value, 0u32))
+            let _ = m.store.destroy(value)
+            value = first
+        }
+        for (field, h) in patch {
+            if h == 0u32 { continue }
+            let key = m.store.new_str(field)
+            let changed = m.store.new_map_with(value, x12a_map_lookup(m.store, value, field.clone()).to_i64(), key, h)
+            let _ = m.store.destroy(key)
+            let _ = m.store.destroy(value)
+            value = changed
+        }
+        if listed { value = xa_list_take(mut m, [value]) }
+        if words.len() == 1u64 { return value }
+        let stream = m.new_eager_stream(value)
+        let _ = m.store.destroy(value)
+        return stream
+    }
+    0u32
+}
+
+fn xa_linux_fake_op(mut m: Machine, member: view str, params: str, a: XaCallArgs) -> u32 needs { XaFsSys, std.os.Libc, std.sys.Fs } fails { XaSysErr } {
+    if std.text.starts_with(member, "posix_") || std.text.starts_with(member, "system_v_") {
+        fail xa_plain_err("linux-ipc-observation", "IPC observation requires a real Linux IPC namespace")
+    }
+    if member == "namespaces" || std.text.starts_with(member, "run_") {
+        fail xa_plain_err("linux-fake-unsupported", "namespace and confinement operations have no Linux fake implementation")
+    }
+    if member == "umount" || member == "fstrim" || member == "fsfreeze" || std.text.starts_with(member, "blockdev_") || std.text.ends_with(member, "block_signatures") {
+        fail xa_plain_err("linux-fake-unsupported", "this block operation has no Linux fake implementation")
+    }
+    let fields: Vec<(str, str)> = Vec.new()
+    let at: u64 = 0u64
+    for param in x12a_fields_parts(params, "", false) {
+        let eq = xa_find_byte(param, 61u8, 0u64)
+        let name = if eq < 0i64 { param.clone() } else { param[0u64..eq.to_u64()].clone() }
+        let def = if eq < 0i64 { "" } else { param[eq.to_u64() + 1u64..param.len()].clone() }
+        let h = a.at[at]
+        at = at + 1u64
+        if name == "table" { continue }
+        if member == "modinfo" && h != 0u32 && m.store.kind(h) == VK_PATH {
+            let bytes = m.store.new_bytes_vec(move xa_byte_data(m, h))
+            fields.push(("path", xa_fake_field(m, bytes, "")))
+            let _ = m.store.destroy(bytes)
+            continue
+        }
+        fields.push((name, xa_fake_field(m, h, def)))
+    }
+    let answer = 0u32
+    if member == "root_device" {
+        let root = m.linux_fake.setting("root_device", "rootfs")
+        fields.push(("device", xa_json_text(root)))
+        answer = m.store.new_str(root)
+    } else if member == "file_project" {
+        let project = m.linux_fake.number("file_project", "0", a.kind, "invalid fake project ID")?
+        fields.push(("project", xa_json_text("${project}")))
+        answer = m.store.new_int(project)
+    } else if member == "file_attrs" {
+        let flags = m.linux_fake.number("file_attrs_flags", "48", a.kind, "invalid linux fake file_attrs_flags")?
+        xa_check_u32(flags, a.kind, "flags must be between 0 and 4294967295")?
+        answer = xa_linux_file_attrs_record(mut m, flags)
+    } else if member == "file_version" {
+        let version = m.linux_fake.number("file_version", "0", a.kind, "invalid linux fake file_version")?
+        xa_check_u32(version, a.kind, "version must be between 0 and 4294967295")?
+        answer = m.store.new_int(version)
+    } else if member == "sysctl_get" {
+        answer = m.store.new_str(m.linux_fake.setting("sysctl_value", "1"))
+    } else if member == "hwclock" {
+        let epoch = xa_parse_i64(m.linux_fake.setting("hwclock_epoch_ms", "0"))
+        answer = m.store.new_int(if epoch.ok { epoch.value } else { 0i64 })
+    } else if member == "is_mountpoint" {
+        let path = a.text(m, 0u64)
+        answer = m.store.new_bool(path == "/" || path == "/proc")
+    } else if member == "loop_attach" {
+        answer = m.store.new_path(if a.at[1u64] == 0u32 { "/dev/loop0" } else { a.text(m, 1u64) })
+    } else if member == "read_device" {
+        let count = a.int(m, 2u64, 0i64)
+        if count < 0i64 || count > 1048576i64 { fail xa_plain_err(a.kind, "bytes must be between 0 and 1048576 under the linux fake") }
+        xa_spew(a.kind, a.path(m, 1u64), xa_zeros(count.to_u64()))?
+    } else {
+        let patch: Vec<(str, u32)> = Vec.new()
+        if member == "disk_usage" { patch.push(("mount", a.at[0u64])) }
+        if member == "open_files" { patch.push(("pid", a.at[0u64])) }
+        if member == "module_plan" { patch.push(("name", a.at[0u64])); patch.push(("params", a.at[1u64])) }
+        if member == "modinfo" { patch.push((if m.store.kind(a.at[0u64]) == VK_PATH { "filename" } else { "name" }, a.at[0u64])) }
+        answer = xa_linux_fake_answer(mut m, member, patch)
+    }
+    xa_linux_fake_log(m, member, fields)?
+    if answer == 0u32 { return xa_ok_unit(mut m) }
+    xa_ok_take(mut m, answer)
+}

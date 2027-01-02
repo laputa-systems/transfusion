@@ -1,0 +1,306 @@
+namespace bxsh
+
+// What `xsht trace` shows of the events of a finished script: each event, or how often and how
+// long the script called what.
+
+/// Where an event's source is; `file` is empty for an event without one.
+struct TracePlace { file: str, start: u64, end: u64, from: (u64, u64), to: (u64, u64) }
+
+fn trace_nowhere() -> TracePlace { TracePlace { file: "", start: 0u64, end: 0u64, from: (0u64, 0u64), to: (0u64, 0u64) } }
+
+struct TraceLog { events: Vec<TraceEvent>, places: Vec<TracePlace>, dropped: u64 }
+
+fn trace_position(p: Program, files: CovFiles, file: u64, offset: u64) -> (u64, u64) {
+    let line = files.line(file, offset)
+    (line, xa_char_len(p.file_texts[file][files.lines[file][line - 1u64]..offset].clone()) + 1u64)
+}
+
+fn Machine.trace_log(m: Machine) -> TraceLog {
+    let places: Vec<TracePlace> = Vec.new()
+    for _ in m.prof.events { places.push(trace_nowhere()) }
+    for program in 0u32..m.store.dyn_prog_count() + 1u32 {
+        let p = if program == 0u32 { m.main_prog.clone() } else { m.store.dyn_prog(program) }
+        let files = cov_files(p, m.cov_cwd)
+        for i in 0u64..places.len() {
+            let event = m.prof.events[i]
+            if event.program != program { continue }
+            let (file, start, end) = (0u64, 0u64, 0u64)
+            if event.span != NONE { file = p.span_file[event.span.to_u64()].to_u64(); start = p.span_start[event.span.to_u64()].to_u64(); end = p.span_end[event.span.to_u64()].to_u64() }
+            else if event.name == "script" { end = p.file_texts[0].len() }
+            else { continue }
+            if file >= files.labels.len() { continue }
+            places[i] = TracePlace { file: files.labels[file].clone(), start: start, end: end, from: trace_position(p, files, file, start), to: trace_position(p, files, file, end) }
+        }
+    }
+    TraceLog { events: m.prof.events.clone(), places: places, dropped: if m.prof.counted > m.prof.limit { m.prof.counted - m.prof.limit } else { 0u64 } }
+}
+
+fn TracePlace.label(t: TracePlace) -> str { "${t.file}:${t.from.0}:${t.from.1}-${t.to.0}:${t.to.1}" }
+
+fn trace_place_json(mut out: str, key: view str, place: TracePlace) {
+    api_json_key(mut out, key)
+    if place.file.len() == 0u64 { out.push("null"); return }
+    out.push("{\"end_column\":${place.to.1},\"end_line\":${place.to.0},\"end_offset\":${place.end}")
+    api_json_text(mut out, "file", place.file)
+    out.push(",\"start_column\":${place.from.1},\"start_line\":${place.from.0},\"start_offset\":${place.start}}")
+}
+
+fn trace_text_json(mut out: str, key: view str, text: str) { if text.len() == 0u64 { api_json_key(mut out, key); out.push("null") } else { api_json_text(mut out, key, text) } }
+
+fn trace_events_json(log: TraceLog) -> str {
+    let out = ""
+    for i in 0u64..log.events.len() {
+        let event = log.events[i]
+        let line = "{"
+        trace_text_json(mut line, "api_id", event.api)
+        line.push(",\"definition_span\":null,\"depth\":${event.level},\"duration_us\":${if event.took < 0i64 { "null" } else { "${event.took}" }},\"event_id\":${i + 1u64}")
+        api_json_text(mut line, "kind", event.kind)
+        trace_text_json(mut line, "name", event.name)
+        line.push(",\"parent_event_id\":${if event.parent == 0u64 { "null" } else { "${event.parent}" }},\"payload\":{")
+        if event.note.json.len() > 0u64 { line.push("${event.note.json[1u64..event.note.json.len()]}") }
+        api_json_text(mut line, "type", trace_payload_type(event))
+        line.push("}")
+        trace_place_json(mut line, "source_span", log.places[i])
+        line.push(",\"start_time_us\":${event.at}}\n")
+        out.push(line)
+    }
+    out
+}
+
+/// The kind of an event's payload: events that start and end the same thing have one kind.
+fn trace_payload_type(event: TraceEvent) -> str {
+    if event.note.json.len() == 0u64 { return "none" }
+    for group in ["stream.stage", "stream.item", "parallel.job", "cwd"] { if std.text.starts_with(event.kind, group) { return group.clone() } }
+    if event.kind == "redirection.setup" { "redirection" } else { event.kind.clone() }
+}
+
+fn trace_events_text(log: TraceLog) -> str {
+    let out = ""
+    for i in 0u64..log.events.len() {
+        let event = log.events[i]
+        out.push("id=${i + 1u64} parent=${if event.parent == 0u64 { "-" } else { "${event.parent}" }} depth=${event.level} kind=${event.kind}")
+        if event.name.len() > 0u64 { out.push(" name="); xa_debug_quote(mut out, event.name) }
+        if event.api.len() > 0u64 { out.push(" api_id="); xa_debug_quote(mut out, event.api) }
+        if log.places[i].file.len() > 0u64 { out.push(" span=${log.places[i].label()}") }
+        out.push(" start_us=${event.at}")
+        if event.took >= 0i64 { out.push(" duration_us=${event.took}") }
+        out.push("${event.note.text}\n")
+    }
+    out
+}
+
+/// The calls of one function or operation. `outer` leaves out calls inside a call of the same.
+struct TraceRow { kind: str, name: str, total: u64, own: u64, outer: u64, longest: u64, place: TracePlace, times: Vec<u64> }
+
+/// The time of each call that the events before its end leave, by the number of its start.
+fn trace_own_times(log: TraceLog) -> Vec<i64> {
+    let own: Vec<i64> = Vec.new()
+    for _ in 0u64..log.events.len() + 1u64 { own.push(0i64) }
+    for event in log.events {
+        if event.took < 0i64 { continue }
+        own[event.parent] = own[event.parent] + event.took
+        let outside = log.events[event.parent - 1u64].parent
+        if outside > 0u64 { own[outside] = own[outside] - event.took }
+    }
+    own
+}
+
+/// The kind of rows that an event ends, or empty for none.
+fn trace_row_kind(event: str) -> str {
+    for pair in [("proc.exit", "proc"), ("pure.exit", "pure"), ("core.result", "core"), ("module.result", "module"), ("method.result", "method"), ("run.end", "run"), ("stream.stage.exit", "stream-stage")] { if pair.0 == event { return pair.1.clone() } }
+    ""
+}
+
+fn trace_row_order(a: TraceRow, b: TraceRow, functions: bool) -> Ordering {
+    let (x, y) = if functions { (a.own, b.own) } else { (a.total, b.total) }
+    if x != y { return if x > y { Ordering.Less } else { Ordering.Greater } }
+    if !functions && a.times.len() != b.times.len() { return if a.times.len() > b.times.len() { Ordering.Less } else { Ordering.Greater } }
+    if !functions && a.kind != b.kind { return std.text.cmp(a.kind, b.kind) }
+    std.text.cmp(a.name, b.name)
+}
+
+fn trace_rows(log: TraceLog, functions: bool) -> Vec<TraceRow> {
+    let own = trace_own_times(log)
+    let rows: Vec<TraceRow> = Vec.new()
+    for i in 0u64..log.events.len() {
+        let event = log.events[i]
+        let kind = trace_row_kind(event.kind)
+        if event.took < 0i64 || kind.len() == 0u64 || (kind == "proc" || kind == "pure") != functions { continue }
+        let start = log.events[event.parent - 1u64]
+        let at: u64 = 0u64
+        while at < rows.len() && !(rows[at].kind == kind && rows[at].name == start.name) { at = at + 1u64 }
+        if at == rows.len() { rows.push(TraceRow { kind: kind, name: start.name.clone(), total: 0u64, own: 0u64, outer: 0u64, longest: 0u64, place: trace_nowhere(), times: Vec.new() }) }
+        let took = event.took.to_u64()
+        if rows[at].times.len() == 0u64 || took > rows[at].longest { rows[at].longest = took; rows[at].place = log.places[i].clone() }
+        rows[at].total = rows[at].total + took
+        rows[at].times.push(took)
+        if own[event.parent] > 0i64 { rows[at].own = rows[at].own + own[event.parent].to_u64() }
+        let above = start.parent
+        while above > 0u64 && !(log.events[above - 1u64].kind == start.kind && log.events[above - 1u64].name == start.name) { above = log.events[above - 1u64].parent }
+        if above == 0u64 { rows[at].outer = rows[at].outer + took }
+    }
+    for i in 0u64..rows.len() { rows[i].times.sort() }
+    rows.sort_by(|a: TraceRow, b: TraceRow| -> Ordering { trace_row_order(a, b, functions) })
+    rows
+}
+
+/// The time that `percent` of the calls do not exceed.
+fn TraceRow.percentile(r: TraceRow, percent: u64) -> u64 { r.times[(percent * r.times.len() + 99u64) / 100u64 - 1u64] }
+
+fn trace_rows_json(mut out: str, key: view str, rows: Vec<TraceRow>, functions: bool) {
+    api_json_key(mut out, key)
+    out.push("[")
+    for i in 0u64..rows.len() {
+        if !functions && i == 10u64 { break }
+        let row = rows[i]
+        let mean = xa_f64_display(row.total.to_f64() / row.times.len().to_f64())
+        api_json_key(mut out, "")
+        out.push("{\"avg_us\":${mean}${if xs_contains(mean, ".") { "" } else { ".0" }},\"count\":${row.times.len()}")
+        api_json_text(mut out, "kind", row.kind)
+        api_json_count(mut out, "max_us", row.longest)
+        api_json_text(mut out, "name", row.name)
+        out.push(",\"outer_total_us\":${if functions { "${row.outer}" } else { "null" }}")
+        for percent in [50u64, 75u64, 90u64, 99u64] { api_json_count(mut out, "p${percent}_us", row.percentile(percent)) }
+        out.push(",\"self_us\":${if functions { "${row.own}" } else { "null" }}")
+        trace_place_json(mut out, "slowest_span", row.place)
+        out.push(",\"total_us\":${row.total}}")
+    }
+    out.push("]")
+}
+
+/// One column of a table: its heading, its least and its greatest width, and whether it holds numbers.
+struct TraceColumn { head: str, least: u64, most: u64, number: bool }
+
+fn trace_columns(spec: str) -> Vec<TraceColumn> {
+    let out: Vec<TraceColumn> = Vec.new()
+    for part in std.text.split(spec, ";") {
+        let fields = std.text.split(part, ",")
+        out.push(TraceColumn { head: fields[0].clone(), least: xs_count(fields[1].clone()) ?? 0u64, most: xs_count(fields[2].clone()) ?? 0u64, number: fields.len() > 3u64 })
+    }
+    out
+}
+
+fn trace_width(widths: Vec<u64>) -> u64 { let out = widths.len() * 3u64 + 1u64; for width in widths { out = out + width }; out }
+
+fn trace_table_row(mut out: str, cells: Vec<str>, columns: Vec<TraceColumn>, widths: Vec<u64>) {
+    let rest = cells.clone()
+    let more = true
+    while more {
+        more = false
+        out.push("│")
+        for i in 0u64..rest.len() {
+            let take: u64 = 0u64
+            let count: u64 = 0u64
+            while take < rest[i].len() && (count < widths[i] || (std.text.byte(rest[i], take) & 192u8) == 128u8) {
+                if (std.text.byte(rest[i], take) & 192u8) != 128u8 { count = count + 1u64 }
+                take = take + 1u64
+            }
+            while take < rest[i].len() && (std.text.byte(rest[i], take) & 192u8) == 128u8 { take = take + 1u64 }
+            let cell: str = rest[i][0u64..take].clone()
+            rest[i] = rest[i][take..rest[i].len()].clone()
+            if rest[i].len() > 0u64 { more = true }
+            let gap = ""
+            for _ in count..widths[i] { gap.push(" ") }
+            out.push(if columns[i].number { " ${gap}${cell} │" } else { " ${cell}${gap} │" })
+        }
+        out.push("\n")
+    }
+}
+
+/// A table of at most 120 characters, whose widest columns wrap.
+fn trace_table(mut out: str, columns: Vec<TraceColumn>, rows: Vec<Vec<str>>) {
+    let widths: Vec<u64> = Vec.new()
+    let heads: Vec<str> = Vec.new()
+    for i in 0u64..columns.len() {
+        let width = columns[i].least
+        for row in rows { let size = xa_char_len(row[i]); if size > width { width = size } }
+        if columns[i].head.len() > width { width = columns[i].head.len() }
+        widths.push(if width > columns[i].most { columns[i].most } else { width })
+        heads.push(columns[i].head.clone())
+    }
+    while trace_width(widths) > 120u64 {
+        let widest = widths.len()
+        for i in 0u64..widths.len() { if widths[i] > columns[i].least && (widest == widths.len() || widths[i] >= widths[widest]) { widest = i } }
+        if widest == widths.len() { break }
+        widths[widest] = widths[widest] - 1u64
+    }
+    xa_table_border(mut out, "┌", "┬", "┐", widths)
+    trace_table_row(mut out, heads, columns, widths)
+    for row in rows { xa_table_border(mut out, "├", "┼", "┤", widths); trace_table_row(mut out, row, columns, widths) }
+    xa_table_border(mut out, "└", "┴", "┘", widths)
+}
+
+fn trace_rows_table(mut out: str, rows: Vec<TraceRow>, functions: bool) {
+    if rows.len() == 0u64 { trace_table(mut out, trace_columns("status,6,12"), [["none"]]); return }
+    let own = if functions { ";self,4,8,n;outer,5,8,n" } else { "" }
+    let cells: Vec<Vec<str>> = Vec.new()
+    for i in 0u64..rows.len() {
+        if !functions && i == 10u64 { break }
+        let row = rows[i]
+        let line: Vec<str> = [row.kind.clone(), row.name.clone(), "${row.times.len()}", "${row.total}"]
+        if functions { line.push("${row.own}"); line.push("${row.outer}") }
+        for percent in [50u64, 75u64, 90u64, 99u64] { line.push("${row.percentile(percent)}") }
+        line.push(if row.place.file.len() == 0u64 { "-" } else { row.place.label() })
+        line.push("${row.longest}")
+        let hundredths = (row.total * 200u64 / row.times.len() + 1u64) / 2u64
+        line.push("${hundredths / 100u64}.${hundredths / 10u64 % 10u64}${hundredths % 10u64}")
+        cells.push(line)
+    }
+    trace_table(mut out, trace_columns("kind,4,12;name,8,32;calls,5,8,n;total,5,8,n${own};p50,3,6,n;p75,3,6,n;p90,3,6,n;p99,3,6,n;slowest span,12,48;max,3,6,n;avg,3,6,n"), cells)
+}
+
+/// The time of each call that is not that of calls inside it, under the names of the calls around it.
+fn trace_flamegraph(log: TraceLog) -> str {
+    let own = trace_own_times(log)
+    let out = ""
+    for event in log.events {
+        if event.took < 0i64 || own[event.parent] <= 0i64 { continue }
+        let stack = ""
+        let at = event.parent
+        while at > 0u64 {
+            let call = log.events[at - 1u64]
+            let label = if call.kind == "script.enter" { "script" } else if call.kind == "stream.stage.enter" { "|>${call.name}" } else if call.kind == "run.start" { "run:${call.name}" }
+                else if call.kind == "proc.enter" || call.kind == "pure.enter" { "${call.kind[0u64..4u64]}:${call.name}" } else { "${call.kind[0u64..call.kind.len() - 5u64]}.${call.name}" }
+            stack = if stack.len() == 0u64 { label } else { "${label};${stack}" }
+            at = call.parent
+        }
+        out.push("${stack} ${own[event.parent]}\n")
+    }
+    out
+}
+
+fn trace_summary(log: TraceLog, json: bool) -> str {
+    let timed: u64 = 0u64
+    let script: i64 = -1i64
+    for event in log.events {
+        if event.took >= 0i64 { timed = timed + 1u64 }
+        if event.kind == "script.exit" { script = event.took }
+    }
+    let functions = trace_rows(log, true)
+    let operations = trace_rows(log, false)
+    if json {
+        let out = "{\"event_count\":${log.events.len()}"
+        trace_rows_json(mut out, "function_calls", functions, true)
+        trace_rows_json(mut out, "hot_commands", operations, false)
+        out.push(",\"script_duration_us\":${if script < 0i64 { "null" } else { "${script}" }},\"timed_event_count\":${timed},\"type\":\"trace.summary\"}\n")
+        return out
+    }
+    let out = "trace summary\n"
+    trace_table(mut out, trace_columns("metric,15,24;value,7,16,n"), [["events", "${log.events.len()}"], ["timed events", "${timed}"], ["script duration", if script < 0i64 { "-" } else { "${script} µs" }]])
+    out.push("\nfunction calls (duration µs)\n")
+    trace_rows_table(mut out, functions, true)
+    out.push("\nhot commands (top 10 by total µs)\n")
+    trace_rows_table(mut out, operations, false)
+    out
+}
+
+fn trace_incomplete(log: TraceLog) -> str { "trace incomplete: kept the first ${log.events.len()} events and dropped ${log.dropped}; raise --trace-limit\n" }
+
+/// The trace as its options ask for it, with what it leaves out.
+fn trace_render(log: TraceLog, options: XaTraceCfg) -> str {
+    if options.fmt == "flamegraph" { return trace_flamegraph(log) }
+    let json = options.fmt == "jsonl"
+    let out = if !options.raw { trace_summary(log, json) } else if json { trace_events_json(log) } else { trace_events_text(log) }
+    if log.dropped > 0u64 { out.push(if json { "{\"type\":\"trace.incomplete\",\"limit\":${options.limit},\"stored_event_count\":${log.events.len()},\"dropped_event_count\":${log.dropped}}\n" } else { trace_incomplete(log) }) }
+    out
+}

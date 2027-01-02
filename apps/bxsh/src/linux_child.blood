@@ -1,0 +1,430 @@
+namespace bxsh
+
+// Commands whose child changes namespaces or confines itself between fork and exec. The parent opens
+// and builds all that the child needs; the child only makes system calls and reports the step that
+// failed through a pipe that a successful exec closes.
+
+struct XaChildSetup {
+    // ---- namespaces ----
+    unshare: i64,
+    join: Vec<i64>,
+    uid_map: str,
+    gid_map: str,
+    relay: bool,
+    propagation: i64,
+    mount_proc: str,
+    root: i64,
+    cwd: i64,
+    drop_groups: bool,
+    uid: i64,
+    gid: i64,
+    // ---- confinement ----
+    ruleset: i64,
+    unix_sockets_only: bool,
+}
+
+fn xa_child_setup() -> XaChildSetup {
+    XaChildSetup { unshare: 0i64, join: Vec.new(), uid_map: "", gid_map: "", relay: false, propagation: 0i64, mount_proc: "", root: -1i64, cwd: -1i64, drop_groups: false, uid: -1i64, gid: -1i64, ruleset: -1i64, unix_sockets_only: false }
+}
+
+/// Steps of the plan's own place are numbered from here.
+const XA_CHILD_PLACE: i64 = 32;
+
+/// What a failed step is called, by its number in the child's report; 0 is the exec itself.
+fn xa_child_step_text(step: i64, mount_proc: str) -> str {
+    match step {
+        1i64 => "unshare failed",
+        2i64 => "reassociate to namespaces failed",
+        3i64 => "write failed /proc/self/setgroups",
+        4i64 => "write failed /proc/self/uid_map",
+        5i64 => "write failed /proc/self/gid_map",
+        6i64 => "fork failed",
+        7i64 => "cannot change root filesystem propagation",
+        8i64 => "mount ${mount_proc} failed",
+        9i64 => "change directory by root file descriptor failed",
+        10i64 => "chroot failed",
+        11i64 => "change directory by working directory file descriptor failed",
+        12i64 => "setgroups failed",
+        13i64 => "setgid() failed",
+        _ => "setuid() failed",
+    }
+}
+
+// The errno of a step that failed in the child, as its number in the kind.
+fn xa_child_check(step: i64, answer: i64) -> i64 fails { XaSysErr } {
+    if answer < 0i64 { fail xa_sys_err("${step}", -answer) }
+    answer
+}
+
+fn xa_child_write(step: i64, path: str, text: str) needs { XaFsSys } fails { XaSysErr } {
+    let fd = xa_child_check(step, xa_open(path, 1i64))?
+    let data = xa_cpath_bytes(text)
+    let wrote = xa_sys(1i64, xa_word(fd), xa_at(mut data), text.len(), 0u64, 0u64, 0u64)
+    xa_close(fd)
+    let _ = xa_child_check(step, if wrote >= 0i64 && wrote.to_u64() != data.len() - 1u64 { -5i64 } else { wrote })?
+}
+
+/// Forks again, so that the command is the first process of its pid namespace. The process left
+/// behind ends as the command does.
+fn xa_child_relay() needs { XaFsSys, std.os.Libc } fails { XaSysErr } {
+    let child = xa_child_check(6i64, xa_sys(57i64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64))?
+    if child == 0i64 { return }
+    // The report pipe is among these, and the parent waits for its end.
+    let _ = xa_sys(436i64, 3u64, 4294967295u64, 0u64, 0u64, 0u64, 0u64)
+    let status = xa_zeros(4u64)
+    let ended = xa_sys_retry(61i64, child.to_u64(), xa_at(mut status), 0u64, 0u64, 0u64, 0u64)
+    let word = xa_le(status.view_of(), 0u64, 4u64)
+    let signal = word & 127u64
+    if ended >= 0i64 && signal != 0u64 {
+        let _ = x12a_sigaction_install_action(signal.to_i64(), x12a_sigact(std.os.SIG_DFL))
+        xa_unblock_signals()
+        let _ = xa_sys(62i64, xa_sys(39i64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64).to_u64(), signal, 0u64, 0u64, 0u64, 0u64)
+    }
+    xa_exit_now(if ended < 0i64 { 1u64 } else if signal != 0u64 { 128u64 + signal } else { (word >> 8u64) & 255u64 })
+}
+
+fn xa_exit_now(code: u64) needs { XaFsSys } {
+    let _ = xa_sys(231i64, code, 0u64, 0u64, 0u64, 0u64, 0u64)
+}
+
+fn xa_unblock_signals() needs { XaFsSys } {
+    let none = xa_zeros(8u64)
+    defer xa_keep(none)
+    let _ = xa_sys(14i64, 2u64, xa_at(mut none), 0u64, 8u64, 0u64, 0u64)
+}
+
+fn xa_child_apply(setup: XaChildSetup) needs { XaFsSys, std.os.Libc } fails { XaSysErr } {
+    if setup.unshare != 0i64 { let _ = xa_child_check(1i64, xa_sys(272i64, setup.unshare.to_u64(), 0u64, 0u64, 0u64, 0u64, 0u64))? }
+    for fd in setup.join { let _ = xa_child_check(2i64, xa_sys(308i64, xa_word(fd), 0u64, 0u64, 0u64, 0u64, 0u64))? }
+    if setup.uid_map != "" {
+        xa_child_write(3i64, "/proc/self/setgroups", "deny")?
+        xa_child_write(4i64, "/proc/self/uid_map", setup.uid_map)?
+        xa_child_write(5i64, "/proc/self/gid_map", setup.gid_map)?
+    }
+    if setup.relay { xa_child_relay()? }
+    let none = xa_cpath_bytes("none")
+    defer xa_keep(none)
+    let proc_name = xa_cpath_bytes("proc")
+    defer xa_keep(proc_name)
+    // MS_REC with the propagation; then MS_NOSUID | MS_NODEV | MS_NOEXEC.
+    if setup.propagation != 0i64 {
+        let slash = xa_cpath_bytes("/")
+        defer xa_keep(slash)
+        let _ = xa_child_check(7i64, xa_sys(165i64, xa_at(mut none), xa_at(mut slash), 0u64, (16384i64 | setup.propagation).to_u64(), 0u64, 0u64))?
+    }
+    if setup.mount_proc != "" {
+        let target = xa_cpath_bytes(setup.mount_proc)
+        defer xa_keep(target)
+        let _ = xa_child_check(8i64, xa_sys(165i64, xa_at(mut proc_name), xa_at(mut target), xa_at(mut proc_name), 14u64, 0u64, 0u64))?
+    }
+    if setup.root >= 0i64 {
+        let _ = xa_child_check(9i64, xa_sys(81i64, setup.root.to_u64(), 0u64, 0u64, 0u64, 0u64, 0u64))?
+        let _ = xa_child_check(10i64, xa_sys_path(161i64, ".", 0u64, 0u64, 0u64))?
+    }
+    if setup.cwd >= 0i64 { let _ = xa_child_check(11i64, xa_sys(81i64, setup.cwd.to_u64(), 0u64, 0u64, 0u64, 0u64, 0u64))? }
+    if setup.drop_groups { let _ = xa_child_check(12i64, xa_sys(116i64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64))? }
+    if setup.gid >= 0i64 { let _ = xa_child_check(13i64, xa_sys(106i64, setup.gid.to_u64(), 0u64, 0u64, 0u64, 0u64, 0u64))? }
+    if setup.uid >= 0i64 { let _ = xa_child_check(14i64, xa_sys(105i64, setup.uid.to_u64(), 0u64, 0u64, 0u64, 0u64, 0u64))? }
+    if setup.ruleset >= 0i64 { let _ = xa_child_check(0i64, xa_enter_confinement(setup.ruleset, setup.unix_sockets_only))? }
+}
+
+/// Confines this process to `ruleset` until it ends; answers a negative errno when it can't.
+fn xa_enter_confinement(ruleset: i64, unix_sockets_only: bool) -> i64 needs { XaFsSys } {
+    let answer = xa_sys(157i64, 38u64, 1u64, 0u64, 0u64, 0u64, 0u64)
+    if answer >= 0i64 { answer = xa_sys(446i64, ruleset.to_u64(), 0u64, 0u64, 0u64, 0u64, 0u64) }
+    if answer >= 0i64 && unix_sockets_only { answer = xa_enter_socket_filter() }
+    if answer < 0i64 { return answer }
+    // All but the standard descriptors close at exec: CLOSE_RANGE_CLOEXEC.
+    let _ = xa_sys(436i64, 3u64, 4294967295u64, 4u64, 0u64, 0u64, 0u64)
+    0i64
+}
+
+/// Runs the command of `plan_h` in a child that `setup` prepares, as process.run answers.
+fn Machine.xa_run_child(mut m: Machine, plan_h: u32, setup: XaChildSetup) -> u32 needs { XaExecSys, std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, std.os.Libc, XaFsSys, XaNetSys } fails { XaSysErr } {
+    let plan = xa_plan_from_map(m, plan_h)
+    if plan.target == "" { return m.xa_proc_error("command target is empty", "empty-command") }
+    let env = xa_plan_envp(m, plan.env, plan.env_clear)
+    let cwd = xa_exec_effective_cwd(m, plan.cwd)
+    let programs: Vec<str> = Vec.new()
+    // A root of its own resolves the name in the child; elsewhere a missing program is known now.
+    if setup.root < 0i64 && setup.join.len() == 0u64 {
+        let found = xa_exec_resolve(plan.target, cwd, env)
+        if !found.ok { return xa_exec_status(mut m, plan.target, found.kind, found.msg) }
+        programs.push(found.path)
+    } else if xa_find_byte(plan.target, 47u8, 0u64) >= 0i64 { programs.push(plan.target.clone()) } else {
+        for entry in env { if std.text.starts_with(entry, "PATH=") { for dir in x12a_split_parts(entry[5u64..entry.len()].clone(), ":") { programs.push("${dir}/${plan.target}") } } }
+    }
+    let captured = m.cap_active && plan.stdout_path == "" && plan.stderr_path == "" && !plan.quiet
+    if captured {
+        plan.stdout_path = xa_run_temp_path(mut m, "pout")
+        plan.stderr_path = xa_run_temp_path(mut m, "perr")
+    }
+    defer {
+        if captured { xa_run_remove(plan.stdout_path); xa_run_remove(plan.stderr_path) }
+    }
+    let stdio: [i64; 3] = [-1i64, -1i64, -1i64]
+    defer { for i in 0u64..3u64 { if stdio[i] >= 0i64 { xa_close(stdio[i]) } } }
+    if plan.stdin_kind == 2i64 { stdio[0] = xa_plan_open(plan.stdin_path, 0i64)? }
+    let output = 65i64
+    if plan.stdout_path != "" { stdio[1] = xa_plan_open(plan.stdout_path, output | (if plan.stdout_append { 1024i64 } else { 512i64 }))? }
+    if plan.stderr_path != "" && plan.stderr_path == plan.stdout_path {
+        stdio[2] = xa_sys_ok("redirection", xa_sys(72i64, xa_word(stdio[1]), 1030u64, 0u64, 0u64, 0u64, 0u64))?
+    } else if plan.stderr_path != "" { stdio[2] = xa_plan_open(plan.stderr_path, output | (if plan.stderr_append { 1024i64 } else { 512i64 }))? }
+    if plan.stdin_kind == 1i64 {
+        // A memory file holds the input, so that no one needs to feed a pipe.
+        stdio[0] = xa_sys_ok("spawn", xa_sys_path(319i64, "xsh-stdin", 1u64, 0u64, 0u64))?
+        xa_write_fd("spawn", stdio[0], plan.stdin_bytes)?
+        let _ = xa_sys(8i64, xa_word(stdio[0]), 0u64, 0u64, 0u64, 0u64, 0u64)
+    }
+    let report = xa_zeros(8u64)
+    let _ = xa_sys_ok("spawn", xa_sys(293i64, xa_at(mut report), 524288u64, 0u64, 0u64, 0u64, 0u64))?
+    let reader = xa_le(report.view_of(), 0u64, 4u64).to_i64()
+    let writer = xa_le(report.view_of(), 4u64, 4u64).to_i64()
+    defer xa_close(reader)
+    let ruleset = xa_place_ruleset(m, plan.place)?
+    defer { if ruleset >= 0i64 { xa_close(ruleset) } }
+    m.send_output()
+    let sigpipe = x12a_sigpipe_disposition_ignored()
+    let reset = m.xa_reset_watched_default()
+    let pid = xa_sys(57i64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64)
+    if pid == 0i64 {
+        let failed = try {
+            for i in 0u64..3u64 { if stdio[i] >= 0i64 { let _ = xa_child_check(0i64, xa_sys(33i64, stdio[i].to_u64(), i, 0u64, 0u64, 0u64, 0u64))? } }
+            if cwd.has { let _ = xa_child_check(0i64, xa_sys_path(80i64, cwd.abs, 0u64, 0u64, 0u64))? }
+            if plan.place.cgroup != "" { let _ = xa_child_check(XA_CHILD_PLACE + XA_STEP_CGROUP, -xa_join_cgroup(plan.place.cgroup))? }
+            xa_child_apply(setup)?
+            let _ = xa_child_check(XA_CHILD_PLACE + XA_STEP_CREDENTIALS, -xa_take_identity(plan.place))?
+            if ruleset >= 0i64 { let _ = xa_child_check(0i64, xa_enter_confinement(ruleset, !plan.place.tcp))? }
+            if !sigpipe { let _ = x12a_sigaction_install_action(13i64, x12a_sigact(std.os.SIG_DFL)) }
+            xa_unblock_signals()
+            let answer = -2i64
+            for program in programs {
+                let tried = xa_exec(program, plan.argv.view_of(), env)
+                if answer == -2i64 || tried != -2i64 { answer = tried }
+            }
+            let _ = xa_child_check(0i64, answer)?
+            xa_plain_err("0", "")
+        } catch { XaSysErr { kind, message, code } => XaSysErr { kind: kind, message: message, code: code } }
+        let word: Vec<u8> = Vec.new()
+        xa_le_push(mut word, xa_parse_i64(failed.kind).value.to_u64(), 4u64)
+        xa_le_push(mut word, failed.code.to_u64(), 4u64)
+        let _ = xa_sys(1i64, writer.to_u64(), xa_at(mut word), 8u64, 0u64, 0u64, 0u64)
+        xa_keep(word)
+        xa_exit_now(127u64)
+    }
+    m.xa_restore_watched_ignore(reset)
+    xa_close(writer)
+    let _ = xa_sys_ok("spawn", pid)?
+    let answer = xa_zeros(8u64)
+    let got = xa_sys_retry(0i64, reader.to_u64(), xa_at(mut answer), 8u64, 0u64, 0u64, 0u64)
+    let step = xa_le(answer.view_of(), 0u64, 4u64).to_i64()
+    let code = xa_le(answer.view_of(), 4u64, 4u64).to_i64()
+    let deadline: i64 = if plan.timeout_ms > 0i64 { xa_mono_ms() + plan.timeout_ms } else { 0i64 }
+    let ended = m.xa_wait_pid_sig(pid.to_i32(), false, deadline)
+    if got == 8i64 {
+        if step > XA_CHILD_PLACE { return xa_launch_error(mut m, plan.target, xa_step_failed(step - XA_CHILD_PLACE, code)) }
+        if step > 0i64 { return xa_child_error(mut m, "${xa_child_step_text(step, setup.mount_proc)}: ${xa_errno_message(code)}", code) }
+        if code == 2i64 { return xa_exec_status(mut m, plan.target, "not-found", xa_proc_missing_exec_msg(plan.target)) }
+        if code == 13i64 { return xa_exec_status(mut m, plan.target, "permission-denied", "permission denied: \"${plan.target}\"") }
+        return xa_exec_status(mut m, plan.target, if code == 8i64 { "exec-format" } else { "spawn" }, if code == 8i64 { "executable format error" } else { xa_oserr_text(code) })
+    }
+    if captured {
+        m.cap_out.push(raw_text(xa_run_read_file(plan.stdout_path).view_of()))
+        m.cap_err.push(raw_text(xa_run_read_file(plan.stderr_path).view_of()))
+    }
+    if ended.timed_out { return m.xa_proc_error("process timed out", "timeout") }
+    if !ended.ok { return m.xa_wait_failed() }
+    if plan.has_accept && !xa_proc_accepts(true, plan.accept_codes, ended.code, ended.signal) { return xa_proc_unaccepted_error(mut m, plan.target, ended.code, ended.signal) }
+    let status = xa_usage_status(mut m, ended.by)
+    xa_ok_take(mut m, status)
+}
+
+fn xa_plan_open(path: str, flags: i64) -> i64 needs { XaFsSys } fails { XaSysErr } {
+    xa_sys_ok("redirection", xa_open(path, flags | 256i64))?
+}
+
+/// Ok of the status of a program that did not start.
+fn xa_exec_status(mut m: Machine, target: str, kind: str, message: str) -> u32 {
+    let status = m.store.x12a_status_map_segments(false, "exec", -1i64, -1i64, Vec.filled(1u64, 0u8), Vec.filled(1u64, "exec"), Vec.filled(1u64, -1i64), Vec.filled(1u64, -1i64), Vec.filled(1u64, target.clone()), Vec.filled(1u64, kind.clone()), Vec.filled(1u64, message.clone()), false, 0i64, 0i64, 0i64)
+    xa_ok_take(mut m, status)
+}
+
+/// A ProcessError.Spawn with the errno it came from.
+fn xa_child_error(mut m: Machine, message: str, code: i64) -> u32 {
+    m.host_result_err(message, "spawn", code)
+}
+
+/// Opens what the child enters before any namespace changes.
+fn xa_open_for_child(path: str, flags: i64) -> i64 needs { XaFsSys } fails { XaSysErr } {
+    let fd = xa_open(path, flags)
+    if fd < 0i64 { fail XaSysErr { kind: "spawn", message: "cannot open ${path}: ${xa_errno_message(-fd)}", code: -fd } }
+    fd
+}
+
+fn xa_optional_id(m: Machine, a: XaCallArgs, i: u64, name: str) -> i64 fails { XaSysErr } {
+    if a.at[i] == 0u32 { return -1i64 }
+    let id = a.int(m, i, 0i64)
+    if id < 0i64 || id > XA_U32 { fail xa_invalid("${name} must be a nonnegative 32-bit ID") }
+    id
+}
+
+fn Machine.xa_run_in_namespaces(mut m: Machine, a: XaCallArgs) -> u32 needs { XaExecSys, std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, std.os.Libc, XaFsSys, XaNetSys } fails { XaSysErr } {
+    let setup = xa_child_setup()
+    let kinds: Vec<str> = Vec.new()
+    for name in xa_str_list_of(m, a.at[1u64]) {
+        let flag = match name {
+            "mnt" => 131072i64,
+            "uts" => 67108864i64,
+            "ipc" => 134217728i64,
+            "net" => 1073741824i64,
+            "pid" => 536870912i64,
+            "user" => 268435456i64,
+            "cgroup" => 33554432i64,
+            "time" => 128i64,
+            _ => { fail xa_invalid("unshare names a namespace by its /proc/PID/ns name (mnt, uts, ipc, net, pid, user, cgroup, time), found `${name}`") },
+        }
+        setup.unshare = setup.unshare | flag
+        kinds.push(name.clone())
+    }
+    let mapped = a.flag(m, 3u64)
+    let spread = if a.at[4u64] == 0u32 { "unchanged" } else { a.text(m, 4u64) }
+    setup.propagation = match spread {
+        "unchanged" => 0i64,
+        "private" => 262144i64,
+        "shared" => 1048576i64,
+        "slave" => 524288i64,
+        _ => { fail xa_invalid("propagation must be private, shared, slave or unchanged, found `${spread}`") },
+    }
+    if a.at[5u64] != 0u32 { setup.mount_proc = a.path(m, 5u64) }
+    setup.relay = a.flag(m, 6u64)
+    setup.uid = xa_optional_id(m, a, 9u64, "uid")?
+    setup.gid = xa_optional_id(m, a, 10u64, "gid")?
+    setup.drop_groups = a.flag(m, 11u64)
+    // These would otherwise act on the caller's own namespaces, or do nothing.
+    if setup.mount_proc != "" && !arch_vec_has(kinds, "mnt") { fail xa_invalid("mount_proc mounts in the child's mount namespace, so mnt must be in unshare") }
+    if setup.propagation != 0i64 && !arch_vec_has(kinds, "mnt") { fail xa_invalid("propagation changes the mount tree of a new mount namespace, so mnt must be in unshare") }
+    if mapped && !arch_vec_has(kinds, "user") { fail xa_invalid("map_root_user maps a new user namespace, so user must be in unshare") }
+    if xa_map_get(m, a.at[0u64], "groups") != 0u32 && (setup.uid >= 0i64 || setup.gid >= 0i64 || setup.drop_groups) { fail xa_invalid("the command has credentials, so uid, gid and drop_groups cannot name another identity") }
+    if mapped {
+        setup.uid_map = "0 ${xa_sys(107i64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64)} 1\n"
+        setup.gid_map = "0 ${xa_sys(108i64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64)} 1\n"
+    }
+    let opened: Vec<i64> = Vec.new()
+    let answer = try {
+        if a.at[7u64] != 0u32 { setup.root = xa_open_for_child(a.path(m, 7u64), 0i64)?; opened.push(setup.root) }
+        if a.at[8u64] != 0u32 { setup.cwd = xa_open_for_child(a.path(m, 8u64), 0i64)?; opened.push(setup.cwd) }
+        if a.at[2u64] != 0u32 {
+            for i in 0u32..m.store.list_len(a.at[2u64]) {
+                let fd = xa_open_for_child(m.abs_path(xa_text_of(m, m.store.list_at(a.at[2u64], i))), 0i64)?
+                setup.join.push(fd)
+                opened.push(fd)
+            }
+        }
+        m.xa_run_child(a.at[0u64], setup)?
+    } catch { XaSysErr { message, code, .. } => xa_child_error(mut m, message, code) }
+    for fd in opened { xa_close(fd) }
+    answer
+}
+
+// ---- confinement ----
+
+fn xa_enter_socket_filter() -> i64 needs { XaFsSys } {
+    // struct sock_filter rows: code, jump if true, jump if false, value. `socket` and `socketpair` may
+    // make Unix sockets only; io_uring and the other system call tables are absent.
+    let program: Vec<u8> = Vec.new()
+    for (code, yes, no, value) in [
+        (32u64, 0u64, 0u64, 4u64),
+        (21u64, 0u64, 9u64, 3221225534u64),
+        (32u64, 0u64, 0u64, 0u64),
+        (53u64, 7u64, 0u64, 1073741824u64),
+        (21u64, 6u64, 0u64, 425u64),
+        (21u64, 1u64, 0u64, 41u64),
+        (21u64, 0u64, 2u64, 53u64),
+        (32u64, 0u64, 0u64, 16u64),
+        (21u64, 0u64, 1u64, 1u64),
+        (6u64, 0u64, 0u64, 2147418112u64),
+        (6u64, 0u64, 0u64, 327777u64),
+        (6u64, 0u64, 0u64, 327718u64),
+    ] {
+        xa_le_push(mut program, code, 2u64)
+        xa_le_push(mut program, yes, 1u64)
+        xa_le_push(mut program, no, 1u64)
+        xa_le_push(mut program, value, 4u64)
+    }
+    xa_seccomp(mut program, 0u64)
+}
+
+/// Installs a program of struct sock_filter rows.
+fn xa_seccomp(mut program: Vec<u8>, flags: u64) -> i64 needs { XaFsSys } {
+    defer xa_keep(program)
+    let header: Vec<u8> = Vec.new()
+    defer xa_keep(header)
+    xa_le_push(mut header, program.len() / 8u64, 8u64)
+    xa_le_push(mut header, xa_at(mut program), 8u64)
+    xa_sys(317i64, 1u64, flags, xa_at(mut header), 0u64, 0u64, 0u64)
+}
+
+fn xa_confine_err(message: str, code: i64) -> XaSysErr {
+    XaSysErr { kind: "confinement", message: message.clone(), code: code }
+}
+
+fn xa_allow_beneath(ruleset: i64, path: str, access: u64) needs { XaFsSys, std.os.Libc } fails { XaSysErr } {
+    let fd = xa_open(path, 2097152i64)
+    if fd < 0i64 { fail xa_confine_err("cannot confine to ${path}: ${xa_oserr_text(-fd)}", -fd) }
+    defer xa_close(fd)
+    let stat = xa_read_stat(path, true)
+    // Only these rights apply to what is not a directory.
+    let directory = stat.ok && std.sys.stat_mode(stat.st).to_i64() & 61440i64 == 16384i64
+    let rule: Vec<u8> = Vec.new()
+    defer xa_keep(rule)
+    xa_le_push(mut rule, if directory { access } else { access & 49159u64 }, 8u64)
+    xa_le_push(mut rule, fd.to_u64(), 4u64)
+    let added = xa_sys(445i64, ruleset.to_u64(), 1u64, xa_at(mut rule), 0u64, 0u64, 0u64)
+    if added < 0i64 { fail xa_confine_err("cannot confine to ${path}: ${xa_oserr_text(-added)}", -added) }
+}
+
+/// A Landlock ruleset for the paths in the lists `read` and `write`, for `xa_enter_confinement`.
+fn xa_confinement(m: Machine, read: u32, write: u32, tcp: bool) -> i64 needs { XaFsSys, std.os.Libc } fails { XaSysErr } {
+    let abi = xa_sys(444i64, 0u64, 0u64, 1u64, 0u64, 0u64, 0u64)
+    if abi == -38i64 { fail xa_confine_err("confinement requires Landlock, which this kernel does not provide", 38i64) }
+    if abi == -95i64 { fail xa_confine_err("confinement requires Landlock, which is disabled on this kernel", 95i64) }
+    if abi < 0i64 { fail xa_confine_err("cannot probe Landlock: ${xa_oserr_text(-abi)}", -abi) }
+    if abi < 6i64 { fail xa_confine_err("confinement requires Landlock ABI 6, the kernel provides ABI ${abi}", 95i64) }
+    if !tcp {
+        let action: Vec<u8> = Vec.new()
+        defer xa_keep(action)
+        xa_le_push(mut action, 327680u64, 4u64)
+        let known = xa_sys(317i64, 2u64, 0u64, xa_at(mut action), 0u64, 0u64, 0u64)
+        if known < 0i64 { fail xa_confine_err("confinement without TCP requires seccomp filters: ${xa_oserr_text(-known)}", 95i64) }
+    }
+    // struct landlock_ruleset_attr: all file rights, TCP bind and connect, and both scopes.
+    let attr: Vec<u8> = Vec.new()
+    defer xa_keep(attr)
+    for word in [65535u64, if tcp { 0u64 } else { 3u64 }, 3u64] { xa_le_push(mut attr, word, 8u64) }
+    let ruleset = xa_sys(444i64, xa_at(mut attr), 24u64, 0u64, 0u64, 0u64, 0u64)
+    if ruleset < 0i64 { fail xa_confine_err("cannot create a Landlock ruleset: ${xa_oserr_text(-ruleset)}", -ruleset) }
+    let allowed = try {
+        for (list, access) in [(read, 13u64), (write, 65535u64)] {
+            if list == 0u32 { continue }
+            for i in 0u32..m.store.list_len(list) {
+                let item = m.store.list_at(list, i)
+                if m.store.kind(item) != VK_PATH && xa_fsroot_closed(m, item) { fail xa_confine_err("root handle is not active", -1i64) }
+                xa_allow_beneath(ruleset, if m.store.kind(item) == VK_PATH { m.abs_path(xa_text_of(m, item)) } else { xa_fsroot_path(m, item) }, access)?
+            }
+        }
+        xa_confine_err("", 0i64)
+    } catch { XaSysErr { kind, message, code } => XaSysErr { kind: kind, message: message, code: code } }
+    if allowed.code != 0i64 { xa_close(ruleset); fail allowed }
+    ruleset
+}
+
+fn Machine.xa_run_confined(mut m: Machine, a: XaCallArgs) -> u32 needs { XaExecSys, std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, std.os.Libc, XaFsSys, XaNetSys } fails { XaSysErr } {
+    try {
+        let tcp = a.flag(m, 3u64)
+        let setup = xa_child_setup()
+        setup.ruleset = xa_confinement(m, a.at[1u64], a.at[2u64], tcp)?
+        setup.unix_sockets_only = !tcp
+        defer xa_close(setup.ruleset)
+        m.xa_run_child(a.at[0u64], setup)?
+    } catch { XaSysErr { message, code, .. } => xa_child_error(mut m, message, code) }
+}

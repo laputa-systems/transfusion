@@ -1,0 +1,317 @@
+namespace bxsh
+
+// What `xsht profile SCRIPT` and `xsht trace SCRIPT` observe: the calls of the script, their
+// stacks, and the waits on the host. A native operation ends where its frame goes on, at the next
+// instruction. A trace also logs an event where each call starts and ends, and events between them.
+
+const PROF_PROC: u8 = 0u8
+const PROF_PURE: u8 = 1u8
+const PROF_NATIVE: u8 = 2u8
+const PROF_MODULE: u8 = 3u8
+const PROF_PREPARE: u8 = 4u8
+const PROF_INIT: u8 = 5u8
+const PROF_PHASE: u8 = 6u8
+const PROF_METHOD: u8 = 7u8
+const PROF_CORE: u8 = 8u8
+const PROF_RUN: u8 = 9u8
+const PROF_STAGE: u8 = 10u8
+const PROF_SCRIPT: u8 = 11u8
+/// The start and the end of each kind of call in a trace.
+const PROF_ENTER: [str; 12] = ["proc.enter", "pure.enter", "module.call", "module.call", "", "", "", "method.call", "core.call", "run.start", "stream.stage.enter", "script.enter"]
+const PROF_LEAVE: [str; 12] = ["proc.exit", "pure.exit", "module.result", "module.result", "", "", "", "method.result", "core.result", "run.end", "stream.stage.exit", "script.exit"]
+const PROF_API: [str; 12] = ["", "", "module.", "module.", "", "", "", "method.", "core.", "run", "stream.", ""]
+/// The stacks that a profile keeps apart.
+const PROF_PATHS: u64 = 32768u64
+
+/// `program` holds the calling `span`; a function has its own program and id.
+struct ProfSite { kind: u8, program: u32, span: u32, owner: u32, callee: u32, name: str, calls: u64, inclusive: u64, exclusive: u64, blocked: u64, allocs: u64, bytes: u64 }
+struct ProfPath { parent: u32, site: u32, calls: u64, inclusive: u64, exclusive: u64 }
+/// An open call. It ends at the next instruction of a frame that is `depth` deep or less.
+struct ProfFrame { site: u32, path: u32, depth: u32, start: u64, child: u64, blocked: u64, child_blocked: u64, allocs: u64, bytes: u64, item: bool = false, event: u64 = 0u64, level: u32 = 0u32, end: TraceNote = TraceNote { } }
+/// What an event says beside its place and time: JSON fields and text, each with its own separators.
+struct TraceNote { json: str = "", text: str = "" }
+/// `took` is -1 for an event that has no duration. Times are in microseconds.
+struct TraceEvent { kind: str, name: str, api: str, parent: u64, level: u32, program: u32, span: u32, at: u64, took: i64, note: TraceNote }
+struct ProfRegion { kind: str, program: u32, span: u32, wall: u64, count: u64, overlapping: bool }
+
+struct Profiler {
+    enabled: bool,
+    sites: Vec<ProfSite>,
+    paths: Vec<ProfPath>,
+    stack: Vec<ProfFrame>,
+    regions: Vec<ProfRegion>,
+    site_index: std.Map<(u64, u64), u32>,
+    path_index: std.Map<(u64, u64), u32>,
+    /// Names of sites that no function id stands for.
+    names: Vec<str>,
+    omitted: u64,
+    dropped: u64,
+    /// The external command that the current instruction of a frame runs, and since when.
+    wait_depth: u32,
+    wait_since: u64,
+    wait_span: u32,
+    /// A trace keeps the first `limit` events; `counted` is how many there were.
+    log: bool,
+    limit: u64,
+    counted: u64,
+    events: Vec<TraceEvent>,
+    /// The wall clock, less the clock of the calls, in microseconds.
+    epoch: u64,
+}
+
+fn prof_new() -> Profiler {
+    Profiler { enabled: false, sites: Vec.new(), paths: Vec.new(), stack: Vec.new(), regions: Vec.new(), site_index: std.Map.new(), path_index: std.Map.new(), names: Vec.new(), omitted: 0u64, dropped: 0u64, wait_depth: 0u32, wait_since: 0u64, wait_span: 0u32, log: false, limit: 0u64, counted: 0u64, events: Vec.new(), epoch: 0u64 }
+}
+
+fn prof_since(start: u64) -> u64 { let now = std.perf.now_ns(); if now > start { now - start } else { 0u64 } }
+
+/// Logs an event, and gives its number from 1.
+fn Profiler.event(mut f: Profiler, kind: view str, name: view str, api: view str, parent: u64, level: u32, place: (u32, u32), start: u64, took: i64, note: TraceNote) -> u64 {
+    f.counted = f.counted + 1u64
+    if f.counted <= f.limit {
+        f.events.push(TraceEvent { kind: kind.to_owned(), name: name.to_owned(), api: api.to_owned(), parent: parent, level: level, program: place.0, span: place.1, at: f.epoch + start / 1000u64, took: took, note: note.clone() })
+    }
+    f.counted
+}
+
+/// How deep an event is that happens now: native operations do not count.
+fn Profiler.level(f: Profiler) -> u32 {
+    if f.stack.len() == 0u64 { return 0u32 }
+    let top = f.stack[f.stack.len() - 1u64]
+    let kind = f.sites[top.site.to_u64()].kind
+    top.level + (if kind <= PROF_PURE || kind >= PROF_STAGE { 1u32 } else { 0u32 })
+}
+
+/// Logs an event between the start and the end of calls.
+fn Profiler.instant(mut f: Profiler, kind: view str, name: view str, api: view str, place: (u32, u32), note: TraceNote) {
+    let parent = if f.stack.len() == 0u64 { 0u64 } else { f.stack[f.stack.len() - 1u64].event }
+    let _ = f.event(kind, name, api, parent, f.level(), place, std.perf.now_ns(), -1i64, note)
+}
+
+/// Opens a call and gives the height of the stack below it. Only the first use of a stage that
+/// takes turns with its consumer counts as a call.
+fn Profiler.open(mut f: Profiler, kind: u8, at: (u32, u32), callee: (u32, u32), name: view str, depth: u32, calls: u64 = 1u64, note: TraceNote = TraceNote { }) -> u64 {
+    let key = ((kind.to_u64() << 56u64) | (at.0.to_u64() << 32u64) | at.1.to_u64(), (callee.0.to_u64() << 32u64) | callee.1.to_u64())
+    let site = f.sites.len().to_u32()
+    if f.site_index.lookup(key) is Option.Some { value } { site = value } else {
+        f.sites.push(ProfSite { kind: kind, program: at.0, span: at.1, owner: callee.0, callee: callee.1, name: name.to_owned(), calls: 0u64, inclusive: 0u64, exclusive: 0u64, blocked: 0u64, allocs: 0u64, bytes: 0u64 })
+        f.site_index.insert(key, site)
+    }
+    f.sites[site.to_u64()].calls = f.sites[site.to_u64()].calls + calls
+    let height = f.stack.len()
+    let level = f.level()
+    let parent = if height == 0u64 { NONE } else { f.stack[height - 1u64].path }
+    let path = NONE
+    let below_omitted = height > 0u64 && parent == NONE
+    let place = (parent.to_u64(), site.to_u64())
+    if !below_omitted {
+        if f.path_index.lookup(place) is Option.Some { value } { path = value } else if f.paths.len() < PROF_PATHS {
+            path = f.paths.len().to_u32()
+            f.paths.push(ProfPath { parent: parent, site: site, calls: 0u64, inclusive: 0u64, exclusive: 0u64 })
+            f.path_index.insert(place, path)
+        }
+    }
+    if path == NONE { f.omitted = f.omitted + calls; f.dropped = f.dropped + calls } else { f.paths[path.to_u64()].calls = f.paths[path.to_u64()].calls + calls }
+    f.stack.push(ProfFrame { site: site, path: path, depth: depth, start: std.perf.now_ns(), child: 0u64, blocked: 0u64, child_blocked: 0u64, allocs: std.perf.heap_allocs(), bytes: std.perf.heap_bytes() })
+    if f.log {
+        f.stack[height].level = level
+        let parent = if height == 0u64 { 0u64 } else { f.stack[height - 1u64].event }
+        f.stack[height].event = f.event(PROF_ENTER[kind.to_u64()], name, prof_api(kind, name), parent, level, at, f.stack[height].start, -1i64, note)
+    }
+    height
+}
+
+fn prof_api(kind: u8, name: view str) -> str {
+    let out = PROF_API[kind.to_u64()].clone()
+    if out.len() > 0u64 && kind != PROF_RUN { out.push(name) }
+    out
+}
+
+/// Opens a call that only its name tells from another at the same place.
+fn Profiler.open_named(mut f: Profiler, kind: u8, at: (u32, u32), name: view str, depth: u32, calls: u64 = 1u64, note: TraceNote = TraceNote { }) -> u64 {
+    let known = f.names.len()
+    for i in 0u64..known { if xs_eq(f.names[i], name) { known = i; break } }
+    if known == f.names.len() { f.names.push(name.to_owned()) }
+    f.open(kind, at, (NONE, known.to_u32()), name, depth, calls, note)
+}
+
+fn Profiler.waited(mut f: Profiler, kind: view str, at: (u32, u32), wall: u64, overlapping: bool) {
+    if !overlapping && f.stack.len() > 0u64 { let top = f.stack.len() - 1u64; f.stack[top].blocked = f.stack[top].blocked + wall }
+    for i in 0u64..f.regions.len() {
+        let old = f.regions[i]
+        if xs_eq(old.kind, kind) && old.program == at.0 && old.span == at.1 && old.overlapping == overlapping {
+            f.regions[i].wall = f.regions[i].wall + wall
+            f.regions[i].count = f.regions[i].count + 1u64
+            return
+        }
+    }
+    f.regions.push(ProfRegion { kind: kind.to_owned(), program: at.0, span: at.1, wall: wall, count: 1u64, overlapping: overlapping })
+}
+
+/// Ends every call above `height`.
+fn Profiler.close_to(mut f: Profiler, height: u64) {
+    if f.stack.len() <= height { return }
+    let (allocs, bytes) = (std.perf.heap_allocs(), std.perf.heap_bytes())
+    while f.stack.len() > height {
+        let at = f.stack.len() - 1u64
+        let id = f.stack[at].site.to_u64()
+        let elapsed = prof_since(f.stack[at].start)
+        if f.sites[id].kind == PROF_NATIVE && f.sites[id].name == "time.sleep" { f.waited("sleep", (f.sites[id].program, f.sites[id].span), elapsed, false) }
+        let frame = f.stack[at].clone()
+        f.stack.truncate(at)
+        if f.log {
+            let (kind, name) = (f.sites[id].kind, f.sites[id].name.clone())
+            let took = (frame.start + elapsed) / 1000u64 - frame.start / 1000u64
+            let _ = f.event(PROF_LEAVE[kind.to_u64()], if kind == PROF_RUN { "" } else { name }, prof_api(kind, name), frame.event, frame.level, (f.sites[id].program, f.sites[id].span), frame.start, took.to_i64(), frame.end)
+            continue
+        }
+        let waited = frame.child + frame.blocked
+        let active = if elapsed > waited { elapsed - waited } else { 0u64 }
+        f.sites[id].inclusive = f.sites[id].inclusive + elapsed
+        f.sites[id].exclusive = f.sites[id].exclusive + active
+        f.sites[id].blocked = f.sites[id].blocked + frame.blocked + frame.child_blocked
+        f.sites[id].allocs = f.sites[id].allocs + (allocs - frame.allocs)
+        f.sites[id].bytes = f.sites[id].bytes + (bytes - frame.bytes)
+        if frame.path != NONE {
+            let path = frame.path.to_u64()
+            f.paths[path].inclusive = f.paths[path].inclusive + elapsed
+            f.paths[path].exclusive = f.paths[path].exclusive + active
+        }
+        if at > 0u64 {
+            f.stack[at - 1u64].child = f.stack[at - 1u64].child + elapsed
+            f.stack[at - 1u64].child_blocked = f.stack[at - 1u64].child_blocked + frame.blocked + frame.child_blocked
+        }
+    }
+}
+
+/// The cost of one report, as the middle of five measurements.
+fn prof_overhead() -> u64 {
+    let f = prof_new()
+    let samples: Vec<u64> = Vec.new()
+    for _ in 0u64..5u64 {
+        let start = std.perf.now_ns()
+        for _ in 0u64..128u64 { f.close_to(f.open(PROF_PROC, (0u32, 0u32), (0u32, 0u32), "", 0u32)) }
+        samples.push(prof_since(start) / 256u64)
+    }
+    samples.sort()
+    samples[2]
+}
+
+/// An instruction of the current frame starts: what this frame called before is over.
+fn Machine.prof_step(mut m: Machine, op: u8) {
+    if m.prof.wait_since > 0u64 && m.depth <= m.prof.wait_depth {
+        m.prof.waited("external-command", (m.cur_prog, m.prof.wait_span), prof_since(m.prof.wait_since), false)
+        m.prof.wait_since = 0u64
+    }
+    let height = m.prof.stack.len()
+    while height > 0u64 && m.prof.stack[height - 1u64].depth >= m.depth { height = height - 1u64 }
+    m.prof.close_to(height)
+    if op == OP_RUN_CAPTURE || op == OP_RUN_PIPELINE || op == OP_RUN_TRY || op == OP_WAIT { m.prof.wait_since = std.perf.now_ns(); m.prof.wait_depth = m.depth; m.prof.wait_span = m.cur_span }
+}
+
+fn Machine.prof_enter(mut m: Machine, p: Program, program: u32, function: u32) {
+    let pure_fn = (p.fn_flags[function.to_u64()] & FN_PURE) != 0u8
+    let name = p.text(p.fn_name[function.to_u64()])
+    if std.text.starts_with(name, "__") { return }
+    let _ = m.prof.open(if pure_fn { PROF_PURE } else { PROF_PROC }, (m.cur_prog, m.cur_span), (program, function), name, m.depth)
+}
+
+/// A function returned. One that a failure ends stays open until a frame handles the failure.
+fn Machine.prof_exit(mut m: Machine) {
+    if m.code != 0u8 { return }
+    let height = m.prof.stack.len()
+    while height > 0u64 {
+        height = height - 1u64
+        let frame = m.prof.stack[height]
+        if frame.depth < m.depth { return }
+        if frame.depth == m.depth && m.prof.sites[frame.site.to_u64()].kind <= PROF_PURE { m.prof.close_to(height); return }
+    }
+}
+
+/// A standard operation starts. A profile names a method alone, a trace with its receiver.
+fn Machine.prof_operation(mut m: Machine, kind: u8, name: view str) {
+    let shown = if kind == PROF_METHOD && !m.prof.log { std.text.split(name.to_owned(), ".")[1].clone() } else { name.to_owned() }
+    let _ = m.prof.open_named(kind, (m.cur_prog, m.cur_span), shown, m.depth)
+}
+
+/// A `par-map` stage, whose items run one after another: 0 and 1 begin and end a stage over a
+/// list, 5 and 6 one item of any stage.
+fn Machine.prof_stage(mut m: Machine, action: u32) {
+    let height = m.prof.stack.len()
+    while height > 0u64 && m.prof.stack[height - 1u64].depth >= m.depth { height = height - 1u64 }
+    m.prof.close_to(height)
+    let inside = height > 0u64 && m.prof.stack[height - 1u64].depth + 1u32 == m.depth && m.prof.sites[m.prof.stack[height - 1u64].site.to_u64()].name == "par-map"
+    if !inside && (action == 0u32 || action == 5u32) {
+        let at = m.prof.open_named(PROF_CORE, (m.cur_prog, m.cur_span), "par-map", m.depth - 1u32, if action == 0u32 { 1u64 } else { 0u64 })
+        m.prof.stack[at].item = action == 5u32
+    }
+    // A queue hands each item to its consumer before the next: the stage is not open in between.
+    if inside && (action == 1u32 || (action == 6u32 && m.prof.stack[height - 1u64].item)) { m.prof.close_to(height - 1u64) }
+}
+
+/// A step of loading the module `name`, or one phase of preparing it.
+fn Machine.prof_module(mut m: Machine, kind: u8, name: view str, phase: view str = "") -> u64 {
+    if !m.prof.enabled || (m.prof.log && kind != PROF_MODULE) { return m.prof.stack.len() }
+    let site = m.prof.sites.len()
+    let at = m.prof.open_named(kind, (m.cur_prog, m.cur_span), if m.prof.log { "module.load" } else if phase.len() > 0u64 { "${name}\n${phase}" } else { name }, m.depth)
+    if phase.len() > 0u64 && m.prof.sites.len() > site { m.prof.sites[site].name = phase.to_owned() }
+    at
+}
+
+/// The script waited for the output of an external stream.
+fn Machine.prof_pulled(mut m: Machine, stream: u32, since: u64) {
+    m.prof.waited("stream-pull", m.proc_streams[stream.to_u64()].origin, prof_since(since), false)
+    if m.proc_streams[stream.to_u64()].done { m.prof_stream_over(stream.to_u64()) }
+}
+
+fn Machine.prof_stream_over(mut m: Machine, stream: u64) {
+    if !m.prof.enabled || m.prof.log || m.proc_streams[stream].opened == 0u64 { return }
+    m.prof.waited("external-stream", m.proc_streams[stream].origin, prof_since(m.proc_streams[stream].opened), true)
+    m.proc_streams[stream].opened = 0u64
+}
+
+/// Where a call or a definition is in its source; `line` 0 is nowhere.
+struct ProfPlace { file: str = "", line: u64 = 0u64, start: u64 = 0u64, end: u64 = 0u64, source: u64 = 0u64 }
+/// A finished profile, with the places of its sites and regions.
+struct ProfResult { status: u8, seen: Profiler, calls: Vec<ProfPlace>, definitions: Vec<ProfPlace>, regions: Vec<ProfPlace>, sources: Vec<u8> }
+
+fn prof_place(p: Program, files: CovFiles, span: u32) -> ProfPlace {
+    if span == NONE || span.to_u64() >= p.span_file.len() { return ProfPlace { } }
+    let file = p.span_file[span.to_u64()].to_u64()
+    let start = p.span_start[span.to_u64()].to_u64()
+    if file >= files.labels.len() { return ProfPlace { } }
+    ProfPlace { file: files.labels[file].clone(), line: files.line(file, start), start: start, end: p.span_end[span.to_u64()].to_u64(), source: file }
+}
+
+fn prof_source_part(mut out: Vec<u8>, text: str) {
+    let size = text.len()
+    for _ in 0u64..8u64 { out.push((size % 256u64).to_u8()); size = size / 256u64 }
+    out.push_bytes(text)
+}
+
+fn Machine.prof_result(mut m: Machine, status: u8) -> Option<ProfResult> {
+    if !m.prof.enabled || m.prof.log { return Option.None }
+    for stream in 0u64..m.proc_streams.len() { m.prof_stream_over(stream) }
+    if m.code == 0u8 { m.prof.close_to(0u64) }
+    m.prof.dropped = m.prof.dropped + m.prof.stack.len()
+    let out = ProfResult { status: status, seen: m.prof.clone(), calls: Vec.new(), definitions: Vec.new(), regions: Vec.new(), sources: Vec.new() }
+    for _ in m.prof.sites { out.calls.push(ProfPlace { }); out.definitions.push(ProfPlace { }) }
+    for _ in m.prof.regions { out.regions.push(ProfPlace { }) }
+    for program in 0u32..m.store.dyn_prog_count() + 1u32 {
+        let p = if program == 0u32 { m.main_prog.clone() } else { m.store.dyn_prog(program) }
+        let files = cov_files(p, ".")
+        for file in 0u64..files.labels.len() { prof_source_part(mut out.sources, files.labels[file]); prof_source_part(mut out.sources, p.file_texts[file]) }
+        let declared: Vec<u32> = Vec.new()
+        for _ in p.fn_name { declared.push(NONE) }
+        for node in 0u64..p.ast_kind.len() {
+            if p.ast_kind[node] == NK_FN && p.ast_aux[node].to_u64() < declared.len() { declared[p.ast_aux[node].to_u64()] = p.ast_span[node] }
+        }
+        for i in 0u64..m.prof.sites.len() {
+            let site = m.prof.sites[i]
+            if site.program == program { out.calls[i] = prof_place(p, files, site.span) }
+            if site.owner == program && site.kind <= PROF_PURE { out.definitions[i] = prof_place(p, files, declared[site.callee.to_u64()]) }
+        }
+        for i in 0u64..m.prof.regions.len() { if m.prof.regions[i].program == program { out.regions[i] = prof_place(p, files, m.prof.regions[i].span) } }
+    }
+    Option.Some { value: out }
+}

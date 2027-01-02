@@ -1,0 +1,636 @@
+namespace bxsh
+
+// Process groups and sessions, niceness, resource limits, scheduling and credentials.
+// Values come from the kernel, so a failure always carries its errno.
+
+/// What a raw system call answers, or its errno negated.
+fn xa_syscall(nr: i64, a: i64, b: i64, c: i64) -> i64 needs { XaFsSys } {
+    if std.os.target() is .Linux {
+        return try { XaFsSys.syscall_ints(nr, a, b, c)? } catch { std.os.Errno { code: e } => -e.to_i64() }
+    }
+    -std.os.ENOSYS.to_i64()
+}
+
+/// A raw call whose third argument points at 64-bit words the kernel reads or fills.
+fn xa_syscall_words(nr: i64, a: i64, b: i64, mut words: Vec<u64>) -> i64 needs { XaFsSys } {
+    let count = words.len()
+    if std.os.target() is .Linux {
+        return try { XaFsSys.syscall_words(nr, a, b, mut words.slice_mut(0u64, count))? } catch { std.os.Errno { code: e } => -e.to_i64() }
+    }
+    -std.os.ENOSYS.to_i64()
+}
+
+fn xa_unit_or_oserr(mut m: Machine, kind: str, answer: i64) -> u32 {
+    if answer < 0i64 { return xa_oserr(mut m, kind, -answer) }
+    xa_ok_unit(mut m)
+}
+
+fn xa_int_or_oserr(mut m: Machine, kind: str, answer: i64) -> u32 {
+    if answer < 0i64 { return xa_oserr(mut m, kind, -answer) }
+    xa_ok_int(mut m, answer)
+}
+
+fn xa_invalid_argument(mut m: Machine, message: str) -> u32 {
+    m.host_result_err(message, "invalid-argument", -1i64)
+}
+
+fn xa_pid_range(mut m: Machine, member: view str) -> u32 {
+    m.host_result_err("process.${member}: pid is out of range", "pid-range", -1i64)
+}
+
+/// A pid, or 0 for the caller, that a process-group or priority call accepts.
+fn xa_pid_ok(pid: i64) -> bool { pid >= 0i64 && pid <= 2147483647i64 }
+
+fn xa_i32_ok(value: i64) -> bool { value >= -2147483648i64 && value <= 2147483647i64 }
+
+fn xa_ok_handle(mut m: Machine, h: u32) -> u32 {
+    let r = m.store.new_result_ok(h)
+    let _ = m.store.destroy(h)
+    r
+}
+
+fn xa_put_owned(mut m: Machine, rec: u32, key: view str, h: u32) -> u32 {
+    let out = xa_map_put_keep(mut m, rec, key, h)
+    let _ = m.store.destroy(h)
+    out
+}
+
+/// Like `xa_put_owned` for a field the record already has.
+fn xa_replace_owned(mut m: Machine, rec: u32, key: view str, h: u32) -> u32 {
+    let name = m.store.new_str(key)
+    let out = m.store.new_map_with(rec, x12a_map_lookup(m.store, rec, key).to_i64(), name, h)
+    for old in [rec, name, h] { let _ = m.store.destroy(old) }
+    out
+}
+
+fn xa_process_kill_group(mut m: Machine, group: i64, signal: str) -> u32 needs { XaFsSys } {
+    if group < 1i64 || group > 2147483647i64 { return m.host_result_err("process group id must be a positive process id", "pid-range", -1i64) }
+    let info = x12a_signal_info(signal)
+    if !info.ok { return m.host_result_err(info.message, "invalid-signal", -1i64) }
+    let code: i64 = try { let _ = XaFsSys.kill(-group.to_i32(), info.number.to_i32())?; 0i64 } catch { std.os.Errno { code: c } => c.to_i64() }
+    if code == 0i64 { return xa_ok_unit(mut m) }
+    if code == std.os.ESRCH.to_i64() { return m.host_result_err("process does not exist", "process-missing", code) }
+    if code == std.os.EPERM.to_i64() { return m.host_result_err("permission denied", "permission-denied", code) }
+    if code == std.os.EINVAL.to_i64() { return m.host_result_err("invalid signal", "invalid-signal", code) }
+    m.host_result_err(xa_oserr_text(code), "process-kill", code)
+}
+
+/// 0 process, 1 group, 2 user, the numbers of getpriority(2); -1 when the call failed.
+struct XaWhich { number: i64, failure: u32 }
+
+fn xa_which(mut m: Machine, h: u32) -> XaWhich {
+    let text = if h == 0u32 { "process" } else { xa_text_of(m, h) }
+    if text == "process" { return XaWhich { number: 0i64, failure: 0u32 } }
+    if text == "group" { return XaWhich { number: 1i64, failure: 0u32 } }
+    if text == "user" { return XaWhich { number: 2i64, failure: 0u32 } }
+    XaWhich { number: -1i64, failure: xa_invalid_argument(mut m, "which must be `process`, `group`, or `user`, found `${text}`") }
+}
+
+/// The target of a priority call. User 0 is the caller's real user.
+fn xa_priority_target(mut m: Machine, which: i64, id: i64, member: view str) -> XaWhich needs { XaFsSys } {
+    if which == 2i64 {
+        if id == 0i64 { return XaWhich { number: host_current_uid().to_i64(), failure: 0u32 } }
+        if id < 0i64 || id >= 4294967295i64 { return XaWhich { number: -1i64, failure: xa_invalid_argument(mut m, "uid is out of range") } }
+        return XaWhich { number: id, failure: 0u32 }
+    }
+    if !xa_pid_ok(id) { return XaWhich { number: -1i64, failure: xa_pid_range(mut m, member) } }
+    XaWhich { number: id, failure: 0u32 }
+}
+
+struct XaPriorityRead { code: i64, value: i64 }
+
+fn xa_priority_read(which: i64, who: i64) -> XaPriorityRead needs { XaFsSys } {
+    if std.os.target() is .Linux {
+        // The kernel answers 20 - nice, which is never negative.
+        let answer = xa_syscall(140i64, which, who, 0i64)
+        return if answer < 0i64 { XaPriorityRead { code: -answer, value: 0i64 } } else { XaPriorityRead { code: 0i64, value: 20i64 - answer } }
+    }
+    try { XaPriorityRead { code: 0i64, value: XaFsSys.getpriority(which.to_i32(), who.to_u32())?.to_i64() } } catch {
+        // A niceness of -1 looks like a failure without an errno.
+        std.os.Errno { code: c } => XaPriorityRead { code: c.to_i64(), value: -1i64 },
+    }
+}
+
+fn xa_priority_write(which: i64, who: i64, value: i64) -> i64 needs { XaFsSys } {
+    try { let _ = XaFsSys.setpriority(which.to_i32(), who.to_u32(), value.to_i32())?; 0i64 } catch { std.os.Errno { code: c } => -c.to_i64() }
+}
+
+fn xa_process_priority(p: Program, mut m: Machine, names: Vec<u32>, vals: Vec<u32>) -> u32 needs { XaFsSys } {
+    let which = xa_which(mut m, xa_arg(p, names, vals, 1u64, "which"))
+    if which.failure != 0u32 { return which.failure }
+    let who = xa_priority_target(mut m, which.number, xa_int_of(m, xa_arg(p, names, vals, 0u64, "pid")), "priority")
+    if who.failure != 0u32 { return who.failure }
+    let read = xa_priority_read(which.number, who.number)
+    if read.code != 0i64 { return xa_oserr(mut m, "process-priority", read.code) }
+    xa_ok_int(mut m, read.value)
+}
+
+fn xa_process_set_priority(p: Program, mut m: Machine, names: Vec<u32>, vals: Vec<u32>) -> u32 needs { XaFsSys } {
+    let value = xa_int_of(m, xa_arg(p, names, vals, 1u64, "value"))
+    if !xa_i32_ok(value) { return xa_invalid_argument(mut m, "priority is out of range") }
+    let which = xa_which(mut m, xa_arg(p, names, vals, 2u64, "which"))
+    if which.failure != 0u32 { return which.failure }
+    let who = xa_priority_target(mut m, which.number, xa_int_of(m, xa_arg(p, names, vals, 0u64, "pid")), "set_priority")
+    if who.failure != 0u32 { return who.failure }
+    let answer = xa_priority_write(which.number, who.number, value)
+    xa_unit_or_oserr(mut m, "process-set-priority", answer)
+}
+
+fn xa_process_nice(mut m: Machine, increment: i64) -> u32 needs { XaFsSys } {
+    if !xa_i32_ok(increment) { return xa_invalid_argument(mut m, "priority is out of range") }
+    let old = xa_priority_read(0i64, 0i64)
+    if old.code != 0i64 { return xa_oserr(mut m, "process-nice", old.code) }
+    let wanted = old.value + increment
+    if wanted > 19i64 { wanted = 19i64 }
+    if wanted < -20i64 { wanted = -20i64 }
+    let answer = xa_priority_write(0i64, 0i64, wanted)
+    // nice(2) reports a refused increase as EPERM.
+    if answer == -std.os.EACCES.to_i64() { answer = -std.os.EPERM.to_i64() }
+    if answer < 0i64 { return xa_oserr(mut m, "process-nice", -answer) }
+    xa_ok_int(mut m, wanted)
+}
+
+/// Resource names in the order the calls list them, with each host's number.
+fn xa_rlimit_names() -> Vec<(str, i32)> {
+    let out: Vec<(str, i32)> = Vec.new()
+    let linux = std.os.linux()
+    let number: i32 = 0i32
+    for name in ["cpu", "fsize", "data", "stack", "core", "rss", "nproc", "nofile", "memlock", "as", "locks", "sigpending", "msgqueue", "nice", "rtprio", "rttime"] {
+        if !linux && number >= 10i32 { break }
+        let darwin: i32 = if name == "as" { 5i32 } else if name == "memlock" { 6i32 } else if number >= 6i32 { number + 1i32 } else { number }
+        out.push((name.clone(), if linux { number } else { darwin }))
+        number = number + 1i32
+    }
+    out
+}
+
+/// The value both hosts use for no limit, which differs between them.
+fn xa_rlimit_infinity() -> u64 { if std.os.linux() { 18446744073709551615u64 } else { 9223372036854775807u64 } }
+
+/// Reads a limit into `pair` (soft, hard), or writes it. 0, or the errno.
+fn xa_rlimit_call(pid: i64, resource: i32, mut pair: [u64; 2], write: bool) -> i64 needs { XaFsSys } {
+    if std.os.target() is .Linux {
+        return try {
+            if write { let _ = XaFsSys.prlimit_set(302i64, pid, resource.to_i64(), pair, 0u64)? } else { let _ = XaFsSys.prlimit_get(302i64, pid, resource.to_i64(), 0u64, mut pair)? }
+            0i64
+        } catch { std.os.Errno { code: c } => c.to_i64() }
+    }
+    if pid != 0i64 { return std.os.ENOSYS.to_i64() }
+    try { let _ = if write { XaFsSys.setrlimit(resource, pair)? } else { XaFsSys.getrlimit(resource, mut pair)? }; 0i64 } catch { std.os.Errno { code: c } => c.to_i64() }
+}
+
+// A raised soft stack limit is the limit this process had plus this, so that whoever reads it can take
+// the original back: `process.rlimit` here, and each program started.
+const XA_STACK_RAISED: u64 = 1125899906842624u64
+
+fn xa_stack_original(soft: u64) -> u64 { if soft >= XA_STACK_RAISED && soft < XA_STACK_RAISED * 2u64 { soft - XA_STACK_RAISED } else { soft } }
+
+/// Makes room for more open calls than `SCRIPT_DEPTH`, up to the reference's 100000, as far as the
+/// addresses below the stack are free. Each takes about 5 KiB of it.
+fn Machine.xa_deeper(mut m: Machine) -> bool needs { XaFsSys, std.os.Libc } {
+    if m.max_depth != SCRIPT_DEPTH || !std.os.linux() { return false }
+    let pair: [u64; 2] = [0u64, 0u64]
+    if xa_rlimit_call(0i64, 3i32, mut pair, false) != 0i64 { return false }
+    let room = pair[0]
+    if room < XA_STACK_RAISED && pair[1] == xa_rlimit_infinity() {
+        pair[0] = room + XA_STACK_RAISED
+        if xa_rlimit_call(0i64, 3i32, mut pair, true) == 0i64 { room = pair[0] }
+    }
+    let below: u64 = 0u64
+    for line in xa_read_proc_text("/proc/self/maps").split("\n") {
+        let dash = x12a_str_find(line, "-", 0i64)
+        let space = x12a_str_find(line, " ", 0i64)
+        if dash < 0i64 || space < dash { continue }
+        let end: u64 = 0u64
+        for at in dash.to_u64() + 1u64..space.to_u64() { end = end * 16u64 + xa_num_hexval(std.text.byte(line, at)).to_u64() }
+        if line.ends_with("[stack]") { if end - below < room { room = end - below }; break }
+        below = end
+    }
+    let calls = room / 6144u64
+    if calls <= SCRIPT_DEPTH.to_u64() { return false }
+    m.max_depth = if calls > 100000u64 { 100000u32 } else { calls.to_u32() }
+    true
+}
+
+fn xa_rlimit_record(mut m: Machine, name: str, pair: [u64; 2]) -> u32 {
+    let rec = m.store.new_map()
+    rec = xa_put_str(mut m, rec, "resource", name)
+    for (key, at) in [("soft", 0u64), ("hard", 1u64)] {
+        if pair[at] == xa_rlimit_infinity() { rec = xa_put_none(mut m, rec, key) }
+        else { rec = xa_put_int(mut m, rec, key, if pair[at] > 9223372036854775807u64 { 9223372036854775807i64 } else { pair[at].to_i64() }) }
+    }
+    rec
+}
+
+fn xa_process_rlimit(p: Program, mut m: Machine, member: view str, names: Vec<u32>, vals: Vec<u32>) -> u32 needs { XaFsSys } {
+    let all = member == "rlimits"
+    let set = member == "set_rlimit"
+    let wanted = if all { "" } else { xa_text_of(m, xa_arg(p, names, vals, 0u64, "resource")) }
+    let known: Vec<str> = Vec.new()
+    let picked: Vec<(str, i32)> = Vec.new()
+    for (name, number) in xa_rlimit_names() {
+        if all || name == wanted { picked.push((name.clone(), number)) }
+        known.push(name.clone())
+    }
+    if picked.len() == 0u64 { return xa_invalid_argument(mut m, "unknown resource `${wanted}`; expected one of ${std.text.join(known, ", ")}") }
+    let pid = xa_int_of(m, xa_arg(p, names, vals, if all { 0u64 } else if set { 3u64 } else { 1u64 }, "pid"))
+    if !xa_pid_ok(pid) { return xa_pid_range(mut m, member) }
+    let hs: Vec<u32> = Vec.new()
+    for (name, number) in picked {
+        let pair: [u64; 2] = [0u64, 0u64]
+        let code = xa_rlimit_call(pid, number, mut pair, false)
+        pair[0] = xa_stack_original(pair[0])
+        if code != 0i64 { return xa_oserr(mut m, if set { "process-set-rlimit" } else { "process-rlimit" }, code) }
+        if set { return xa_process_set_rlimit(p, mut m, names, vals, pid, number, pair) }
+        hs.push(xa_rlimit_record(mut m, name.clone(), pair))
+    }
+    if !all { return xa_ok_handle(mut m, hs[0]) }
+    let list = m.store.new_list(hs)
+    for h in hs { let _ = m.store.destroy(h) }
+    xa_ok_handle(mut m, list)
+}
+
+/// A bound the caller left out keeps its value; null is unlimited.
+fn xa_process_set_rlimit(p: Program, mut m: Machine, names: Vec<u32>, vals: Vec<u32>, pid: i64, resource: i32, old: [u64; 2]) -> u32 needs { XaFsSys } {
+    let pair: [u64; 2] = old
+    for (key, at) in [("soft", 0u64), ("hard", 1u64)] {
+        let h = xa_arg(p, names, vals, at + 1u64, key)
+        if h == 0u32 { continue }
+        let bound = xa_opt_int(m, h)
+        if bound.has && bound.value < 0i64 { return xa_invalid_argument(mut m, "limit cannot be negative") }
+        pair[at] = if bound.has { bound.value.to_u64() } else { xa_rlimit_infinity() }
+    }
+    if xa_arg(p, names, vals, 1u64, "soft") == 0u32 && pair[0] > pair[1] { pair[0] = pair[1] }
+    let code = xa_rlimit_call(pid, resource, mut pair, true)
+    xa_unit_or_oserr(mut m, "process-set-rlimit", -code)
+}
+
+const XA_AFFINITY_LIMIT: i64 = 1048576i64
+
+fn xa_process_affinity(mut m: Machine, pid: i64) -> u32 needs { XaFsSys } {
+    if !xa_i32_ok(pid) { return xa_pid_range(mut m, "affinity") }
+    let size: u64 = 16u64
+    loop {
+        let mask: Vec<u64> = Vec.filled<u64>(size, 0u64)
+        let answer = xa_syscall_words(204i64, pid, (size * 8u64).to_i64(), mut mask)
+        // The kernel refuses a buffer smaller than its own mask.
+        if answer == -std.os.EINVAL.to_i64() && size < 16384u64 { size = size * 2u64; continue }
+        if answer < 0i64 { return xa_oserr(mut m, "process-affinity", -answer) }
+        let cpus: Vec<i64> = Vec.new()
+        for cpu in 0u64..size * 64u64 { if (mask[cpu / 64u64] >> (cpu % 64u64)) & 1u64 == 1u64 { cpus.push(cpu.to_i64()) } }
+        let list = xa_int_vec_to_list(mut m, cpus)
+        return xa_ok_handle(mut m, list)
+    }
+}
+
+fn xa_process_set_affinity(mut m: Machine, pid: i64, cpus: u32) -> u32 needs { XaFsSys } {
+    if !xa_i32_ok(pid) { return xa_pid_range(mut m, "set_affinity") }
+    let mask: Vec<u64> = Vec.filled<u64>(1u64, 0u64)
+    for i in 0u32..(if cpus == 0u32 { 0u32 } else { m.store.list_len(cpus) }) {
+        let cpu = xa_int_of(m, m.store.list_at(cpus, i))
+        if cpu < 0i64 || cpu >= XA_AFFINITY_LIMIT { return xa_invalid_argument(mut m, "cpu ${cpu} is outside 0..${XA_AFFINITY_LIMIT}") }
+        let word = (cpu / 64i64).to_u64()
+        while mask.len() <= word { mask.push(0u64) }
+        mask[word] = mask[word] | (1u64 << (cpu % 64i64).to_u64())
+    }
+    let answer = xa_syscall_words(203i64, pid, (mask.len() * 8u64).to_i64(), mut mask)
+    xa_unit_or_oserr(mut m, "process-set-affinity", answer)
+}
+
+/// Scheduler policies by kernel number; 4 has no name.
+fn xa_sched_names() -> [str; 8] { ["other", "fifo", "rr", "batch", "", "idle", "deadline", "ext"] }
+
+fn xa_sched_number(name: str) -> i64 {
+    let number: i64 = 0i64
+    for known in xa_sched_names() {
+        if known == name && name.len() > 0u64 { return number }
+        number = number + 1i64
+    }
+    -1i64
+}
+
+fn xa_sched_unknown(mut m: Machine, name: str) -> u32 {
+    xa_invalid_argument(mut m, "policy must be one of other, fifo, rr, batch, idle, deadline, ext, found `${name}`")
+}
+
+fn xa_process_scheduler(mut m: Machine, pid: i64) -> u32 needs { XaFsSys } {
+    if !xa_i32_ok(pid) { return xa_pid_range(mut m, "scheduler") }
+    // struct sched_attr: size and policy, flags, nice and priority, runtime, deadline, period, clamps
+    let attr: Vec<u64> = Vec.filled<u64>(7u64, 0u64)
+    let code: i64 = -std.os.ENOSYS.to_i64()
+    if std.os.target() is .Linux {
+        code = try { XaFsSys.sched_attr(315i64, pid, mut attr.slice_mut(0u64, 7u64), 56i64, 0i64)? } catch { std.os.Errno { code: c } => -c.to_i64() }
+    }
+    if code < 0i64 { return xa_oserr(mut m, "process-scheduler", -code) }
+    let policy = attr[0] >> 32u64
+    let known = xa_sched_names()
+    let rec = m.store.new_map()
+    rec = xa_put_str(mut m, rec, "policy", if policy < 8u64 && known[policy].len() > 0u64 { known[policy].clone() } else { "unknown" })
+    rec = xa_put_int(mut m, rec, "priority", (attr[2] >> 32u64).to_i64())
+    rec = xa_put_bool(mut m, rec, "reset_on_fork", attr[1] & 1u64 == 1u64)
+    for (key, at) in [("runtime_ns", 3u64), ("deadline_ns", 4u64), ("period_ns", 5u64)] {
+        rec = xa_put_int(mut m, rec, key, if attr[at] > 9223372036854775807u64 { 9223372036854775807i64 } else { attr[at].to_i64() })
+    }
+    xa_ok_handle(mut m, rec)
+}
+
+/// The deadline policy and any time parameter need sched_setattr, the only call that carries them.
+fn xa_process_set_scheduler(p: Program, mut m: Machine, names: Vec<u32>, vals: Vec<u32>) -> u32 needs { XaFsSys } {
+    let pid = xa_int_of(m, xa_arg(p, names, vals, 0u64, "pid"))
+    if !xa_i32_ok(pid) { return xa_pid_range(mut m, "set_scheduler") }
+    let name = xa_text_of(m, xa_arg(p, names, vals, 1u64, "policy"))
+    let policy = xa_sched_number(name)
+    if policy < 0i64 { return xa_sched_unknown(mut m, name) }
+    let priority = xa_int_of(m, xa_arg(p, names, vals, 2u64, "priority"))
+    if !xa_i32_ok(priority) { return xa_invalid_argument(mut m, "priority is out of range") }
+    let reset = xa_bool_of(m, xa_arg(p, names, vals, 3u64, "reset_on_fork"))
+    let timed = policy == 6i64
+    let attr: Vec<u64> = Vec.filled<u64>(7u64, 0u64)
+    for (key, at) in [("runtime_ns", 4u64), ("deadline_ns", 5u64), ("period_ns", 6u64)] {
+        let span = xa_opt_int(m, xa_arg(p, names, vals, at, key))
+        if !span.has { continue }
+        if span.value < 0i64 { return xa_invalid_argument(mut m, "a time parameter cannot be negative") }
+        attr[at - 1u64] = span.value.to_u64()
+        timed = true
+    }
+    let answer: i64 = 0i64
+    if timed {
+        let nice = xa_priority_read(0i64, pid)
+        if nice.code != 0i64 { return xa_oserr(mut m, "process-set-scheduler", nice.code) }
+        attr[0] = 56u64 | (policy.to_u64() << 32u64)
+        attr[1] = if reset { 1u64 } else { 0u64 }
+        attr[2] = (nice.value & 4294967295i64).to_u64() | ((priority & 4294967295i64).to_u64() << 32u64)
+        answer = if std.os.target() is .Linux {
+            try { XaFsSys.sched_attr(314i64, pid, mut attr.slice_mut(0u64, 7u64), 0i64, 0i64)? } catch { std.os.Errno { code: c } => -c.to_i64() }
+        } else { -std.os.ENOSYS.to_i64() }
+    } else {
+        let param: Vec<u64> = Vec.new()
+        param.push((priority & 4294967295i64).to_u64())
+        answer = xa_syscall_words(144i64, pid, policy | (if reset { 1073741824i64 } else { 0i64 }), mut param)
+    }
+    xa_unit_or_oserr(mut m, "process-set-scheduler", answer)
+}
+
+fn xa_process_scheduler_priorities(mut m: Machine, name: str) -> u32 needs { XaFsSys } {
+    let policy = xa_sched_number(name)
+    if policy < 0i64 { return xa_sched_unknown(mut m, name) }
+    let low = xa_syscall(147i64, policy, 0i64, 0i64)
+    let high = xa_syscall(146i64, policy, 0i64, 0i64)
+    if low < 0i64 || high < 0i64 { return xa_oserr(mut m, "process-scheduler-priorities", if high < 0i64 { -high } else { -low }) }
+    let rec = m.store.new_map()
+    rec = xa_put_int(mut m, rec, "min", low)
+    rec = xa_put_int(mut m, rec, "max", high)
+    xa_ok_handle(mut m, rec)
+}
+
+/// The id an I/O priority call names; its `which` is one above getpriority's.
+fn xa_io_target(mut m: Machine, which: i64, id: i64, member: view str) -> XaWhich needs { XaFsSys } {
+    if which == 2i64 { return xa_priority_target(mut m, which, id, member) }
+    if !xa_i32_ok(id) { return XaWhich { number: -1i64, failure: xa_pid_range(mut m, member) } }
+    XaWhich { number: id, failure: 0u32 }
+}
+
+fn xa_io_classes() -> [str; 4] { ["none", "realtime", "best-effort", "idle"] }
+
+fn xa_process_io_priority(p: Program, mut m: Machine, names: Vec<u32>, vals: Vec<u32>) -> u32 needs { XaFsSys } {
+    let which = xa_which(mut m, xa_arg(p, names, vals, 1u64, "which"))
+    if which.failure != 0u32 { return which.failure }
+    let who = xa_io_target(mut m, which.number, xa_int_of(m, xa_arg(p, names, vals, 0u64, "who")), "io_priority")
+    if who.failure != 0u32 { return who.failure }
+    let value = xa_syscall(252i64, which.number + 1i64, who.number, 0i64)
+    if value < 0i64 { return xa_oserr(mut m, "process-io-priority", -value) }
+    let class = (value >> 13i64).to_u64()
+    let known = xa_io_classes()
+    let rec = m.store.new_map()
+    rec = xa_put_str(mut m, rec, "class", if class < 4u64 { known[class].clone() } else { "unknown" })
+    rec = xa_put_int(mut m, rec, "level", value & 8191i64)
+    xa_ok_handle(mut m, rec)
+}
+
+fn xa_process_set_io_priority(p: Program, mut m: Machine, names: Vec<u32>, vals: Vec<u32>) -> u32 needs { XaFsSys } {
+    let which = xa_which(mut m, xa_arg(p, names, vals, 3u64, "which"))
+    if which.failure != 0u32 { return which.failure }
+    let who = xa_io_target(mut m, which.number, xa_int_of(m, xa_arg(p, names, vals, 0u64, "who")), "set_io_priority")
+    if who.failure != 0u32 { return who.failure }
+    let name = xa_text_of(m, xa_arg(p, names, vals, 1u64, "class"))
+    let class: i64 = -1i64
+    let at: i64 = 0i64
+    for known in xa_io_classes() {
+        if known == name { class = at }
+        at = at + 1i64
+    }
+    if class < 0i64 { return xa_invalid_argument(mut m, "class must be one of none, realtime, best-effort, idle, found `${name}`") }
+    let level = xa_int_of(m, xa_arg(p, names, vals, 2u64, "level"))
+    // A level past the 13-bit field would spill into the class.
+    if level < 0i64 || level >= 8192i64 { return xa_oserr(mut m, "process-set-io-priority", std.os.EINVAL.to_i64()) }
+    let answer = xa_syscall(251i64, which.number + 1i64, who.number, (class << 13i64) | level)
+    xa_unit_or_oserr(mut m, "process-set-io-priority", answer)
+}
+
+/// 0 when this file has no such process function.
+fn xa_process_call(p: Program, mut m: Machine, member: view str, names: Vec<u32>, vals: Vec<u32>) -> u32 needs { XaFsSys } {
+    if member == "parent_pid" { return xa_ok_int(mut m, XaFsSys.getppid().to_i64()) }
+    if member == "new_session" {
+        let sid: i64 = try { XaFsSys.setsid()?.to_i64() } catch { std.os.Errno { code: c } => -c.to_i64() }
+        return xa_int_or_oserr(mut m, "process-new-session", sid)
+    }
+    if member == "group_id" || member == "session_id" {
+        let pid = xa_int_of(m, xa_arg(p, names, vals, 0u64, "pid"))
+        if !xa_pid_ok(pid) { return xa_pid_range(mut m, member) }
+        let group = member == "group_id"
+        let id: i64 = try { (if group { XaFsSys.getpgid(pid.to_i32())? } else { XaFsSys.getsid(pid.to_i32())? }).to_i64() } catch { std.os.Errno { code: c } => -c.to_i64() }
+        return xa_int_or_oserr(mut m, if group { "process-group-id" } else { "process-session-id" }, id)
+    }
+    if member == "set_group_id" {
+        let pid = xa_int_of(m, xa_arg(p, names, vals, 0u64, "pid"))
+        let group = xa_int_of(m, xa_arg(p, names, vals, 1u64, "pgid"))
+        if !xa_pid_ok(pid) || !xa_pid_ok(group) { return xa_pid_range(mut m, member) }
+        let answer: i64 = try { XaFsSys.setpgid(pid.to_i32(), group.to_i32())?.to_i64() } catch { std.os.Errno { code: c } => -c.to_i64() }
+        return xa_unit_or_oserr(mut m, "process-set-group-id", answer)
+    }
+    if member == "kill_group" {
+        let signal = xa_arg(p, names, vals, 1u64, "signal")
+        return xa_process_kill_group(mut m, xa_int_of(m, xa_arg(p, names, vals, 0u64, "pgid")), if signal == 0u32 { "TERM" } else { xa_text_of(m, signal) })
+    }
+    if member == "priority" { return xa_process_priority(p, mut m, names, vals) }
+    if member == "set_priority" { return xa_process_set_priority(p, mut m, names, vals) }
+    if member == "nice" { return xa_process_nice(mut m, xa_int_of(m, xa_arg(p, names, vals, 0u64, "increment"))) }
+    if member == "rlimit" || member == "rlimits" || member == "set_rlimit" { return xa_process_rlimit(p, mut m, member, names, vals) }
+    let pid = xa_int_of(m, xa_arg(p, names, vals, 0u64, "pid"))
+    if member == "affinity" { return xa_process_affinity(mut m, pid) }
+    if member == "set_affinity" { return xa_process_set_affinity(mut m, pid, xa_arg(p, names, vals, 1u64, "cpus")) }
+    if member == "scheduler" { return xa_process_scheduler(mut m, pid) }
+    if member == "set_scheduler" { return xa_process_set_scheduler(p, mut m, names, vals) }
+    if member == "scheduler_priorities" { return xa_process_scheduler_priorities(mut m, xa_text_of(m, xa_arg(p, names, vals, 0u64, "policy"))) }
+    if member == "io_priority" { return xa_process_io_priority(p, mut m, names, vals) }
+    if member == "set_io_priority" { return xa_process_set_io_priority(p, mut m, names, vals) }
+    0u32
+}
+
+// The all-ones ID means "leave unchanged" to the kernel, so a caller may not name it.
+fn xa_identity_ok(id: i64) -> bool { id >= 0i64 && id < 4294967295i64 }
+
+fn xa_identity_error(mut m: Machine, kind: str) -> u32 {
+    m.host_result_err("identity must be between 0 and 4294967294", kind, -1i64)
+}
+
+/// 0, or the errno negated.
+fn xa_set_id(user: bool, id: i64) -> i64 needs { XaFsSys } {
+    try { let _ = if user { XaFsSys.setuid(id.to_u32())? } else { XaFsSys.setgid(id.to_u32())? }; 0i64 } catch { std.os.Errno { code: c } => -c.to_i64() }
+}
+
+fn xa_set_groups(groups: Vec<u32>) -> i64 needs { XaFsSys } {
+    let list = groups.clone()
+    // An empty slice has no address of its own.
+    list.push(0u32)
+    try { let _ = XaFsSys.setgroups(groups.len(), list.view_of())?; 0i64 } catch { std.os.Errno { code: c } => -c.to_i64() }
+}
+
+fn xa_unix_set_resid(p: Program, mut m: Machine, user: bool, names: Vec<u32>, vals: Vec<u32>) -> u32 needs { XaFsSys } {
+    let kind = if user { "unix-set-resuid" } else { "unix-set-resgid" }
+    let ids: [u32; 3] = [4294967295u32; 3]
+    let labels: [str; 3] = ["real", "effective", "saved"]
+    for at in 0u64..3u64 {
+        let id = xa_opt_int(m, xa_arg(p, names, vals, at, labels[at]))
+        if !id.has { continue }
+        if !xa_identity_ok(id.value) { return xa_identity_error(mut m, kind) }
+        ids[at] = id.value.to_u32()
+    }
+    if std.os.target() is .Linux {
+        let answer: i64 = try { let _ = if user { XaFsSys.setresuid(ids[0], ids[1], ids[2])? } else { XaFsSys.setresgid(ids[0], ids[1], ids[2])? }; 0i64 } catch { std.os.Errno { code: c } => -c.to_i64() }
+        return xa_unit_or_oserr(mut m, kind, answer)
+    }
+    m.host_result_err("unix.set_resuid and unix.set_resgid are implemented on Linux", "unsupported-platform", -1i64)
+}
+
+/// 0 when this file has no such unix function.
+fn xa_unix_credential_call(p: Program, mut m: Machine, member: view str, names: Vec<u32>, vals: Vec<u32>) -> u32 needs { XaFsSys } {
+    if member == "set_resuid" || member == "set_resgid" { return xa_unix_set_resid(p, mut m, member == "set_resuid", names, vals) }
+    if member == "set_uid" || member == "set_gid" {
+        let user = member == "set_uid"
+        let kind = if user { "unix-set-uid" } else { "unix-set-gid" }
+        let id = xa_int_of(m, xa_arg(p, names, vals, 0u64, if user { "uid" } else { "gid" }))
+        if !xa_identity_ok(id) { return xa_identity_error(mut m, kind) }
+        let answer = xa_set_id(user, id)
+        return xa_unit_or_oserr(mut m, kind, answer)
+    }
+    if member != "set_groups" && member != "set_credentials" { return 0u32 }
+    // The whole request is checked first: a later refusal cannot undo an earlier change.
+    let all = member == "set_credentials"
+    let kind = if all { "unix-set-credentials" } else { "unix-set-groups" }
+    let uid = xa_int_of(m, xa_arg(p, names, vals, 0u64, "uid"))
+    let gid = xa_int_of(m, xa_arg(p, names, vals, 1u64, "gid"))
+    if all && (!xa_identity_ok(uid) || !xa_identity_ok(gid)) { return xa_identity_error(mut m, kind) }
+    let list = xa_arg(p, names, vals, if all { 2u64 } else { 0u64 }, "groups")
+    let groups: Vec<u32> = Vec.new()
+    for i in 0u32..(if list == 0u32 { 0u32 } else { m.store.list_len(list) }) {
+        let id = xa_int_of(m, m.store.list_at(list, i))
+        if !xa_identity_ok(id) { return xa_identity_error(mut m, kind) }
+        groups.push(id.to_u32())
+    }
+    let answer = xa_set_groups(groups)
+    if all && answer == 0i64 { answer = xa_set_id(false, gid) }
+    if all && answer == 0i64 { answer = xa_set_id(true, uid) }
+    xa_unit_or_oserr(mut m, kind, answer)
+}
+
+/// The host functions that live outside the evaluator. 0 when none of them is `modname.member`.
+fn xa_host_call(p: Program, mut m: Machine, modname: view str, member: view str, names: Vec<u32>, vals: Vec<u32>) -> u32 needs { XaExecSys, std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, std.os.Libc, XaFsSys, XaNetSys } {
+    if modname == "process" && member == "spawn_duplex" { return m.xa_spawn_duplex(xa_arg(p, names, vals, 0u64, "command"), xa_int_of(m, xa_arg(p, names, vals, 1u64, "lifetime"))) }
+    if modname == "process" && std.os.linux() && (member == "stats" || member == "threads") { return m.xa_ps_call(p, member, names, vals) }
+    if modname == "unix" && std.os.linux() && !m.unix_fake_active && member == "reap_child_events" { return m.xa_reap_child_events() }
+    if modname == "unix" && std.os.linux() && member == "cpu_features" { return xa_str_vec_to_list(mut m, xa_cpu_features()) }
+    if modname == "process" && (member == "with_cgroup" || member == "with_credentials" || member == "with_confinement") { return xa_process_with(p, mut m, member, names, vals) }
+    if modname == "unix" && member == "daemon_start" { return m.xa_daemon_start(xa_arg(p, names, vals, 0u64, "command"), xa_str_list_of(m, xa_arg(p, names, vals, 1u64, "signals"))) }
+    if modname == "process" && member == "capture" { return m.xa_process_capture(p, names, vals) }
+    if modname == "unix" && member == "spawn_logged_process_group" { return m.xa_unix_spawn_logged(p, names, vals) }
+    if modname == "unix" && (member == "spawn_process_group" || member == "spawn_process_group_log" || member == "spawn_with_tty") { return m.xa_unix_spawn(p, member, names, vals) }
+    if modname == "process" && (member == "port" || member == "ports") && std.os.target() is .Linux { return xa_linux_ports(mut m, member, xa_arg(p, names, vals, 0u64, if member == "port" { "port" } else { "pid" })) }
+    if modname == "process" { return xa_process_call(p, mut m, member, names, vals) }
+    if modname == "unix" { return xa_unix_call(p, mut m, member, names, vals) }
+    if modname == "bytes" { return xa_bytes_call(p, mut m, member, names, vals) }
+    if modname == "fs" { return xa_fs_call(p, mut m, member, names, vals) }
+    if modname == "user" && member == "groups" { return xa_user_groups(mut m, xa_text_of(m, xa_arg(p, names, vals, 0u64, "name")), xa_opt_int(m, xa_arg(p, names, vals, 1u64, "primary_gid"))) }
+    if modname == "random" && (member == "bytes" || member == "secure_bytes") { return xa_random_bytes(mut m, xa_int_of(m, xa_arg(p, names, vals, 0u64, "count")), if member == "bytes" { "random-bytes" } else { "random-secure-bytes" }) }
+    if modname == "net" && member == "parse_url" { return xa_net_url(mut m, xa_text_of(m, xa_arg(p, names, vals, 0u64, "text")), xa_comp_opt_path(m, xa_arg(p, names, vals, 1u64, "base"))) }
+    if modname == "net" && member == "parse_request_head" { return xa_net_request_head(mut m, xa_byte_data(m, xa_arg(p, names, vals, 0u64, "bytes"))) }
+    if modname == "time" && member == "clock_resolution" { return xa_clock_resolution(mut m) }
+    0u32
+}
+
+fn Machine.xa_service_wait_signals(mut m: Machine) needs { XaNetSys, std.sys.Env, std.sys.Process, std.os.Libc, std.sys.Stdio, XaExecSys, XaFsSys, std.sys.Fs } {
+    if m.hook_armed_mask == 0u8 && !m.hook_running && m.hook_fd < 0i32 { return }
+    let p = m.main_prog.clone()
+    let _ = m.xa_service_signals(p)
+}
+
+/// A child of a waited list that has ended, reaped; `late` when its own deadline stopped it.
+struct XaEnded { index: u32, by: XaWaitUsage, late: bool }
+
+/// Waits for `wait_any` (the first child that ends), `wait_ready` (every child that has ended by then) or
+/// `wait_timeout` (as `wait_any`, or null at `until_ms`).
+fn Machine.xa_wait_ended(mut m: Machine, list: u32, member: str, until_ms: i64) -> u32 needs { std.os.Libc, XaNetSys, std.sys.Env, std.sys.Process, std.sys.Stdio, XaExecSys, XaFsSys, std.sys.Fs } {
+    if list == 0u32 || m.store.kind(list) != VK_LIST { return m.xa_proc_error("process.${member} expects List[ProcessHandle]", "type-error") }
+    let count = m.store.list_len(list)
+    if count == 0u32 { return m.xa_proc_error("process.${member} requires at least one handle", "unknown") }
+    let ids: Vec<i64> = Vec.new()
+    for i in 0u32..count {
+        let item = m.store.list_at(list, i)
+        let id = if item != 0u32 && m.store.kind(item) == VK_MAP { xa_handle_id(m, item) } else { -1i64 }
+        if id < 0i64 { return m.xa_proc_error("process.${member} list items must be ProcessHandle", "unknown") }
+        ids.push(id)
+    }
+    for id in ids { if m.xa_duplex_slot(id) >= 0i64 { return m.xa_proc_error("duplex process handles require ordinary wait", "wait") } }
+    let ended: Vec<XaEnded> = Vec.new()
+    let watching = m.xa_shutdown_watch()
+    defer m.xa_shutdown_unwatch(watching)
+    while ended.len() == 0u64 {
+        for i in 0u32..count {
+            let at = ids[i.to_u64()].to_u64()
+            if at >= m.proc_live.len() || m.proc_live[at] == 0u8 {
+                if ended.len() == 0u64 { return m.xa_proc_error("process handle is no longer live", "unknown") }
+                continue
+            }
+            let pid = m.proc_pids[at].to_i32()
+            let late = m.proc_deadline_ms[at] > 0i64 && xa_mono_ms() >= m.proc_deadline_ms[at]
+            if late { xa_proc_kill(pid, m.proc_group[at] != 0u8, 9i32) }
+            if !late && !xa_child_ended(pid) { continue }
+            let by = xa_wait_usage(pid)
+            if !by.usage { return m.xa_proc_error("process wait failed", "io") }
+            m.proc_live[at] = 0u8
+            ended.push(XaEnded { index: i, by: by, late: late })
+            if member != "wait_ready" { break }
+        }
+        if ended.len() > 0u64 { break }
+        if member == "wait_timeout" && xa_mono_ms() >= until_ms { return xa_ok_handle(mut m, m.store.new_option_none()) }
+        xa_proc_pause_ms(1i64)
+        m.xa_service_wait_signals()
+        if m.hook_force || (m.hook_shutdown && m.xa_abort_due()) { return m.xa_wait_failed() }
+    }
+    let out = m.store.new_list(Vec.new())
+    let failed = 0u32
+    for one in ended {
+        let at = ids[one.index.to_u64()].to_u64()
+        let target = xa_text_of(m, xa_map_get(m, m.store.list_at(list, one.index), "command"))
+        if one.late || (m.proc_accept[at] != 0u8 && !xa_proc_accepts(true, m.proc_accept_codes[at], one.by.code, one.by.signal)) {
+            if failed == 0u32 { failed = if one.late { m.xa_proc_error("process timed out", "timeout") } else { xa_proc_unaccepted_error(mut m, target, one.by.code, one.by.signal) } }
+            continue
+        }
+        let empty = m.store.new_map()
+        let rec = xa_put_int(mut m, empty, "index", one.index.to_i64())
+        rec = xa_put_int(mut m, rec, "pid", m.proc_pids[at])
+        let status = xa_usage_status(mut m, one.by)
+        rec = xa_put_handle(mut m, rec, "status", status)
+        let _ = m.store.destroy(status)
+        let _ = m.store.x12a_list_append_local(out, rec)
+        let _ = m.store.destroy(rec)
+    }
+    if failed != 0u32 { let _ = m.store.destroy(out); return failed }
+    if member == "wait_ready" { return xa_ok_handle(mut m, out) }
+    let only = m.store.alias(m.store.list_at(out, 0u32))
+    let _ = m.store.destroy(out)
+    if member == "wait_any" { return xa_ok_handle(mut m, only) }
+    let some = m.store.new_option_some(only)
+    let _ = m.store.destroy(only)
+    xa_ok_handle(mut m, some)
+}

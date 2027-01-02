@@ -1,0 +1,156 @@
+namespace bxsh
+
+// The privilege state of the calling thread: capability sets, securebits, no_new_privs, the
+// parent-death signal and the ptracer. All of it is kernel state that an exec inherits.
+
+const XA_CAP_VERSION_3: u32 = 537396514u32
+const XA_CAP_BITS: i64 = 64i64
+
+// In bit order.
+fn xa_securebit_names() -> [str; 8] {
+    ["noroot", "noroot_locked", "no_setuid_fixup", "no_setuid_fixup_locked", "keep_caps", "keep_caps_locked", "no_cap_ambient_raise", "no_cap_ambient_raise_locked"]
+}
+
+/// What prctl answers, or its errno negated.
+fn xa_prctl(option: i32, a: u64, b: u64) -> i64 needs { XaFsSys } {
+    try { XaFsSys.prctl(option, a, b, 0u64, 0u64)?.to_i64() } catch { std.os.Errno { code: c } => -c.to_i64() }
+}
+
+fn xa_mask_list(mut m: Machine, low: u32, high: u32) -> u32 {
+    let mask = (high.to_u64() << 32u64) | low.to_u64()
+    let out: Vec<i64> = Vec.new()
+    for bit in 0u64..64u64 { if (mask >> bit) & 1u64 == 1u64 { out.push(bit.to_i64()) } }
+    xa_int_list(mut m, out)
+}
+
+fn xa_int_list(mut m: Machine, numbers: Vec<i64>) -> u32 {
+    let items: Vec<u32> = Vec.new()
+    for number in numbers { items.push(m.store.new_int(number)) }
+    xa_list_take(mut m, items)
+}
+
+fn xa_linux_privileges(mut m: Machine) -> u32 needs { XaFsSys } {
+    let header: [u32; 2] = [XA_CAP_VERSION_3, 0u32]
+    let data: [u32; 6] = [0u32; 6]
+    let code: i64 = try { let _ = XaFsSys.capget(mut header, mut data)?; 0i64 } catch { std.os.Errno { code: c } => c.to_i64() }
+    if code != 0i64 { return xa_oserr(mut m, "linux-capabilities", code) }
+    let bounding: Vec<i64> = Vec.new()
+    let ambient: Vec<i64> = Vec.new()
+    let cap: i64 = 0i64
+    while cap < XA_CAP_BITS {
+        let bound = xa_prctl(23i32, cap.to_u64(), 0u64)
+        // The kernel refuses a number past its last capability.
+        if bound == -std.os.EINVAL.to_i64() { break }
+        if bound < 0i64 { return xa_oserr(mut m, "linux-capabilities", -bound) }
+        if bound == 1i64 { bounding.push(cap) }
+        let kept = xa_prctl(47i32, 1u64, cap.to_u64())
+        if kept < 0i64 { return xa_oserr(mut m, "linux-capabilities", -kept) }
+        if kept == 1i64 { ambient.push(cap) }
+        cap = cap + 1i64
+    }
+    let bits = xa_prctl(27i32, 0u64, 0u64)
+    if bits < 0i64 { return xa_oserr(mut m, "linux-securebits", -bits) }
+    let secure: Vec<str> = Vec.new()
+    let bit: u64 = 0u64
+    for name in xa_securebit_names() {
+        if (bits.to_u64() >> bit) & 1u64 == 1u64 { secure.push(name.clone()) }
+        bit = bit + 1u64
+    }
+    let sealed = xa_prctl(39i32, 0u64, 0u64)
+    if sealed < 0i64 { return xa_oserr(mut m, "linux-no-new-privs", -sealed) }
+    let signal: [i32; 1] = [0i32]
+    code = try { let _ = XaFsSys.prctl_read(2i32, mut signal, 0u64, 0u64, 0u64)?; 0i64 } catch { std.os.Errno { code: c } => c.to_i64() }
+    if code != 0i64 { return xa_oserr(mut m, "linux-parent-death-signal", code) }
+    let rec = m.store.new_map()
+    for (name, at) in [("effective", 0u64), ("permitted", 1u64), ("inheritable", 2u64)] {
+        let list = xa_mask_list(mut m, data[at], data[at + 3u64])
+        rec = xa_put_take(mut m, rec, name, list)
+    }
+    let bounding_list = xa_int_list(mut m, bounding)
+    rec = xa_put_take(mut m, rec, "bounding", bounding_list)
+    let ambient_list = xa_int_list(mut m, ambient)
+    rec = xa_put_take(mut m, rec, "ambient", ambient_list)
+    let secure_list = m.store.x12a_list_of_strs(secure)
+    rec = xa_put_take(mut m, rec, "securebits", secure_list)
+    rec = xa_put_bool(mut m, rec, "no_new_privs", sealed == 1i64)
+    rec = xa_put_int(mut m, rec, "parent_death_signal", signal[0].to_i64())
+    rec = xa_put_int(mut m, rec, "last_capability", cap - 1i64)
+    xa_ok_take(mut m, rec)
+}
+
+/// The number in `h` when it names a capability bit, else -1.
+fn xa_cap_number(m: Machine, h: u32) -> i64 {
+    let cap = xa_int_of(m, h)
+    if cap < XA_CAP_BITS { cap } else { -1i64 }
+}
+
+fn xa_cap_invalid(mut m: Machine) -> u32 {
+    m.host_result_err("capability must be between 0 and 63", "invalid-argument", -1i64)
+}
+
+fn xa_linux_set_capabilities(mut m: Machine, sets: [u32; 3]) -> u32 needs { XaFsSys } {
+    let data: [u32; 6] = [0u32; 6]
+    for set in 0u64..3u64 {
+        let list = sets[set]
+        if list == 0u32 { continue }
+        for i in 0u32..m.store.list_len(list) {
+            let cap = xa_cap_number(m, m.store.list_at(list, i))
+            if cap < 0i64 { return xa_cap_invalid(mut m) }
+            let word = if cap >= 32i64 { set + 3u64 } else { set }
+            data[word] = data[word] | (1u32 << (cap % 32i64).to_u32())
+        }
+    }
+    let header: [u32; 2] = [XA_CAP_VERSION_3, 0u32]
+    let code: i64 = try { let _ = XaFsSys.capset(mut header, data)?; 0i64 } catch { std.os.Errno { code: c } => c.to_i64() }
+    if code != 0i64 { return xa_oserr(mut m, "linux-set-capabilities", code) }
+    xa_ok_unit(mut m)
+}
+
+fn xa_prctl_set(mut m: Machine, kind: str, option: i32, a: u64, b: u64) -> u32 needs { XaFsSys } {
+    let answer = xa_prctl(option, a, b)
+    if answer < 0i64 { return xa_oserr(mut m, kind, -answer) }
+    xa_ok_unit(mut m)
+}
+
+fn xa_linux_privilege_call(p: Program, mut m: Machine, member: view str, names: Vec<u32>, vals: Vec<u32>) -> u32 needs { XaFsSys } {
+    if member == "privileges" { return xa_linux_privileges(mut m) }
+    if member == "set_capabilities" {
+        return xa_linux_set_capabilities(mut m, [xa_arg(p, names, vals, 0u64, "effective"), xa_arg(p, names, vals, 1u64, "permitted"), xa_arg(p, names, vals, 2u64, "inheritable")])
+    }
+    if member == "drop_bounding_capability" {
+        let cap = xa_cap_number(m, xa_arg(p, names, vals, 0u64, "capability"))
+        if cap < 0i64 { return xa_cap_invalid(mut m) }
+        return xa_prctl_set(mut m, "linux-drop-bounding-capability", 24i32, cap.to_u64(), 0u64)
+    }
+    if member == "set_ambient_capability" {
+        let cap = xa_cap_number(m, xa_arg(p, names, vals, 0u64, "capability"))
+        if cap < 0i64 { return xa_cap_invalid(mut m) }
+        let raise = xa_bool_of(m, xa_arg(p, names, vals, 1u64, "enabled"))
+        return xa_prctl_set(mut m, "linux-set-ambient-capability", 47i32, if raise { 2u64 } else { 3u64 }, cap.to_u64())
+    }
+    if member == "set_securebits" {
+        let list = xa_arg(p, names, vals, 0u64, "flags")
+        let bits: u64 = 0u64
+        let known = xa_securebit_names()
+        for i in 0u32..(if list == 0u32 { 0u32 } else { m.store.list_len(list) }) {
+            let name = xa_text_of(m, m.store.list_at(list, i))
+            let found = false
+            for bit in 0u64..8u64 { if known[bit] == name { bits = bits | (1u64 << bit); found = true } }
+            if !found { return m.host_result_err("unknown securebit `${name}`", "invalid-argument", -1i64) }
+        }
+        return xa_prctl_set(mut m, "linux-set-securebits", 28i32, bits, 0u64)
+    }
+    if member == "set_no_new_privs" { return xa_prctl_set(mut m, "linux-set-no-new-privs", 38i32, 1u64, 0u64) }
+    if member == "set_keep_capabilities" {
+        let keep = xa_bool_of(m, xa_arg(p, names, vals, 0u64, "enabled"))
+        return xa_prctl_set(mut m, "linux-set-keep-capabilities", 8i32, if keep { 1u64 } else { 0u64 }, 0u64)
+    }
+    if member == "set_parent_death_signal" {
+        let signal = xa_int_of(m, xa_arg(p, names, vals, 0u64, "signal"))
+        if signal < 0i64 { return m.host_result_err("signal must not be negative", "invalid-argument", -1i64) }
+        return xa_prctl_set(mut m, "linux-set-parent-death-signal", 1i32, signal.to_u64(), 0u64)
+    }
+    let pid = xa_int_of(m, xa_arg(p, names, vals, 0u64, "pid"))
+    if pid < -1i64 { return m.host_result_err("pid must be -1 (any), 0 (none), or a process ID", "invalid-argument", -1i64) }
+    xa_prctl_set(mut m, "linux-set-ptracer", 1499557217i32, if pid == -1i64 { 18446744073709551615u64 } else { pid.to_u64() }, 0u64)
+}

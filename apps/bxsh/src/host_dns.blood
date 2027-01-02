@@ -1,0 +1,94 @@
+namespace bxsh
+
+// Names and addresses by the C library's resolver.
+
+fn xa_sockaddr_family(raw: [u8]) -> u8 {
+    // Darwin puts a length byte before the family.
+    if std.os.macos() { raw[1] } else { raw[0] }
+}
+
+/// The distinct addresses of `name` in the resolver's order, kept to a family when one is asked for.
+fn xa_dns_addresses(name: str, family: str) -> Vec<str> needs { XaFsSys, XaNetSys } fails { XaSysErr } {
+    let keep: u64 = match family {
+        "any" | "Any" | "ANY" => 0u64,
+        "4" | "v4" | "V4" | "ipv4" | "IPv4" | "IPV4" => 4u64,
+        "6" | "v6" | "V6" | "ipv6" | "IPv6" | "IPV6" => 16u64,
+        _ => { fail xa_plain_err("dns-family", "family must be `any`, `ipv4`, or `ipv6`") },
+    }
+    if name == "" { fail xa_plain_err("dns-name", "name cannot be empty") }
+    if xa_has_nul(name) { fail xa_plain_err("dns-name", "name cannot contain NUL") }
+    let hints = xa_zeros(48u64)
+    hints[8u64] = 1u8
+    let found: [u64; 1] = [0u64]
+    let code = XaNetSys.getaddrinfo(xa_cpath_bytes(name).view_of(), 0u64, hints.view_of(), mut found)
+    if code != 0i32 { fail xa_plain_err("dns-lookup", "failed to lookup address information: ${host_cstr(XaNetSys.gai_strerror(code))}") }
+    let out: Vec<str> = Vec.new()
+    // struct addrinfo: the address at 24 (Darwin 32), the next entry at 40.
+    let entry = found[0]
+    while entry != 0u64 {
+        let raw = host_copy(host_word(entry + (if std.os.macos() { 32u64 } else { 24u64 }), 8u64), 28u64)
+        let wide = xa_sockaddr_family(raw.view_of()) != 2u8
+        let text = xa_ip_text(if wide { raw.view_of()[8u64..24u64] } else { raw.view_of()[4u64..8u64] })
+        if (keep == 0u64 || (keep == 16u64) == wide) && !arch_vec_has(out, text) { out.push(text) }
+        entry = host_word(entry + 40u64, 8u64)
+    }
+    XaNetSys.freeaddrinfo(found[0])
+    if out.len() == 0u64 { fail xa_plain_err("dns-not-found", "no addresses found") }
+    out
+}
+
+fn xa_dns_reverse(text: str) -> str needs { XaFsSys, XaNetSys } fails { XaSysErr } {
+    let octets: Vec<u8> = Vec.new()
+    let four = xa_find_byte(text, 58u8, 0u64) < 0i64
+    let parsed = try { if four { octets.push_bytes(std.sys.Ipv4Addr.octets(std.sys.Ipv4Addr.parse(text)?)) } else { octets.push_bytes(std.sys.Ipv6Addr.octets(std.sys.Ipv6Addr.parse(text)?)) }; true } catch { _ => false }
+    if !parsed { fail xa_plain_err("dns-address", "invalid IP address") }
+    let family: u8 = if four { 2u8 } else if std.os.macos() { 30u8 } else { 10u8 }
+    let raw = xa_zeros(if four { 16u64 } else { 28u64 })
+    if std.os.macos() { raw[0u64] = raw.len().to_u8(); raw[1u64] = family } else { raw[0u64] = family }
+    for i in 0u64..octets.len() { raw[(if four { 4u64 } else { 8u64 }) + i] = octets[i] }
+    let host = xa_zeros(1025u64)
+    // NI_NAMEREQD
+    let code = XaNetSys.getnameinfo(raw.view_of(), raw.len().to_u32(), mut host.slice_mut(0u64, 1025u64), 1025u32, 0u64, 0u32, if std.os.macos() { 4i32 } else { 8i32 })
+    if code != 0i32 { fail xa_plain_err("dns-reverse", host_cstr(XaNetSys.gai_strerror(code))) }
+    xa_utf8_lossy(xa_until_nul(host.view_of()))
+}
+
+/// The answer to a dns member, or 0 for one that is not here.
+fn xa_dns_call(p: Program, mut m: Machine, member: view str, names: Vec<u32>, vals: Vec<u32>) -> u32 needs { XaFsSys, XaNetSys } {
+    if member == "lookup" && xa_text_of(m, xa_arg(p, names, vals, 2u64, "server")) != "" { return 0u32 }
+    let name = xa_text_of(m, xa_arg(p, names, vals, 0u64, if member == "reverse" { "addr" } else { "name" }))
+    let extra = xa_text_of(m, xa_arg(p, names, vals, 1u64, if member == "lookup" { "record" } else { "family" }))
+    try {
+        if member == "reverse" {
+            let host = m.store.new_str(xa_dns_reverse(name)?)
+            let list = xa_list_take(mut m, [host])
+            return xa_ok_take(mut m, list)
+        }
+        let items: Vec<u32> = Vec.new()
+        if member == "nameservers" {
+            for line in std.text.lines(xa_slurp_text("dns-nameservers", "/etc/resolv.conf")?) {
+                let words = x12a_fields_parts(x12a_split_parts(line, "#")[0u64], "", false)
+                if words.len() > 1u64 && words[0u64] == "nameserver" { items.push(m.store.new_str(words[1u64])) }
+            }
+        } else if member == "resolve_host" {
+            for address in xa_dns_addresses(name, if extra == "" { "any" } else { extra })? {
+                let rec = m.store.new_map()
+                rec = xa_put_str(mut m, rec, "name", name)
+                rec = xa_put_str(mut m, rec, "family", if xa_find_byte(address, 58u8, 0u64) < 0i64 { "ipv4" } else { "ipv6" })
+                items.push(xa_put_str(mut m, rec, "addr", address))
+            }
+        } else if member == "lookup" {
+            let record = if extra == "" { "A" } else { extra.upper() }
+            if record != "A" && record != "AAAA" { fail xa_plain_err("dns-record", "record must be `A` or `AAAA`") }
+            for address in xa_dns_addresses(name, if record == "A" { "4" } else { "6" })? {
+                let rec = m.store.new_map()
+                rec = xa_put_str(mut m, rec, "name", name)
+                rec = xa_put_str(mut m, rec, "record", record)
+                rec = xa_put_str(mut m, rec, "value", address)
+                items.push(xa_put_int(mut m, rec, "ttl", 0i64))
+            }
+        } else { return 0u32 }
+        let list = xa_list_take(mut m, items)
+        xa_ok_take(mut m, list)
+    } catch { XaSysErr { kind, message, code } => m.host_result_err(message, kind, code) }
+}

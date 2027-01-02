@@ -1,0 +1,511 @@
+namespace bxsh
+
+// `xsht profile --compare`: matches the sites of two profile reports and judges the change.
+
+struct XpSpot { tag: u8, start: i64, calls: i64, inclusive: i64, exclusive: i64 }
+struct XpSite { kind: str, name: str, file: str, side: u8, spot: XpSpot }
+/// The sites of one kind, name and file, by side and in the order of their places.
+struct XpGroup { kind: str, name: str, file: str, sides: Vec<Vec<XpSpot>>, used: bool }
+
+fn xp_field(store: Store, record: u32, key: view str) -> u32 {
+    if store.kind(record) == VK_MAP {
+        for i in 0u32..store.map_len(record) { if xs_eq(store.text(store.map_key(record, i)), key) { return store.map_val(record, i) } }
+    }
+    0u32
+}
+
+/// An optional field: absent and `null` are the same.
+fn xp_given(store: Store, record: u32, key: view str, kind: u8) -> Option<u32> fails { XsStop } {
+    let value = xp_field(store, record, key)
+    if value == 0u32 || store.kind(value) == VK_OPTION { return Option.None }
+    if store.kind(value) != kind { fail XsStop { message: "invalid type for field `${key}`" } }
+    if kind == VK_INT && store.int(value) < 0i64 { fail XsStop { message: "invalid value for field `${key}`" } }
+    Option.Some { value: value }
+}
+
+fn xp_need(store: Store, record: u32, key: view str, kind: u8) -> u32 fails { XsStop } {
+    if xp_given(store, record, key, kind)? is Option.Some { value } { return value }
+    fail XsStop { message: "missing field `${key}`" }
+}
+
+fn xp_count(store: Store, record: u32, key: view str) -> i64 fails { XsStop } { store.int(xp_need(store, record, key, VK_INT)?) }
+
+/// An optional count, or -1.
+fn xp_count_or(store: Store, record: u32, key: view str) -> i64 fails { XsStop } {
+    if xp_given(store, record, key, VK_INT)? is Option.Some { value } { store.int(value) } else { -1i64 }
+}
+
+fn xp_text(store: Store, record: u32, key: view str) -> str fails { XsStop } { store.text(xp_need(store, record, key, VK_STR)?).to_owned() }
+
+fn xp_text_or(store: Store, record: u32, key: view str) -> str fails { XsStop } {
+    if xp_given(store, record, key, VK_STR)? is Option.Some { value } { store.text(value).to_owned() } else { "" }
+}
+
+fn xp_add(a: i64, b: i64) -> i64 { if a > 9223372036854775807i64 - b { 9223372036854775807i64 } else { a + b } }
+
+fn xp_hex(text: str, size: u64) -> bool { text.len() == size && xa_is_hex_text(text) && std.text.ascii_lower_str(text) == text }
+
+/// Whether a native report names the sources, runtime and package that it observed, consistently.
+fn xp_provenance_ok(store: Store, report: u32) -> bool fails { XsStop } {
+    let sure: u32 = match xp_given(store, report, "provenance", VK_MAP)? { Option.Some { value } => value, Option.None => return false }
+    let native: u32 = match xp_given(store, sure, "native", VK_MAP)? { Option.Some { value } => value, Option.None => return false }
+    let bundle = xp_text(store, sure, "source_bundle_sha256")?
+    let revision = xp_text_or(store, native, "clean_checkout_revision")?
+    let ok = xp_text(store, sure, "source_bundle_kind")? == "embedded-source-map"
+        && store.flag_bool(xp_need(store, sure, "linux_executable_verified", VK_BOOL)?)
+        && xp_hex(bundle, 64u64) && xp_hex(xp_text_or(store, sure, "runtime_binary_sha256")?, 64u64)
+        && xp_hex(xp_text(store, native, "translator_sha256")?, 64u64)
+        && xp_text_or(store, sure, "runtime_source_revision")? == revision && (revision.len() == 0u64 || xp_hex(revision, 40u64))
+    let members = xp_need(store, native, "package_members", VK_LIST)?
+    let previous = ""
+    let required: u32 = 0u32
+    for i in 0u32..store.list_len(members) {
+        let member = store.list_at(members, i)
+        let name = xp_text(store, member, "name")?
+        let hash = xp_text(store, member, "sha256")?
+        let filled = xp_count(store, member, "bytes")? > 0i64
+        if name.len() == 0u64 || xs_contains(name, "/") || !xp_hex(hash, 64u64) || (i > 0u32 && !(std.text.cmp(previous, name) is Ordering.Less)) { ok = false }
+        if filled && (name == "compiled.rs" || name == "image" || (name == "sources" && hash == bundle)) { required = required + 1u32 }
+        previous = name
+    }
+    ok && required == 3u32
+}
+
+/// Whether the samples of a native report add up, over its sites too.
+fn xp_samples_ok(store: Store, report: u32, run: u32, dropped: i64) -> bool fails { XsStop } {
+    let account: u32 = match xp_given(store, run, "sample_accounting", VK_MAP)? { Option.Some { value } => value, Option.None => return false }
+    let sites: u32 = match xp_given(store, report, "sites", VK_LIST)? { Option.Some { value } => value, Option.None => return false }
+    let rate = xp_count(store, run, "rate_hz")?
+    let samples = xp_count(store, run, "samples")?
+    let attributed = xp_add(xp_count(store, account, "direct_leaf_samples")?, xp_count(store, account, "frame_fallback_samples")?)
+    if rate == 0i64 || rate > 10000i64 || samples == 0i64 || xp_text_or(store, run, "sample_clock")? != "elapsed-wall-clock" || dropped != xp_count(store, run, "dropped")?
+        || xp_add(attributed, xp_count(store, account, "unattributed_samples")?) != samples || xp_count(store, account, "unresolved_frame_samples")? > samples { return false }
+    let period = 1000000000i64 / rate
+    let seen: i64 = 0i64
+    for i in 0u32..store.list_len(sites) {
+        let site = store.list_at(sites, i)
+        let count = xp_count_or(store, site, "samples")?
+        if count < 0i64 || count > 9223372036854775807i64 / period || count * period != xp_count(store, site, "exclusive_ns")? { return false }
+        seen = xp_add(seen, count)
+    }
+    seen == attributed
+}
+
+struct XpReport { status: i64, mode: str, rate: i64, overhead: i64, total: i64 }
+
+/// Reads a report, adds its sites to `sites` and why it cannot be judged to `reasons`.
+fn xp_read(path: str, side: u8, mut sites: Vec<XpSite>, mut reasons: Vec<str>) -> XpReport needs { std.sys.Fs } fails { XsStop } {
+    let label = if side == 0u8 { "base" } else { "new" }
+    let text: str = match xs_read_text(path) { Result.Ok { value } => value, Result.Err { error } => fail XsStop { message: error } }
+    let store = store_init()
+    let report: u32 = match xs_json_read(mut store, text) { Result.Ok { value } => value, Result.Err { error } => fail XsStop { message: error } }
+    if xp_text(store, report, "format")? != "xsht-profile/1" { fail XsStop { message: "unsupported profile format" } }
+    let out = XpReport { status: xp_count_or(store, report, "execution_status")?, mode: "", rate: -1i64, overhead: 0i64, total: 0i64 }
+    let complete = if xp_given(store, report, "complete", VK_BOOL)? is Option.Some { value } { store.flag_bool(value) } else { false }
+    if !complete { reasons.push("${label} profile is incomplete or missing completeness") }
+    if xp_given(store, report, "completeness", VK_MAP)? is Option.Some { value: meta } {
+        out.mode = xp_text_or(store, meta, "mode")?
+        if out.mode != "attribution" && out.mode != "sampling" { out.mode = ""; reasons.push("${label} profile has missing or unsupported collection mode") }
+        let dropped = xp_count_or(store, meta, "dropped")?
+        if dropped != 0i64 || xp_count_or(store, meta, "omitted_path_calls")? > 0i64 { reasons.push("${label} profile has dropped or unknown attribution") }
+        if out.mode == "sampling" {
+            if !xp_provenance_ok(store, report)? { reasons.push("${label} profile lacks a consistent observed native provenance receipt") }
+            if xp_given(store, report, "execution", VK_MAP)? is Option.Some { value: run } {
+                out.rate = xp_count(store, run, "rate_hz")?
+                if !xp_samples_ok(store, report, run, dropped)? {
+                    reasons.push("${label} profile has missing or inconsistent sample accounting")
+                } else {
+                    let account = xp_field(store, run, "sample_accounting")
+                    let samples = xp_count(store, run, "samples")?
+                    let indirect = xp_add(xp_count(store, account, "frame_fallback_samples")?, xp_count(store, account, "unattributed_samples")?)
+                    if indirect >= samples / 10i64 + (if samples % 10i64 == 0i64 { 0i64 } else { 1i64 }) { reasons.push("${label} profile has at least 10% samples without direct leaf attribution") }
+                }
+            } else { reasons.push("${label} profile has no native sampling receipt") }
+        }
+        out.overhead = xp_count_or(store, meta, "overhead_ns_per_hook")?
+        if out.overhead < 0i64 { out.overhead = 0i64; reasons.push("${label} profile has no calibration") }
+    } else { reasons.push("${label} profile has no collection metadata") }
+    if xp_given(store, report, "sites", VK_LIST)? is Option.Some { value: list } {
+        for i in 0u32..store.list_len(list) {
+            let site = store.list_at(list, i)
+            let spot = XpSpot { tag: 2u8, start: -1i64, calls: xp_count(store, site, "calls")?, inclusive: xp_count(store, site, "inclusive_ns")?, exclusive: xp_count(store, site, "exclusive_ns")? }
+            if xp_given(store, site, "call_site_span", VK_MAP)? is Option.Some { value: span } { spot.tag = 1u8; spot.start = xp_count(store, span, "start")? }
+            if xp_given(store, site, "definition_span", VK_MAP)? is Option.Some { value: span } { spot.tag = 0u8; spot.start = xp_count(store, span, "start")? }
+            out.total = xp_add(out.total, spot.exclusive)
+            sites.push(XpSite { kind: xp_text(store, site, "kind")?, name: xp_text(store, site, "name")?, file: xp_text(store, site, "file")?, side: side, spot: spot })
+        }
+    } else { reasons.push("${label} profile has no sites") }
+    out
+}
+
+fn xp_order(a: XpSite, b: XpSite) -> Ordering {
+    let by = std.text.cmp(a.kind, b.kind)
+    if by is Ordering.Equal { by = std.text.cmp(a.name, b.name) }
+    if by is Ordering.Equal { by = std.text.cmp(a.file, b.file) }
+    if !(by is Ordering.Equal) { return by }
+    let left = (a.side.to_i64() * 4i64 + a.spot.tag.to_i64(), a.spot.start)
+    let right = (b.side.to_i64() * 4i64 + b.spot.tag.to_i64(), b.spot.start)
+    if left.0 < right.0 || (left.0 == right.0 && left.1 < right.1) { return Ordering.Less }
+    if left == right { Ordering.Equal } else { Ordering.Greater }
+}
+
+fn xp_groups(sites: Vec<XpSite>) -> Vec<XpGroup> {
+    let out: Vec<XpGroup> = Vec.new()
+    for site in sites {
+        let at = out.len()
+        if at == 0u64 || out[at - 1u64].kind != site.kind || out[at - 1u64].name != site.name || out[at - 1u64].file != site.file {
+            out.push(XpGroup { kind: site.kind.clone(), name: site.name.clone(), file: site.file.clone(), sides: [Vec.new(), Vec.new()], used: false })
+        } else { at = at - 1u64 }
+        let side = site.side.to_u64()
+        let last = out[at].sides[side].len()
+        if last > 0u64 && xp_same_place(out[at].sides[side][last - 1u64], site.spot) {
+            let old = out[at].sides[side][last - 1u64]
+            out[at].sides[side][last - 1u64] = XpSpot { tag: old.tag, start: old.start, calls: xp_add(old.calls, site.spot.calls), inclusive: xp_add(old.inclusive, site.spot.inclusive), exclusive: xp_add(old.exclusive, site.spot.exclusive) }
+        } else { out[at].sides[side].push(site.spot.clone()) }
+    }
+    out
+}
+
+fn xp_same_place(a: XpSpot, b: XpSpot) -> bool { a.tag == b.tag && a.start == b.start }
+
+/// A compiled profile may qualify a function with its module path; the interpreted one never does.
+fn xp_related(left: str, right: str) -> bool {
+    std.text.ends_with(left, ".${right}") || std.text.ends_with(left, "/${right}") || std.text.ends_with(right, ".${left}") || std.text.ends_with(right, "/${left}")
+}
+
+/// The one group of the new report that has the only place of a group of the base report under a
+/// related name, or -1.
+fn xp_renamed(groups: Vec<XpGroup>, left: u64) -> i64 {
+    let a = groups[left]
+    if a.sides[0].len() != 1u64 || a.sides[1].len() > 0u64 || a.sides[0][0].tag > 1u8 { return -1i64 }
+    let found: i64 = -1i64
+    for i in 0u64..groups.len() {
+        let b = groups[i]
+        if b.sides[0].len() == 0u64 && b.sides[1].len() == 1u64 && b.kind == a.kind && b.file == a.file && xp_related(a.name, b.name) && xp_same_place(a.sides[0][0], b.sides[1][0]) {
+            if found >= 0i64 { return -1i64 }
+            found = i.to_i64()
+        }
+    }
+    found
+}
+
+fn xp_signed(mut out: str, value: i64) { if value >= 0i64 { out.push("+") }; out.push_i64(value); out.push(" ") }
+
+fn xp_start(mut out: str, key: view str, spot: XpSpot, shown: bool) {
+    api_json_key(mut out, key)
+    if shown && spot.tag == 0u8 { out.push_i64(spot.start) } else { out.push("null") }
+}
+
+/// Adds one comparison row to the text and to the JSON array.
+fn xp_row(mut text: str, mut json: str, group: XpGroup, name: str, change: XpSpot, starts: (XpSpot, XpSpot, bool), how: view str, side: view str, status: view str, regressed: bool) {
+    xp_signed(mut text, change.exclusive); xp_signed(mut text, change.inclusive); xp_signed(mut text, change.calls)
+    text.push("${name} ${group.file} ${status}")
+    if side.len() > 0u64 { text.push(" ${side}") }
+    text.push(if regressed { " REGRESSED\n" } else { "\n" })
+    api_json_key(mut json, "")
+    json.push("{")
+    api_json_text(mut json, "kind", group.kind)
+    api_json_text(mut json, "name", name)
+    api_json_text(mut json, "file", group.file)
+    xp_start(mut json, "definition_start", starts.0, true)
+    xp_start(mut json, "new_definition_start", starts.1, starts.2)
+    api_json_text(mut json, "match_method", how)
+    if side.len() > 0u64 { api_json_text(mut json, "side", side) } else { json.push(",\"side\":null") }
+    api_json_text(mut json, "status", status)
+    json.push(",\"exclusive_delta_ns\":${change.exclusive},\"inclusive_delta_ns\":${change.inclusive},\"calls_delta\":${change.calls},\"regressed\":${regressed}}")
+}
+
+fn xp_compare(base: str, new: str, threshold: f64, report: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { XsStop } {
+    let sites: Vec<XpSite> = Vec.new()
+    let notes: Vec<str> = Vec.new()
+    let reports: Vec<XpReport> = Vec.new()
+    for path in [base.clone(), new.clone()] {
+        reports.push(xp_read(path, reports.len().to_u8(), mut sites, mut notes) catch { XsStop { message } => fail XsStop { message: "${path}: ${message}" } })
+    }
+    let a = reports[0].clone()
+    let b = reports[1].clone()
+    let reasons: Vec<str> = Vec.new()
+    if a.status < 0i64 || b.status < 0i64 { reasons.push("workload exit status is missing") } else if a.status != b.status { reasons.push("workload exit statuses differ") }
+    for note in notes { reasons.push(note.clone()) }
+    let same_clock = a.mode.len() > 0u64 && a.mode == b.mode && (a.mode != "sampling" || (a.rate >= 0i64 && a.rate == b.rate))
+    if !same_clock { reasons.push("profile collection clocks or sample rates differ; matched timing deltas are descriptive only") }
+    let judged = reasons.len() == 0u64
+    let hook = (if a.overhead > b.overhead { a.overhead } else { b.overhead }).to_f64()
+
+    sites.sort_by(|x: XpSite, y: XpSite| -> Ordering { xp_order(x, y) })
+    let groups = xp_groups(sites)
+    let renamed: Vec<i64> = Vec.new()
+    for i in 0u64..groups.len() { renamed.push(xp_renamed(groups, i)) }
+    let partner: Vec<i64> = Vec.new()
+    for _ in groups { partner.push(-1i64) }
+    for i in 0u64..groups.len() {
+        let claims: u64 = 0u64
+        for other in renamed { if other >= 0i64 && other == renamed[i] { claims = claims + 1u64 } }
+        if claims == 1u64 { partner[i] = renamed[i]; partner[renamed[i].to_u64()] = i.to_i64() }
+    }
+
+    let text = "profile comparison: exclusive ns  inclusive ns  calls  site\n"
+    let rows = "["
+    let unmatched: Vec<i64> = [0i64, 0i64]
+    let matched: u64 = 0u64
+    let regression = false
+    for i in 0u64..groups.len() {
+        if groups[i].used { continue }
+        let group = groups[i].clone()
+        let name = group.name.clone()
+        let renamed_match = partner[i] >= 0i64
+        if renamed_match {
+            let other = partner[i].to_u64()
+            groups[other].used = true
+            for side in 0u64..2u64 { if group.sides[side].len() == 0u64 { group.sides[side] = groups[other].sides[side].clone() } }
+            if groups[other].name.len() > name.len() { name = groups[other].name.clone() }
+        }
+        let (old, now) = (group.sides[0].clone(), group.sides[1].clone())
+        let placed = group.file.len() > 0u64 && name.len() > 0u64
+        let same = old.len() > 0u64 && old.len() == now.len()
+        for side in group.sides { for spot in side { if spot.tag > 1u8 { placed = false } } }
+        if same { for k in 0u64..old.len() { if !xp_same_place(old[k], now[k]) { same = false } } }
+        if placed && (same || (old.len() == 1u64 && now.len() == 1u64 && old[0].tag == now[0].tag)) {
+            for k in 0u64..old.len() {
+                let (x, y) = (old[k], now[k])
+                let change = XpSpot { tag: 0u8, start: 0i64, calls: y.calls - x.calls, inclusive: y.inclusive - x.inclusive, exclusive: y.exclusive - x.exclusive }
+                let noise = hook * 10.0 * (if x.calls > y.calls { x.calls } else { y.calls }).to_f64()
+                let worse = judged && change.exclusive > 0i64 && change.exclusive.to_f64() > noise && y.exclusive.to_f64() > x.exclusive.to_f64() * (1.0 + threshold / 100.0)
+                regression = regression || worse
+                matched = matched + 1u64
+                let how = if renamed_match { "kind-file-location" } else if xp_same_place(x, y) { "location" } else { "unique-name" }
+                xp_row(mut text, mut rows, group, name, change, (x, y, true), how, "", "matched", worse)
+            }
+            continue
+        }
+        for side in 0u64..2u64 {
+            let status = if old.len() > 0u64 && now.len() > 0u64 { "ambiguous" } else if side == 0u64 { "removed" } else { "added" }
+            for spot in group.sides[side] {
+                unmatched[side] = xp_add(unmatched[side], spot.exclusive)
+                let sign = if side == 0u64 { -1i64 } else { 1i64 }
+                let change = XpSpot { tag: 0u8, start: 0i64, calls: sign * spot.calls, inclusive: sign * spot.inclusive, exclusive: sign * spot.exclusive }
+                xp_row(mut text, mut rows, group, name, change, (spot.clone(), spot.clone(), side == 1u64), "none", if side == 0u64 { "base" } else { "new" }, status, false)
+            }
+        }
+    }
+    if matched == 0u64 { reasons.push("no unambiguous matching sites") }
+    for side in 0u64..2u64 {
+        let label = if side == 0u64 { "base" } else { "new" }
+        if reports[side].total == 0i64 { reasons.push("${label} profile has no attributed exclusive time") }
+        else if unmatched[side] >= reports[side].total / 10i64 + (if reports[side].total % 10i64 == 0i64 { 0i64 } else { 1i64 }) { reasons.push("${label} profile has at least 10% unmatched exclusive time") }
+    }
+    let outcome = if reasons.len() > 0u64 { "inconclusive" } else if regression { "regressed" } else { "clean" }
+    text.push("profile comparison: ${outcome}\n")
+    for reason in reasons { text.push("  ${reason}\n") }
+    if report.len() > 0u64 {
+        let out = "{"
+        api_json_text(mut out, "format", "xsht-profile-comparison/1")
+        api_json_key(mut out, "threshold_pct")
+        let percent = xa_f64_display(threshold)
+        if !xs_contains(percent, ".") { percent.push(".0") }
+        out.push(percent)
+        api_json_text(mut out, "outcome", outcome)
+        api_json_list(mut out, "reasons", reasons)
+        api_json_key(mut out, "sites")
+        out.push("${rows}]}\n")
+        let problem = xs_append(report, out, std.sys.OpenHow.Truncate)
+        if problem.len() > 0u64 { fail XsStop { message: "${report}: ${problem}" } }
+    }
+    let _ = bxsht_out(text)
+    if reasons.len() > 0u64 { 3u8 } else if regression { 1u8 } else { 0u8 }
+}
+
+const XP_RULE: str = "Evaluator host-call and parallel wait wall time; overlapping lifetimes are opaque."
+/// What a profile cannot see. `par-map` here runs its items one after another, so a profile has no stages.
+const XP_UNOBSERVED: str = "entry-script preparation (see xsht runtime-stats)\npar-map workers: items run in turn on the evaluator's thread\nexternal command internals"
+
+fn xp_span(mut out: str, key: view str, place: ProfPlace) {
+    api_json_key(mut out, key)
+    if place.line == 0u64 { out.push("null"); return }
+    out.push("{")
+    api_json_text(mut out, "file", place.file)
+    out.push(",\"start\":${place.start},\"end\":${place.end}}")
+}
+
+/// A call in the longest stack: its site, and its time there.
+struct XpStep { site: u64, inclusive: u64 }
+
+/// From the root, each time the child that took longest.
+fn xp_dominant(seen: Profiler) -> Vec<XpStep> {
+    let child: Vec<u32> = Vec.new()
+    let first = NONE
+    for i in 0u64..seen.paths.len() {
+        child.push(NONE)
+        let parent = seen.paths[i].parent
+        let old = if parent == NONE { first } else { child[parent.to_u64()] }
+        if old != NONE && seen.paths[old.to_u64()].inclusive > seen.paths[i].inclusive { continue }
+        if parent == NONE { first = i.to_u32() } else { child[parent.to_u64()] = i.to_u32() }
+    }
+    let out: Vec<XpStep> = Vec.new()
+    while first != NONE {
+        let path = seen.paths[first.to_u64()]
+        out.push(XpStep { site: path.site.to_u64(), inclusive: path.inclusive })
+        first = child[first.to_u64()]
+    }
+    out
+}
+
+/// The place that stands for a site: its definition, or the call of an operation.
+fn xp_site_place(run: ProfResult, site: u64) -> ProfPlace { if run.definitions[site].line > 0u64 { run.definitions[site].clone() } else { run.calls[site].clone() } }
+
+const XP_KINDS: [str; 9] = ["proc", "pure", "module", "module", "module-prepare", "module-init", "prepare-phase", "method", "core"]
+
+fn xp_step_json(mut out: str, run: ProfResult, site: u64, inclusive: u64) {
+    let place = xp_site_place(run, site)
+    api_json_key(mut out, "")
+    out.push("{")
+    api_json_text(mut out, "name", run.seen.sites[site].name)
+    api_json_text(mut out, "kind", XP_KINDS[run.seen.sites[site].kind.to_u64()])
+    api_json_text(mut out, "file", place.file)
+    out.push(",\"line\":${place.line},\"inclusive_ns\":${inclusive}}")
+}
+
+fn xp_edge_order(a: (u32, u32, u64), b: (u32, u32, u64)) -> Ordering {
+    if a.0 < b.0 || (a.0 == b.0 && a.1 < b.1) { Ordering.Less } else if a.0 == b.0 && a.1 == b.1 { Ordering.Equal } else { Ordering.Greater }
+}
+
+fn xp_report(run: ProfResult, overhead: u64) -> str needs { std.sys.Fs } {
+    let seen = run.seen
+    let out = "{\"complete\":${seen.dropped == 0u64},\"execution_status\":${run.status}"
+    api_json_text(mut out, "format", "xsht-profile/1")
+    out.push(",\"completeness\":{\"mode\":\"attribution\",\"overhead_ns_per_hook\":${overhead},\"dropped\":${seen.dropped},\"omitted_path_calls\":${seen.omitted}")
+    api_json_text(mut out, "blocked_time_rule", XP_RULE)
+    api_json_key(mut out, "opaque_regions")
+    out.push("[")
+    for i in 0u64..seen.regions.len() {
+        let wait = seen.regions[i]
+        api_json_key(mut out, "")
+        out.push("{")
+        api_json_text(mut out, "kind", wait.kind)
+        xp_span(mut out, "span", run.regions[i])
+        out.push(",\"wall_ns\":${wait.wall},\"count\":${wait.count},\"overlapping\":${wait.overlapping}}")
+    }
+    out.push("]}")
+    api_json_key(mut out, "sites")
+    out.push("[")
+    for i in 0u64..seen.sites.len() {
+        let site = seen.sites[i]
+        let place = xp_site_place(run, i)
+        api_json_key(mut out, "")
+        out.push("{")
+        api_json_text(mut out, "kind", XP_KINDS[site.kind.to_u64()])
+        api_json_text(mut out, "name", site.name)
+        api_json_text(mut out, "file", place.file)
+        api_json_count(mut out, "line", place.line)
+        xp_span(mut out, "definition_span", run.definitions[i])
+        xp_span(mut out, "call_site_span", run.calls[i])
+        out.push(",\"calls\":${site.calls},\"scalar_plan_calls\":0,\"inclusive_ns\":${site.inclusive},\"exclusive_ns\":${site.exclusive},\"blocked_ns\":${site.blocked},\"alloc_count\":${site.allocs},\"alloc_bytes\":${site.bytes}}")
+    }
+    out.push("]")
+    let edges: Vec<(u32, u32, u64)> = Vec.new()
+    for path in seen.paths { if path.parent != NONE { edges.push((seen.paths[path.parent.to_u64()].site, path.site, path.calls)) } }
+    edges.sort_by(|a: (u32, u32, u64), b: (u32, u32, u64)| -> Ordering { xp_edge_order(a, b) })
+    api_json_key(mut out, "edges")
+    out.push("[")
+    for i in 0u64..edges.len() {
+        let calls = edges[i].2
+        if i + 1u64 < edges.len() && xp_edge_order(edges[i], edges[i + 1u64]) is Ordering.Equal { edges[i + 1u64].2 = edges[i + 1u64].2 + calls; continue }
+        api_json_key(mut out, "")
+        out.push("{\"caller\":${edges[i].0},\"callee\":${edges[i].1},\"calls\":${calls}}")
+    }
+    out.push("],\"stages\":[]")
+    api_json_key(mut out, "critical_path")
+    out.push("[")
+    for step in xp_dominant(seen) { xp_step_json(mut out, run, step.site, step.inclusive) }
+    out.push("]")
+    api_json_text(mut out, "critical_path_kind", "dominant-aggregate-stack")
+    api_json_list(mut out, "unobserved", std.text.split(XP_UNOBSERVED, "\n"))
+    let binary = try { sha256_hex(std.sys.Fs.read("/proc/self/exe")?) } catch { _ => "" }
+    api_json_key(mut out, "provenance")
+    out.push("{")
+    api_json_text(mut out, "source_bundle_kind", "observed-source-map")
+    api_json_text(mut out, "source_bundle_sha256", sha256_hex(run.sources))
+    out.push(",\"runtime_source_revision\":null")
+    if binary.len() > 0u64 { api_json_text(mut out, "runtime_binary_sha256", binary) } else { out.push(",\"runtime_binary_sha256\":null") }
+    out.push(",\"linux_executable_verified\":${binary.len() > 0u64}}}\n")
+    out
+}
+
+/// Every stack with its own time, in the format that flame graph tools read.
+fn xp_folded(seen: Profiler) -> str {
+    let stacks: Vec<str> = Vec.new()
+    let out = ""
+    for path in seen.paths {
+        let name = std.text.replace(seen.sites[path.site.to_u64()].name, ";", "_")
+        let stack = if path.parent == NONE { name } else { "${stacks[path.parent.to_u64()]};${name}" }
+        if path.exclusive > 0u64 { out.push("${stack} ${path.exclusive}\n") }
+        stacks.push(stack)
+    }
+    out
+}
+
+fn xp_padded(value: u64, width: u64) -> str {
+    let out = "${value}"
+    while out.len() < width { out = " ${out}" }
+    out
+}
+
+fn xp_summary(run: ProfResult) -> str {
+    let seen = run.seen
+    let ranked: Vec<(u64, u64)> = Vec.new()
+    for i in 0u64..seen.sites.len() { ranked.push((seen.sites[i].exclusive, i)) }
+    ranked.sort_by(|a: (u64, u64), b: (u64, u64)| -> Ordering { if a.0 > b.0 || (a.0 == b.0 && a.1 < b.1) { Ordering.Less } else if a.1 == b.1 { Ordering.Equal } else { Ordering.Greater } })
+    let out = "profile: complete: ${seen.dropped == 0u64}\nprofile: exclusive ns  calls  site\n"
+    for i in 0u64..ranked.len() {
+        if i == 20u64 { break }
+        let place = xp_site_place(run, ranked[i].1)
+        out.push("${xp_padded(ranked[i].0, 20u64)} ${xp_padded(seen.sites[ranked[i].1].calls, 6u64)}  ${seen.sites[ranked[i].1].name} ${place.file}:${place.line}\n")
+    }
+    out.push("profile: dominant aggregate stack\n")
+    for step in xp_dominant(seen) {
+        let place = xp_site_place(run, step.site)
+        out.push("  ${step.inclusive} ns ${XP_KINDS[seen.sites[step.site].kind.to_u64()]} ${seen.sites[step.site].name} ${place.file}:${place.line}\n")
+    }
+    out
+}
+
+fn xp_save(path: str, text: str) -> bool needs { std.sys.Fs, std.sys.Stdio } {
+    if path.len() == 0u64 { return true }
+    let problem = xs_append(path, text, std.sys.OpenHow.Truncate)
+    if problem.len() > 0u64 { let _ = bxsht_err("xsht profile: failed to write '${path}': ${problem}\n") }
+    problem.len() == 0u64
+}
+
+fn xp_run(args: XsArgs, wall_offset_ns: i64, wall_set: bool) -> u8 needs { XaExecSys, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.os.Libc, XaFsSys, XaNetSys } {
+    let script = args.positionals[0].clone()
+    let p = program_for_files()
+    p.profile = true
+    let status = xs_prepare(mut p, script, "xsht profile")
+    if status != 0u8 { return status }
+    let outcome = eval_program_args_clock(mut p, default_limits(), xs_script_args(args.positionals), wall_offset_ns, wall_set)
+    let _ = bxsht_err(xs_outcome_errors(outcome))
+    if outcome.profile is Option.Some { value: run } {
+        if args.has("--json") && !xp_save(args.value("--json", ""), xp_report(run, prof_overhead())) { return 4u8 }
+        if args.has("--folded") && !xp_save(args.value("--folded", ""), xp_folded(run.seen)) { return 4u8 }
+        if !args.has("--quiet") { let _ = bxsht_out(xp_summary(run)) }
+    }
+    outcome.exit_code
+}
+
+fn xsht_profile(args_start: u64, wall_offset_ns: i64, wall_set: bool) -> u8 needs { XaExecSys, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.os.Libc, XaFsSys, XaNetSys } {
+    let args = xs_args("profile", args_start)
+    if args.done { return args.status }
+    if args.has("--native") && args.has("--hybrid") { return xs_fail("`--native` and `--hybrid` cannot be combined") }
+    if !args.has("--compare") {
+        if args.has("--threshold") { return xs_fail("`--threshold` requires `--compare`") }
+        if args.positionals.len() == 0u64 { return xs_fail("`xsht profile` requires SCRIPT") }
+        if args.has("--native") || args.has("--hybrid") { return xs_fail(UNSUPPORTED_LABEL) }
+        return xp_run(args, wall_offset_ns, wall_set)
+    }
+    if args.has("--quiet") { return xs_fail("`--quiet` cannot be combined with `--compare`") }
+    if args.has("--native") || args.has("--hybrid") { return xs_fail("`xsht profile --compare` does not accept `--native` or `--hybrid`") }
+    if args.positionals.len() != 2u64 || args.has("--folded") { return xs_fail("`xsht profile --compare` requires BASE.json NEW.json and does not accept --folded") }
+    let threshold = try { std.num.parse_f64(args.value("--threshold", "10"))? } catch { _ => -1.0 }
+    if !(threshold >= 0.0 && threshold < 1.0e300) { return xs_fail("`--threshold` must be a nonnegative percentage") }
+    xp_compare(args.positionals[0].clone(), args.positionals[1].clone(), threshold, args.value("--json", "")) catch { XsStop { message } => { let _ = bxsht_err("xsht profile: ${message}\n"); 2u8 } }
+}

@@ -1,0 +1,169 @@
+namespace bxsh
+
+// `process.spawn_duplex`: a child whose three standard streams are pipes the script reads and writes.
+
+const DUPLEX_CHUNK: i64 = 65536i64
+
+// The parent's ends of stdin, stdout and stderr, -1 once closed, and stdout read past the last line taken.
+struct XaDuplex { id: i64, fds: [i32; 3], ahead: Vec<u8>, scanned: u64 }
+
+fn xa_duplex_member(member: view str) -> bool { member == "write_stdin" || member == "close_stdin" || member == "read_stdout" || member == "read_stdout_line" || member == "read_stderr" }
+
+fn Machine.xa_duplex_slot(m: Machine, id: i64) -> i64 {
+    for at in 0u64..m.duplex.len() { if m.duplex[at].id == id { return at.to_i64() } }
+    -1i64
+}
+
+fn Machine.xa_duplex_shut(mut m: Machine, slot: u64, which: u64) needs { std.os.Libc } {
+    xa_close_raw_if(m.duplex[slot].fds[which])
+    m.duplex[slot].fds[which] = -1i32
+}
+
+fn Machine.xa_duplex_forget(mut m: Machine, slot: u64) needs { std.os.Libc } {
+    for which in 0u64..3u64 { m.xa_duplex_shut(slot, which) }
+    m.duplex[slot].id = -1i64
+}
+
+fn Machine.xa_spawn_duplex(mut m: Machine, command: u32, lifetime_ms: i64) -> u32 needs { XaExecSys, std.sys.Fs, std.sys.Env, std.os.Libc, XaFsSys, std.sys.Stdio } {
+    let plan = xa_plan_from_map(m, command)
+    if plan.detach || plan.same_group || plan.new_session || plan.ignore_hup { return m.xa_proc_error("duplex child requires its own managed process group", "spawn-options") }
+    if lifetime_ms <= 0i64 { return m.xa_proc_error("duplex lifetime must be positive and representable", "spawn-options") }
+    if plan.stdin_kind != 0i64 || plan.stdout_path != "" || plan.stderr_path != "" || plan.timeout_ms > 0i64 { return m.xa_proc_error("duplex stdin and outputs cannot be redirected; use the duplex lifetime", "spawn-options") }
+    let env = xa_plan_envp(m, plan.env, plan.env_clear)
+    let cwd = xa_exec_effective_cwd(m, plan.cwd)
+    let program = xa_plan_program(plan.target, cwd, env)
+    if !program.ok { return m.xa_proc_error(program.msg, program.kind) }
+    let job = xa_launch_of(plan, program.path, env, if cwd.has { cwd.abs } else { "" })
+    let ours: [i32; 3] = [-1i32, -1i32, -1i32]
+    for which in 0u64..3u64 {
+        let pair = xa_pipe_pair()
+        ours[which] = if which == 0u64 { pair.write } else { pair.read }
+        job.stdio[which] = if which == 0u64 { pair.read } else { pair.write }
+    }
+    let started = xa_step_failed(0i64, std.os.EMFILE.to_i64())
+    if ours[2] >= 0i32 { started = m.xa_launch(job) }
+    for fd in job.stdio { xa_close_raw_if(fd) }
+    if started.code != 0i64 {
+        for fd in ours { xa_close_raw_if(fd) }
+        return xa_launch_error(mut m, plan.target, started)
+    }
+    for fd in ours { xa_fd_nonblocking(fd) }
+    let id = m.xa_proc_register(started.pid, true, xa_mono_ms() + lifetime_ms, plan.has_accept, plan.accept_codes)
+    m.duplex.push(XaDuplex { id: id, fds: ours, ahead: Vec.new(), scanned: 0u64 })
+    let handle = m.store.x12a_process_handle_map(id, started.pid, plan.target, plan.argv, false)
+    xa_ok_handle(mut m, handle)
+}
+
+/// What one read of an output gave: the bytes, or an end, or nothing yet, or an errno.
+struct XaDuplexRead { data: Vec<u8>, end: bool, code: i64 }
+
+fn Machine.xa_duplex_read(mut m: Machine, slot: u64, which: u64, most: u64) -> XaDuplexRead needs { std.os.Libc } {
+    let out = XaDuplexRead { data: Vec.new(), end: false, code: 0i64 }
+    let fd = m.duplex[slot].fds[which]
+    if fd < 0i32 { out.end = true; return out }
+    let buf: Vec<u8> = Vec.filled<u8>(most, 0u8)
+    let got: i64 = try { std.os.Libc.read(fd, mut buf.slice_mut(0u64, most))? } catch { std.os.Errno { code: c } => -c.to_i64() }
+    if got == 0i64 { m.xa_duplex_shut(slot, which); out.end = true }
+    else if got > 0i64 { buf.truncate(got.to_u64()); out.data = buf }
+    else if got != -std.os.EAGAIN.to_i64() && got != -std.os.EINTR.to_i64() { out.code = -got }
+    out
+}
+
+/// Before an ordinary wait: closes stdin and discards output until the child ends or its lifetime does.
+fn Machine.xa_duplex_settle(mut m: Machine, id: i64) needs { XaExecSys, std.os.Libc } {
+    let at = m.xa_duplex_slot(id)
+    if at < 0i64 { return }
+    let slot = at.to_u64()
+    m.xa_duplex_shut(slot, 0u64)
+    while xa_mono_ms() < m.proc_deadline_ms[id.to_u64()] && !xa_child_ended(m.proc_pids[id.to_u64()].to_i32()) {
+        let moved = false
+        for which in 1u64..3u64 {
+            let got = m.xa_duplex_read(slot, which, 16384u64)
+            if got.data.len() > 0u64 { moved = true }
+            if got.code != 0i64 { m.xa_duplex_shut(slot, which) }
+        }
+        if !moved { xa_proc_pause_ms(2i64) }
+    }
+    m.xa_duplex_forget(slot)
+}
+
+/// Ends a child whose lifetime passed or that a signal canceled, and answers with why.
+fn Machine.xa_duplex_stop(mut m: Machine, id: u64, slot: u64, why: str, kind: str) -> u32 needs { std.os.Libc, std.sys.Process } {
+    let pid = m.proc_pids[id].to_i32()
+    xa_proc_kill(pid, true, 9i32)
+    let _ = xa_proc_waitpid(pid, false)
+    m.proc_live[id] = 0u8
+    m.xa_duplex_forget(slot)
+    m.xa_proc_error(why, kind)
+}
+
+fn Machine.xa_duplex_call(mut m: Machine, p: Program, member: view str, handle: u32, names: Vec<u32>, vals: Vec<u32>) -> u32 needs { std.os.Libc, XaNetSys, std.sys.Env, std.sys.Process, std.sys.Stdio, XaExecSys, XaFsSys, std.sys.Fs } {
+    let writing = member == "write_stdin"
+    let closing = member == "close_stdin"
+    let by_line = member == "read_stdout_line"
+    let data: Vec<u8> = if writing { xa_byte_data(m, xa_arg(p, names, vals, 0u64, "data")) } else { Vec.new() }
+    let most = if writing || closing { 0i64 } else { xa_int_of(m, xa_arg(p, names, vals, 0u64, "max_bytes")) }
+    if by_line && most <= 0i64 { return m.xa_proc_error("duplex max_bytes must be positive", "io") }
+    if !by_line && !writing && !closing && (most < 1i64 || most > DUPLEX_CHUNK) { return m.xa_proc_error("duplex max_bytes must be between 1 and 65536", "io") }
+    let limit = xa_opt_int(m, xa_arg(p, names, vals, 1u64, "timeout"))
+    let until = if limit.has { xa_mono_ms() + limit.value } else { 9223372036854775807i64 }
+    let id = xa_handle_id(m, handle)
+    if id < 0i64 || id.to_u64() >= m.proc_live.len() || m.proc_live[id.to_u64()] == 0u8 { return m.xa_proc_error("process handle is no longer live", "unknown") }
+    let at = m.xa_duplex_slot(id)
+    if at < 0i64 { return m.xa_proc_error("operation requires a duplex process handle", "io") }
+    let slot = at.to_u64()
+    let which: u64 = if writing { 0u64 } else if member == "read_stderr" { 2u64 } else { 1u64 }
+    let deadline = m.proc_deadline_ms[id.to_u64()]
+    loop {
+        if xa_mono_ms() >= deadline { return m.xa_duplex_stop(id.to_u64(), slot, "duplex process lifetime expired", "timeout") }
+        m.xa_service_wait_signals()
+        if m.hook_force || (m.hook_shutdown && m.xa_abort_due()) { return m.xa_duplex_stop(id.to_u64(), slot, "duplex process canceled", "canceled") }
+        if closing { m.xa_duplex_shut(slot, 0u64); return xa_ok_unit(mut m) }
+        if writing {
+            let fd = m.duplex[slot].fds[0]
+            if fd < 0i32 { return m.xa_proc_error("duplex stdin is closed", "io") }
+            if data.len() == 0u64 { return xa_ok_int(mut m, 0i64) }
+            let size = if data.len() > DUPLEX_CHUNK.to_u64() { DUPLEX_CHUNK.to_u64() } else { data.len() }
+            let before = xa_sigpipe_hold()
+            let put = xa_libc_write_raw(fd, data[0u64..size])
+            xa_sigpipe_release(before)
+            if put > 0i64 { return xa_ok_int(mut m, put) }
+            if put == -std.os.EPIPE.to_i64() { m.xa_duplex_shut(slot, 0u64); return m.xa_proc_error("duplex stdin broken pipe", "io") }
+            if put != -std.os.EAGAIN.to_i64() && put != -std.os.EINTR.to_i64() { return m.xa_proc_error(xa_oserr_text(-put), "io") }
+        } else {
+            let ahead = m.duplex[slot].ahead.clone()
+            if by_line {
+                let end = m.duplex[slot].scanned
+                while end < ahead.len() && ahead[end] != 10u8 { end = end + 1u64 }
+                if end.to_i64() > most { return m.xa_proc_error("the stdout line exceeds ${most} bytes", "capture-limit") }
+                m.duplex[slot].scanned = end
+                if end < ahead.len() {
+                    m.duplex[slot].ahead = ahead[end + 1u64..ahead.len()].to_vec()
+                    m.duplex[slot].scanned = 0u64
+                    return xa_ok_bytes_vec(mut m, ahead[0u64..end].to_vec())
+                }
+            } else if which == 1u64 && ahead.len() > 0u64 {
+                let count = if ahead.len() > most.to_u64() { most.to_u64() } else { ahead.len() }
+                m.duplex[slot].ahead = ahead[count..ahead.len()].to_vec()
+                m.duplex[slot].scanned = if m.duplex[slot].scanned > count { m.duplex[slot].scanned - count } else { 0u64 }
+                return xa_ok_bytes_vec(mut m, ahead[0u64..count].to_vec())
+            }
+            let got = m.xa_duplex_read(slot, which, if by_line { 16384u64 } else { most.to_u64() })
+            if got.code != 0i64 { return m.xa_proc_error(xa_oserr_text(got.code), "io") }
+            if got.end {
+                if by_line && ahead.len() > 0u64 { return m.xa_proc_error("stdout ended inside a line", "io") }
+                return xa_ok_handle(mut m, m.store.new_option_none())
+            }
+            if got.data.len() > 0u64 {
+                if !by_line { return xa_ok_bytes_vec(mut m, got.data) }
+                m.duplex[slot].ahead.append_copy(got.data)
+                continue
+            }
+        }
+        let now = xa_mono_ms()
+        if now >= until && until < deadline { return m.xa_proc_error("duplex pipe operation timed out", "timeout") }
+        let stop = if until < deadline { until } else { deadline }
+        let wait = if stop - now > 20i64 { 20i64 } else { stop - now }
+        let _ = m.xa_net_wait_fd(m.duplex[slot].fds[which], if writing { std.os.POLLOUT } else { std.os.POLLIN }, xa_mono_ms() + wait)
+    }
+}

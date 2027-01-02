@@ -1,0 +1,185 @@
+namespace bxsh
+
+// The project config, `xsht-config.ini`, as the tools and the import loader read it.
+
+/// Reads and decodes one config. A file that does not exist is an empty config.
+fn config_read(path: str) -> formats.IniDocument needs { std.sys.Fs } fails { XsStop } {
+    let problem = ""
+    let text: str = try { std.sys.Fs.read_text(path)? } catch {
+        std.Malformed { .. } => { problem = "stream did not contain valid UTF-8"; "" },
+        std.sys.IoError { kind, .. } => { if !(kind is std.sys.IoKind.NotFound) { problem = xa_io_err_text(kind) }; "" },
+    }
+    if problem.len() > 0u64 { fail XsStop { message: "failed to read xsht-config.ini '${path}': ${problem}" } }
+    match formats.ini_decode(text) {
+        Result.Ok { value: config } => config,
+        Result.Err { error } => fail XsStop { message: "invalid xsht-config.ini '${path}': ${error.message}" },
+    }
+}
+
+/// The entries that a config lists for a key of a section, or of the top level for `""`.
+fn config_list(config: formats.IniDocument, section: view str, key: view str) -> Vec<str> {
+    let entries: Vec<formats.IniEntry> = if section.len() == 0u64 { config.entries } else {
+        match config.get(section) {
+            Option.Some { value } => value.section_entries() ?? Vec.new(),
+            Option.None => Vec.new(),
+        }
+    }
+    let out: Vec<str> = Vec.new()
+    for entry in entries {
+        if entry.key != key { continue }
+        let text = entry.value.as_str() ?? ""
+        for line in std.text.split(text, "\n") { if line.len() > 0u64 { out.push(line.clone()) } }
+    }
+    out
+}
+
+/// The module roots that the config in a directory names; without a setting, that directory.
+fn config_module_roots(dir: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = Vec.new()
+    let config = config_read(path_join(dir, "xsht-config.ini")) catch { XsStop { .. } => return out }
+    let here = if dir.len() == 0u64 { "." } else { dir.clone() }
+    for entry in config_list(config, "", "module_path") { out.push(if entry == "." { here.clone() } else if std.text.starts_with(entry, "/") { entry.clone() } else { path_join(dir, entry) }) }
+    if out.len() == 0u64 { out.push(here) }
+    out
+}
+
+// A `[command-signature.NAME]` section: its keys and values as written.
+pub struct XsSignature { name: str, keys: Vec<str>, values: Vec<str> }
+fn XsSignature.all(s: XsSignature, key: view str) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0u64..s.keys.len() { if s.keys[i] == key && s.values[i] != "" { out.push(s.values[i].clone()) } }
+    out
+}
+fn XsSignature.one(s: XsSignature, key: view str) -> str { let v = s.all(key); if v.len() == 0 { "" } else { v[0].clone() } }
+fn XsSignature.problem(s: XsSignature) -> str {
+    let sec = "xsht-config.ini [command-signature.${s.name}]"
+    for key in ["reviewed-version", "pinned-version", "complete"] { if !s.keys.contains(key) { return "$sec requires '$key'" } }
+    if s.one("complete") != "true" && s.one("complete") != "false" { return "$sec 'complete' must be true or false" }
+    let first = ""
+    for key in s.keys {
+        match key { "reviewed-version" | "pinned-version" | "complete" | "applet" | "flags" | "value-flags" => {}, _ => if first == "" || key < first { first = key.clone() } }
+    }
+    if first != "" { return "invalid $sec key '$first'" }
+    if s.keys.contains("applet") && s.all("flags").len() + s.all("value-flags").len() > 0 { return "$sec 'applet' replaces 'flags' and 'value-flags'" }
+    ""
+}
+
+pub struct XsToolCfg {
+    line_width: u64 = 120u64,
+    invalid: bool = false,
+    message: str = "",
+    excludes: Vec<str> = Vec.new(),
+    format_excludes: Vec<str> = Vec.new(),
+    lint_rule_excl_code: Vec<str> = Vec.new(),
+    lint_rule_excl_glob: Vec<str> = Vec.new(),
+    lint_off: Vec<str> = Vec.new(),
+    lint_on: Vec<str> = Vec.new(),
+    signatures: Vec<XsSignature> = Vec.new(),
+    runless_except: Vec<str> = Vec.new(),
+    dead_excludes: Vec<str> = Vec.new(),
+    public_api: Vec<str> = Vec.new(),
+    includes: Vec<str> = Vec.new(),
+    test_roots: Vec<str> = Vec.new(),
+    annotate_set: bool = false,
+    annotate_classes: Vec<str> = Vec.new(),
+}
+
+fn xs_tool_cfg_error(message: str) -> XsToolCfg { XsToolCfg { invalid: true, message: message.clone() } }
+
+/// The checked settings of one config file.
+fn xs_tool_load_cfg(path: str) -> XsToolCfg needs { std.sys.Fs } {
+    let config = config_read(path) catch { XsStop { message } => return xs_tool_cfg_error(message) }
+    let cfg = XsToolCfg {
+        excludes: config_list(config, "", "exclude"),
+        includes: config_list(config, "", "include"),
+        test_roots: config_list(config, "", "test_roots"),
+        format_excludes: config_list(config, "format", "exclude"),
+        runless_except: config_list(config, "lint", "runless-except"),
+        dead_excludes: config_list(config, "dead-code", "exclude"),
+        public_api: config_list(config, "dead-code", "public-api"),
+        annotate_classes: config_list(config, "check", "annotate"),
+    }
+    for entry in config.entries {
+        let fields = entry.value.section_entries() ?? Vec.new()
+        if entry.key == "module_path" && entry.value.section_entries() is Option.Some(_) {
+            return xs_tool_cfg_error("invalid xsht-config.ini module_path: expected a list of directories, not a section")
+        }
+        if entry.key == "check" { for field in fields { if field.key == "annotate" { cfg.annotate_set = true } } }
+        if entry.key == "format" {
+            for width in config_list(config, "format", "line-width") {
+                cfg.line_width = xs_positive_u64(std.text.trim(width))
+                if cfg.line_width == 0u64 { return xs_tool_cfg_error("invalid xsht-config.ini format.line-width: expected a positive integer") }
+            }
+        }
+        if entry.key == "lint" {
+            for field in fields {
+                // The switch of a return-annotation rule names it in the plural.
+                let rule = match field.key {
+                    "prefer-inferred-pure-returns" => "prefer-inferred-pure-return",
+                    "prefer-inferred-proc-returns" => "prefer-inferred-proc-return",
+                    _ => field.key.clone(),
+                }
+                let on = field.value.as_str() ?? ""
+                if on == "false" { cfg.lint_off.push(rule) } else if on == "true" { cfg.lint_on.push(rule) }
+            }
+        }
+        if std.text.starts_with(entry.key, "command-signature.") {
+            let signature = XsSignature { name: entry.key[18..entry.key.len()].clone(), keys: [], values: [] }
+            for field in fields {
+                for value in std.text.split(field.value.as_str() ?? "", "\n") { signature.keys.push(field.key.clone()); signature.values.push(value.clone()) }
+            }
+            let problem = signature.problem()
+            if problem != "" { return xs_tool_cfg_error(problem) }
+            cfg.signatures.push(signature)
+        }
+        if std.text.starts_with(entry.key, "lint.") {
+            if !xs_lint_selectable(entry.key) { return xs_tool_cfg_error("xsht-config.ini [${entry.key}] does not name a lint rule") }
+            for glob in config_list(config, entry.key, "exclude") {
+                cfg.lint_rule_excl_code.push(entry.key.clone())
+                cfg.lint_rule_excl_glob.push(glob.clone())
+            }
+        }
+    }
+    cfg
+}
+
+/// The settings that govern a file: those of the nearest config above it.
+fn xs_tool_cfg_for_path(path: str) -> XsToolCfg needs { std.sys.Fs } {
+    match nearest_config_dir(path) {
+        Option.Some { value: dir } => xs_tool_load_cfg(path_join(dir, "xsht-config.ini")),
+        Option.None => XsToolCfg {},
+    }
+}
+
+fn xs_tool_cfg_dir(path: str) -> str needs { std.sys.Fs } { nearest_config_dir(path) ?? "" }
+
+/// A path from the filesystem root, with `.` dropped and each `..` cancelling the part before it.
+fn xs_absolute(path: str) -> str needs { std.sys.Fs } { xs_absolute_from(path_canonical("."), path) }
+
+fn xs_absolute_from(cwd: str, path: str) -> str {
+    let whole = if std.text.starts_with(path, "/") { path.clone() } else { "${cwd}/${path}" }
+    let parts: Vec<str> = Vec.new()
+    for part in std.text.split(whole, "/") {
+        if part == ".." { if parts.len() > 0u64 { parts.truncate(parts.len() - 1u64) } }
+        else if part.len() > 0u64 && part != "." { parts.push(part.clone()) }
+    }
+    "/${std.text.join(parts, "/")}"
+}
+
+/// Whether a walk of `root` skips a file: a config excludes files of the projects nested below
+/// it too, so every config from the file up to the one that governs `root` is asked.
+fn xs_discovery_excludes(root: str, path: str, fmt_mode: bool) -> bool needs { std.sys.Fs } {
+    let top = xs_absolute(root)
+    let file = xs_absolute(path)
+    let governed = path.clone()
+    while true {
+        let dir: str = match nearest_config_dir(governed) { Option.Some { value } => value, Option.None => return false }
+        let cfg = xs_tool_cfg_for_path(governed)
+        let here = xs_absolute(dir)
+        let relative = if std.text.starts_with(file, "${here}/") { file[here.len() + 1u64..file.len()].clone() } else { file[1u64..file.len()].clone() }
+        if xs_tool_any_glob(cfg.excludes, relative) || (fmt_mode && xs_tool_any_glob(cfg.format_excludes, relative)) { return true }
+        if here == top || !std.text.starts_with(here, "${top}/") { return false }
+        governed = dir
+    }
+    false
+}

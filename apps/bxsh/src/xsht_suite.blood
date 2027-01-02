@@ -1,0 +1,692 @@
+namespace bxsh
+
+// `xsht test`: discovery, selection, the run, its event ledger and the summary.
+
+struct XsTestCase {
+    id: str,
+    file: str,
+    name: str,
+    valid: bool,
+    /// Why the file of an invalid case holds no runnable test.
+    message: str,
+    /// For an impact analysis: the files it is made of and the checker's effect bits.
+    sources: Vec<str> = Vec.new(),
+    effects: u32 = 0u32,
+}
+
+const XT_PASSED: u64 = 0u64
+const XT_FAILED: u64 = 1u64
+const XT_SKIPPED: u64 = 2u64
+const XT_TIMED_OUT: u64 = 3u64
+const XT_CANCELLED: u64 = 4u64
+const XT_NOT_EXECUTED: u64 = 5u64
+
+fn xt_outcome_name(kind: u64) -> str {
+    let names: Vec<str> = ["passed", "failed", "skipped", "timed_out", "cancelled", "not_executed"]
+    names[kind].clone()
+}
+
+struct XsTestResult {
+    kind: u64,
+    detail: str,
+    limit_ms: u64 = 0u64,
+    duration_ns: u64 = 0u64,
+    stdout: str = "",
+    stderr: str = "",
+    /// Why the temporary directory could not be removed.
+    cleanup: str = "",
+    /// Whether `looked_at` holds every path that the test looked at.
+    observed: bool = false,
+    looked_at: Vec<str> = Vec.new(),
+    /// Its coverage rows.
+    coverage: str = "",
+}
+
+/// How each test of a run is evaluated.
+struct XsTestRun {
+    /// 0 is no limit.
+    timeout_ms: u64,
+    nocapture: bool,
+    keep_temp: bool,
+    wall_offset_ns: i64,
+    wall_set: bool,
+    /// The test has this process for itself.
+    apart: bool = false,
+    /// Records the paths that the tests look at.
+    watch: bool = false,
+    coverage: bool = false,
+    /// INT and TERM of the whole run.
+    signals: XaCancelWatch = xa_cancel_watch_none(),
+    signal: i64 = 0i64,
+}
+
+/// Whether the run was asked to stop.
+fn XsTestRun.signalled(mut r: XsTestRun) -> bool needs { std.os.Libc } {
+    if r.signal == 0i64 && r.signals.ok { r.signal = x12a_signal_watch_wait(r.signals.fd, 0u64) }
+    r.signal > 0i64
+}
+
+struct XsTestSelect {
+    filters: Vec<str>,
+    exact: bool,
+    /// Sorted.
+    ids: Vec<str>,
+}
+
+/// Where a string stands, or would stand, in a sorted list.
+fn xs_sorted_at(items: Vec<str>, item: view str) -> u64 {
+    let low: u64 = 0u64
+    let high = items.len()
+    while low < high {
+        let middle = (low + high) / 2u64
+        if xs_tool_less(items[middle], item) { low = middle + 1u64 } else { high = middle }
+    }
+    low
+}
+
+fn xs_sorted_has(items: Vec<str>, item: view str) -> bool {
+    let at = xs_sorted_at(items, item)
+    at < items.len() && xs_eq(items[at], item)
+}
+
+fn xs_id_in_file(id: view str, file: view str) -> bool {
+    xs_starts(id, file) && (id.len() == file.len() || std.text.matches_at(id, file.len(), "::"))
+}
+
+fn XsTestSelect.matches(s: XsTestSelect, id: view str) -> bool {
+    if s.ids.len() > 0u64 { return xs_sorted_has(s.ids, id) }
+    if s.filters.len() == 0u64 { return true }
+    for filter in s.filters { if if s.exact { xs_eq(id, filter) } else { xs_contains(id, filter) } { return true } }
+    false
+}
+
+/// Whether an exact ID names a test of a file. An ID stays opaque: a path may itself hold `::`.
+fn XsTestSelect.ids_in_file(s: XsTestSelect, file: str) -> bool {
+    let prefix = "${file}::"
+    let at = xs_sorted_at(s.ids, prefix)
+    xs_sorted_has(s.ids, file) || (at < s.ids.len() && std.text.starts_with(s.ids[at], prefix))
+}
+
+/// The files under `root` that the exact IDs may name, read from the IDs themselves.
+fn XsTestSelect.named_files(s: XsTestSelect, root: str) -> Vec<str> needs { std.sys.Fs } {
+    let under = if root == "." { "" } else { "${xs_tool_norm_path(root)}/" }
+    let out: Vec<str> = Vec.new()
+    for id in s.ids {
+        if !std.text.starts_with(id, under) { continue }
+        let path = ""
+        for part in std.text.split(id, "::") {
+            path.push(part)
+            if std.text.ends_with(path, ".xsh") && (out.len() == 0u64 || out[out.len() - 1u64] != path) && file_exists(path) { out.push(path.clone()) }
+            path.push("::")
+        }
+    }
+    out
+}
+
+/// Whether the selection can name a test of a file, before the file is parsed.
+fn XsTestSelect.may_name(s: XsTestSelect, file: str) -> bool needs { std.sys.Fs } {
+    if s.ids.len() > 0u64 { return s.ids_in_file(file) }
+    if s.filters.len() == 0u64 { return true }
+    for filter in s.filters {
+        if s.exact { if xs_id_in_file(filter, file) { return true }; continue }
+        if std.text.contains(file, filter) || std.text.contains(file, ":") { return true }
+        let cut = std.text.find(filter, ":") catch { _ => filter.len() }
+        if cut < filter.len() { if std.text.ends_with(file, filter[0u64..cut]) { return true }; continue }
+        match xs_read_text(file) { Result.Ok { value: text } => if std.text.contains(text, filter) { return true }, Result.Err { .. } => return true }
+    }
+    false
+}
+
+/// Whether the selection names a file that does not compile, or a test that it declares.
+fn XsTestSelect.names_invalid(s: XsTestSelect, file: str, p: Program) -> bool {
+    if if s.ids.len() > 0u64 { s.ids_in_file(file) } else { s.matches(file) } { return true }
+    if p.mod_root.len() == 0u64 || p.mod_root[0u64] == NONE { return false }
+    for child in p.children(p.mod_root[0u64]) {
+        let node = child.to_u64()
+        let kind = p.ast_kind[node]
+        if kind != NK_TEST && kind != NK_FN { continue }
+        let name = p.text(p.ast_a[node])
+        if (kind == NK_TEST || std.text.starts_with(name, "test_")) && s.matches("${file}::${name}") { return true }
+    }
+    false
+}
+
+/// A UTF-8 regular file of at most 16 MiB.
+fn xs_read_regular(path: str, label: view str) -> str needs { std.sys.Fs } fails { XsStop } {
+    let info: std.sys.Stat = try { std.sys.Fs.stat(path_canonical(path))? } catch { std.sys.IoError { kind, .. } => fail XsStop { message: "cannot read ${label} ${path}: ${xa_io_err_text(kind)}" } }
+    if !(info.kind is std.sys.FileKind.File) { fail XsStop { message: "${label} ${path} must be a regular file" } }
+    if info.len > 16777216u64 { fail XsStop { message: "${label} ${path} exceeds 16 MiB" } }
+    match xs_read_text(path) { Result.Ok { value } => value, Result.Err { error } => fail XsStop { message: "cannot read ${label} ${path}: ${error}" } }
+}
+
+fn xt_exact_ids_file(path: str) -> Vec<str> needs { std.sys.Fs } fails { XsStop } {
+    let text = xs_read_regular(path, "exact IDs file")?
+    let store = store_init()
+    let root: u32 = match xs_json_read(mut store, text) { Result.Ok { value } => value, Result.Err { error } => fail XsStop { message: "invalid exact IDs JSON in ${path}: ${error}" } }
+    let ids: Vec<str> = Vec.new()
+    let listed = store.kind(root) == VK_LIST
+    if listed {
+        for i in 0u32..store.list_len(root) {
+            let item = store.list_at(root, i)
+            if store.kind(item) == VK_STR { ids.push(store.text(item).to_owned()) } else { listed = false }
+        }
+    }
+    if !listed || ids.len() == 0u64 { fail XsStop { message: "exact IDs file must contain a nonempty JSON array of strings" } }
+    ids
+}
+
+/// The test file that was prepared last, so that its tests need not prepare it again.
+struct XsReady { file: str, program: Program }
+
+/// The tests of a selection, in the order of their files, or a message.
+fn xt_discover(select: XsTestSelect, progress: bool, listing: bool, mut ready: XsReady) -> Vec<XsTestCase> needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { XsStop } {
+    let config: formats.IniDocument = config_read("xsht-config.ini")?
+    let roots = config_list(config, "", "test_roots")
+    for root in roots { if !file_exists(root) && !xs_tool_is_dir(root) { fail XsStop { message: "`test_roots` entry does not exist: ${root}" } } }
+    if roots.len() == 0u64 { roots.push("tests") }
+    if progress { let _ = bxsht_err("xsht: finding native test files\n") }
+    let found: Vec<str> = Vec.new()
+    for root in roots {
+        if !xs_tool_is_dir(root) { if std.text.ends_with(root, ".xsh") && file_exists(root) { found.push(root.clone()) }; continue }
+        let walked: Vec<str> = Vec.new()
+        if select.ids.len() > 0u64 { walked = select.named_files(root) } else { xs_tool_collect_under(root, mut walked) }
+        for path in walked { if !xs_tool_path_skipped(path) && !xs_discovery_excludes(root, path, false) { found.push(path.clone()) } }
+    }
+    found.sort_by(|a: str, b: str| -> Ordering { std.text.cmp(a, b) })
+    let files: Vec<str> = Vec.new()
+    for path in found {
+        if files.len() > 0u64 && files[files.len() - 1u64] == path { continue }
+        if !select.may_name(path) { continue }
+        let cfg = xs_tool_cfg_for_path(path)
+        if cfg.invalid { fail XsStop { message: cfg.message } }
+        files.push(path.clone())
+    }
+    if progress {
+        let _ = bxsht_err(if files.len() == 0u64 { "xsht: no native test files selected\n" } else { "xsht: native test files to load: ${files.len()}\nxsht: native test files to check: ${files.len()}\n" })
+    }
+    let cases: Vec<XsTestCase> = Vec.new()
+    for path in files {
+        ready = XsReady { file: path.clone(), program: xs_test_prepare(path, listing) }
+        let p = ready.program
+        if p.has_errors() {
+            if select.names_invalid(path, p) { cases.push(XsTestCase { id: path.clone(), file: path.clone(), name: "", valid: false, message: p.render_diags() }) }
+            continue
+        }
+        let root = p.mod_root[0u64]
+        for child in p.children(root) {
+            let node = child.to_u64()
+            if p.ast_kind[node] != NK_TEST { continue }
+            let name = p.text(p.ast_a[node]).to_owned()
+            let id = "${path}::${name}"
+            if !select.matches(id) { continue }
+            let sources: Vec<str> = [path.clone()]
+            for i in 0u64..p.import_node.len() { if p.import_module[i] != NONE { let _ = xs_add_path(mut sources, p.import_path[i].clone()) } }
+            cases.push(XsTestCase { id: id, file: path.clone(), name: name, valid: true, message: "", sources: sources, effects: fn_required_effect_mask(p, p.ast_aux2[node]) })
+        }
+    }
+    if progress && files.len() > 0u64 { let _ = bxsht_err("xsht: checked ${files.len()}/${files.len()} native test files\n") }
+    cases.sort_by(|a: XsTestCase, b: XsTestCase| -> Ordering { std.text.cmp(a.id, b.id) })
+    cases
+}
+
+/// Why a selection does not name the tests that it asked for, or empty.
+fn xt_refuses(select: XsTestSelect, cases: Vec<XsTestCase>, listing: bool) -> str {
+    let invalid = false
+    for case in cases { if !case.valid { invalid = true } }
+    if select.exact {
+        for filter in select.filters {
+            let answered = false
+            for case in cases { if if case.valid { case.id == filter } else { xs_id_in_file(filter, case.id) } { answered = true; break } }
+            if !answered { return "no native tests matched exact filter: ${filter}" }
+        }
+    }
+    if select.ids.len() > 0u64 {
+        let available: Vec<str> = Vec.new()
+        for case in cases {
+            if !case.valid { return "invalid selected native test module ${case.id}:\n${std.text.trim_end(case.message)}" }
+            available.push(case.id.clone())
+        }
+        for id in select.ids { if !xs_sorted_has(available, id) { return "missing exact test ID: ${id}" } }
+    }
+    if !listing && !invalid {
+        for filter in select.filters {
+            let answered = false
+            for case in cases { if std.text.contains(case.id, filter) { answered = true; break } }
+            if !answered { return "no native tests matched filter: ${filter}" }
+        }
+    }
+    for i in 1u64..cases.len() { if cases[i].id == cases[i - 1u64].id { return "duplicate discovered test ID: ${cases[i].id}" } }
+    ""
+}
+
+/// Opens a file, writes a text and closes it; the host's message if that failed.
+fn xs_append(path: str, text: str, how: std.sys.OpenHow) -> str needs { std.sys.Fs } {
+    try {
+        let fd = std.sys.Fs.open(path, how)?
+        let problem: str = try { std.sys.Fs.write_all(fd, text)?; "" } catch { std.sys.IoError { kind, .. } => xa_io_err_text(kind) }
+        std.sys.Fs.close(move fd)?
+        problem
+    } catch { std.sys.IoError { kind, .. } => xa_io_err_text(kind) }
+}
+
+/// The schema-1 event stream of `--events-jsonl`, written as the run goes.
+struct XsTestLedger {
+    /// Empty without `--events-jsonl`.
+    path: str,
+    run_id: str,
+    /// The first write that failed; nothing is written after it.
+    failure: str,
+    outcomes: Vec<Option<u64>>,
+    ids: Vec<str>,
+}
+
+fn XsTestLedger.emit(mut l: XsTestLedger, event: view str, fields: view str) needs { std.sys.Fs } {
+    if l.failure.len() > 0u64 || l.path.len() == 0u64 { return }
+    let line = "{\"schema\":1"
+    api_json_text(mut line, "run_id", l.run_id)
+    api_json_text(mut line, "event", event)
+    line.push(",${fields}}\n")
+    let problem = xs_append(l.path, line, std.sys.OpenHow.Append)
+    if problem.len() > 0u64 { l.failure = "cannot write test events: ${problem}" }
+}
+
+fn XsTestLedger.start(mut l: XsTestLedger, at: u64, worker: u64, offset_ns: u64) needs { std.sys.Fs } {
+    let fields = ""
+    api_json_text(mut fields, "case_id", l.ids[at])
+    l.emit("case_started", "${fields},\"worker\":${worker},\"start_offset_ns\":${offset_ns}")
+}
+
+/// The `reason` of an event: null, or a kind with its detail.
+fn xt_reason(kind: view str, detail: view str, limit: view str = "") -> str {
+    if kind.len() == 0u64 { return ",\"reason\":null" }
+    let out = ",\"reason\":{"
+    api_json_text(mut out, "kind", kind)
+    if limit.len() > 0u64 { api_json_text(mut out, "limit", limit) }
+    api_json_text(mut out, "detail", detail)
+    "${out}}"
+}
+
+fn XsTestLedger.finish(mut l: XsTestLedger, at: u64, outcome: u64, reason: view str, duration_ns: u64) needs { std.sys.Fs } {
+    l.outcomes[at] = Option.Some { value: outcome }
+    let fields = ""
+    api_json_text(mut fields, "case_id", l.ids[at])
+    api_json_text(mut fields, "outcome", xt_outcome_name(outcome))
+    l.emit("case_finished", "${fields}${reason},\"duration_ns\":${duration_ns}")
+}
+
+/// `test.timeout` durations and run times as people read them.
+fn xt_duration(millis: u64) -> str {
+    if millis < 1000u64 { return "${millis}ms" }
+    let seconds = millis / 1000u64
+    if seconds < 60u64 {
+        if millis % 1000u64 == 0u64 { return "${seconds}s" }
+        let tenths = (millis + 50u64) / 100u64
+        return "${tenths / 10u64}.${tenths % 10u64}s"
+    }
+    let minutes = seconds / 60u64
+    if minutes < 60u64 { return if seconds % 60u64 == 0u64 { "${minutes}m" } else { "${minutes}m${seconds % 60u64}s" } }
+    if minutes % 60u64 == 0u64 { "${minutes / 60u64}h" } else { "${minutes / 60u64}h${minutes % 60u64}m" }
+}
+
+fn xt_run_case(case: XsTestCase, run: XsTestRun, mut ready: XsReady) -> XsTestResult needs { XaExecSys, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.os.Libc, XaFsSys, XaNetSys } {
+    if !case.valid { return XsTestResult { kind: XT_FAILED, detail: case.message.clone() } }
+    if ready.file != case.file { ready = XsReady { file: case.file.clone(), program: xs_test_prepare(case.file, false, run.coverage) } }
+    let p = ready.program.clone()
+    let started = std.perf.now_ns()
+    let root = if p.has_errors() { NONE } else { p.mod_root[0u64] }
+    let declared = NONE
+    if root != NONE {
+        for child in p.children(root) {
+            let node = child.to_u64()
+            if p.ast_kind[node] == NK_TEST && p.str_is(p.ast_a[node], case.name) { declared = p.ast_aux2[node] }
+        }
+    }
+    if declared == NONE { return XsTestResult { kind: XT_FAILED, detail: "test declaration was not found after preparation" } }
+    let outcome = eval_fn_entry_test(mut p, declared, default_limits(), run.wall_offset_ns, run.wall_set, true, run.keep_temp, run.timeout_ms, run.apart, run.watch)
+    let looked_at: Vec<str> = Vec.new()
+    for path in outcome.looked_at { let _ = xs_add_path(mut looked_at, xs_absolute(path)) }
+    XsTestResult {
+        kind: if outcome.status == EVAL_OK { XT_PASSED } else if outcome.status == EVAL_SKIP { XT_SKIPPED } else if outcome.status == EVAL_WITHIN { XT_TIMED_OUT } else { XT_FAILED },
+        detail: if outcome.status == EVAL_WITHIN { "" } else { outcome.message },
+        limit_ms: outcome.timeout_ms,
+        duration_ns: std.perf.now_ns() - started,
+        stdout: outcome.cap_out,
+        stderr: outcome.cap_err,
+        cleanup: outcome.cleanup_error,
+        observed: outcome.observed,
+        looked_at: looked_at,
+        coverage: outcome.coverage,
+    }
+}
+
+/// Texts as one text, each behind its length, and back.
+fn xs_pack(texts: Vec<str>) -> str {
+    let out = ""
+    for text in texts { out.push("${text.len()}\n"); out.push(text) }
+    out
+}
+
+fn xs_unpack(packed: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    let at: u64 = 0u64
+    while at < packed.len() {
+        let end = std.text.find_from(packed, "\n", at) catch { _ => return out }
+        let size = xs_count(packed[at..end]) ?? 0u64
+        if end + 1u64 + size > packed.len() { return out }
+        out.push(packed[end + 1u64..end + 1u64 + size].clone())
+        at = end + 1u64 + size
+    }
+    out
+}
+
+/// `xsht __test-case RESULT FILE NAME TIMEOUT_MS KEEP_TEMP WATCH COVERAGE`: one test of a run with several jobs, in a
+/// process of its own. Only the runner starts it.
+fn xsht_test_worker(wall_offset_ns: i64, wall_set: bool) -> u8 needs { XaExecSys, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.os.Libc, XaFsSys, XaNetSys } {
+    let case = XsTestCase { id: "", file: xs_arg(2u64), name: xs_arg(3u64), valid: true, message: "" }
+    let run = XsTestRun { timeout_ms: xs_count(xs_arg(4u64)) ?? 0u64, nocapture: false, keep_temp: xs_arg(5u64) == "keep", wall_offset_ns: wall_offset_ns, wall_set: wall_set, apart: true, watch: xs_arg(6u64) == "watch", coverage: xs_arg(7u64) == "coverage" }
+    let ready = XsReady { file: "", program: program_new() }
+    let r = xt_run_case(case, run, mut ready)
+    if run.coverage && cov_publish(cov_directory(), r.coverage).len() > 0u64 { return 2u8 }
+    let fields: Vec<str> = ["${r.kind}", r.detail, "${r.limit_ms}", "${r.duration_ns}", r.stdout, r.stderr, r.cleanup, if r.observed { "1" } else { "" }, xs_pack(r.looked_at)]
+    if xs_tool_write_file(xs_arg(1u64), xs_pack(fields)) { 0u8 } else { 2u8 }
+}
+
+/// One job slot; no process runs in it while `pid` is 0.
+struct XsTestWorker { pid: i32, case: u64, started: u64 }
+
+/// Starts a command in a process group of its own, with its messages in a file, and returns its pid or 0.
+fn xt_spawn(command: std.sys.Command, messages: str, mut problem: str) -> i32 needs { std.sys.Process } {
+    let options = std.sys.SpawnOptions.piped()
+    options.stdin = std.sys.StdinMode.Null
+    options.stdout = std.sys.Stream.Null
+    options.stderr = std.sys.Stream.File { path: messages.clone() }
+    options.own_group = true
+    try {
+        match std.sys.IoChild.detach(move std.sys.spawn_io(command, options)?) {
+            Result.Ok { value: pid } => pid.to_i32(),
+            Result.Err { error: std.sys.IoDetachError { child, error } } => { child.abort(); fail error },
+        }
+    } catch {
+        std.sys.IoError { kind, .. } => { problem = "cannot start native test worker: ${xa_io_err_text(kind)}"; 0i32 },
+    }
+}
+
+/// The counts and failures of a run.
+struct XsTestTally {
+    counts: Vec<u64>,
+    failures: str,
+    cleanup: str,
+    runner: str,
+    /// The first problem with the coverage report, and how many there were.
+    coverage: str,
+    uncounted: u64,
+    stopped: bool,
+    /// The finished cases and their results, without the captured output.
+    finished: Vec<u64>,
+    results: Vec<XsTestResult>,
+}
+
+/// Reports one finished test. The run stops after a failure with `--fail-fast`, and after a
+/// temporary directory that could not be removed.
+fn xt_report(at: u64, case: XsTestCase, r: XsTestResult, run: XsTestRun, fail_fast: bool, mut tally: XsTestTally) needs { std.sys.Stdio } {
+    tally.finished.push(at)
+    tally.results.push(XsTestResult { kind: r.kind, detail: "", duration_ns: r.duration_ns, observed: r.observed, looked_at: r.looked_at.clone() })
+    if run.nocapture { let _ = bxsht_out(r.stdout); let _ = bxsht_err(r.stderr) }
+    tally.counts[r.kind] = tally.counts[r.kind] + 1u64
+    let detail = r.detail.clone()
+    let first = xs_first_line(detail)
+    let line = if r.kind == XT_PASSED { "ok" } else if r.kind == XT_SKIPPED { "skipped" } else if r.kind == XT_TIMED_OUT { "TIMEOUT" } else if r.kind == XT_CANCELLED { "CANCELLED" } else { "FAILED" }
+    if r.kind == XT_SKIPPED && detail.len() > 0u64 { line = "skipped: ${detail}" }
+    if r.kind == XT_FAILED && first.len() > 0u64 { line = "FAILED: ${first}" }
+    let _ = bxsht_out("${case.id} ... ${line}\n")
+    if r.kind == XT_FAILED || r.kind == XT_TIMED_OUT {
+        if r.kind == XT_TIMED_OUT { detail = "TIMEOUT after ${xt_duration(r.limit_ms)}\n${detail}" }
+        tally.failures.push("---- ${case.id} ----\n")
+        if r.stdout.len() > 0u64 && !run.nocapture { tally.failures.push("stdout:\n${xs_lines(r.stdout)}") }
+        if r.stderr.len() > 0u64 && !run.nocapture { tally.failures.push("stderr:\n${xs_lines(r.stderr)}") }
+        tally.failures.push("${xs_lines(detail)}\n")
+        if fail_fast { tally.stopped = true }
+    }
+    if r.cleanup.len() > 0u64 { tally.stopped = true; if tally.cleanup.len() == 0u64 { tally.cleanup = r.cleanup.clone() } }
+}
+
+fn XsTestTally.miscount(mut t: XsTestTally, what: view str, problem: str) {
+    t.uncounted = t.uncounted + 1u64
+    if t.coverage.len() == 0u64 { t.coverage = problem.clone() }
+    t.failures.push("---- ${what} ----\n${xs_lines(problem)}\n")
+}
+
+/// A text that ends with a newline.
+fn xs_lines(text: view str) -> str { if std.text.ends_with(text, "\n") { text.to_owned() } else { "${text}\n" } }
+
+fn XsTestLedger.record(mut l: XsTestLedger, at: u64, r: XsTestResult) needs { std.sys.Fs } {
+    let kinds: Vec<str> = ["", "test_failure", "test_skip", "timeout", "cancellation"]
+    l.finish(at, r.kind, xt_reason(kinds[r.kind], r.detail, if r.kind == XT_TIMED_OUT { xt_duration(r.limit_ms) } else { "" }), r.duration_ns)
+}
+
+/// Runs every case in this process, in order.
+fn xt_run_here(cases: Vec<XsTestCase>, run: XsTestRun, mut ready: XsReady, fail_fast: bool, started: u64, mut ledger: XsTestLedger, mut tally: XsTestTally, mut coverage: XcReport) needs { XaExecSys, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.os.Libc, XaFsSys, XaNetSys } {
+    for at in 0u64..cases.len() {
+        if tally.stopped || ledger.failure.len() > 0u64 { return }
+        ledger.start(at, 0u64, std.perf.now_ns() - started)
+        if ledger.failure.len() > 0u64 { return }
+        let r = xt_run_case(cases[at], run, mut ready)
+        ledger.record(at, r)
+        if run.coverage { let _ = coverage.add(at, r.coverage) }
+        xt_report(at, cases[at], r, run, fail_fast, mut tally)
+    }
+}
+
+/// Runs up to `jobs` cases at once, each in a worker process. One file runs at most half of the
+/// jobs, within 8 and 16, so that a long file does not keep the others waiting.
+fn xt_run_workers(cases: Vec<XsTestCase>, mut run: XsTestRun, fail_fast: bool, jobs: u64, started: u64, mut ledger: XsTestLedger, mut tally: XsTestTally, mut coverage: XcReport) needs { XaExecSys, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.os.Libc, XaFsSys, XaNetSys } {
+    let program: str = try { std.os.self_path()? } catch { _ => { tally.runner = "cannot start native test worker: no path to xsht"; return } }
+    let directory = "${std.sys.Env.var("TMPDIR") ?? "/tmp"}/xsht-${ledger.run_id}"
+    let made: bool = try { std.sys.Fs.make_dir_all(directory)?; true } catch { _ => false }
+    if !made { tally.runner = "cannot create a directory for native test workers in ${directory}"; return }
+    let per_file = if jobs / 2u64 < 8u64 { 8u64 } else if jobs / 2u64 > 16u64 { 16u64 } else { jobs / 2u64 }
+    let workers: Vec<XsTestWorker> = Vec.new()
+    for _ in 0u64..jobs { workers.push(XsTestWorker { pid: 0i32, case: 0u64, started: 0u64 }) }
+    let waiting: Vec<u64> = Vec.new()
+    for at in 0u64..cases.len() { waiting.push(at) }
+    let running: u64 = 0u64
+    let stopped_at: u64 = 0u64
+    while running > 0u64 || (waiting.len() > 0u64 && !tally.stopped) {
+        let idle = true
+        if run.signalled() {
+            // The workers end their tests and clean up; whatever is left after a while is killed.
+            if stopped_at == 0u64 { stopped_at = std.perf.now_ns(); tally.stopped = true; for worker in workers { xa_proc_kill(worker.pid, false, 15i32) } }
+            if std.perf.now_ns() - stopped_at > 5000000000u64 { for worker in workers { xa_proc_kill(worker.pid, true, 9i32) } }
+        }
+        for slot in 0u64..jobs {
+            if workers[slot].pid == 0i32 {
+                if tally.stopped || waiting.len() == 0u64 { continue }
+                let next = waiting.len()
+                for w in 0u64..waiting.len() {
+                    if next < waiting.len() { break }
+                    let active: u64 = 0u64
+                    for other in workers { if other.pid != 0i32 && cases[other.case].file == cases[waiting[w]].file { active = active + 1u64 } }
+                    if active < per_file { next = w }
+                }
+                if next == waiting.len() { continue }
+                let at = waiting[next]
+                let _ = waiting.remove(next) catch { _ => 0u64 }
+                idle = false
+                ledger.start(at, slot, std.perf.now_ns() - started)
+                if ledger.failure.len() > 0u64 { tally.stopped = true; continue }
+                let case = cases[at]
+                if !case.valid { let r = XsTestResult { kind: XT_FAILED, detail: case.message.clone() }; ledger.record(at, r); xt_report(at, case, r, run, fail_fast, mut tally); continue }
+                let problem = ""
+                let command = std.sys.command(program)
+                let words: Vec<str> = ["__test-case", "${directory}/${at}", case.file.clone(), case.name.clone(), "${run.timeout_ms}", if run.keep_temp { "keep" } else { "remove" }, if run.watch { "watch" } else { "" }, if run.coverage { "coverage" } else { "" }]
+                for word in words { std.sys.arg(mut command, word.clone()) }
+                if run.coverage {
+                    // The scripts that the test starts write their rows beside its own.
+                    let env: Vec<str> = ["XSH_COVERAGE_TRACE_DIR=${directory}/coverage-${at}", "XSH_COVERAGE_COUNTED_V1_DIR=${directory}/coverage-${at}"]
+                    for entry in std.sys.Env.vars() { if !std.text.starts_with(entry.0, "XSH_COVERAGE_") { env.push("${entry.0}=${entry.1}") } }
+                    command.env = Option.Some { value: env }
+                }
+                let pid = xt_spawn(command, "${directory}/${at}.stderr", mut problem)
+                workers[slot] = XsTestWorker { pid: pid, case: at, started: std.perf.now_ns() }
+                if problem.len() > 0u64 { tally.runner = problem; tally.stopped = true } else { running = running + 1u64 }
+                continue
+            }
+            if xa_proc_waitpid(workers[slot].pid, true).kind == 1u8 { continue }
+            workers[slot].pid = 0i32
+            idle = false
+            running = running - 1u64
+            let at = workers[slot].case
+            let fields = xs_unpack(file_text("${directory}/${at}"))
+            let r = if fields.len() == 9u64 {
+                XsTestResult { kind: xs_count(fields[0]) ?? XT_FAILED, detail: fields[1].clone(), limit_ms: xs_count(fields[2]) ?? 0u64, duration_ns: xs_count(fields[3]) ?? 0u64, stdout: fields[4].clone(), stderr: fields[5].clone(), cleanup: fields[6].clone(), observed: fields[7] == "1", looked_at: xs_unpack(fields[8].clone()) }
+            } else {
+                XsTestResult { kind: XT_FAILED, detail: "test process ended without a result", duration_ns: std.perf.now_ns() - workers[slot].started, stderr: file_text("${directory}/${at}.stderr") }
+            }
+            if stopped_at > 0u64 { r.kind = XT_CANCELLED }
+            ledger.record(at, r)
+            if run.coverage {
+                let problem = coverage.ingest(at, "${directory}/coverage-${at}")
+                if problem.len() > 0u64 { let _ = bxsht_out("test coverage ... FAILED\n"); tally.miscount("coverage", problem) }
+            }
+            xt_report(at, cases[at], r, run, fail_fast, mut tally)
+        }
+        if idle { xa_proc_pause_ms(1i64) }
+    }
+    let _ = try { std.sys.Fs.remove_tree(directory)?; true } catch { _ => false }
+}
+
+fn xt_interrupted(run: XsTestRun) -> u8 needs { std.sys.Stdio } {
+    let _ = bxsht_err("xsht: interrupted by ${if run.signal == 2i64 { "SIGINT" } else { "SIGTERM" }}\n")
+    130u8
+}
+
+pub fn xsht_test(args_start: u64, wall_offset_ns: i64 = 0i64, wall_set: bool = false) -> u8 needs { XaExecSys, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.os.Libc, XaFsSys, XaNetSys } {
+    let args = xs_args("test", args_start)
+    if args.done { return args.status }
+    let select = XsTestSelect { filters: args.positionals.clone(), exact: args.has("--exact"), ids: args.values("--exact-id") }
+    let jobs: u64 = xs_count(args.value("--jobs", "${std.os.cpu_count()}")) ?? 0u64
+    if jobs == 0u64 { return xs_fail("`--jobs` must be a positive integer") }
+    let limit = args.value("--timeout", "120s")
+    let timeout_ms: u64 = 0u64
+    if limit != "0" && limit != "none" {
+        timeout_ms = xs_millis(limit) ?? 0u64
+        if xs_millis(limit) is Option.None { return xs_fail("`--timeout` expects a duration such as 30s or 5m, or 0 or none; got '${limit}'") }
+    }
+    if args.has("--api") && !args.has("--cov") { return xs_fail("`--api` requires `--cov`") }
+    for once in ["--record-impact", "--affected", "--affected-since", "--impact-json"] {
+        if args.values(once).len() > 1u64 { return xs_fail("`${once}` may only be used once") }
+    }
+    if args.has("--exact-ids-file") {
+        if select.filters.len() > 0u64 || select.exact || select.ids.len() > 0u64 { return xs_fail("`--exact-ids-file` cannot combine with FILTER, `--exact`, or `--exact-id`") }
+        select.ids = xt_exact_ids_file(args.value("--exact-ids-file", "")) catch { XsStop { message } => return xs_fail(message) }
+    }
+    if select.ids.len() > 0u64 && (select.filters.len() > 0u64 || select.exact) { return xs_fail("`--exact-id` cannot combine with FILTER or `--exact`") }
+    if select.exact && select.filters.len() == 0u64 { return xs_fail("`--exact` requires FILTER") }
+    let list = args.has("--list")
+    let list_json = args.has("--list-json")
+    let listing = list || list_json
+    if list && list_json { return xs_fail("`--list-json` cannot combine with `--list`") }
+    let mode = if list { "--list" } else { "--list-json" }
+    if listing && args.has("--events-jsonl") { return xs_fail("`--events-jsonl` cannot combine with `${mode}`") }
+    if listing && args.has("--isolate-files") { return xs_fail("`--isolate-files` cannot combine with `${mode}`, which runs no test") }
+    select.ids.sort_by(|a: str, b: str| -> Ordering { std.text.cmp(a, b) })
+    for i in 0u64..select.ids.len() {
+        if select.ids[i].len() == 0u64 { return xs_fail("exact test ID must not be empty") }
+        if i > 0u64 && select.ids[i] == select.ids[i - 1u64] { return xs_fail("duplicate exact test ID: ${select.ids[i]}") }
+    }
+    let refused = xi_refuses(args)
+    if refused.len() > 0u64 { return xs_fail(refused) }
+    let analysing = args.has("--record-impact") || args.has("--affected")
+    let ready = XsReady { file: "", program: program_new() }
+    let cases: Vec<XsTestCase> = xt_discover(select, args.has("--progress"), listing, mut ready) catch { XsStop { message } => return xs_fail(message) }
+    let refusal = xt_refuses(select, cases, listing)
+    if refusal.len() > 0u64 { return xs_fail(refusal) }
+    let ids: Vec<str> = Vec.new()
+    for case in cases { ids.push(case.id.clone()) }
+    if list_json {
+        let out = ""
+        api_json_list(mut out, "", ids)
+        let _ = bxsht_out("${out}\n")
+        return 0u8
+    }
+    if list { for id in ids { let _ = bxsht_out("${id}\n") }; return 0u8 }
+
+    let fail_fast = args.has("--fail-fast")
+    let run = XsTestRun { timeout_ms: timeout_ms, nocapture: args.has("--nocapture"), keep_temp: args.has("--keep-temp"), wall_offset_ns: wall_offset_ns, wall_set: wall_set }
+    // A run that must report how it ended, whatever ends it, keeps its tests in other processes.
+    let covering = args.has("--cov") || args.has("--cov-json")
+    let apart = (covering || (args.has("--events-jsonl") && cases.len() > 1u64) || args.has("--isolate-files") || analysing) && std.sys.allows_native_spawn()
+    run.watch = args.has("--record-impact")
+    run.coverage = covering
+    if apart || cases.len() > 1u64 { run.signals = xa_cancel_watch_open() }
+    let impact = xi_none()
+    if analysing {
+        impact = xi_start(args, select.filters, mut cases, mut run) catch { XsStop { message } => return if run.signalled() { xt_interrupted(run) } else { xs_fail(message) } }
+        ids.clear()
+        for case in cases { ids.push(case.id.clone()) }
+    }
+    let width = if cases.len() <= 1u64 || fail_fast || run.nocapture { 1u64 } else if jobs < cases.len() { jobs } else { cases.len() }
+    let started = std.perf.now_ns()
+    let ledger = XsTestLedger { path: "", run_id: "${std.sys.Process.pid()}-${started}", failure: "", outcomes: Vec.new(), ids: ids.clone() }
+    for _ in cases { ledger.outcomes.push(Option.None) }
+    if args.has("--events-jsonl") {
+        let path = args.value("--events-jsonl", "")
+        let problem = xs_append(path, "", std.sys.OpenHow.CreateNew)
+        if problem.len() > 0u64 { return xs_fail("cannot create test events ${path}: ${problem}") }
+        ledger.path = path
+    }
+    let selected = ""
+    api_json_list(mut selected, "selected", ids)
+    ledger.emit("run_started", "${selected},\"workers\":${width}")
+    if ledger.failure.len() > 0u64 { return xs_fail(ledger.failure) }
+    let _ = bxsht_out("running ${cases.len()} tests\n")
+    let tally = XsTestTally { counts: [0u64, 0u64, 0u64, 0u64, 0u64, 0u64], failures: "", cleanup: "", runner: "", coverage: "", uncounted: 0u64, stopped: false, finished: Vec.new(), results: Vec.new() }
+    let coverage = if covering { xc_start(ids, args.has("--api")) } else { xc_none() }
+    if (width == 1u64 && !apart) || !std.sys.allows_native_spawn() { xt_run_here(cases, run, mut ready, fail_fast, started, mut ledger, mut tally, mut coverage) }
+    else { xt_run_workers(cases, mut run, fail_fast, width, started, mut ledger, mut tally, mut coverage) }
+    if tally.runner.len() == 0u64 { tally.runner = ledger.failure.clone() }
+    let why = if run.signalled() { "run cancelled" } else if tally.runner.len() > 0u64 { "runner lifecycle failed" } else if tally.cleanup.len() > 0u64 { "worker cleanup failed" } else { "stopped after the first failure" }
+    for at in 0u64..cases.len() {
+        if ledger.outcomes[at] is Option.None { ledger.finish(at, XT_NOT_EXECUTED, xt_reason("not_admitted", why), 0u64); tally.counts[XT_NOT_EXECUTED] = tally.counts[XT_NOT_EXECUTED] + 1u64 }
+    }
+    if args.has("--cov-json") {
+        let problem = coverage.write_json(args.value("--cov-json", ""))
+        if problem.len() > 0u64 { let _ = bxsht_out("test coverage-json ... FAILED\n"); tally.miscount("coverage-json", problem) }
+    }
+    if args.has("--cov") {
+        match coverage.render() {
+            Result.Ok { value: text } => { let _ = bxsht_out("\n${text}") },
+            Result.Err { error } => { let _ = bxsht_out("\ntest coverage ... FAILED\n"); tally.miscount("coverage", error) },
+        }
+    }
+    if tally.failures.len() > 0u64 { let _ = bxsht_out("\nfailures:\n\n${tally.failures}") }
+
+    let failed = tally.counts[XT_FAILED] + tally.counts[XT_TIMED_OUT]
+    let skipped = tally.counts[XT_SKIPPED]
+    let exact = select.ids.len() > 0u64
+    if analysing {
+        for n in 0u64..tally.finished.len() { impact.observe(ids[tally.finished[n]], tally.results[n]) }
+        if impact.selected_only() { exact = true }
+        if !run.signalled() && tally.runner.len() == 0u64 && tally.cleanup.len() == 0u64 { tally.runner = impact.recheck(mut run); if run.signalled() { tally.runner = "" } }
+    }
+    let interrupted = run.signalled()
+    let status: u8 = if interrupted { 130u8 } else if failed > 0u64 || tally.uncounted > 0u64 { 1u8 } else if tally.cleanup.len() > 0u64 || tally.runner.len() > 0u64 || (skipped > 0u64 && exact) { 2u8 } else { 0u8 }
+    let reason = if interrupted { xt_reason("cancellation", "native test run interrupted") }
+        else if tally.coverage.len() > 0u64 && failed == 0u64 { xt_reason("coverage_failure", "${tally.coverage}${if tally.cleanup.len() > 0u64 { "; cleanup failure: ${tally.cleanup}" } else { "" }}${if tally.runner.len() > 0u64 { "; runner failure: ${tally.runner}" } else { "" }}") }
+        else if tally.cleanup.len() > 0u64 { xt_reason("cleanup_failure", if tally.runner.len() > 0u64 { "${tally.cleanup}; runner failure: ${tally.runner}" } else { tally.cleanup }) }
+        else if tally.runner.len() > 0u64 { xt_reason("runner_failure", tally.runner) } else { xt_reason("", "") }
+    let counts: Vec<str> = Vec.new()
+    for kind in 0u64..6u64 { counts.push("\"${xt_outcome_name(kind)}\":${tally.counts[kind]}") }
+    ledger.emit("run_finished", "\"status\":${status}${reason},\"selected\":${cases.len()},\"completed\":${cases.len()},\"counts\":{${std.text.join(counts, ",")}},\"duration_ns\":${std.perf.now_ns() - started}")
+    if ledger.failure.len() > 0u64 && tally.runner.len() == 0u64 { tally.runner = ledger.failure.clone(); if status == 0u8 { status = 2u8 } }
+    if analysing && !interrupted && tally.runner.len() == 0u64 && tally.cleanup.len() == 0u64 {
+        let problem = impact.finish(args, status == 0u8)
+        if problem.len() > 0u64 { let _ = bxsht_err("xsht: ${problem}\n"); if status == 0u8 { status = 2u8 } }
+    }
+    failed = failed + tally.uncounted
+    let verdict = if interrupted { "CANCELLED" } else if failed > 0u64 { "FAILED" } else if status != 0u8 { "INCOMPLETE" } else { "ok" }
+    let _ = bxsht_out("test result: ${verdict}. ${tally.counts[XT_PASSED]} passed; ${failed} failed; ${skipped} skipped\n")
+    if interrupted { let _ = xt_interrupted(run) }
+    for problem in [tally.runner, tally.cleanup] { if problem.len() > 0u64 { let _ = bxsht_err("xsht: ${problem}\n") } }
+    status
+}

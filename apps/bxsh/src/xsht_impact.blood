@@ -1,0 +1,428 @@
+namespace bxsh
+
+// `xsht test --record-impact` and `--affected`: which tests a change of the Git checkout can
+// reach, from the files that each passing test was made of and the paths that it looked at.
+
+/// What a path was when a test looked at it, in the words of the index.
+/// Git does not track read permissions or timestamps and may ignore executable bits.
+fn xi_state(root: view str, name: view str) -> Option<str> needs { std.sys.Fs } {
+    if name.len() == 0u64 { return Option.None }
+    let path = root.to_owned()
+    let parts = std.text.split(name.to_owned(), "/")
+    for i in 0u64..parts.len() {
+        if parts[i].len() == 0u64 || parts[i] == "." || parts[i] == ".." { return Option.None }
+        path.push("/${parts[i]}")
+        let missing = false
+        let found: Option<std.sys.Stat> = try { Option.Some { value: std.sys.Fs.lstat(path)? } } catch { std.sys.IoError { kind, .. } => { missing = kind is std.sys.IoKind.NotFound; Option.None } }
+        if missing { return Option.Some { value: "absent" } }
+        if found is Option.Some { value: info } {
+            if i + 1u64 < parts.len() { if info.kind is std.sys.FileKind.Symlink { return Option.None } }
+            else if info.kind is std.sys.FileKind.File { return Option.Some { value: "file ${info.dev} ${info.inode} ${info.mode} ${info.len} ${info.modified.ns} ${info.changed.ns}" } }
+            else { return Option.None }
+        } else { return Option.None }
+    }
+    Option.None
+}
+
+/// A path below a directory without its prefix.
+fn xi_relative(root: view str, path: view str) -> Option<str> {
+    if !std.text.starts_with(path, "${root}/") { return Option.None }
+    Option.Some { value: path[root.len() + 1u64..path.len()].clone() }
+}
+
+struct XiCheckout { root: str, revision: str }
+struct XiChanges { paths: Vec<str>, tracked: Vec<str> }
+
+/// Runs Git without its caches, locks and the caller's `GIT_` settings. A stop request ends it.
+fn xi_git(root: view str, words: Vec<str>, mut run: XsTestRun) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.os.Libc } fails { XsStop } {
+    if run.signalled() { fail XsStop { message: "git cancelled" } }
+    let command = std.sys.command("git")
+    command.cwd = root.to_owned()
+    for word in ["-c", "core.fsmonitor=false", "-c", "core.untrackedCache=false"] { std.sys.arg(mut command, word.clone()) }
+    for word in words { std.sys.arg(mut command, word.clone()) }
+    let env: Vec<str> = ["GIT_OPTIONAL_LOCKS=0"]
+    for entry in std.sys.Env.vars() { if !std.text.starts_with(entry.0, "GIT_") { env.push("${entry.0}=${entry.1}") } }
+    command.env = Option.Some { value: env }
+    let options = std.sys.SpawnOptions.piped()
+    options.stdin = std.sys.StdinMode.Null
+    options.stderr = std.sys.Stream.Null
+    let text = ""
+    let ok: bool = try {
+        let child = std.sys.spawn_io(command, options)?
+        let deadline = std.perf.now_ns() + 30000000000u64
+        let over = false
+        while !over && !run.signalled() && std.perf.now_ns() < deadline { over = (child.wait_within(5000000u64) catch { _ => Option.Some { value: std.sys.Exit.Unknown } }) is Option.Some(_) }
+        if over {
+            let output = child.close()?
+            text = output.stdout
+            output.status is std.sys.Exit.Code { code } && code == 0
+        } else { child.abort(); false }
+    } catch { std.sys.IoError { .. } => false }
+    if !ok { fail XsStop { message: "git command failed" } }
+    text
+}
+
+/// The one line that a Git query answers.
+fn xi_line(root: view str, words: Vec<str>, mut run: XsTestRun) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.os.Libc } fails { XsStop } {
+    let text: str = xi_git(root, words, mut run)?
+    if !std.text.ends_with(text, "\n") || text.len() < 2u64 { fail XsStop { message: "ambiguous git output" } }
+    let line = text[0u64..text.len() - 1u64].clone()
+    if std.text.contains(line, "\n") || std.text.contains(line, "\r") || std.text.contains(line, "�") { fail XsStop { message: "ambiguous git output" } }
+    line
+}
+
+fn xi_is_hash(text: view str) -> bool {
+    if text.len() != 40u64 && text.len() != 64u64 { return false }
+    for i in 0u64..text.len() { let b = std.text.byte(text, i); if !((b >= 48u8 && b <= 57u8) || (b >= 97u8 && b <= 102u8)) { return false } }
+    true
+}
+
+fn xi_commit(root: view str, revision: str, mut run: XsTestRun) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.os.Libc } fails { XsStop } {
+    if revision.len() == 0u64 || std.text.starts_with(revision, "-") || std.text.contains(revision, "\n") || std.text.contains(revision, "\r") { fail XsStop { message: "unsafe revision" } }
+    let line: str = xi_line(root, ["rev-parse", "--verify", "--end-of-options", "${revision}^{commit}"], mut run)?
+    if !xi_is_hash(line) { fail XsStop { message: "invalid commit hash" } }
+    line
+}
+
+fn xi_checkout(mut run: XsTestRun) -> XiCheckout needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.os.Libc } fails { XsStop } {
+    let root: str = path_canonical(xi_line(path_canonical("."), ["rev-parse", "--show-toplevel"], mut run)?)
+    let revision = xi_commit(root, "HEAD", mut run)?
+    XiCheckout { root: root, revision: revision }
+}
+
+/// The records of a Git query with `-z`.
+fn xi_records(root: view str, words: Vec<str>, mut run: XsTestRun) -> Vec<str> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.os.Libc } fails { XsStop } {
+    let text: str = xi_git(root, words, mut run)?
+    let out: Vec<str> = Vec.new()
+    if text.len() == 0u64 { return out }
+    if !std.text.ends_with(text, "\0") || std.text.contains(text, "\0\0") || std.text.contains(text, "�") { fail XsStop { message: "unsafe git records" } }
+    for record in std.text.split(text[0u64..text.len() - 1u64].clone(), "\0") { out.push(record.clone()) }
+    out
+}
+
+/// What differs from a commit, in the history, the index and the working tree.
+fn xi_changes(checkout: XiCheckout, base: str, since: str, mut run: XsTestRun) -> XiChanges needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.os.Libc } fails { XsStop } {
+    let root = checkout.root.clone()
+    if xi_commit(root, "HEAD", mut run)? != checkout.revision { fail XsStop { message: "checkout revision changed" } }
+    if !xi_is_hash(base) || xi_commit(root, base, mut run)? != base { fail XsStop { message: "invalid baseline" } }
+    if since.len() > 0u64 && xi_commit(root, since, mut run)? != base { fail XsStop { message: "baseline mismatch" } }
+    let queries: Vec<Vec<str>> = [
+        ["ls-files", "-v", "-z"],
+        ["ls-files", "--stage", "-z"],
+        ["diff", "--name-only", "-z", "--no-ext-diff", "--no-renames", "--ignore-submodules=none", base.clone(), "HEAD", "--"],
+        ["status", "--porcelain=v1", "-z", "--untracked-files=all", "--no-renames", "--ignore-submodules=none"],
+    ]
+    let found: Vec<Vec<str>> = Vec.new()
+    for query in queries { found.push(xi_records(root, query, mut run)?) }
+    let out = XiChanges { paths: Vec.new(), tracked: Vec.new() }
+    for entry in found[0] {
+        if !std.text.starts_with(entry, "H ") { fail XsStop { message: "unsupported index entry" } }
+        out.tracked.push(entry[2u64..entry.len()].clone())
+    }
+    for entry in found[1] { if std.text.starts_with(entry, "160000 ") { fail XsStop { message: "submodule requires full execution" } } }
+    for entry in found[2] { let _ = xs_add_path(mut out.paths, entry.clone()) }
+    for entry in found[3] {
+        if entry.len() < 4u64 || !std.text.matches_at(entry, 2u64, " ") { fail XsStop { message: "invalid git status" } }
+        let known: bool = std.text.contains("?? DD AU UD UA DU AA UU", entry[0u64..2u64]) || (std.text.contains(" MADT", entry[0u64..1u64]) && std.text.contains(" MDT", entry[1u64..2u64]))
+        if !known { fail XsStop { message: "unsupported git status" } }
+        let _ = xs_add_path(mut out.paths, entry[3u64..entry.len()].clone())
+    }
+    out.tracked.sort_by(|a: str, b: str| -> Ordering { std.text.cmp(a, b) })
+    out.paths.sort_by(|a: str, b: str| -> Ordering { std.text.cmp(a, b) })
+    if xi_commit(root, "HEAD", mut run)? != checkout.revision { fail XsStop { message: "checkout revision changed" } }
+    out
+}
+
+/// One test of the index.
+struct XiTest {
+    id: str,
+    sources: Vec<str>,
+    /// Paths that it looked at, and what they were.
+    inputs: Vec<str>,
+    states: Vec<str>,
+    /// Why the test runs whatever changed, or empty.
+    always: str,
+}
+
+/// The runner, the scope and the tests that an index speaks of.
+struct XiIndex { scope: str, revision: str, tests: Vec<XiTest> }
+
+const XI_UNOBSERVED: str = "unobserved filesystem"
+
+fn xi_inventory(checkout: XiCheckout, cases: Vec<XsTestCase>, filters: Vec<str>) -> XiIndex needs { std.sys.Fs } fails { XsStop } {
+    let cwd = path_canonical(".")
+    let project = ""
+    if cwd != checkout.root { match xi_relative(checkout.root, cwd) { Option.Some { value } => { project = value }, Option.None => fail XsStop { message: "unsupported project path" } } }
+    let runner: str = try { sha256_hex(std.sys.Fs.read("/proc/self/exe")?) } catch { _ => fail XsStop { message: "cannot identify xsht" } }
+    let tests: Vec<XiTest> = Vec.new()
+    for case in cases {
+        if !case.valid { fail XsStop { message: "invalid module ${case.id}: ${case.message}" } }
+        let sources: Vec<str> = Vec.new()
+        for source in case.sources {
+            let path = xs_absolute(source)
+            if std.text.contains(source, "�") || path_canonical(source) != path { fail XsStop { message: "unresolved or aliased source for ${case.id}" } }
+            match xi_relative(checkout.root, path) { Option.Some { value } => { let _ = xs_add_path(mut sources, value) }, Option.None => fail XsStop { message: "non-project source" } }
+        }
+        let always = ""
+        // The bits of the checker's effects: fs 1, process 2, env 4, io 8, time 32, net 64.
+        if case.effects == NONE { always = "unknown effects" }
+        else if case.effects & 386u32 != 0u32 { always = "unobserved child inputs" }
+        else if case.effects & 4u32 != 0u32 { always = "environment" }
+        else if case.effects & 8u32 != 0u32 { always = "external I/O" }
+        else if case.effects & 32u32 != 0u32 { always = "clock" }
+        else if case.effects & 64u32 != 0u32 { always = "network" }
+        else if case.effects & 1u32 != 0u32 { always = XI_UNOBSERVED }
+        tests.push(XiTest { id: case.id.clone(), sources: sources, inputs: Vec.new(), states: Vec.new(), always: always })
+    }
+    XiIndex { scope: xs_pack([runner, project, xs_pack(filters)]), revision: checkout.revision.clone(), tests: tests }
+}
+
+fn xi_index_text(index: XiIndex) -> str {
+    let fields: Vec<str> = ["3", index.scope.clone(), index.revision.clone()]
+    for entry in index.tests { fields.push(xs_pack([entry.id.clone(), xs_pack(entry.sources), xs_pack(entry.inputs), xs_pack(entry.states), entry.always.clone()])) }
+    let body = xs_pack(fields)
+    "${sha256_hex(body)}\n${body}"
+}
+
+fn xi_index_read(path: str) -> XiIndex needs { std.sys.Fs } fails { XsStop } {
+    let text: str = xs_read_regular(path, "impact index")?
+    if text.len() < 66u64 || !std.text.matches_at(text, 64u64, "\n") { fail XsStop { message: "malformed impact index" } }
+    let body = text[65u64..text.len()].clone()
+    if sha256_hex(body) != text[0u64..64u64] { fail XsStop { message: "impact index checksum mismatch" } }
+    let fields = xs_unpack(body)
+    if fields.len() < 3u64 || fields[0] != "3" { fail XsStop { message: "unsupported impact index" } }
+    let index = XiIndex { scope: fields[1].clone(), revision: fields[2].clone(), tests: Vec.new() }
+    for at in 3u64..fields.len() {
+        let entry = xs_unpack(fields[at].clone())
+        if entry.len() != 5u64 { fail XsStop { message: "invalid impact data" } }
+        index.tests.push(XiTest { id: entry[0].clone(), sources: xs_unpack(entry[1].clone()), inputs: xs_unpack(entry[2].clone()), states: xs_unpack(entry[3].clone()), always: entry[4].clone() })
+    }
+    index
+}
+
+/// Whether a change of a path can reach everything.
+fn xi_global(path: view str) -> bool {
+    let name = path_base_of(path)
+    std.text.starts_with(path, ".github/") || xs_in_list(["xsht-config.ini", "Makefile", ".gitignore", ".ignore", ".fdignore", ".gitattributes", "Cargo.toml", "Dockerfile", "rust-toolchain.toml"], name)
+        || std.text.ends_with(name, ".lock") || std.text.ends_with(name, "-lock.json")
+}
+
+/// An analysis in progress.
+struct XsImpact {
+    /// Recording an index, rather than selecting with one.
+    recording: bool,
+    checkout: XiCheckout,
+    index: XiIndex,
+    base: str,
+    changes: XiChanges,
+    /// What the omitted tests looked at.
+    inputs: Vec<str>,
+    states: Vec<str>,
+    selected: Vec<str>,
+    omitted: Vec<str>,
+    missed: Vec<str>,
+    fallback: str,
+    shadow: bool,
+    selected_ns: u64,
+    total_ns: u64,
+    selection_ns: u64,
+}
+
+fn xi_none() -> XsImpact {
+    XsImpact {
+        recording: false, checkout: XiCheckout { root: "", revision: "" }, index: XiIndex { scope: "", revision: "", tests: Vec.new() }, base: "",
+        changes: XiChanges { paths: Vec.new(), tracked: Vec.new() }, inputs: Vec.new(), states: Vec.new(), selected: Vec.new(), omitted: Vec.new(), missed: Vec.new(),
+        fallback: "", shadow: false, selected_ns: 0u64, total_ns: 0u64, selection_ns: 0u64,
+    }
+}
+
+fn xi_overlaps(path: view str, input: view str) -> bool {
+    xs_eq(path, input) || std.text.starts_with(path, "${input}/") || std.text.starts_with(input, "${path}/")
+}
+
+/// Why each test of the run is affected (empty for one that is not), or why all of them run.
+fn XsImpact.select(mut i: XsImpact, path: str, since: str, cases: Vec<XsTestCase>, filters: Vec<str>, mut run: XsTestRun) -> Vec<str> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.os.Libc } fails { XsStop } {
+    let saved: XiIndex = xi_index_read(path)?
+    i.checkout = xi_checkout(mut run)?
+    let current: XiIndex = xi_inventory(i.checkout, cases, filters)?
+    if saved.scope != current.scope || saved.tests.len() != current.tests.len() { fail XsStop { message: "runner, project or test inventory changed" } }
+    i.base = saved.revision.clone()
+    i.changes = xi_changes(i.checkout, saved.revision, since, mut run)?
+    let changed = i.changes.paths.clone()
+    if changed.len() == 0u64 { fail XsStop { message: "no observed changes" } }
+    for path in changed { if xi_global(path) { fail XsStop { message: "global inputs changed" } } }
+    let explained: Vec<str> = Vec.new()
+    let reasons: Vec<str> = Vec.new()
+    let any = false
+    for t in 0u64..saved.tests.len() {
+        let entry = saved.tests[t]
+        if entry.id != current.tests[t].id || xs_pack(entry.sources) != xs_pack(current.tests[t].sources) { fail XsStop { message: "test inventory or import resolution changed" } }
+        let reason = entry.always.clone()
+        for source in entry.sources {
+            if !xs_sorted_has(changed, source) { continue }
+            let _ = xs_add_path(mut explained, source.clone())
+            if reason.len() == 0u64 { reason = "source ${source}" }
+        }
+        for n in 0u64..entry.inputs.len() {
+            let input = entry.inputs[n].clone()
+            if reason.len() == 0u64 && (xi_state(i.checkout.root, input) ?? "") != entry.states[n] { reason = "filesystem input ${input} changed" }
+            for path in changed {
+                if !xi_overlaps(path, input) { continue }
+                let _ = xs_add_path(mut explained, path.clone())
+                if reason.len() == 0u64 { reason = "observed input ${input}" }
+            }
+        }
+        if reason.len() > 0u64 { any = true } else { for n in 0u64..entry.inputs.len() { i.inputs.push(entry.inputs[n].clone()); i.states.push(entry.states[n].clone()) } }
+        reasons.push(reason)
+    }
+    if explained.len() < changed.len() { fail XsStop { message: "unattributed changed paths" } }
+    if !any { fail XsStop { message: "no affected tests" } }
+    reasons
+}
+
+/// Why the options of an analysis do not go together, or empty.
+fn xi_refuses(args: XsArgs) -> str needs { std.sys.Fs } {
+    let affected = args.has("--affected")
+    let recording = args.has("--record-impact")
+    if !affected { for option in ["--shadow", "--explain", "--affected-since", "--impact-json"] { if args.has(option) { return "impact analysis options require `--affected PATH`" } } }
+    if !affected && !recording { return "" }
+    if recording && (affected || args.has("--isolate-files")) { return "`--record-impact` cannot combine with `--affected` or `--isolate-files`" }
+    for option in ["--exact", "--exact-id", "--exact-ids-file", "--list", "--list-json", "--fail-fast"] { if args.has(option) { return "impact analysis requires a complete suite without exact selection, listing or fail-fast" } }
+    let targets: Vec<str> = Vec.new()
+    for option in ["--record-impact", "--affected", "--impact-json", "--events-jsonl", "--cov-json"] {
+        if !args.has(option) { continue }
+        let path = xs_absolute(args.value(option, ""))
+        let target = if file_exists(path) { path_canonical(path) } else { path_join(path_canonical(path_parent_of(path)), path_base_of(path)) }
+        if !xs_add_path(mut targets, target) { return "impact, coverage and event paths must be distinct" }
+    }
+    ""
+}
+
+/// Begins an analysis. With `--affected` the cases that nothing reaches leave the run, unless it
+/// is a shadow run.
+fn xi_start(args: XsArgs, filters: Vec<str>, mut cases: Vec<XsTestCase>, mut run: XsTestRun) -> XsImpact needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.os.Libc } fails { XsStop } {
+    let started = std.perf.now_ns()
+    let i = xi_none()
+    i.recording = args.has("--record-impact")
+    i.shadow = args.has("--shadow")
+    if cases.len() == 0u64 { fail XsStop { message: "no native tests for impact analysis" } }
+    for filter in filters {
+        let whole = false
+        for case in cases {
+            if std.text.contains(case.file, filter) { whole = true } else if std.text.contains(case.id, filter) { fail XsStop { message: "impact filters must match whole test files" } }
+        }
+        if !whole { fail XsStop { message: "impact filters must match whole test files" } }
+    }
+    if i.recording {
+        i.checkout = xi_checkout(mut run)?
+        i.changes = xi_changes(i.checkout, i.checkout.revision, "", mut run)?
+        if i.changes.paths.len() > 0u64 { fail XsStop { message: "recording test impact needs a clean Git checkout" } }
+        i.index = xi_inventory(i.checkout, cases, filters)?
+        return i
+    }
+    if args.has("--impact-json") {
+        let report = args.value("--impact-json", "")
+        let problem: str = try { let info = std.sys.Fs.lstat(report)?; if info.kind is std.sys.FileKind.File { std.sys.Fs.remove(report)?; "" } else { "invalid impact report path: ${report}" } } catch { std.sys.IoError { kind, .. } => if kind is std.sys.IoKind.NotFound { "" } else { "cannot clear ${report}: ${xa_io_err_text(kind)}" } }
+        if problem.len() > 0u64 { fail XsStop { message: problem } }
+    }
+    let reasons: Vec<str> = Vec.new()
+    reasons = i.select(args.value("--affected", ""), args.value("--affected-since", ""), cases, filters, mut run) catch { XsStop { message } => { i.fallback = message; Vec.new() } }
+    if run.signalled() { fail XsStop { message: "impact selection stopped" } }
+    let kept: Vec<XsTestCase> = Vec.new()
+    for at in 0u64..cases.len() {
+        let id = cases[at].id.clone()
+        let why = if i.fallback.len() > 0u64 { i.fallback.clone() } else { reasons[at].clone() }
+        let reached = why.len() > 0u64
+        if reached { i.selected.push(id.clone()) } else { i.omitted.push(id.clone()); why = "unchanged" }
+        if args.has("--explain") { let _ = bxsht_err("xsht: ${if reached { "select" } else { "omit" }} ${id}: ${why}\n") }
+        if reached || i.shadow { kept.push(cases[at].clone()) }
+    }
+    cases = kept
+    let _ = bxsht_err("xsht: ${i.mode()} selects ${i.selected.len()} tests, omits ${i.omitted.len()}${if i.fallback.len() > 0u64 { " (full run: ${i.fallback})" } else { "" }}\n")
+    i.selection_ns = std.perf.now_ns() - started
+    i
+}
+
+fn XsImpact.mode(i: XsImpact) -> str { if i.shadow { "shadow" } else { "affected" } }
+
+/// Whether the run holds only the tests that an index selected.
+fn XsImpact.selected_only(i: XsImpact) -> bool { !i.recording && !i.shadow && i.fallback.len() == 0u64 }
+
+fn XsImpact.observe(mut i: XsImpact, id: str, r: XsTestResult) needs { std.sys.Fs } {
+    if !i.recording {
+        i.total_ns = i.total_ns + r.duration_ns
+        if xs_sorted_has(i.selected, id) { i.selected_ns = i.selected_ns + r.duration_ns }
+        else if r.kind == XT_FAILED || r.kind == XT_TIMED_OUT { i.missed.push(id.clone()) }
+        return
+    }
+    for t in 0u64..i.index.tests.len() {
+        if i.index.tests[t].id != id { continue }
+        let always = i.index.tests[t].always.clone()
+        if r.kind != XT_PASSED { i.index.tests[t].always = "test did not pass"; return }
+        if !r.observed { if always.len() == 0u64 || always == XI_UNOBSERVED { i.index.tests[t].always = "incomplete host trace" }; return }
+        if always == XI_UNOBSERVED && r.looked_at.len() > 0u64 { always = "" }
+        if always.len() == 0u64 {
+            for path in r.looked_at {
+                match xi_relative(i.checkout.root, path) {
+                    Option.None => { always = "external input" },
+                    Option.Some { value: name } => match xi_state(i.checkout.root, name) {
+                        Option.None => { always = "ambiguous filesystem dependency" },
+                        Option.Some { value: state } => if xs_add_path(mut i.index.tests[t].inputs, name) { i.index.tests[t].states.push(state) },
+                    },
+                }
+            }
+        }
+        i.index.tests[t].always = always
+        return
+    }
+}
+
+/// Whether the checkout is still what the analysis began with, or what stands against it.
+fn XsImpact.recheck(mut i: XsImpact, mut run: XsTestRun) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.os.Libc } {
+    if !i.recording && i.omitted.len() == 0u64 { return "" }
+    let base = if i.recording { i.checkout.revision.clone() } else { i.base.clone() }
+    let now = xi_changes(i.checkout, base, "", mut run) catch { XsStop { message } => return message }
+    if i.recording {
+        if now.paths.len() > 0u64 { return "workspace changed during recording" }
+        for t in 0u64..i.index.tests.len() {
+            let entry = i.index.tests[t].clone()
+            if entry.always.len() > 0u64 { continue }
+            let stable = true
+            for source in entry.sources { if !xs_sorted_has(now.tracked, source) { stable = false } }
+            for n in 0u64..entry.inputs.len() {
+                if (entry.states[n] != "absent" && !xs_sorted_has(now.tracked, entry.inputs[n])) || (xi_state(i.checkout.root, entry.inputs[n]) ?? "") != entry.states[n] { stable = false }
+            }
+            if !stable { i.index.tests[t].always = "unstable or untracked input" }
+        }
+        return ""
+    }
+    let same = xs_pack(now.paths) == xs_pack(i.changes.paths) && xs_pack(now.tracked) == xs_pack(i.changes.tracked)
+    for n in 0u64..i.inputs.len() { if (xi_state(i.checkout.root, i.inputs[n]) ?? "") != i.states[n] { same = false } }
+    if same { "" } else { "workspace changed during impact selection" }
+}
+
+/// Publishes the index of a successful recording, or the report of a selection.
+fn XsImpact.finish(i: XsImpact, args: XsArgs, success: bool) -> str needs { std.sys.Fs, std.sys.Stdio } {
+    if i.recording {
+        if !success { return "" }
+        let text = xi_index_text(i.index)
+        if text.len() > 16777216u64 { return "impact index exceeds 16 MiB" }
+        return xi_publish(args.value("--record-impact", ""), text)
+    }
+    for id in i.missed { let _ = bxsht_err("xsht: shadow selection missed failure ${id}\n") }
+    if !args.has("--impact-json") { return "" }
+    let out = "{\"schema\":1"
+    api_json_text(mut out, "mode", i.mode())
+    api_json_list(mut out, "selected_ids", i.selected)
+    api_json_list(mut out, "omitted_ids", i.omitted)
+    api_json_list(mut out, "missed_failures", i.missed)
+    if i.fallback.len() > 0u64 { api_json_text(mut out, "fallback", i.fallback) } else { out.push(",\"fallback\":null") }
+    api_json_count(mut out, "selected_us", i.selected_ns / 1000u64)
+    api_json_count(mut out, "total_us", i.total_ns / 1000u64)
+    api_json_count(mut out, "selection_us", i.selection_ns / 1000u64)
+    xi_publish(args.value("--impact-json", ""), "${out}}")
+}
+
+fn xi_publish(path: str, text: str) -> str needs { std.sys.Fs } {
+    try { std.sys.Fs.write_atomic(path, text)?; "" } catch { std.sys.IoError { kind, .. } => "cannot publish ${path}: ${xa_io_err_text(kind)}" }
+}

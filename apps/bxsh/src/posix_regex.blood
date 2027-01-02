@@ -1,0 +1,527 @@
+namespace bxsh
+
+// The POSIX regular expressions of regex.find_bytes, captures_bytes and captures_host_bytes. The syntax and
+// its errors are those of musl's regcomp in the C locale; the match is the leftmost, then the longest.
+
+enum PosixNode {
+    Empty,
+    Bytes(u32),
+    Assert(u8),
+    Back(u64),
+    Seq(Vec<PosixNode>),
+    Either(Vec<PosixNode>),
+    Repeat { child: PosixNode, min: i64, max: i64 },
+    Group { index: u64, child: PosixNode },
+}
+
+// The instructions of a compiled pattern.
+priv const PX_BYTES: u8 = 0u8
+priv const PX_ASSERT: u8 = 1u8
+priv const PX_BACK: u8 = 2u8
+priv const PX_SPLIT: u8 = 3u8
+priv const PX_JUMP: u8 = 4u8
+priv const PX_SAVE: u8 = 5u8
+priv const PX_MATCH: u8 = 6u8
+
+// Assertions.
+priv const PX_LINE_START: u8 = 0u8
+priv const PX_LINE_END: u8 = 1u8
+priv const PX_WORD_EDGE: u8 = 2u8
+priv const PX_NOT_EDGE: u8 = 3u8
+priv const PX_WORD_START: u8 = 4u8
+priv const PX_WORD_END: u8 = 5u8
+
+struct PosixOp { op: u8, a: u64, b: u64 }
+
+struct PosixRegex { msg: str, ops: Vec<PosixOp>, sets: Vec<Vec<bool>>, groups: u64, back: bool, first: Vec<bool> }
+
+struct PosixKept { pattern: str, extended: bool, folded: bool, host: bool, regex: PosixRegex }
+
+struct PosixParse { text: Vec<u8>, at: u64, start: u64, depth: u64, groups: u64, back: u64, extended: bool, folded: bool, msg: str, sets: Vec<Vec<bool>> }
+
+fn PosixParse.peek(ps: PosixParse, ahead: u64) -> u8 { if ps.at + ahead < ps.text.len() { ps.text[ps.at + ahead] } else { 0u8 } }
+
+fn PosixParse.fail(mut ps: PosixParse, msg: str) -> PosixNode {
+    if ps.msg == "" { ps.msg = msg.clone() }
+    PosixNode.Empty
+}
+
+fn posix_fold(byte: u8) -> u8 { if (byte >= 65u8 && byte <= 90u8) || (byte >= 97u8 && byte <= 122u8) { byte ^ 32u8 } else { byte } }
+
+fn posix_word(byte: u8) -> bool { byte == 95u8 || (byte >= 48u8 && byte <= 57u8) || (byte >= 65u8 && byte <= 90u8) || (byte >= 97u8 && byte <= 122u8) }
+
+/// Whether `byte` is in the C locale's class `name`; none for a name that is no class.
+fn posix_class(name: view str, byte: u8) -> Option<bool> {
+    let digit = byte >= 48u8 && byte <= 57u8
+    let lower = byte >= 97u8 && byte <= 122u8
+    let upper = byte >= 65u8 && byte <= 90u8
+    if name == "alnum" { return .Some(digit || lower || upper) }
+    if name == "alpha" { return .Some(lower || upper) }
+    if name == "blank" { return .Some(byte == 32u8 || byte == 9u8) }
+    if name == "cntrl" { return .Some(byte < 32u8 || byte == 127u8) }
+    if name == "digit" { return .Some(digit) }
+    if name == "graph" { return .Some(byte > 32u8 && byte < 127u8) }
+    if name == "lower" { return .Some(lower) }
+    if name == "print" { return .Some(byte >= 32u8 && byte < 127u8) }
+    if name == "punct" { return .Some(byte > 32u8 && byte < 127u8 && !(digit || lower || upper)) }
+    if name == "space" { return .Some(byte == 32u8 || (byte >= 9u8 && byte <= 13u8)) }
+    if name == "upper" { return .Some(upper) }
+    if name == "xdigit" { return .Some(digit || (byte >= 97u8 && byte <= 102u8) || (byte >= 65u8 && byte <= 70u8)) }
+    .None
+}
+
+fn PosixParse.set(mut ps: PosixParse, chosen: Vec<bool>, negated: bool) -> PosixNode {
+    let set = chosen.clone()
+    for byte in 0u64..256u64 { if ps.folded && chosen[posix_fold(byte.to_u8()).to_u64()] { set[byte] = true } }
+    if negated { for byte in 0u64..256u64 { set[byte] = !set[byte] } }
+    set[0] = false
+    ps.sets.push(set)
+    PosixNode.Bytes((ps.sets.len() - 1u64).to_u32())
+}
+
+fn PosixParse.byte(mut ps: PosixParse, byte: u8) -> PosixNode {
+    let set: Vec<bool> = std.Vec.filled(256u64, false)
+    set[byte.to_u64()] = true
+    ps.set(set, false)
+}
+
+/// The class an escape like `\w` stands for.
+fn PosixParse.shorthand(mut ps: PosixParse, letter: u8) -> PosixNode {
+    let set: Vec<bool> = std.Vec.filled(256u64, false)
+    let low = letter | 32u8
+    for byte in 0u64..256u64 {
+        let b = byte.to_u8()
+        set[byte] = if low == 119u8 { posix_word(b) } else if low == 115u8 { posix_class("space", b) ?? false } else { posix_class("digit", b) ?? false }
+    }
+    ps.set(set, letter != low)
+}
+
+fn PosixParse.bracket(mut ps: PosixParse) -> PosixNode {
+    let negated = ps.peek(0u64) == 94u8
+    if negated { ps.at = ps.at + 1u64 }
+    let set: Vec<bool> = std.Vec.filled(256u64, false)
+    let first = ps.at
+    loop {
+        let b = ps.peek(0u64)
+        if b == 0u8 { return ps.fail("Missing ']'") }
+        if b == 93u8 && ps.at != first { ps.at = ps.at + 1u64; return ps.set(set, negated) }
+        if b == 45u8 && ps.at != first && ps.peek(1u64) != 93u8 && (ps.peek(1u64) != 45u8 || ps.peek(2u64) == 93u8) { return ps.fail("Invalid character range") }
+        if b == 91u8 && (ps.peek(1u64) == 46u8 || ps.peek(1u64) == 61u8) { return ps.fail("Unknown collating element") }
+        if b == 91u8 && ps.peek(1u64) == 58u8 {
+            ps.at = ps.at + 2u64
+            let name = ""
+            while ps.peek(0u64) != 0u8 && ps.peek(0u64) != 58u8 && ps.peek(0u64) < 128u8 && name.len() < 14u64 { std.text.push_byte(mut name, ps.peek(0u64)); ps.at = ps.at + 1u64 }
+            if ps.peek(0u64) != 58u8 || ps.peek(1u64) != 93u8 { return ps.fail("Unknown character class name") }
+            ps.at = ps.at + 2u64
+            for byte in 0u64..256u64 {
+                match posix_class(name, byte.to_u8()) {
+                    std.Option.Some { value } => { if value { set[byte] = true } },
+                    std.Option.None => return ps.fail("Unknown character class name"),
+                }
+            }
+            continue
+        }
+        ps.at = ps.at + 1u64
+        let high = b
+        if ps.peek(0u64) == 45u8 && ps.peek(1u64) != 93u8 {
+            high = ps.peek(1u64)
+            if high < b { return ps.fail("Invalid character range") }
+            ps.at = ps.at + 2u64
+        }
+        for byte in b.to_u64()..high.to_u64() + 1u64 { set[byte] = true }
+    }
+}
+
+fn posix_hex(byte: u8) -> i64 {
+    let low = byte | 32u8
+    if byte >= 48u8 && byte <= 57u8 { (byte - 48u8).to_i64() } else if low >= 97u8 && low <= 102u8 { (low - 87u8).to_i64() } else { -1i64 }
+}
+
+fn PosixParse.hex(mut ps: PosixParse) -> PosixNode {
+    let braced = ps.peek(0u64) == 123u8
+    if braced { ps.at = ps.at + 1u64 }
+    let value: i64 = 0i64
+    for _ in 0u32..(if braced { 8u32 } else { 2u32 }) {
+        let digit = posix_hex(ps.peek(0u64))
+        if digit < 0i64 || value >= 1114112i64 { break }
+        value = value * 16i64 + digit
+        ps.at = ps.at + 1u64
+    }
+    if braced {
+        if ps.peek(0u64) != 125u8 { return ps.fail("Missing '}'") }
+        ps.at = ps.at + 1u64
+    }
+    if value > 255i64 { ps.set(std.Vec.filled(256u64, false), false) } else { ps.byte(value.to_u8()) }
+}
+
+fn PosixParse.atom(mut ps: PosixParse) -> PosixNode {
+    let b = ps.peek(0u64)
+    if b == 0u8 || (ps.extended && b == 124u8) { return PosixNode.Empty }
+    if ps.extended && (b == 42u8 || b == 123u8 || b == 43u8 || b == 63u8) { return ps.fail("Repetition not preceded by valid expression") }
+    // In a basic expression `^` and `$` anchor only at the ends of a branch.
+    if b == 36u8 && !ps.extended && ps.peek(1u64) != 0u8 && !(ps.peek(1u64) == 92u8 && (ps.peek(2u64) == 41u8 || ps.peek(2u64) == 124u8)) { ps.at = ps.at + 1u64; return ps.byte(b) }
+    if b == 94u8 && !ps.extended && ps.at != ps.start { ps.at = ps.at + 1u64; return ps.byte(b) }
+    ps.at = ps.at + 1u64
+    if b == 91u8 { return ps.bracket() }
+    if b == 46u8 { return ps.set(std.Vec.filled(256u64, true), false) }
+    if b == 94u8 { return PosixNode.Assert(PX_LINE_START) }
+    if b == 36u8 { return PosixNode.Assert(PX_LINE_END) }
+    if b != 92u8 { return ps.byte(b) }
+    let e = ps.peek(0u64)
+    if e == 0u8 { return ps.fail("Trailing backslash") }
+    if !ps.extended && (e == 123u8 || e == 43u8 || e == 63u8) { return ps.fail("Repetition not preceded by valid expression") }
+    if !ps.extended && e == 124u8 { ps.at = ps.at - 1u64; return PosixNode.Empty }
+    ps.at = ps.at + 1u64
+    if e == 119u8 || e == 87u8 || e == 115u8 || e == 83u8 || e == 100u8 || e == 68u8 { return ps.shorthand(e) }
+    if e == 98u8 { return PosixNode.Assert(PX_WORD_EDGE) }
+    if e == 66u8 { return PosixNode.Assert(PX_NOT_EDGE) }
+    if e == 60u8 { return PosixNode.Assert(PX_WORD_START) }
+    if e == 62u8 { return PosixNode.Assert(PX_WORD_END) }
+    if e == 120u8 { return ps.hex() }
+    if !ps.extended && e >= 49u8 && e <= 57u8 {
+        let index = (e - 48u8).to_u64()
+        if index > ps.back { ps.back = index }
+        return PosixNode.Back(index)
+    }
+    ps.byte(if e == 116u8 { 9u8 } else if e == 110u8 { 10u8 } else if e == 114u8 { 13u8 } else if e == 102u8 { 12u8 } else if e == 97u8 { 7u8 } else if e == 101u8 { 27u8 } else { e })
+}
+
+/// A count of at most 255, or -1 where none is written; 256 stands for a larger one.
+fn PosixParse.count(mut ps: PosixParse) -> i64 {
+    if ps.peek(0u64) < 48u8 || ps.peek(0u64) > 57u8 { return -1i64 }
+    let value: i64 = 0i64
+    while ps.peek(0u64) >= 48u8 && ps.peek(0u64) <= 57u8 && value <= 255i64 {
+        value = value * 10i64 + (ps.peek(0u64) - 48u8).to_i64()
+        ps.at = ps.at + 1u64
+    }
+    if value > 255i64 { 256i64 } else { value }
+}
+
+fn PosixParse.repeats(mut ps: PosixParse, atom: PosixNode) -> PosixNode {
+    let node = atom.clone()
+    loop {
+        let b = ps.peek(0u64)
+        let escaped = b == 92u8
+        if escaped && (ps.extended || (ps.peek(1u64) != 43u8 && ps.peek(1u64) != 63u8 && ps.peek(1u64) != 123u8)) { return node }
+        if !escaped && b != 42u8 && !(ps.extended && (b == 43u8 || b == 63u8 || b == 123u8)) { return node }
+        if escaped { ps.at = ps.at + 1u64 }
+        if !ps.extended && ps.at == ps.start + 1u64 && ps.text[ps.start] == 94u8 { return node }
+        let mark = ps.peek(0u64)
+        ps.at = ps.at + 1u64
+        let min: i64 = if mark == 43u8 { 1i64 } else { 0i64 }
+        let max: i64 = if mark == 63u8 { 1i64 } else { -1i64 }
+        if mark == 123u8 {
+            min = ps.count()
+            max = min
+            if ps.peek(0u64) == 44u8 { ps.at = ps.at + 1u64; max = ps.count() }
+            let closed = if ps.extended { ps.peek(0u64) == 125u8 } else { ps.peek(0u64) == 92u8 && ps.peek(1u64) == 125u8 }
+            if min < 0i64 || (max >= 0i64 && max < min) || min > 255i64 || max > 255i64 || !closed { return ps.fail("Invalid contents of {}") }
+            ps.at = ps.at + (if ps.extended { 1u64 } else { 2u64 })
+        }
+        node = if max == 0i64 { PosixNode.Empty } else { PosixNode.Repeat { child: node.clone(), min: min, max: max } }
+    }
+}
+
+/// Alternatives up to the end of the pattern or of the open group.
+fn PosixParse.branches(mut ps: PosixParse) -> PosixNode {
+    let branches: Vec<PosixNode> = Vec.new()
+    let branch: Vec<PosixNode> = Vec.new()
+    while ps.msg == "" {
+        let escaped = !ps.extended && ps.peek(0u64) == 92u8
+        let mark = if escaped { ps.peek(1u64) } else if ps.extended { ps.peek(0u64) } else { 0u8 }
+        let width = if escaped { 2u64 } else { 1u64 }
+        if mark == 40u8 {
+            ps.groups = ps.groups + 1u64
+            let index = ps.groups
+            ps.at = ps.at + width
+            ps.start = ps.at
+            ps.depth = ps.depth + 1u64
+            let inner = ps.branches()
+            if ps.msg != "" { return inner }
+            branch.push(ps.repeats(PosixNode.Group { index: index, child: inner }))
+        } else if !(mark == 41u8 && (!ps.extended || ps.depth > 0u64)) {
+            let atom = ps.atom()
+            branch.push(ps.repeats(atom))
+        }
+        if ps.msg != "" { break }
+        let ends = !ps.extended && ps.peek(0u64) == 92u8
+        let next = if ends { ps.peek(1u64) } else if ps.extended { ps.peek(0u64) } else { 0u8 }
+        let over = ps.at >= ps.text.len()
+        if next != 124u8 && !(next == 41u8 && (!ps.extended || ps.depth > 0u64)) && !over { continue }
+        branches.push(PosixNode.Seq(branch.clone()))
+        branch = Vec.new()
+        if over {
+            if ps.depth > 0u64 { return ps.fail("Missing ')'") }
+            break
+        }
+        ps.at = ps.at + (if ends { 2u64 } else { 1u64 })
+        if next == 124u8 { ps.start = ps.at; continue }
+        if ps.depth == 0u64 { return ps.fail("Missing ')'") }
+        ps.depth = ps.depth - 1u64
+        break
+    }
+    PosixNode.Either(branches)
+}
+
+fn PosixRegex.emit(mut re: PosixRegex, op: u8, a: u64, b: u64) -> u64 {
+    re.ops.push(PosixOp { op: op, a: a, b: b })
+    re.ops.len() - 1u64
+}
+
+fn PosixRegex.compile(mut re: PosixRegex, node: PosixNode) {
+    if re.ops.len() > 200000u64 { re.msg = "Out of memory"; return }
+    match node {
+        PosixNode.Empty => {},
+        PosixNode.Bytes(set) => { let _ = re.emit(PX_BYTES, set.to_u64(), 0u64) },
+        PosixNode.Assert(kind) => { let _ = re.emit(PX_ASSERT, kind.to_u64(), 0u64) },
+        PosixNode.Back(index) => { let _ = re.emit(PX_BACK, index, 0u64) },
+        PosixNode.Seq(items) => for item in items { re.compile(item) },
+        PosixNode.Either(items) => {
+            let jumps: Vec<u64> = Vec.new()
+            for i in 0u64..items.len() {
+                let split = if i + 1u64 < items.len() { re.emit(PX_SPLIT, re.ops.len() + 1u64, 0u64) } else { 0u64 }
+                re.compile(items[i])
+                if i + 1u64 < items.len() { jumps.push(re.emit(PX_JUMP, 0u64, 0u64)); re.ops[split].b = re.ops.len() }
+            }
+            for jump in jumps { re.ops[jump].a = re.ops.len() }
+        },
+        PosixNode.Group { index, child } => {
+            let _ = re.emit(PX_SAVE, 2u64 * index, 0u64)
+            re.compile(child)
+            let _ = re.emit(PX_SAVE, 2u64 * index + 1u64, 0u64)
+        },
+        PosixNode.Repeat { child, min, max } => {
+            for _ in 0i64..min - 1i64 { re.compile(child) }
+            let body = re.ops.len()
+            if min > 0i64 { re.compile(child) }
+            if max < 0i64 && min > 0i64 { let _ = re.emit(PX_SPLIT, body, re.ops.len() + 1u64) }
+            else if max < 0i64 {
+                let split = re.emit(PX_SPLIT, body + 1u64, 0u64)
+                re.compile(child)
+                let _ = re.emit(PX_JUMP, split, 0u64)
+                re.ops[split].b = re.ops.len()
+            } else {
+                let splits: Vec<u64> = Vec.new()
+                for _ in min..max { splits.push(re.emit(PX_SPLIT, re.ops.len() + 1u64, 0u64)); re.compile(child) }
+                for split in splits { re.ops[split].b = re.ops.len() }
+            }
+        },
+    }
+}
+
+/// The bytes a match can start with, or nothing when it can be empty or start with an assertion.
+fn PosixRegex.first_bytes(re: PosixRegex) -> Vec<bool> {
+    let first: Vec<bool> = std.Vec.filled(256u64, false)
+    let seen: Vec<bool> = std.Vec.filled(re.ops.len(), false)
+    let todo: Vec<u64> = std.Vec.filled(1u64, 0u64)
+    while todo.len() > 0u64 {
+        let pc = todo[todo.len() - 1u64]
+        todo.truncate(todo.len() - 1u64)
+        if seen[pc] { continue }
+        seen[pc] = true
+        let op = re.ops[pc]
+        if op.op == PX_BYTES { for byte in 0u64..256u64 { if re.sets[op.a][byte] { first[byte] = true } } }
+        else if op.op == PX_SPLIT { todo.push(op.a); todo.push(op.b) }
+        else if op.op == PX_JUMP { todo.push(op.a) }
+        else if op.op == PX_SAVE { todo.push(pc + 1u64) }
+        else { return Vec.new() }
+    }
+    first
+}
+
+fn posix_regex(pattern: str, extended: bool, folded: bool, host: bool) -> PosixRegex {
+    let re = PosixRegex { msg: "", ops: Vec.new(), sets: Vec.new(), groups: 0u64, back: false, first: Vec.new() }
+    let text = raw_bytes(pattern)
+    let at: u64 = 0u64
+    while at < text.len() {
+        if text[at] == 0u8 { re.msg = "NUL in regular expression"; return re }
+        if text[at] != 92u8 || at + 1u64 >= text.len() { at = at + 1u64; continue }
+        let e = text[at + 1u64]
+        if !host && (e == 98u8 || e == 66u8 || e == 60u8 || e == 62u8) { re.msg = "GNU word-boundary regex escapes are unsupported by the POSIX byte matcher"; return re }
+        at = at + 2u64
+    }
+    let ps = PosixParse { text: text, at: 0u64, start: 0u64, depth: 0u64, groups: 0u64, back: 0u64, extended: extended, folded: folded, msg: "", sets: Vec.new() }
+    let tree = ps.branches()
+    if ps.msg == "" && ps.back > ps.groups { ps.msg = "Invalid back reference" }
+    re.msg = ps.msg.clone()
+    if re.msg != "" { return re }
+    re.sets = ps.sets.clone()
+    re.groups = ps.groups
+    re.back = ps.back > 0u64
+    re.compile(tree)
+    let _ = re.emit(PX_MATCH, 0u64, 0u64)
+    re.first = re.first_bytes()
+    re
+}
+
+fn posix_holds(kind: u8, text: [u8], at: u64, inside: bool) -> bool {
+    if kind == PX_LINE_START { return at == 0u64 && !inside }
+    if kind == PX_LINE_END { return at == text.len() }
+    let before = at > 0u64 && posix_word(text[at - 1u64])
+    let after = at < text.len() && posix_word(text[at])
+    if kind == PX_WORD_EDGE { before != after } else if kind == PX_NOT_EDGE { before == after } else if kind == PX_WORD_START { !before && after } else { before && !after }
+}
+
+/// The threads alive at one byte, best first, each with its own saved offsets.
+struct PosixThreads { at: Vec<u64>, saved: Vec<i64>, mark: Vec<u64> }
+
+/// Adds the thread at `pc` and every one it reaches without reading a byte. `steps` holds places still to visit;
+/// one past the last instruction restores a saved offset.
+fn PosixRegex.follow(re: PosixRegex, mut threads: PosixThreads, pc: u64, mut saved: Vec<i64>, text: [u8], at: u64, inside: bool) {
+    let todo: Vec<(u64, u64, i64)> = Vec.new()
+    todo.push((pc, 0u64, 0i64))
+    while todo.len() > 0u64 {
+        let (next, slot, value) = todo[todo.len() - 1u64]
+        todo.truncate(todo.len() - 1u64)
+        if next == re.ops.len() { saved[slot] = value; continue }
+        if threads.mark[next] == at + 1u64 { continue }
+        threads.mark[next] = at + 1u64
+        let op = re.ops[next]
+        if op.op == PX_JUMP { todo.push((op.a, 0u64, 0i64)) }
+        else if op.op == PX_SPLIT { todo.push((op.b, 0u64, 0i64)); todo.push((op.a, 0u64, 0i64)) }
+        else if op.op == PX_SAVE { todo.push((re.ops.len(), op.a, saved[op.a])); saved[op.a] = at.to_i64(); todo.push((next + 1u64, 0u64, 0i64)) }
+        else if op.op == PX_ASSERT { if posix_holds(op.a.to_u8(), text, at, inside) { todo.push((next + 1u64, 0u64, 0i64)) } }
+        else {
+            threads.at.push(next)
+            for offset in saved { threads.saved.push(offset) }
+        }
+    }
+}
+
+/// Every way to match from one place, for a pattern with back references; keeps the longest. `trail` holds the
+/// choices still open and where each was made.
+fn PosixRegex.walk(re: PosixRegex, text: [u8], inside: bool, from: u64, start: u64, mut saved: Vec<i64>, mut best: Vec<i64>, mut trail: Vec<(u64, u64)>) {
+    let pc = from
+    let at = start
+    loop {
+        let op = re.ops[pc]
+        if op.op == PX_MATCH {
+            if best.len() == 0u64 || at.to_i64() > best[1] { best = saved.clone(); best[1] = at.to_i64() }
+            return
+        }
+        if op.op == PX_BYTES {
+            if at >= text.len() || !re.sets[op.a][text[at].to_u64()] { return }
+            at = at + 1u64
+        } else if op.op == PX_BACK {
+            let low = saved[2u64 * op.a]
+            let high = saved[2u64 * op.a + 1u64]
+            if low < 0i64 || high < 0i64 { return }
+            let size = (high - low).to_u64()
+            if at + size > text.len() { return }
+            for i in 0u64..size { if text[low.to_u64() + i] != text[at + i] { return } }
+            at = at + size
+        } else if op.op == PX_ASSERT {
+            if !posix_holds(op.a.to_u8(), text, at, inside) { return }
+        } else if op.op == PX_JUMP {
+            pc = op.a
+            continue
+        } else if op.op == PX_SAVE {
+            let old = saved[op.a]
+            saved[op.a] = at.to_i64()
+            re.walk(text, inside, pc + 1u64, at, mut saved, mut best, mut trail)
+            saved[op.a] = old
+            return
+        } else {
+            // A loop that comes round without reading a byte ends here.
+            let i = trail.len()
+            while i > 0u64 && trail[i - 1u64].1 == at { i = i - 1u64; if trail[i].0 == pc { return } }
+            let before = saved.clone()
+            trail.push((pc, at))
+            re.walk(text, inside, op.a, at, mut saved, mut best, mut trail)
+            trail.truncate(trail.len() - 1u64)
+            saved = before
+            pc = op.b
+            continue
+        }
+        pc = pc + 1u64
+    }
+}
+
+/// The saved offsets of the leftmost longest match, or nothing. `inside` when `text` continues a longer one.
+fn PosixRegex.find(re: PosixRegex, text: [u8], inside: bool) -> Vec<i64> {
+    let size = 2u64 * (re.groups + 1u64)
+    let blank: Vec<i64> = std.Vec.filled(size, -1i64)
+    let best: Vec<i64> = Vec.new()
+    if re.back {
+        for start in 0u64..text.len() + 1u64 {
+            let saved = blank.clone()
+            saved[0] = start.to_i64()
+            let trail: Vec<(u64, u64)> = Vec.new()
+            re.walk(text, inside, 0u64, start, mut saved, mut best, mut trail)
+            if best.len() > 0u64 { return best }
+        }
+        return best
+    }
+    let now = PosixThreads { at: Vec.new(), saved: Vec.new(), mark: std.Vec.filled(re.ops.len(), 0u64) }
+    let at: u64 = 0u64
+    loop {
+        if best.len() == 0u64 {
+            if now.at.len() == 0u64 && re.first.len() > 0u64 {
+                while at < text.len() && !re.first[text[at].to_u64()] { at = at + 1u64 }
+                if at == text.len() { return best }
+            }
+            let saved = blank.clone()
+            saved[0] = at.to_i64()
+            re.follow(mut now, 0u64, mut saved, text, at, inside)
+        }
+        if now.at.len() == 0u64 && (best.len() > 0u64 || at >= text.len()) { return best }
+        let next = PosixThreads { at: Vec.new(), saved: Vec.new(), mark: std.mem.take(mut now.mark) }
+        for t in 0u64..now.at.len() {
+            let begin = now.saved[t * size]
+            if best.len() > 0u64 && begin > best[0] { continue }
+            let op = re.ops[now.at[t]]
+            if op.op == PX_MATCH {
+                if best.len() == 0u64 || begin < best[0] || at.to_i64() > best[1] {
+                    best = now.saved[t * size..(t + 1u64) * size].to_vec()
+                    best[1] = at.to_i64()
+                }
+            } else if at < text.len() && re.sets[op.a][text[at].to_u64()] {
+                let saved = now.saved[t * size..(t + 1u64) * size].to_vec()
+                re.follow(mut next, now.at[t] + 1u64, mut saved, text, at + 1u64, inside)
+            }
+        }
+        if at >= text.len() { return best }
+        now = next
+        at = at + 1u64
+    }
+}
+
+/// The compiled pattern, kept while it is among the last eight that differ.
+fn Machine.posix_kept_at(mut m: Machine, pattern: str, extended: bool, folded: bool, host: bool) -> u64 {
+    for i in 0u64..m.posix_kept.len() {
+        let kept = m.posix_kept[i]
+        if kept.extended == extended && kept.folded == folded && kept.host == host && kept.pattern == pattern { return i }
+    }
+    let kept = PosixKept { pattern: pattern.clone(), extended: extended, folded: folded, host: host, regex: posix_regex(pattern, extended, folded, host) }
+    if m.posix_kept.len() < 8u64 { m.posix_kept.push(kept); return m.posix_kept.len() - 1u64 }
+    m.posix_next = (m.posix_next + 1u64) % 8u64
+    m.posix_kept[m.posix_next] = kept
+    m.posix_next
+}
+
+fn xa_regex_bytes(mut m: Machine, member: str, pattern: str, input: u32, offset: i64, extended: bool, folded: bool) -> u32 {
+    let kept = m.posix_kept_at(pattern, extended, folded, member == "captures_host_bytes")
+    let data = m.store.byte_owned(input)
+    let text: [u8] = data.view_of()
+    let out = m.store.new_list(Vec.new())
+    let msg = m.posix_kept[kept].regex.msg.clone()
+    if msg == "" && offset < 0i64 { msg = "match offset must be nonnegative" }
+    if msg == "" && offset.to_u64() > text.len() { msg = "match offset outside input" }
+    if msg == "" { for i in offset.to_u64()..text.len() { if text[i] == 0u8 { msg = "POSIX regular expressions do not support NUL input on this platform"; break } } }
+    if msg != "" { let _ = m.store.destroy(out); return m.host_result_err(msg, "regex-match", -1i64) }
+    let from = offset.to_u64()
+    loop {
+        let found = m.posix_kept[kept].regex.find(text[from..text.len()], from > 0u64)
+        if found.len() == 0u64 { break }
+        for i in 0u64..(if member == "find_bytes" { 1u64 } else { 10u64 }) {
+            let set = 2u64 * i + 1u64 < found.len() && found[2u64 * i] >= 0i64 && found[2u64 * i + 1u64] >= 0i64
+            let item = if set { m.store.x12a_regex_capture_map(found[2u64 * i] + from.to_i64(), found[2u64 * i + 1u64] + from.to_i64()) } else { m.store.new_option_none() }
+            let _ = m.store.x12a_list_append_local(out, item)
+            let _ = m.store.destroy(item)
+        }
+        let end = from + found[1].to_u64()
+        if member != "find_bytes" || end >= text.len() { break }
+        from = if found[0] == found[1] { end + 1u64 } else { end }
+    }
+    xa_ok_handle(mut m, out)
+}

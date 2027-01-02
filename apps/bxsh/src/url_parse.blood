@@ -1,0 +1,446 @@
+namespace bxsh
+
+// Addresses as the WHATWG URL Standard reads them, for `net.parse_url`.
+
+struct XaUrl {
+    fault: str,
+    scheme: str,
+    username: str,
+    password: str,
+    host: str,
+    has_host: bool,
+    port: i64,
+    // An opaque path is one segment with no slashes to resolve.
+    opaque: bool,
+    path: Vec<str>,
+    query: str,
+    has_query: bool,
+    fragment: str,
+    has_fragment: bool,
+}
+
+fn xa_url_empty() -> XaUrl {
+    XaUrl { fault: "", scheme: "", username: "", password: "", host: "", has_host: false, port: -1i64, opaque: false, path: Vec.new(), query: "", has_query: false, fragment: "", has_fragment: false }
+}
+
+fn xa_url_fault(why: str) -> XaUrl {
+    let out = xa_url_empty()
+    out.fault = why.clone()
+    out
+}
+
+fn xa_url_default_port(scheme: str) -> i64 {
+    match scheme { "http" | "ws" => 80i64, "https" | "wss" => 443i64, "ftp" => 21i64, _ => -1i64 }
+}
+
+fn xa_url_special(scheme: str) -> bool { xa_url_default_port(scheme) > 0i64 || scheme == "file" }
+
+/// `text` with every byte outside printable ASCII, and each byte of `also`, percent-encoded.
+fn xa_url_encode(text: str, also: str) -> str {
+    let out: Vec<u8> = Vec.new()
+    let hex: [u8] = "0123456789ABCDEF"
+    let set: [u8] = also
+    for i in 0u64..text.len() {
+        let b = std.text.byte(text, i)
+        let hit = b < 33u8 || b > 126u8
+        for one in set { if one == b { hit = true } }
+        if hit { out.push(37u8); out.push(hex[(b >> 4u8).to_u64()]); out.push(hex[(b & 15u8).to_u64()]) } else { out.push(b) }
+    }
+    xa_utf8_lossy(out.view_of())
+}
+
+fn xa_url_decode(text: str, plus: bool) -> Vec<u8> {
+    let out: Vec<u8> = Vec.new()
+    let i: u64 = 0u64
+    while i < text.len() {
+        let b = std.text.byte(text, i)
+        if b == 37u8 && i + 2u64 < text.len() && xa_num_hexval(std.text.byte(text, i + 1u64)) >= 0i64 && xa_num_hexval(std.text.byte(text, i + 2u64)) >= 0i64 {
+            out.push((xa_num_hexval(std.text.byte(text, i + 1u64)) * 16i64 + xa_num_hexval(std.text.byte(text, i + 2u64))).to_u8())
+            i = i + 3u64
+            continue
+        }
+        out.push(if plus && b == 43u8 { 32u8 } else { b })
+        i = i + 1u64
+    }
+    out
+}
+
+const URL_PATH_SET: str = "\"#<>?`{}"
+const URL_USER_SET: str = "\"#<>?`{}/:;=@[\\]^|"
+
+/// Splits `text` at the first byte of `stops`; the second part keeps that byte.
+fn xa_url_cut(text: str, stops: str) -> (str, str) {
+    let set: [u8] = stops
+    for i in 0u64..text.len() {
+        for stop in set { if std.text.byte(text, i) == stop { return (text[0u64..i].clone(), text[i..text.len()].clone()) } }
+    }
+    (text.clone(), "")
+}
+
+fn xa_puny_digit(value: u64) -> u8 { if value < 26u64 { (97u64 + value).to_u8() } else { (22u64 + value).to_u8() } }
+
+fn xa_puny_adapt(delta: u64, count: u64, first: bool) -> u64 {
+    let d = if first { delta / 700u64 } else { delta / 2u64 }
+    d = d + d / count
+    let k: u64 = 0u64
+    while d > 455u64 { d = d / 35u64; k = k + 36u64 }
+    k + 36u64 * d / (d + 38u64)
+}
+
+fn xa_puny_threshold(k: u64, bias: u64) -> u64 { if k <= bias { 1u64 } else if k >= bias + 26u64 { 26u64 } else { k - bias } }
+
+/// RFC 3492, with the scalars of one label.
+fn xa_puny_encode(label: Vec<u32>) -> str {
+    let out: Vec<u8> = Vec.new()
+    for c in label { if c < 128u32 { out.push(c.to_u8()) } }
+    let basic = out.len()
+    let done = basic
+    if basic > 0u64 { out.push(45u8) }
+    let n: u32 = 128u32
+    let delta: u64 = 0u64
+    let bias: u64 = 72u64
+    while done < label.len() {
+        let next: u32 = 4294967295u32
+        for c in label { if c >= n && c < next { next = c } }
+        delta = delta + (next - n).to_u64() * (done + 1u64)
+        n = next
+        for c in label {
+            if c < n { delta = delta + 1u64 }
+            if c != n { continue }
+            let q = delta
+            let k: u64 = 36u64
+            loop {
+                let t = xa_puny_threshold(k, bias)
+                if q < t { break }
+                out.push(xa_puny_digit(t + (q - t) % (36u64 - t)))
+                q = (q - t) / (36u64 - t)
+                k = k + 36u64
+            }
+            out.push(xa_puny_digit(q))
+            bias = xa_puny_adapt(delta, done + 1u64, done == basic)
+            delta = 0u64
+            done = done + 1u64
+        }
+        delta = delta + 1u64
+        n = n + 1u32
+    }
+    xa_utf8_lossy(out.view_of())
+}
+
+/// Whether `text` after `xn--` decodes to a label that needed encoding.
+fn xa_puny_valid(text: str) -> bool {
+    let split: u64 = 0u64
+    for i in 0u64..text.len() { if std.text.byte(text, i) == 45u8 { split = i } }
+    let at = if split > 0u64 { split + 1u64 } else { 0u64 }
+    let count = split
+    if at >= text.len() { return false }
+    let n: u64 = 128u64
+    let i: u64 = 0u64
+    let bias: u64 = 72u64
+    while at < text.len() {
+        let from = i
+        let w: u64 = 1u64
+        let k: u64 = 36u64
+        loop {
+            if at >= text.len() { return false }
+            let b = std.text.byte(text, at)
+            at = at + 1u64
+            let digit: u64 = if b >= 97u8 && b <= 122u8 { (b - 97u8).to_u64() } else if b >= 48u8 && b <= 57u8 { (b - 22u8).to_u64() } else { return false }
+            i = i + digit * w
+            let t = xa_puny_threshold(k, bias)
+            if digit < t { break }
+            w = w * (36u64 - t)
+            if i > 4294967295u64 || w > 4294967295u64 { return false }
+            k = k + 36u64
+        }
+        count = count + 1u64
+        bias = xa_puny_adapt(i - from, count, from == 0u64)
+        n = n + i / count
+        i = i % count + 1u64
+        if n < 160u64 || n > 1114111u64 || (n >= 55296u64 && n < 57344u64) { return false }
+    }
+    true
+}
+
+/// The ASCII form of a domain: lowercase, full-width forms folded, other labels in Punycode.
+fn xa_url_domain(text: str) -> str {
+    let labels: Vec<str> = Vec.new()
+    let label: Vec<u32> = Vec.new()
+    let scalars: Vec<u32> = Vec.new()
+    for c in text.lower().chars() { let scalar: u32 = c; scalars.push(scalar) }
+    scalars.push(46u32)
+    for raw in scalars {
+        let c = if raw >= 65281u32 && raw <= 65374u32 { raw - 65248u32 } else if raw == 12290u32 || raw == 65377u32 { 46u32 } else if raw == 173u32 || raw == 8203u32 { continue } else { raw }
+        let folded = if c >= 65u32 && c <= 90u32 { c + 32u32 } else { c }
+        if folded != 46u32 { label.push(folded); continue }
+        let plain = true
+        let word = ""
+        for one in label { if one >= 128u32 { plain = false }; std.text.push_scalar(mut word, one) }
+        labels.push(if plain { word } else { "xn--${xa_puny_encode(label)}" })
+        label.clear()
+    }
+    std.text.join(labels, ".")
+}
+
+/// One number of an IPv4 address, or -1.
+fn xa_url_ipv4_part(text: str) -> i64 {
+    if text == "" { return -1i64 }
+    let hex = std.text.starts_with(text, "0x")
+    let base: i64 = if hex { 16i64 } else if text.len() > 1u64 && std.text.byte(text, 0u64) == 48u8 { 8i64 } else { 10i64 }
+    let out: i64 = 0i64
+    for i in (if hex { 2u64 } else { 0u64 })..text.len() {
+        let digit = xa_num_hexval(std.text.byte(text, i))
+        if digit < 0i64 || digit >= base { return -1i64 }
+        out = out * base + digit
+        if out > 4294967295i64 { return 4294967296i64 }
+    }
+    out
+}
+
+/// A special scheme's host, or a fault.
+fn xa_url_host(raw: str) -> (str, str) {
+    if std.text.starts_with(raw, "[") {
+        if !std.text.ends_with(raw, "]") { return ("", "invalid IPv6 address") }
+        let octets = xa_ip_octets(raw[1u64..raw.len() - 1u64].clone())
+        if octets.len() != 16u64 { return ("", "invalid IPv6 address") }
+        return ("[${xa_ip_text(octets.view_of())}]", "")
+    }
+    let domain = xa_url_domain(xa_utf8_lossy(xa_url_decode(raw, false).view_of()))
+    if domain == "" { return ("", "empty host") }
+    for i in 0u64..domain.len() {
+        let b = std.text.byte(domain, i)
+        if b <= 32u8 || b == 127u8 || "#%/:<>?@[\\]^|".contains(domain[i..i + 1u64]) { return ("", "invalid international domain name") }
+    }
+    let labels: Vec<str> = Vec.new()
+    for part in domain.split(".") {
+        if std.text.starts_with(part, "xn--") && !xa_puny_valid(part[4u64..part.len()].clone()) { return ("", "invalid international domain name") }
+        labels.push(part.clone())
+    }
+    if labels.len() > 1u64 && labels[labels.len() - 1u64] == "" { labels.truncate(labels.len() - 1u64) }
+    let last = labels[labels.len() - 1u64].clone()
+    let digits = last != ""
+    for i in 0u64..last.len() { let b = std.text.byte(last, i); if b < 48u8 || b > 57u8 { digits = false } }
+    if !digits && !(std.text.starts_with(last, "0x") && xa_url_ipv4_part(last) >= 0i64) { return (domain, "") }
+    if labels.len() > 4u64 { return ("", "invalid IPv4 address") }
+    let address: i64 = 0i64
+    for i in 0u64..labels.len() {
+        let value = xa_url_ipv4_part(labels[i])
+        let final = i + 1u64 == labels.len()
+        let room: i64 = if final { 1i64 << (8i64 * (5u64 - labels.len()).to_i64()) } else { 256i64 }
+        if value < 0i64 || value >= room { return ("", "invalid IPv4 address") }
+        address = if final { address + value } else { address + (value << (8i64 * (3u64 - i).to_i64())) }
+    }
+    ("${(address >> 24i64) & 255i64}.${(address >> 16i64) & 255i64}.${(address >> 8i64) & 255i64}.${address & 255i64}", "")
+}
+
+/// Adds the segments of `text` to a path, resolving dot segments.
+fn XaUrl.walk(mut url: XaUrl, text: str) {
+    let plain = if xa_url_special(url.scheme) { text.replace("\\", "/") } else { text.clone() }
+    let parts: Vec<str> = Vec.new()
+    for part in plain.split("/") { parts.push(part.clone()) }
+    for i in 0u64..parts.len() {
+        let last = i + 1u64 == parts.len()
+        let dots = parts[i].lower().replace("%2e", ".")
+        if dots == ".." {
+            if url.path.len() > 0u64 { url.path.truncate(url.path.len() - 1u64) }
+            if last { url.path.push("") }
+        } else if dots == "." {
+            if last { url.path.push("") }
+        } else { url.path.push(xa_url_encode(parts[i], URL_PATH_SET)) }
+    }
+}
+
+fn XaUrl.tail(mut url: XaUrl, text: str) {
+    let (query, fragment) = xa_url_cut(text, "#")
+    if query != "" {
+        url.has_query = true
+        url.query = xa_url_encode(query[1u64..query.len()].clone(), if xa_url_special(url.scheme) { "\"#<>'" } else { "\"#<>" })
+    }
+    if fragment != "" {
+        url.has_fragment = true
+        url.fragment = xa_url_encode(fragment[1u64..fragment.len()].clone(), "\"<>`")
+    }
+}
+
+/// Reads user, host and port from `text`; false leaves the reason in `fault`.
+fn XaUrl.authority(mut url: XaUrl, text: str) -> bool {
+    let rest = text.clone()
+    let at: i64 = -1i64
+    for i in 0u64..text.len() { if std.text.byte(text, i) == 64u8 { at = i.to_i64() } }
+    if at >= 0i64 {
+        let (user, secret) = xa_url_cut(text[0u64..at.to_u64()].clone(), ":")
+        url.username = xa_url_encode(user, URL_USER_SET)
+        if secret != "" { url.password = xa_url_encode(secret[1u64..secret.len()].clone(), URL_USER_SET) }
+        rest = text[at.to_u64() + 1u64..text.len()].clone()
+        if rest == "" { url.fault = "empty host"; return false }
+    }
+    let closed: u64 = 0u64
+    for i in 0u64..rest.len() { if std.text.byte(rest, i) == 93u8 { closed = i } }
+    let (inner, after) = xa_url_cut(rest[closed..rest.len()].clone(), ":")
+    let name = "${rest[0u64..closed]}${inner}"
+    url.has_host = true
+    if xa_url_special(url.scheme) || std.text.starts_with(name, "[") {
+        if url.scheme != "file" || name != "" {
+            let (host, why) = xa_url_host(name)
+            if why != "" { url.fault = why; return false }
+            url.host = if url.scheme == "file" && host == "localhost" { "" } else { host }
+        }
+    } else {
+        for i in 0u64..name.len() { if " #/<>?@[\\]^|".contains(name[i..i + 1u64]) { url.fault = "invalid domain character"; return false } }
+        url.host = xa_url_encode(name, "")
+    }
+    if after.len() <= 1u64 { return true }
+    if url.host == "" { url.fault = "empty host"; return false }
+    let port: i64 = 0i64
+    for i in 1u64..after.len() {
+        let b = std.text.byte(after, i)
+        if b < 48u8 || b > 57u8 { url.fault = "invalid port number"; return false }
+        port = port * 10i64 + (b - 48u8).to_i64()
+        if port > 65535i64 { url.fault = "invalid port number"; return false }
+    }
+    if port != xa_url_default_port(url.scheme) { url.port = port }
+    true
+}
+
+fn xa_url_parse(given: str, base: Option<XaUrl>) -> XaUrl {
+    let text = xa_url_trimmed(given)
+    let scheme_end: i64 = -1i64
+    for i in 0u64..text.len() {
+        let b = std.text.byte(text, i)
+        let letter = (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+        if b == 58u8 && i > 0u64 { scheme_end = i.to_i64(); break }
+        if !letter && (i == 0u64 || !((b >= 48u8 && b <= 57u8) || b == 43u8 || b == 45u8 || b == 46u8)) { break }
+    }
+    let out = xa_url_empty()
+    let rest = text.clone()
+    if scheme_end >= 0i64 {
+        out.scheme = text[0u64..scheme_end.to_u64()].lower()
+        rest = text[scheme_end.to_u64() + 1u64..text.len()].clone()
+    }
+    let special = xa_url_special(out.scheme)
+    let stops = if special { "/\\?#" } else { "/?#" }
+    let within = match base { .Some(one) => one, .None => xa_url_empty() }
+    let relative = scheme_end < 0i64 || (special && out.scheme == within.scheme && !std.text.starts_with(rest, "/") && !std.text.starts_with(rest, "\\"))
+    if relative {
+        if within.scheme == "" { return xa_url_fault(if scheme_end < 0i64 { "relative URL without a base" } else { "empty host" }) }
+        if within.opaque && !std.text.starts_with(rest, "#") { return xa_url_fault("relative URL with a cannot-be-a-base base") }
+        out = within.clone()
+        out.has_fragment = false
+        out.fragment = ""
+        special = xa_url_special(out.scheme)
+        stops = if special { "/\\?#" } else { "/?#" }
+        let slashed = if special { rest.replace("\\", "/") } else { rest.clone() }
+        if !std.text.starts_with(slashed, "//") {
+            let (path, tail) = xa_url_cut(rest, "?#")
+            if path != "" || std.text.starts_with(tail, "?") { out.has_query = false; out.query = "" }
+            if path != "" {
+                let rooted = std.text.starts_with(slashed, "/")
+                if rooted { out.path.clear() } else if out.path.len() > 0u64 { out.path.truncate(out.path.len() - 1u64) }
+                out.walk(if rooted { path[1u64..path.len()].clone() } else { path })
+            }
+            out.tail(tail)
+            return out
+        }
+        if std.text.starts_with(slashed, "///") && special && out.scheme != "file" { return xa_url_fault("empty host") }
+        let fresh = xa_url_empty()
+        fresh.scheme = out.scheme.clone()
+        out = fresh
+    }
+    let body = rest.clone()
+    if special && out.scheme != "file" {
+        while body != "" && (std.text.byte(body, 0u64) == 47u8 || std.text.byte(body, 0u64) == 92u8) { body = body[1u64..body.len()].clone() }
+    } else {
+        let slashed = if special { body.replace("\\", "/") } else { body.clone() }
+        if !std.text.starts_with(slashed, "//") {
+            let (path, tail) = xa_url_cut(body, "?#")
+            if std.text.starts_with(slashed, "/") || special {
+                out.has_host = special
+                out.walk(if std.text.starts_with(slashed, "/") { path[1u64..path.len()].clone() } else { path })
+            } else {
+                out.opaque = true
+                out.path.push(xa_url_encode(path, "").replace("%20", " "))
+            }
+            out.tail(tail)
+            return out
+        }
+        body = body[2u64..body.len()].clone()
+    }
+    let (authority, after) = xa_url_cut(body, stops)
+    if !out.authority(authority) { return xa_url_fault(out.fault) }
+    let (path, tail) = xa_url_cut(after, "?#")
+    if path != "" { out.walk(path[1u64..path.len()].clone()) } else if special { out.path.push("") }
+    out.tail(tail)
+    out
+}
+
+/// Without control characters and spaces around it, and with no tab or line end anywhere.
+fn xa_url_trimmed(text: str) -> str {
+    let from: u64 = 0u64
+    let to = text.len()
+    while from < to && std.text.byte(text, from) <= 32u8 { from = from + 1u64 }
+    while to > from && std.text.byte(text, to - 1u64) <= 32u8 { to = to - 1u64 }
+    let inner = text[from..to].clone()
+    inner.replace("\t", "").replace("\n", "").replace("\r", "")
+}
+
+fn XaUrl.path_text(url: XaUrl) -> str {
+    if url.opaque { return url.path[0].clone() }
+    if url.path.len() == 0u64 { return "" }
+    "/${std.text.join(url.path, "/")}"
+}
+
+fn XaUrl.place(url: XaUrl) -> str { if url.port >= 0i64 { "${url.host}:${url.port}" } else { url.host.clone() } }
+
+fn XaUrl.href(url: XaUrl) -> str {
+    let out = "${url.scheme}:"
+    if url.has_host {
+        out.push("//")
+        if url.username != "" || url.password != "" {
+            out.push(url.username)
+            if url.password != "" { out.push(":${url.password}") }
+            out.push("@")
+        }
+        out.push(url.place())
+    } else if url.path.len() > 1u64 && url.path[0] == "" { out.push("/.") }
+    out.push(url.path_text())
+    if url.has_query { out.push("?${url.query}") }
+    if url.has_fragment { out.push("#${url.fragment}") }
+    out
+}
+
+fn xa_put_opt_str(mut m: Machine, rec: u32, key: view str, has: bool, text: str) -> u32 { if has { xa_put_str(mut m, rec, key, text) } else { xa_put_none(mut m, rec, key) } }
+
+fn xa_net_url(mut m: Machine, text: str, base: XaCompOptPath) -> u32 {
+    let within: Option<XaUrl> = Option.None
+    if base.present {
+        let parsed = xa_url_parse(base.text, Option.None)
+        if parsed.fault != "" { return m.host_result_err("malformed base URL: ${parsed.fault}", "net-malformed-url", -1i64) }
+        within = Option.Some { value: parsed }
+    }
+    let url = xa_url_parse(text, within)
+    if url.fault != "" { return m.host_result_err("malformed URL: ${url.fault}", "net-malformed-url", -1i64) }
+    let params: Vec<u32> = Vec.new()
+    for pair in url.query.split("&") {
+        if pair == "" { continue }
+        let (name, value) = xa_url_cut(pair.clone(), "=")
+        let one = xa_put_str(mut m, m.store.new_map(), "name", xa_utf8_lossy(xa_url_decode(name, true).view_of()))
+        one = xa_put_str(mut m, one, "value", if value == "" { "" } else { xa_utf8_lossy(xa_url_decode(value[1u64..value.len()].clone(), true).view_of()) })
+        params.push(one)
+    }
+    let list = m.store.new_list(params)
+    for one in params { let _ = m.store.destroy(one) }
+    let rec = xa_put_opt_str(mut m, m.store.new_map(), "fragment", url.has_fragment, url.fragment)
+    rec = xa_put_opt_str(mut m, rec, "host", url.has_host && url.host != "", url.host)
+    rec = xa_put_str(mut m, rec, "href", url.href())
+    let source = if url.scheme == "blob" { xa_url_parse(url.path_text(), Option.None) } else { url }
+    rec = xa_put_opt_str(mut m, rec, "origin", source.fault == "" && xa_url_default_port(source.scheme) > 0i64, "${source.scheme}://${source.place()}")
+    rec = xa_put_handle(mut m, rec, "params", list)
+    let _ = m.store.destroy(list)
+    rec = xa_put_str(mut m, rec, "password", url.password)
+    rec = xa_put_str(mut m, rec, "path", url.path_text())
+    rec = if url.port >= 0i64 { xa_put_int(mut m, rec, "port", url.port) } else { xa_put_none(mut m, rec, "port") }
+    rec = xa_put_opt_str(mut m, rec, "query", url.has_query, url.query)
+    rec = xa_put_str(mut m, rec, "scheme", url.scheme)
+    rec = xa_put_str(mut m, rec, "username", url.username)
+    xa_ok_handle(mut m, rec)
+}

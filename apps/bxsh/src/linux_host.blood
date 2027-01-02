@@ -1,0 +1,533 @@
+namespace bxsh
+
+// Kernel state read and changed through /proc, /sys and a few calls: memory, modules, messages,
+// sysctl, inode flags, clocks, radios, IPv4 interfaces and the boot steps.
+
+/// The whole of a file, or the failure to read it named `kind`.
+fn xa_slurp(kind: str, path: str) -> Vec<u8> needs { XaFsSys } fails { XaSysErr } {
+    let fd = xa_sys_ok(kind, xa_open(path, 0i64))?
+    defer xa_close(fd)
+    let out: Vec<u8> = Vec.new()
+    let buf = xa_zeros(65536u64)
+    loop {
+        let got = xa_sys_ok(kind, xa_sys_retry(0i64, xa_word(fd), xa_at(mut buf), 65536u64, 0u64, 0u64, 0u64))?
+        if got == 0i64 { return out }
+        out.push_bytes(buf.slice(0u64, got.to_u64()))
+    }
+}
+
+fn xa_slurp_text(kind: str, path: str) -> str needs { XaFsSys } fails { XaSysErr } {
+    let data = xa_slurp(kind, path)?
+    if !raw_is_text(data.view_of()) { fail xa_plain_err(kind, "stream did not contain valid UTF-8") }
+    xa_utf8_lossy(data.view_of())
+}
+
+/// The trimmed text of a small kernel file, "" when it cannot be read.
+fn xa_peek(path: str) -> str needs { XaFsSys } {
+    try { std.text.trim(xa_slurp_text("", path)?) } catch { XaSysErr { .. } => "" }
+}
+
+fn xa_peek_int(path: str, def: i64) -> i64 needs { XaFsSys } {
+    let text = xa_peek(path)
+    if text == "" { return def }
+    let number = xa_parse_i64(text)
+    if number.ok { number.value } else { 0i64 }
+}
+
+fn xa_write_fd(kind: str, fd: i64, data: Vec<u8>) needs { XaFsSys } fails { XaSysErr } {
+    let copy = data.clone()
+    defer xa_keep(copy)
+    let address = xa_at(mut copy)
+    let at: u64 = 0u64
+    while at < copy.len() { at = at + xa_sys_ok(kind, xa_sys_retry(1i64, xa_word(fd), address + at, copy.len() - at, 0u64, 0u64, 0u64))?.to_u64() }
+}
+
+/// Replaces the content of a file, which is made when missing.
+fn xa_spew(kind: str, path: str, data: Vec<u8>) needs { XaFsSys } fails { XaSysErr } {
+    let fd = xa_sys_ok(kind, xa_open(path, 577i64))?
+    defer xa_close(fd)
+    xa_write_fd(kind, fd, data)?
+}
+
+fn xa_spew_text(kind: str, path: str, text: str) needs { XaFsSys } fails { XaSysErr } {
+    let data: Vec<u8> = Vec.new()
+    data.push_bytes(text)
+    xa_spew(kind, path, data)?
+}
+
+/// The sorted names in a directory.
+fn xa_names(kind: str, path: str) -> Vec<str> needs { std.sys.Fs } fails { XaSysErr } {
+    let names: Vec<str> = Vec.new()
+    let code = try { for entry in std.sys.Fs.list(path)? { names.push(entry.name.clone()) }; 0i64 } catch { std.sys.IoError { kind: k, .. } => xa_io_errno(k) }
+    if code != 0i64 { fail xa_sys_err(kind, code) }
+    names.sort()
+    names
+}
+
+fn xa_peek_names(path: str) -> Vec<str> needs { std.sys.Fs } {
+    try { xa_names("", path)? } catch { XaSysErr { .. } => Vec.new() }
+}
+
+fn xa_path_there(path: str) -> bool needs { std.os.Libc } {
+    xa_read_stat(path, true).ok
+}
+
+fn xa_ok_stream(mut m: Machine, items: Vec<u32>) -> u32 {
+    let list = xa_list_take(mut m, items)
+    let stream = m.new_eager_stream(list)
+    let _ = m.store.destroy(list)
+    xa_ok_take(mut m, stream)
+}
+
+fn xa_linux_host_op(mut m: Machine, member: view str, a: XaCallArgs) -> u32 needs { XaFsSys, std.os.Libc, std.sys.Fs, std.sys.Process } fails { XaSysErr } {
+    if member == "meminfo" {
+        let record = xa_linux_meminfo(mut m, a.kind, "/proc")?
+        return xa_ok_take(mut m, record)
+    }
+    if member == "modules" { return xa_linux_modules(mut m, a.kind)? }
+    if member == "dmesg" { return xa_linux_dmesg(mut m, a.kind)? }
+    if std.text.starts_with(member, "posix_") || std.text.starts_with(member, "system_v_") { return xa_linux_ipc(mut m, member, a)? }
+    if member == "sysctl_get" { return xa_ok_str(mut m, std.text.trim_end(xa_slurp_text(a.kind, xa_sysctl_path(a.text(m, 0u64))?)?)) }
+    if member == "sysctl_set" { xa_spew_text(a.kind, xa_sysctl_path(a.text(m, 0u64))?, a.text(m, 1u64))?; return xa_ok_unit(mut m) }
+    if member == "sysctl_load_dirs" { xa_sysctl_load(m, a)?; return xa_ok_unit(mut m) }
+    if std.text.ends_with(member, "file_attrs") || std.text.ends_with(member, "file_version") || std.text.ends_with(member, "file_project") {
+        return xa_linux_inode_op(mut m, member, a)?
+    }
+    if member == "kill_all" { xa_linux_kill_all(m, a)?; return xa_ok_unit(mut m) }
+    if member == "chroot" { return xa_linux_done(mut m, a, xa_sys_path(161i64, a.path(m, 0u64), 0u64, 0u64, 0u64))? }
+    if member == "mknod" {
+        let kind = a.text(m, 1u64)
+        let mode = if kind == "block" { 25014u64 } else if kind == "char" { 8630u64 } else { 4534u64 }
+        let device = if kind == "fifo" { 0i64 } else { xa_fs_makedev(a.int(m, 2u64, 0i64), a.int(m, 3u64, 0i64)) }
+        return xa_linux_done(mut m, a, xa_sys_path(133i64, a.path(m, 0u64), mode, xa_word(device), 0u64))?
+    }
+    if member == "insmod" {
+        let fd = xa_sys_ok(a.kind, xa_open(a.path(m, 0u64), 0i64))?
+        defer xa_close(fd)
+        let params = xa_cpath_bytes(a.text(m, 1u64))
+        defer xa_keep(params)
+        let answer = xa_sys(313i64, xa_word(fd), xa_at(mut params), 0u64, 0u64, 0u64, 0u64)
+        if answer != -38i64 && answer != -22i64 { return xa_linux_done(mut m, a, answer)? }
+        let image = xa_slurp(a.kind, a.path(m, 0u64))?
+        defer xa_keep(image)
+        return xa_linux_done(mut m, a, xa_sys(175i64, xa_at(mut image), image.len(), xa_at(mut params), 0u64, 0u64, 0u64))?
+    }
+    if member == "rmmod" { return xa_linux_done(mut m, a, xa_sys_path(176i64, a.text(m, 0u64), if a.flag(m, 1u64) { 2560u64 } else { 2048u64 }, 0u64, 0u64))? }
+    if member == "pivot_root" {
+        let old = xa_cpath_bytes(a.path(m, 1u64))
+        defer xa_keep(old)
+        return xa_linux_done(mut m, a, xa_sys_path(155i64, a.path(m, 0u64), xa_at(mut old), 0u64, 0u64))?
+    }
+    if member == "switch_root" { xa_linux_switch_root(a.kind, a.path(m, 0u64), a.path(m, 1u64))?; return xa_ok_unit(mut m) }
+    if member == "halt" || member == "poweroff" || member == "reboot" {
+        let _ = xa_sys(162i64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64)
+        let command = if member == "halt" { 3454992675u64 } else if member == "poweroff" { 1126301404u64 } else { 19088743u64 }
+        return xa_linux_done(mut m, a, xa_sys(169i64, 4276215469u64, 672274793u64, command, 0u64, 0u64, 0u64))?
+    }
+    if member == "hwclock" || member == "set_hwclock" { return xa_linux_hwclock(mut m, member, a)? }
+    if member == "set_system_clock" {
+        let epoch = a.int(m, 0u64, 0i64)
+        if epoch < 0i64 { fail xa_plain_err(a.kind, "epoch_ms cannot be negative") }
+        let time: Vec<u8> = Vec.new()
+        defer xa_keep(time)
+        xa_le_push(mut time, (epoch / 1000i64).to_u64(), 8u64)
+        xa_le_push(mut time, (epoch % 1000i64 * 1000000i64).to_u64(), 8u64)
+        return xa_linux_done(mut m, a, xa_sys(227i64, 0u64, xa_at(mut time), 0u64, 0u64, 0u64, 0u64))?
+    }
+    if std.text.starts_with(member, "rfkill_") { return xa_linux_rfkill(mut m, member, a)? }
+    if member == "write_device" || member == "read_device" { xa_linux_device_copy(m, member, a)?; return xa_ok_unit(mut m) }
+    if member == "network_dump" { return xa_linux_network_dump(mut m) }
+    if std.text.starts_with(member, "link_") || std.text.contains(member, "ipv4") { return xa_linux_ipv4(mut m, member, a)? }
+    0u32
+}
+
+/// Ok, or the errno that `answer` carries negated.
+fn xa_linux_done(mut m: Machine, a: XaCallArgs, answer: i64) -> u32 fails { XaSysErr } {
+    let _ = xa_sys_ok(a.kind, answer)?
+    xa_ok_unit(mut m)
+}
+
+fn xa_linux_meminfo(mut m: Machine, kind: str, root: str) -> u32 needs { XaFsSys } fails { XaSysErr } {
+    let keys: Vec<str> = Vec.new()
+    let values: Vec<i64> = Vec.new()
+    for line in std.text.lines(xa_slurp_text(kind, "${root}/meminfo")?) {
+        let colon = xa_find_byte(line, 58u8, 0u64)
+        if colon < 0i64 { continue }
+        let words = x12a_fields_parts(line[colon.to_u64() + 1u64..line.len()].clone(), "", false)
+        if words.len() < 2u64 || words[1u64] != "kB" { continue }
+        let key = line[0u64..colon.to_u64()].clone()
+        let number = xa_parse_i64(words[0u64])
+        if !number.ok { fail xa_plain_err(kind, "invalid numeric value for `${key}` in /proc/meminfo") }
+        keys.push(key)
+        values.push(number.value * 1024i64)
+    }
+    let rec = m.store.new_map()
+    for (field, key) in [("total", "MemTotal"), ("free", "MemFree"), ("available", "MemAvailable"), ("buffers", "Buffers"), ("cached", "Cached"), ("shared", "Shmem"), ("sreclaimable", "SReclaimable"), ("swap_total", "SwapTotal"), ("swap_free", "SwapFree")] {
+        let found = -1i64
+        for i in 0u64..keys.len() { if keys[i] == key { found = i.to_i64() } }
+        if found < 0i64 {
+            let _ = m.store.destroy(rec)
+            fail xa_plain_err(kind, "missing `${key}` in /proc/meminfo")
+        }
+        rec = xa_put_int(mut m, rec, field, values[found.to_u64()])
+    }
+    rec
+}
+
+/// The rows of /proc/modules, each its fields; none when the kernel has no modules.
+fn xa_module_rows(kind: str) -> Vec<Vec<str>> needs { XaFsSys } fails { XaSysErr } {
+    let out: Vec<Vec<str>> = Vec.new()
+    let text = try { xa_slurp_text(kind, "/proc/modules")? } catch { XaSysErr { kind: k, message, code } => if code == 2i64 { "" } else { fail XaSysErr { kind: k, message: message, code: code } } }
+    for line in std.text.lines(text) {
+        let words = x12a_fields_parts(line, "", false)
+        if words.len() > 0u64 { out.push(words) }
+    }
+    out
+}
+
+fn xa_linux_modules(mut m: Machine, kind: str) -> u32 needs { XaFsSys } fails { XaSysErr } {
+    let items: Vec<u32> = Vec.new()
+    for words in xa_module_rows(kind)? {
+        if words.len() < 6u64 { fail xa_plain_err(kind, "malformed line in /proc/modules") }
+        let rec = m.store.new_map()
+        rec = xa_put_str(mut m, rec, "name", words[0u64])
+        for (field, label, at) in [("size", "size", 1u64), ("ref_count", "use count", 2u64)] {
+            let number = xa_parse_i64(words[at])
+            if !number.ok { fail xa_plain_err(kind, "invalid ${label} `${words[at]}` in /proc/modules") }
+            rec = xa_put_int(mut m, rec, field, number.value)
+        }
+        let users: Vec<str> = Vec.new()
+        for user in x12a_split_parts(words[3u64], ",") { if user != "" && user != "-" { users.push(user.clone()) } }
+        let list = m.store.x12a_list_of_strs(users)
+        items.push(xa_put_take(mut m, rec, "used_by", list))
+    }
+    xa_ok_stream(mut m, items)
+}
+
+fn xa_linux_dmesg(mut m: Machine, kind: str) -> u32 needs { XaFsSys } fails { XaSysErr } {
+    let items: Vec<u32> = Vec.new()
+    let fd = xa_open("/dev/kmsg", 2048i64)
+    let code = if fd < 0i64 { fd } else { xa_kmsg_records(mut m, kind, fd, mut items)? }
+    if code == 0i64 { return xa_ok_stream(mut m, items) }
+    if code != -2i64 && code != -13i64 && code != -1i64 && code != -19i64 { fail xa_sys_err(kind, -code) }
+    // Without /dev/kmsg, the syslog call gives the whole buffer with a level before each line.
+    let size = xa_sys_ok(kind, xa_sys(103i64, 10u64, 0u64, 0u64, 0u64, 0u64, 0u64))?
+    let buf = xa_zeros(size.to_u64())
+    let got = if size == 0i64 { 0i64 } else { xa_sys_ok(kind, xa_sys(103i64, 3u64, xa_at(mut buf), buf.len(), 0u64, 0u64, 0u64))? }
+    buf.truncate(got.to_u64())
+    for line in std.text.lines(xa_utf8_lossy(buf.view_of())) {
+        let close = xa_find_byte(line, 62u8, 0u64)
+        let level = if close > 1i64 && std.text.byte(line, 0u64) == 60u8 { line[1u64..close.to_u64()].clone() } else { "" }
+        items.push(m.store.new_str(if xa_all_digits(level) { line[close.to_u64() + 1u64..line.len()] } else { line[0u64..line.len()] }))
+    }
+    xa_ok_stream(mut m, items)
+}
+
+/// Each read of /dev/kmsg gives one record. Answers 0, or the errno of a failed read negated.
+fn xa_kmsg_records(mut m: Machine, kind: str, fd: i64, mut items: Vec<u32>) -> i64 needs { XaFsSys } fails { XaSysErr } {
+    defer xa_close(fd)
+    let buf = xa_zeros(8192u64)
+    let any = false
+    loop {
+        let got = xa_sys_retry(0i64, xa_word(fd), xa_at(mut buf), 8192u64, 0u64, 0u64, 0u64)
+        if got == 0i64 || (got == -11i64 && any) { return 0i64 }
+        // EPIPE: older records were overwritten, and the next read goes on after them.
+        if got == -32i64 { continue }
+        if got < 0i64 { return got }
+        any = true
+        let record: [u8] = buf.slice(0u64, got.to_u64())
+        if !raw_is_text(record) { fail xa_plain_err(kind, "invalid utf-8 sequence") }
+        for line in std.text.lines(xa_utf8_lossy(record)) {
+            let semi = xa_find_byte(line, 59u8, 0u64)
+            if semi >= 0i64 { items.push(m.store.new_str(line[semi.to_u64() + 1u64..line.len()])) }
+        }
+    }
+}
+
+fn xa_all_digits(text: str) -> bool {
+    for i in 0u64..text.len() { if std.text.byte(text, i) < 48u8 || std.text.byte(text, i) > 57u8 { return false } }
+    text.len() > 0u64
+}
+
+fn xa_sysctl_path(key: str) -> str fails { XaSysErr } {
+    if key == "" || xa_has_nul(key) { fail xa_plain_err("linux-sysctl", "invalid sysctl key") }
+    let path = "/proc/sys"
+    for part in x12a_split_parts(key, ".") {
+        if part == "" || xa_find_byte(part, 47u8, 0u64) >= 0i64 { fail xa_plain_err("linux-sysctl", "invalid sysctl key") }
+        path.push("/")
+        path.push(part)
+    }
+    path
+}
+
+fn xa_sysctl_load(m: Machine, a: XaCallArgs) needs { XaFsSys, std.sys.Fs, std.os.Libc } fails { XaSysErr } {
+    let files: Vec<str> = Vec.new()
+    for dir in xa_str_list_of(m, a.at[0u64]) {
+        let base = m.abs_path(dir)
+        for name in xa_peek_names(base) { if std.text.ends_with(name, ".conf") && name != ".conf" { files.push("${base}/${name}") } }
+    }
+    if a.at[1u64] != 0u32 && xa_path_there(a.path(m, 1u64)) { files.push(a.path(m, 1u64)) }
+    for file in files {
+        for raw in std.text.lines(xa_slurp_text(a.kind, file)?) {
+            let hash = xa_find_byte(raw, 35u8, 0u64)
+            let line = std.text.trim(if hash < 0i64 { raw } else { raw[0u64..hash.to_u64()].clone() })
+            if line == "" { continue }
+            let eq = xa_find_byte(line, 61u8, 0u64)
+            let key = ""
+            let value = ""
+            if eq >= 0i64 {
+                key = std.text.trim(line[0u64..eq.to_u64()].clone())
+                value = std.text.trim(line[eq.to_u64() + 1u64..line.len()].clone())
+            } else {
+                let words = x12a_fields_parts(line, "", false)
+                if words.len() < 2u64 { continue }
+                key = words[0u64].clone()
+                value = std.text.trim(line[key.len()..line.len()].clone())
+            }
+            xa_spew_text(a.kind, xa_sysctl_path(key)?, value)?
+        }
+    }
+}
+
+// FS_IOC_GETFLAGS, SETFLAGS, GETVERSION, SETVERSION, and the project word of FS_IOC_FSGETXATTR.
+fn xa_linux_inode_op(mut m: Machine, member: view str, a: XaCallArgs) -> u32 needs { XaFsSys } fails { XaSysErr } {
+    let fd = xa_sys_ok(a.kind, xa_open(a.path(m, 0u64), 133120i64))?
+    defer xa_close(fd)
+    let set = std.text.starts_with(member, "set_")
+    if std.text.ends_with(member, "project") {
+        let attrs = xa_zeros(28u64)
+        let _ = xa_sys_ok(a.kind, xa_ioctl(fd, 2149341215i64, mut attrs))?
+        if !set { return xa_ok_int(mut m, xa_le(attrs.view_of(), 12u64, 4u64).to_i64()) }
+        let project: Vec<u8> = Vec.new()
+        xa_le_push(mut project, a.int(m, 1u64, 0i64).to_u64(), 4u64)
+        for i in 0u64..4u64 { attrs[12u64 + i] = project[i] }
+        return xa_linux_done(mut m, a, xa_ioctl(fd, 1075599392i64, mut attrs))?
+    }
+    let flags = std.text.ends_with(member, "attrs")
+    let word: Vec<u8> = Vec.new()
+    xa_le_push(mut word, if set { a.int(m, 1u64, 0i64).to_u64() } else { 0u64 }, 8u64)
+    if set { return xa_linux_done(mut m, a, xa_ioctl(fd, if flags { 1074292226i64 } else { 1074296322i64 }, mut word))? }
+    let _ = xa_sys_ok(a.kind, xa_ioctl(fd, if flags { 2148034049i64 } else { 2148038145i64 }, mut word))?
+    let value = xa_le(word.view_of(), 0u64, 4u64).to_i64()
+    if !flags { return xa_ok_int(mut m, value) }
+    let rec = xa_linux_file_attrs_record(mut m, value)
+    xa_ok_take(mut m, rec)
+}
+
+/// Signals every process outside this session.
+fn xa_linux_kill_all(m: Machine, a: XaCallArgs) needs { XaFsSys, std.sys.Fs } fails { XaSysErr } {
+    let signal = x12a_signal_info(if a.at[0u64] == 0u32 { "TERM" } else { a.text(m, 0u64) }).number
+    if signal == 0i64 { fail xa_plain_err("invalid-signal", "invalid signal") }
+    let own = xa_sys(39i64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64)
+    let session = xa_sys_ok(a.kind, xa_sys(124i64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64))?
+    for name in xa_names(a.kind, "/proc")? {
+        let pid = xa_parse_i64(name)
+        if !pid.ok || pid.value <= 0i64 || pid.value == own || (pid.value == 1i64 && a.flag(m, 1u64)) { continue }
+        let other = xa_sys(124i64, pid.value.to_u64(), 0u64, 0u64, 0u64, 0u64, 0u64)
+        if other < 0i64 || other == session { continue }
+        let sent = xa_sys(62i64, pid.value.to_u64(), signal.to_u64(), 0u64, 0u64, 0u64, 0u64)
+        if sent < 0i64 && sent != -3i64 && sent != -1i64 { fail xa_sys_err(a.kind, -sent) }
+    }
+}
+
+fn xa_linux_switch_root(kind: str, root: str, init: str) needs { XaFsSys } fails { XaSysErr } {
+    let mounts = xa_mount_rows(kind)?
+    let left = mounts.len()
+    while left > 0u64 {
+        left = left - 1u64
+        let target = mounts[left].target
+        if target == "/" || target == root || std.text.starts_with(target, "${root}/") { continue }
+        let _ = xa_sys_path(166i64, target, 2u64, 0u64, 0u64)
+    }
+    let _ = xa_sys_ok(kind, xa_sys_path(161i64, root, 0u64, 0u64, 0u64))?
+    let _ = xa_sys_ok(kind, xa_sys_path(80i64, ".", 0u64, 0u64, 0u64))?
+    let _ = xa_sys_ok(kind, xa_exec(init, [init.clone()], x12a_split_parts(xa_utf8_lossy(xa_slurp(kind, "/proc/self/environ")?.view_of()), "\u{0}")))?
+}
+
+/// Replaces this process by `program`; answers only on failure.
+fn xa_exec(program: str, argv: [str], env: Vec<str>) -> i64 needs { XaFsSys } {
+    let hold: Vec<Vec<u8>> = Vec.new()
+    defer xa_keep(hold)
+    let words: Vec<u8> = Vec.new()
+    defer xa_keep(words)
+    let vars: Vec<u8> = Vec.new()
+    defer xa_keep(vars)
+    for word in argv {
+        let bytes = xa_cpath_bytes(word)
+        xa_le_push(mut words, xa_at(mut bytes), 8u64)
+        hold.push(move bytes)
+    }
+    for word in env {
+        let bytes = xa_cpath_bytes(word)
+        xa_le_push(mut vars, xa_at(mut bytes), 8u64)
+        hold.push(move bytes)
+    }
+    xa_le_push(mut words, 0u64, 8u64)
+    xa_le_push(mut vars, 0u64, 8u64)
+    xa_sys_path(59i64, program, xa_at(mut words), xa_at(mut vars), 0u64)
+}
+
+fn xa_linux_hwclock(mut m: Machine, member: view str, a: XaCallArgs) -> u32 needs { XaFsSys } fails { XaSysErr } {
+    let set = member == "set_hwclock"
+    let fd = -2i64
+    for path in ["/dev/rtc", "/dev/rtc0", "/dev/misc/rtc"] { if fd < 0i64 { fd = xa_open(path, if set { 2i64 } else { 0i64 }) } }
+    let _ = xa_sys_ok(a.kind, fd)?
+    defer xa_close(fd)
+    if set {
+        let seconds = a.int(m, 0u64, 0i64) / 1000i64
+        let days = xa_floor_div(seconds, 86400i64)
+        let rest = seconds - days * 86400i64
+        let (year, month, day) = xa_civil_from_days(days)
+        let weekday = days + 4i64 - xa_floor_div(days + 4i64, 7i64) * 7i64
+        let time: Vec<u8> = Vec.new()
+        for word in [rest % 60i64, rest / 60i64 % 60i64, rest / 3600i64, day, month - 1i64, year - 1900i64, weekday, days - xa_days_from_civil(year, 1i64, 1i64), 0i64] { xa_le_push(mut time, xa_word(word), 4u64) }
+        return xa_linux_done(mut m, a, xa_ioctl(fd, 1076129802i64, mut time))?
+    }
+    let time = xa_zeros(36u64)
+    let _ = xa_sys_ok(a.kind, xa_ioctl(fd, 2149871625i64, mut time))?
+    let word: [i64; 6] = [0i64; 6]
+    for i in 0u64..6u64 { word[i] = xa_le_i32(time.view_of(), i * 4u64) }
+    if word[0] < 0i64 || word[0] > 59i64 || word[1] < 0i64 || word[1] > 59i64 || word[2] < 0i64 || word[2] > 23i64 || word[3] < 1i64 || word[3] > 31i64 || word[4] < 0i64 || word[4] > 11i64 {
+        fail xa_plain_err(a.kind, "RTC returned an invalid time")
+    }
+    let days = xa_days_from_civil(word[5] + 1900i64, word[4] + 1i64, word[3])
+    xa_ok_int(mut m, (((days * 24i64 + word[2]) * 60i64 + word[1]) * 60i64 + word[0]) * 1000i64)
+}
+
+fn xa_linux_rfkill(mut m: Machine, member: view str, a: XaCallArgs) -> u32 needs { XaFsSys, std.sys.Fs } fails { XaSysErr } {
+    let base = "/sys/class/rfkill"
+    if member != "rfkill_list" {
+        xa_spew_text(a.kind, "${base}/rfkill${a.int(m, 0u64, 0i64)}/soft", if member == "rfkill_block" { "1" } else { "0" })?
+        return xa_ok_unit(mut m)
+    }
+    let ids: Vec<i64> = Vec.new()
+    for name in xa_names(a.kind, base)? {
+        let id = xa_parse_i64(if std.text.starts_with(name, "rfkill") { name[6u64..name.len()].clone() } else { "" })
+        if id.ok { ids.push(id.value) }
+    }
+    ids.sort()
+    let items: Vec<u32> = Vec.new()
+    for id in ids {
+        let rec = m.store.new_map()
+        rec = xa_put_int(mut m, rec, "id", id)
+        for (field, file) in [("name", "name"), ("type", "type"), ("soft_blocked", "soft"), ("hard_blocked", "hard")] {
+            let text = std.text.trim(xa_slurp_text(a.kind, "${base}/rfkill${id}/${file}")?)
+            rec = if field == file { xa_put_str(mut m, rec, field, text) } else { xa_put_bool(mut m, rec, field, text == "1") }
+        }
+        items.push(rec)
+    }
+    xa_ok_stream(mut m, items)
+}
+
+fn xa_linux_device_copy(m: Machine, member: view str, a: XaCallArgs) needs { XaFsSys } fails { XaSysErr } {
+    let reads = member == "read_device"
+    let left = if reads { a.int(m, 2u64, 0i64) } else { 9223372036854775807i64 }
+    if left < 0i64 { fail xa_plain_err(a.kind, "bytes must be non-negative") }
+    let from = xa_sys_ok(a.kind, xa_open(a.path(m, if reads { 0u64 } else { 1u64 }), 0i64))?
+    defer xa_close(from)
+    let to = xa_sys_ok(a.kind, xa_open(a.path(m, if reads { 1u64 } else { 0u64 }), if reads { 577i64 } else { 1i64 }))?
+    defer xa_close(to)
+    let buf = xa_zeros(65536u64)
+    while left > 0i64 {
+        let want = if left < 65536i64 { left } else { 65536i64 }
+        let got = xa_sys_ok(a.kind, xa_sys_retry(0i64, xa_word(from), xa_at(mut buf), want.to_u64(), 0u64, 0u64, 0u64))?
+        if got == 0i64 { break }
+        let part: Vec<u8> = Vec.new()
+        part.push_bytes(buf.slice(0u64, got.to_u64()))
+        xa_write_fd(a.kind, to, part)?
+        left = left - got
+    }
+}
+
+fn xa_ipv4_sockaddr(kind: str, text: str, label: str) -> Vec<u8> fails { XaSysErr } {
+    let out: Vec<u8> = Vec.new()
+    xa_le_push(mut out, 2u64, 4u64)
+    let ok: bool = try { out.push_bytes(std.sys.Ipv4Addr.octets(std.sys.Ipv4Addr.parse(text)?)); true } catch { std.Malformed { .. } => false }
+    if !ok { fail xa_plain_err(kind, "invalid IPv4 ${label}: ${text}") }
+    xa_le_push(mut out, 0u64, 8u64)
+    out
+}
+
+// Interface flags and addresses by `struct ifreq`, and the default route by `struct rtentry`.
+fn xa_linux_ipv4(mut m: Machine, member: view str, a: XaCallArgs) -> u32 needs { XaFsSys } fails { XaSysErr } {
+    let route = std.text.contains(member, "route")
+    let interface = a.text(m, if route { 1u64 } else { 0u64 })
+    if (interface.len() == 0u64 && member != "add_default_ipv4_route") || interface.len() >= 16u64 { fail xa_plain_err(a.kind, "interface name is empty or too long") }
+    let name = xa_cpath_bytes(interface)
+    defer xa_keep(name)
+    while name.len() < 16u64 { name.push(0u8) }
+    let gateway = if route { xa_ipv4_sockaddr(a.kind, a.text(m, 0u64), "gateway")? } else { Vec.new() }
+    let any = xa_ipv4_sockaddr(a.kind, "0.0.0.0", "")?
+    let address = if member == "set_ipv4_address" { xa_ipv4_sockaddr(a.kind, a.text(m, 1u64), "address")? } else { any.clone() }
+    let netmask = if member == "set_ipv4_address" { xa_ipv4_sockaddr(a.kind, a.text(m, 2u64), "netmask")? } else { any.clone() }
+    let fd = xa_sys_ok(a.kind, xa_sys(41i64, 2u64, 524290u64, 0u64, 0u64, 0u64, 0u64))?
+    defer xa_close(fd)
+    if route {
+        let entry: Vec<u8> = Vec.new()
+        xa_le_push(mut entry, 0u64, 8u64)
+        for part in [any.clone(), gateway, any] { entry.append_copy(part) }
+        // RTF_UP and RTF_GATEWAY, then the metric, and the device name when there is one.
+        xa_le_push(mut entry, 3u64, 8u64)
+        xa_le_push(mut entry, 0u64, 8u64)
+        xa_le_push(mut entry, 0u64, 8u64)
+        xa_le_push(mut entry, 0u64, 8u64)
+        xa_le_push(mut entry, if interface == "" { 0u64 } else { xa_at(mut name) }, 8u64)
+        while entry.len() < 120u64 { entry.push(0u8) }
+        let add = member == "add_default_ipv4_route"
+        let answer = xa_ioctl(fd, if add { 35083i64 } else { 35084i64 }, mut entry)
+        if answer == (if add { -17i64 } else { -2i64 }) { answer = 0i64 }
+        return xa_linux_done(mut m, a, answer)?
+    }
+    let request = name.clone()
+    if std.text.starts_with(member, "link_") {
+        while request.len() < 40u64 { request.push(0u8) }
+        let _ = xa_sys_ok(a.kind, xa_ioctl(fd, 35091i64, mut request))?
+        request[16u64] = (request[16u64] & 254u8) | (if member == "link_up" { 1u8 } else { 0u8 })
+        return xa_linux_done(mut m, a, xa_ioctl(fd, 35092i64, mut request))?
+    }
+    request.append_copy(address)
+    xa_le_push(mut request, 0u64, 8u64)
+    if member == "flush_ipv4_addresses" {
+        let answer = xa_ioctl(fd, 35126i64, mut request)
+        return xa_linux_done(mut m, a, if answer == -99i64 { 0i64 } else { answer })?
+    }
+    let _ = xa_sys_ok(a.kind, xa_ioctl(fd, 35094i64, mut request))?
+    let mask = name.clone()
+    mask.append_copy(netmask)
+    xa_le_push(mut mask, 0u64, 8u64)
+    xa_linux_done(mut m, a, xa_ioctl(fd, 35100i64, mut mask))?
+}
+
+// POSIX semaphores are mapped files, message queues have a call of their own.
+fn xa_linux_ipc(mut m: Machine, member: view str, a: XaCallArgs) -> u32 needs { XaFsSys } fails { XaSysErr } {
+    if member == "system_v_semaphore_element" {
+        let id = a.int(m, 0u64, 0i64)
+        let index = a.int(m, 1u64, 0i64)
+        if id < 0i64 || index < 0i64 || id > 2147483647i64 || index > 2147483647i64 { fail xa_sys_err(a.kind, 22i64) }
+        let rec = m.store.new_map()
+        for (field, operation) in [("value", 12u64), ("waiting_for_increase", 14u64), ("waiting_for_zero", 15u64), ("pid", 11u64)] {
+            rec = xa_put_int(mut m, rec, field, xa_sys_ok(a.kind, xa_sys(66i64, id.to_u64(), index.to_u64(), operation, 0u64, 0u64, 0u64))?)
+        }
+        return xa_ok_take(mut m, rec)
+    }
+    let name = xa_byte_data(m, a.at[0u64])
+    for byte in name { if byte == 0u8 { fail xa_sys_err(a.kind, 22i64) } }
+    let start: u64 = 0u64
+    while start < name.len() && name[start] == 47u8 { start = start + 1u64 }
+    let text = xa_utf8_lossy(name.slice(start, name.len()))
+    if member == "posix_semaphore_value" {
+        if text == "" || text == "." || text == ".." || xa_find_byte(text, 47u8, 0u64) >= 0i64 { fail xa_sys_err(a.kind, 22i64) }
+        if text.len() > 251u64 { fail xa_sys_err(a.kind, 36i64) }
+        let fd = xa_sys_ok(a.kind, xa_open("/dev/shm/sem.${text}", 133122i64))?
+        defer xa_close(fd)
+        let data: Vec<u8> = Vec.new()
+        let _ = xa_sys_ok(a.kind, xa_pread(fd, 0u64, 4u64, mut data))?
+        // glibc keeps the count in the low 31 bits; the top one tells that someone waits.
+        return xa_ok_int(mut m, (xa_le(data.view_of(), 0u64, 4u64) & 2147483647u64).to_i64())
+    }
+    let fd = xa_sys_ok(a.kind, xa_sys_path(240i64, text, 526336u64, 0u64, 0u64))?
+    defer xa_close(fd)
+    let attributes = xa_zeros(64u64)
+    let _ = xa_sys_ok(a.kind, xa_sys(245i64, xa_word(fd), 0u64, xa_at(mut attributes), 0u64, 0u64, 0u64))?
+    xa_ok_int(mut m, xa_le(attributes.view_of(), 24u64, 8u64).to_i64())
+}

@@ -1,0 +1,182 @@
+namespace bxsh
+
+// Where and as whom a plan's child runs: the cgroup it joins, the identity it takes and the domain
+// that confines it. process.with_cgroup, with_credentials and with_confinement put these on a plan.
+
+pub struct XaPlace {
+    cgroup: str,
+    uid: i64,
+    gid: i64,
+    groups: Vec<u32>,
+    confined: bool,
+    // The plan's lists of paths, alive as long as the plan is.
+    read: u32,
+    write: u32,
+    tcp: bool,
+}
+
+const XA_STEP_CGROUP: i64 = 1;
+const XA_STEP_CREDENTIALS: i64 = 2;
+
+fn xa_place_none() -> XaPlace { XaPlace { cgroup: "", uid: -1i64, gid: -1i64, groups: Vec.new(), confined: false, read: 0u32, write: 0u32, tcp: false } }
+
+fn XaPlace.any(place: XaPlace) -> bool { place.cgroup != "" || place.uid >= 0i64 || place.confined }
+
+fn xa_place_from_map(m: Machine, plan: u32) -> XaPlace {
+    let place = xa_place_none()
+    place.cgroup = xa_text_of(m, xa_map_get(m, plan, "cgroup"))
+    let groups = xa_map_get(m, plan, "groups")
+    if groups != 0u32 {
+        place.uid = xa_int_of(m, xa_map_get(m, plan, "uid"))
+        place.gid = xa_int_of(m, xa_map_get(m, plan, "gid"))
+        for i in 0u32..m.store.list_len(groups) { place.groups.push(m.store.int(m.store.list_at(groups, i)).to_u32()) }
+    }
+    place.read = xa_map_get(m, plan, "confine_read")
+    place.write = xa_map_get(m, plan, "confine_write")
+    place.confined = place.read != 0u32
+    place.tcp = xa_bool_of(m, xa_map_get(m, plan, "confine_tcp"))
+    place
+}
+
+/// Answers process.with_cgroup, with_credentials and with_confinement.
+fn xa_process_with(p: Program, mut m: Machine, member: view str, names: Vec<u32>, vals: Vec<u32>) -> u32 {
+    let plan = m.store.alias(xa_arg(p, names, vals, 0u64, "command"))
+    if member == "with_cgroup" { return xa_replace_owned(mut m, plan, "cgroup", m.store.new_str(m.abs_path(xa_text_of(m, xa_arg(p, names, vals, 1u64, "path"))))) }
+    if member == "with_confinement" {
+        plan = xa_replace_owned(mut m, plan, "confine_read", m.store.alias(xa_arg(p, names, vals, 1u64, "read")))
+        plan = xa_replace_owned(mut m, plan, "confine_write", m.store.alias(xa_arg(p, names, vals, 2u64, "write")))
+        return xa_replace_owned(mut m, plan, "confine_tcp", m.store.new_bool(xa_bool_of(m, xa_arg(p, names, vals, 3u64, "tcp"))))
+    }
+    let uid = xa_int_of(m, xa_arg(p, names, vals, 1u64, "uid"))
+    let gid = xa_int_of(m, xa_arg(p, names, vals, 2u64, "gid"))
+    let groups = xa_arg(p, names, vals, 3u64, "groups")
+    let ids = std.Vec.filled(1u64, uid)
+    ids.push(gid)
+    for i in 0u32..m.store.list_len(groups) { ids.push(m.store.int(m.store.list_at(groups, i))) }
+    for id in ids {
+        if id < 0i64 || id > 4294967294i64 {
+            let _ = m.store.destroy(plan)
+            return m.host_result_err("uid, gid and groups must be between 0 and 4294967294", "process-credentials", -1i64)
+        }
+    }
+    plan = xa_replace_owned(mut m, plan, "uid", m.store.new_int(uid))
+    plan = xa_replace_owned(mut m, plan, "gid", m.store.new_int(gid))
+    plan = xa_replace_owned(mut m, plan, "groups", m.store.alias(groups))
+    xa_ok_handle(mut m, plan)
+}
+
+/// Moves this process into the cgroup; answers an errno.
+fn xa_join_cgroup(cgroup: str) -> i64 needs { std.os.Libc } {
+    let fd = xa_libc_open_raw("${cgroup}/cgroup.procs", std.os.O_WRONLY | std.os.O_CLOEXEC, 0u32)
+    if fd < 0i64 { return -fd }
+    let wrote = xa_libc_write_raw(fd.to_i32(), raw_bytes("0").view_of())
+    let _ = xa_libc_close_raw(fd.to_i32())
+    if wrote < 0i64 { -wrote } else { 0i64 }
+}
+
+/// Gives this process the identity; answers an errno.
+fn xa_take_identity(place: XaPlace) -> i64 needs { XaExecSys } {
+    if place.uid < 0i64 { return 0i64 }
+    try {
+        let _ = XaExecSys.setgroups(place.groups.len(), place.groups.view_of())?
+        let _ = XaExecSys.setgid(place.gid.to_u32())?
+        let _ = XaExecSys.setuid(place.uid.to_u32())?
+        0i64
+    } catch { std.os.Errno { code: c } => c.to_i64() }
+}
+
+/// The ruleset a confined launch enters, -1 for none.
+fn xa_place_ruleset(m: Machine, place: XaPlace) -> i64 needs { XaFsSys, std.os.Libc } fails { XaSysErr } {
+    if !place.confined { return -1i64 }
+    if !std.os.linux() { fail xa_confine_err("confinement requires Linux", -1i64) }
+    xa_confinement(m, place.read, place.write, place.tcp)?
+}
+
+/// A launch that failed at `step` with `code`.
+fn xa_step_failed(step: i64, code: i64) -> XaLaunched {
+    let text = xa_oserr_text(code)
+    XaLaunched {
+        pid: -1i64, code: code,
+        kind: if step == XA_STEP_CGROUP { "cgroup" } else if step == XA_STEP_CREDENTIALS { "credentials" } else { "" },
+        msg: if step == XA_STEP_CGROUP { "cannot join the child's cgroup: ${text}" } else if step == XA_STEP_CREDENTIALS { "cannot apply the child credentials: ${text}" } else { text },
+    }
+}
+
+/// Puts this process where `place` says, for the program that replaces it.
+fn Machine.xa_place_self(mut m: Machine, place: XaPlace) -> XaLaunched needs { XaExecSys, XaFsSys, std.os.Libc } {
+    let none = XaLaunched { pid: 0i64, code: 0i64, kind: "", msg: "" }
+    if !place.any() { return none }
+    try {
+        let ruleset = xa_place_ruleset(m, place)?
+        if place.cgroup != "" {
+            let code = xa_join_cgroup(place.cgroup)
+            if code != 0i64 { return xa_step_failed(XA_STEP_CGROUP, code) }
+        }
+        let code = xa_take_identity(place)
+        if code != 0i64 { return xa_step_failed(XA_STEP_CREDENTIALS, code) }
+        if ruleset >= 0i64 {
+            let entered = xa_enter_confinement(ruleset, !place.tcp)
+            if entered < 0i64 { return xa_step_failed(0i64, -entered) }
+        }
+        none
+    } catch { XaSysErr { kind, message, code } => XaLaunched { pid: -1i64, code: code, kind: kind, msg: message } }
+}
+
+/// The error of a unix launch that did not start, `kind` when the program itself is the cause.
+fn xa_unix_launch_err(mut m: Machine, started: XaLaunched, kind: str) -> u32 {
+    if started.kind == "" { return xa_oserr(mut m, kind, started.code) }
+    m.host_result_err(started.msg, if started.kind == "credentials" { "unix-credentials" } else { started.kind }, started.code)
+}
+
+/// unix.daemon_start: runs the command with the caller's streams until it writes to NOTIFY_FD or ends,
+/// passing on the signals named.
+fn Machine.xa_daemon_start(mut m: Machine, command: u32, signals: Vec<str>) -> u32 needs { XaExecSys, XaFsSys, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.os.Libc } {
+    if m.hook_fd >= 0i32 || m.hook_watch_mask != 0u8 { return m.host_result_err("signal capture conflicts with entry-script signal hooks", "unix-signal", -1i64) }
+    let plan = xa_plan_from_map(m, command)
+    if plan.detach || plan.new_session || plan.ignore_hup || plan.same_group { return m.host_result_err("daemon command requires default lifecycle options", "unix-daemon", -1i64) }
+    if plan.stdin_kind != 0i64 || plan.stdout_path != "" || plan.stderr_path != "" || plan.timeout_ms > 0i64 || plan.has_accept || xa_int_of(m, xa_map_get(m, command, "cpu_max")) > 0i64 {
+        return m.host_result_err("daemon command requires inherited stdio and no timeout, CPU limit, namespace, or exit-code policy", "unix-daemon", -1i64)
+    }
+    let env: Vec<str> = Vec.new()
+    for line in xa_plan_envp(m, plan.env, plan.env_clear) { if xa_env_key(line.clone()) != "NOTIFY_FD" { env.push(line.clone()) } }
+    let cwd = xa_exec_effective_cwd(m, plan.cwd)
+    let program = xa_plan_program(plan.target, cwd, env)
+    if !program.ok { return m.host_result_err(program.msg, program.kind, -1i64) }
+    let armed = xa_unix_signal_setup(mut m, signals)
+    if m.store.kind(armed) == VK_RESULT && m.store.result_tag(armed) != 0u32 { return armed }
+    let _ = m.store.destroy(armed)
+    defer m.xa_signal_capture_end()
+    let ready = xa_pipe_pair()
+    if ready.read < 0i32 { return xa_oserr(mut m, "unix-daemon", std.os.EMFILE.to_i64()) }
+    env.push("NOTIFY_FD=${ready.write}")
+    let job = xa_launch_of(plan, program.path, env, if cwd.has { cwd.abs } else { "" })
+    job.session = XA_LAUNCH_SAME
+    job.kept = ready.write
+    for number in m.signal_capture.nums { job.blocked = job.blocked | (1u64 << (number - 1i64).to_u64()) }
+    let started = m.xa_launch(job)
+    let _ = xa_libc_close_raw(ready.write)
+    defer { let _ = xa_libc_close_raw(ready.read) }
+    if started.code != 0i64 || started.kind != "" { return xa_unix_launch_err(mut m, started, "unix-daemon") }
+    let pid = started.pid.to_i32()
+    let open = true
+    loop {
+        loop {
+            let number = x12a_signal_watch_wait(m.signal_capture.fd, 0u64)
+            if number <= 0i64 { break }
+            xa_proc_kill(pid, false, number.to_i32())
+        }
+        // Asked first, so that a byte written before the end is still read below.
+        let ended = xa_child_ended(pid)
+        let fds: [u64; 1] = [ready.read.to_u64() | (1u64 << 32u64)]
+        let count: i32 = try { XaFsSys.poll_words(mut fds, if open { 1u64 } else { 0u64 }, if ended { 0i32 } else { 10i32 })? } catch { std.os.Errno { .. } => 0i32 }
+        if count > 0i32 {
+            let byte: [u8; 1] = [0u8]
+            let got: i64 = try { std.os.Libc.read(ready.read, mut byte)? } catch { std.os.Errno { code: c } => -c.to_i64() }
+            if got == 1i64 { return xa_ok_handle(mut m, m.store.new_option_none()) }
+            if got == 0i64 { open = false }
+        }
+        if ended { break }
+    }
+    let status = xa_usage_status(mut m, xa_wait_usage(pid))
+    xa_ok_take(mut m, status)
+}

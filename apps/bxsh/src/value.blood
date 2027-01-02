@@ -42,8 +42,8 @@ pub struct Store {
     refs: Vec<u32>,
     live: Vec<u8>,
     elems: Vec<u32>,
-    elem_free_off: Vec<u32>,
-    elem_free_len: Vec<u32>,
+    // Free ranges of `elems` by size class: bin c holds ranges of 2^c handles.
+    elem_bins: Vec<Vec<u32>>,
     free: Vec<u32>,
     dead_streams: Vec<u32>,
     created: u64,
@@ -70,8 +70,7 @@ pub fn store_new() -> Store {
         refs: Vec.new(),
         live: Vec.new(),
         elems: Vec.new(),
-        elem_free_off: Vec.new(),
-        elem_free_len: Vec.new(),
+        elem_bins: std.Vec.filled(33u64, Vec.new()),
         free: Vec.new(),
         dead_streams: Vec.new(),
         created: 0u64,
@@ -148,71 +147,29 @@ fn Store.alloc(mut s: Store, kind: u8, iv: i64, sv: view str, a: u32, b: u32, c:
     (s.kinds.len() - 1u64).to_u32()
 }
 
-// Dense child-handle region allocator backing error variants and closure
-// environments. Freed ranges are reused first-fit, so repeated construction
-// and destruction of containers keeps `elems` bounded too.
+// Dense child-handle region allocator backing containers, error variants and closure
+// environments. A range is rounded up to a power of two, so both calls take constant time.
+fn elem_class(n: u32) -> u64 {
+    let class: u64 = 0u64
+    while (1u64 << class) < n.to_u64() { class = class + 1u64 }
+    class
+}
+
 fn Store.elem_alloc(mut s: Store, n: u32) -> u32 {
     if n == 0u32 { return 0u32 }
-    let i: u64 = 0u64
-    while i < s.elem_free_off.len() {
-        if s.elem_free_len[i] >= n {
-            let off = s.elem_free_off[i]
-            let rem = s.elem_free_len[i] - n
-            if rem > 0u32 {
-                s.elem_free_off[i] = off + n
-                s.elem_free_len[i] = rem
-            } else {
-                let last = s.elem_free_off.len() - 1u64
-                s.elem_free_off[i] = s.elem_free_off[last]
-                s.elem_free_len[i] = s.elem_free_len[last]
-                s.elem_free_off.truncate(last)
-                s.elem_free_len.truncate(last)
-            }
-            return off
-        }
-        i = i + 1u64
+    let class = elem_class(n)
+    let held = s.elem_bins[class].len()
+    if held > 0u64 {
+        let off = s.elem_bins[class][held - 1u64]
+        s.elem_bins[class].truncate(held - 1u64)
+        return off
     }
     let off = s.elems.len().to_u32()
-    let k: u64 = 0u64
-    while k < n.to_u64() {
-        s.elems.push(0u32)
-        k = k + 1u64
-    }
+    for _ in 0u64..(1u64 << class) { s.elems.push(0u32) }
     off
 }
 
-fn Store.elem_free(mut s: Store, off: u32, len: u32) {
-    if len == 0u32 { return }
-    let start = off
-    let end = off + len
-    let i: u64 = 0u64
-    while i < s.elem_free_off.len() {
-        let fo = s.elem_free_off[i]
-        let fl = s.elem_free_len[i]
-        let fe = fo + fl
-        if fe == start {
-            start = fo
-            let last = s.elem_free_off.len() - 1u64
-            s.elem_free_off[i] = s.elem_free_off[last]
-            s.elem_free_len[i] = s.elem_free_len[last]
-            s.elem_free_off.truncate(last)
-            s.elem_free_len.truncate(last)
-            i = 0u64
-        } else if fo == end {
-            end = fe
-            let last = s.elem_free_off.len() - 1u64
-            s.elem_free_off[i] = s.elem_free_off[last]
-            s.elem_free_len[i] = s.elem_free_len[last]
-            s.elem_free_off.truncate(last)
-            s.elem_free_len.truncate(last)
-            i = 0u64
-        } else {
-            i = i + 1u64
-        }
-    }
-    s.elem_free_off.push(start)
-    s.elem_free_len.push(end - start)
-}
+fn Store.elem_free(mut s: Store, off: u32, len: u32) { if len > 0u32 { s.elem_bins[elem_class(len)].push(off) } }
 
 pub fn Store.new_int(mut s: Store, v: i64) -> u32 {
     s.alloc(VK_INT, v, "", 0u32, 0u32, 0u32, 0u32)
@@ -241,8 +198,11 @@ pub fn Store.new_str(mut s: Store, v: view str) -> u32 {
     s.alloc(VK_STR, 0, v, 0u32, 0u32, 0u32, 0u32)
 }
 
+/// A path. One whose name is not UTF-8 (`raw_text` escaped it) also keeps its bytes, which marks it raw.
 pub fn Store.new_path(mut s: Store, v: view str) -> u32 {
-    s.alloc(VK_PATH, 0, v, 0u32, 0u32, 0u32, 0u32)
+    let h = s.alloc(VK_PATH, 0, v, 0u32, 0u32, 0u32, 0u32)
+    if raw_has(v) { s.bytes[h.to_u64()] = raw_bytes(v) }
+    h
 }
 
 pub fn Store.new_regex(mut s: Store, v: view str) -> u32 {
@@ -289,9 +249,7 @@ pub fn Store.byte_at(s: Store, h: u32, i: u64) -> u8 {
 }
 
 pub fn Store.new_path_bytes(mut s: Store, move v: Vec<u8>) -> u32 {
-    let h = s.alloc(VK_PATH, 0, "", 0u32, 0u32, 0u32, 0u32)
-    s.bytes[h.to_u64()] = move v
-    h
+    s.new_path(raw_text(v.view_of()))
 }
 
 pub fn Store.path_is_raw(s: Store, h: u32) -> bool {
@@ -430,6 +388,38 @@ pub fn Store.new_map_with(mut s: Store, src: u32, replace: i64, key: u32, val: u
     s.alloc(VK_MAP, 0, "", off, count, 0u32, 0u32)
 }
 
+pub fn Store.list_or_map_held_twice(s: Store, h: u32) -> bool {
+    h != 0u32 && s.refs[h.to_u64()] == 2u32 && (s.kinds[h.to_u64()] == VK_LIST || s.kinds[h.to_u64()] == VK_MAP)
+}
+
+fn Store.elem_put(mut s: Store, at: u32, h: u32) {
+    let prior = s.elems[at.to_u64()]
+    let _ = s.alias_raw(h)
+    s.elems[at.to_u64()] = h
+    if prior != 0u32 { let _ = s.destroy(prior) }
+}
+
+pub fn Store.list_put_held(mut s: Store, list: u32, at: u32, val: u32) { s.elem_put(s.f0[list.to_u64()] + at, val) }
+
+pub fn Store.map_put_held(mut s: Store, map: u32, slot: i64, key: u32, val: u32) {
+    let mi = map.to_u64()
+    if slot >= 0i64 {
+        s.elem_put(s.f0[mi] + slot.to_u32() * 2u32, key)
+        s.elem_put(s.f0[mi] + slot.to_u32() * 2u32 + 1u32, val)
+        return
+    }
+    let used = s.f1[mi] * 2u32
+    if used == 0u32 || elem_class(used + 2u32) != elem_class(used) {
+        let off = s.elem_alloc(used + 2u32)
+        for i in 0u32..used { s.elems[(off + i).to_u64()] = s.elems[(s.f0[mi] + i).to_u64()] }
+        s.elem_free(s.f0[mi], used)
+        s.f0[mi] = off
+    }
+    s.elems[(s.f0[mi] + used).to_u64()] = s.alias_raw(key)
+    s.elems[(s.f0[mi] + used + 1u32).to_u64()] = s.alias_raw(val)
+    s.f1[mi] = s.f1[mi] + 1u32
+}
+
 pub fn Store.new_map_str_ints(mut s: Store, keys: Vec<str>, vals: Vec<i64>) -> u32 {
     let n = keys.len()
     let off = s.elem_alloc(n.to_u32() * 2u32)
@@ -463,6 +453,15 @@ pub fn Store.list_len(s: Store, h: u32) -> u32 { s.f1[h.to_u64()] }
 pub fn Store.list_at(s: Store, h: u32, idx: u32) -> u32 {
     let off = s.f0[h.to_u64()]
     s.elems[(off + idx).to_u64()]
+}
+
+/// Appends every item of `more` to the list a local slot owns, as `x12a_list_append_local` does one.
+pub fn Store.x12a_list_extend_local(mut s: Store, list_h: u32, more: u32) -> u32 {
+    let count = s.list_len(more)
+    if s.refs[list_h.to_u64()] != 1u32 && count > 0u32 { return s.x12a_list_concat(list_h, more) }
+    let out = list_h
+    for i in 0u32..count { out = s.x12a_list_append_local(out, s.list_at(more, i)) }
+    out
 }
 
 // Append one item to the list owned by a local slot. When the list handle is
